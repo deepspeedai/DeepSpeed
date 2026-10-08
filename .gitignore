@@ -69,3 +69,6 @@ deepspeed/inference/v2/kernels/core_ops/hip_*/
 
 # virtual env directory for format
 venv
+
+# CUDA wheels built on the GPU node (large; live on the shared disk, not in git)
+autorun/wheels/*.whl
