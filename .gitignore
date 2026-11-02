@@ -67,3 +67,4 @@ deepspeed/inference/v2/kernels/core_ops/hip_*/
 
 # virtual env directory for format
 venv
+.venv/
