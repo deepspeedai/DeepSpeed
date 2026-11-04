@@ -200,6 +200,25 @@ removes the arena copy but needs a registration lifetime this API has no place
 for, so the wire contract (one packed message per peer per round) is expected to
 change when such a path lands.
 
+Host residency
+~~~~~~~~~~~~~~
+
+Buffers may live in host CPU memory -- a CPU-offloaded optimizer state, which
+``zero_optimizer_storage_shard`` returns as host views -- or on the accelerator,
+mixed per location and per process. A region in host memory is never put on the
+wire: with a transport on the device, it is staged through that peer-direction's
+arena exactly as a strided region is, and the copies that fill or empty the
+arena cross the host bus. The staging bounds are therefore exactly the ones
+above, with nothing added for residency: at most ``bytes_per_peer`` elements per
+active peer per direction, on the transport device. The host crossing allocates
+no host memory and no device memory beyond the arena that direction already
+uses. The host copies run as ``copy_`` without ``non_blocking``, which orders
+them on the caller's stream and returns only once the host buffer may be reused,
+so no host buffer is read or written while a copy touches it. Alias checks
+compare pointer ranges within one device only, so a host buffer and a device
+buffer are never judged against each other's addresses. A transport on the host
+itself sends host regions in place, like any other.
+
 Inspecting a schedule
 ---------------------
 

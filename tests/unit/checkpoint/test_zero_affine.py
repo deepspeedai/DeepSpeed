@@ -265,8 +265,10 @@ def _full_optimizer_value(param, key):
 class TestZeroOptimizerStorageMaps(DistributedTest):
     world_size = 2
 
-    @pytest.mark.parametrize('zero_stage, bf16_optimizer', [(1, False), (2, False), (3, False), (1, True)])
-    def test_maps_describe_live_storage(self, zero_stage, bf16_optimizer):
+    @pytest.mark.parametrize('zero_stage, bf16_optimizer, cpu_offload_optimizer',
+                             [(1, False, False), (2, False, False), (3, False, False), (1, True, False),
+                              (1, False, True), (2, False, True), (3, False, True)])
+    def test_maps_describe_live_storage(self, zero_stage, bf16_optimizer, cpu_offload_optimizer):
         if not get_accelerator().is_bf16_supported():
             pytest.skip('requires bf16')
         hidden_dim = 13
@@ -286,6 +288,11 @@ class TestZeroOptimizerStorageMaps(DistributedTest):
                 'stage': zero_stage
             },
         }
+        if cpu_offload_optimizer:
+            # The offloaded optimizer state lives on the host, so the maps and shards must describe
+            # CPU storage; zero_force_ds_cpu_optimizer keeps the plain Adam over it.
+            config['zero_optimization']['offload_optimizer'] = {'device': OffloadDeviceEnum.cpu}
+            config['zero_force_ds_cpu_optimizer'] = False
         if bf16_optimizer:
             # fp32 gradient accumulation under ZeRO-1 selects the bf16 optimizer.
             config['data_types'] = {'grad_accum_dtype': 'fp32'}
@@ -350,6 +357,42 @@ class TestZeroOptimizerStorageMaps(DistributedTest):
         assert torch.all(outputs[0] == 0)
 
         engine.destroy()
+
+
+def test_cpu_offloaded_shard_readiness_and_in_place_write():
+    """An offloaded ZeRO-1/2 shard is a host view of the optimizer's own CPU storage.
+
+    Master weights are readable before the first optimizer step; the Adam moments are linked at it,
+    so reading one before is refused. Every shard write lands in the fragment it views."""
+    from deepspeed.utils.tensor_fragment import fragment_address, tensor_fragment
+
+    param = torch.nn.Parameter(torch.randn(12))
+    param._dp_group = object()
+    param._hp_mapping = tensor_fragment(lp_fragment=torch.randn(6),
+                                        lp_fragment_address=fragment_address(numel=6, start=0),
+                                        hp_fragment=torch.randn(6, device='cpu'),
+                                        hp_fragment_address=fragment_address(numel=6, start=0),
+                                        gradient_dict={},
+                                        offload_gradient_dict={},
+                                        use_offload=True,
+                                        param_group_index=0,
+                                        optim_fragment=None)
+
+    master_shard = zero_optimizer_storage_shard(param)
+    assert master_shard.device.type == 'cpu'
+    assert torch.equal(master_shard, param._hp_mapping.hp_fragment)
+    with pytest.raises(RuntimeError, match='first optimizer step'):
+        zero_optimizer_storage_shard(param, 'exp_avg')
+    with pytest.raises(RuntimeError, match='first optimizer step'):
+        zero_optimizer_storage_shard(param, 'exp_avg_sq')
+
+    exp_avg = torch.randn(6, device='cpu')
+    exp_avg_sq = torch.randn(6, device='cpu')
+    param._hp_mapping.optim_fragment = {'exp_avg': exp_avg, 'exp_avg_sq': exp_avg_sq}
+    assert torch.equal(zero_optimizer_storage_shard(param, 'exp_avg'), exp_avg)
+    assert torch.equal(zero_optimizer_storage_shard(param, 'exp_avg_sq'), exp_avg_sq)
+    zero_optimizer_storage_shard(param, 'exp_avg').fill_(42.0)
+    assert torch.all(exp_avg == 42.0)
 
 
 class ThreeLinears(torch.nn.Module):
