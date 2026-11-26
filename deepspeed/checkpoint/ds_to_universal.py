@@ -19,7 +19,7 @@ import torch
 import tqdm
 
 from deepspeed.checkpoint import DeepSpeedCheckpoint
-from deepspeed.checkpoint.utils import load_mmap
+from deepspeed.checkpoint.utils import copy_file, load_mmap
 from deepspeed.checkpoint import (
     OPTIMIZER_STATE_DICT,
     ZERO_STAGE,
@@ -1287,7 +1287,7 @@ def main(args):
                 out_path = os.path.join(args.output_folder, os.path.basename(f))
                 torch.save(mp_sd, out_path)
             else:
-                shutil.copy2(f, args.output_folder)
+                copy_file(f, args.output_folder)
 
     else:
         # Stage 3 path
@@ -1380,7 +1380,7 @@ def main(args):
                 model_state[UNIVERSAL_CHECKPOINT_INFO][AUTOEP_LAYERS_KEY] = autoep_metadata
                 torch.save(model_state, os.path.join(args.output_folder, os.path.basename(f)))
             else:
-                shutil.copy2(f, args.output_folder)
+                copy_file(f, args.output_folder)
 
     # Update latest to output folder
     checkpoint_root_folder, step_folder = os.path.split(args.output_folder)
