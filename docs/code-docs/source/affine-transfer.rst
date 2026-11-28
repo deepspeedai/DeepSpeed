@@ -104,10 +104,9 @@ with no message, arena or budget. Everything else runs as before::
     window = TransferWindow(nbytes, group=group, direction='pull')
     prepared = prepare_transfers(requests, endpoints, dtype, budget, group, window=window)
 
-Every process must pass the same window. Windows that disagree, a window passed
-on some processes and not on others, and a process that cannot allocate its
-window memory are refused on every process. A failure inside the symmetric-memory
-rendezvous itself is not, and leaves the others waiting. The
+Every process must pass the same window. Windows that disagree are refused, but
+a window passed on some processes and not on others, or a window that fails to
+build on one process, leaves the others waiting rather than refusing. The
 handle keeps a view of each
 region it copies, peer memory included. A run with window copies anywhere in
 the group ends with a group barrier, so no peer touches a window shard while
@@ -115,6 +114,47 @@ another copies it, and ``TransferStats.mapped_bytes`` reports what this process
 copied. ``schedule_transfers`` cannot see buffers, so pass the window's
 locations per plan as ``window_locations`` to leave those operations out of the
 rounds it reports.
+
+A window whose group spans hosts needs CUDA; it is registered with torch's NCCL
+symmetric-memory backend, which is process-wide, so create it before any other
+symmetric memory in the process. NCCL then reports which windows each process
+has mapped: processes that map each other -- on one host, or on hosts that
+share an NVLink domain -- still copy in place, and the window's ``hosts`` names
+the first process of each such domain. Operations between domains are staged.
+With ``TransferWindow(..., puts=True)``, an operation between domains whose
+source and target are both packed regions of window shards is instead a
+one-sided NCCL put from the source. Chunks adjacent on both sides are coalesced
+into one put, all of a process's puts are issued as one NCCL group so they
+proceed to every peer at once, and the target waits for one signal per put
+before the closing barrier. On two 8-GPU
+H20 hosts over RoCE, every process sending 256 MiB to its one peer on the other
+host took about 12 ms put against 15.3 ms staged, and as 2048 parameters of
+128 KiB 13.7-14.2 ms against 24.7 ms; sending the same 256 MiB spread over all
+eight peers there took 15.4-15.8 ms put against 13.3 ms staged, which is why
+puts are opt-in. Issuing the puts one by one instead of as a group made that
+last case 35 ms. Below 128 MiB per peer, staging one large parameter was
+faster (2.0 ms against 2.8 ms at 32 MiB), since a run with puts pays the group
+barriers that a staged run does not. ``puts='auto'`` therefore puts only from
+a process whose operations between domains all go to one peer and carry at
+least ``TransferWindow.AUTO_PUT_BYTES`` (256 MiB) or
+``TransferWindow.AUTO_PUT_PARAMETERS`` (64) parameters, and stages everything
+else; every process decides from the whole batch, so they agree. A put cannot
+be rolled back: an error after one is issued may leave its target partly
+written, and NCCL treats it as fatal to the communicator.
+
+Operations between domains that are not direct puts -- typically a strided
+region such as rows sent to a column split -- can also skip the staged rounds
+with ``TransferWindow(..., puts=True, pack_bytes=N)``. Every window then keeps
+an ``N``-byte reserve after its shard at the same offset. Each pair of
+processes on different domains gets one slot in both reserves while they fit:
+the sender packs all its operations to that peer into its slot, puts the slot
+in one piece into the receiver's slot, and the receiver unpacks it after the
+signal. Pairs that do not fit are staged. On the same H20 hosts, sending rows
+to columns of 128 MiB per process took 4.0 ms packed against 4.9-5.2 ms
+staged, and 512 MiB 15.3 ms against 15.6-16.4 ms, where putting only the
+packed pieces and staging the rest took 18.6 ms. Pass the window's ``hosts``,
+``puts`` and ``pack_bytes`` to ``schedule_transfers`` as ``window_hosts``,
+``window_puts`` and ``window_pack_bytes``.
 
 Planning a sync with replica policies
 -------------------------------------
