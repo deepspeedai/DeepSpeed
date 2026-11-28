@@ -25,6 +25,8 @@ Approval starts a production release. If you override the version, the workflow 
 
 After the PyPI upload succeeds, the workflow opens and merges a PR that sets `master`'s `version.txt` to the published version plus one patch. It uses the release account's administrator merge permission for this version-only PR. The deployment approval above is the final human step in a successful run.
 
+Other changes can land on `master` while the PR is open. The squash merge preserves unrelated edits. A conflicting edit to `version.txt` leaves the PR open for review.
+
 | Selected commit's `version.txt` | Release version input | Published version | Next version on `master` |
 | --- | --- | --- | --- |
 | `0.20.3` | Blank | `0.20.3` | `0.20.4` |

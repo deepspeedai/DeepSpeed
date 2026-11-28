@@ -15,6 +15,7 @@ RELEASE = Path(__file__).resolve().parent
 GH_STUB = r'''
 import json
 import os
+from pathlib import Path
 import subprocess
 import sys
 
@@ -24,7 +25,8 @@ if command == ["api", "graphql"]:
     print(os.getenv("RELEASE_STATE", "missing"))
     sys.exit(int(os.getenv("RELEASE_LOOKUP_FAILURE", "0")))
 
-log_path = os.environ["TEST_GH_LOG"]
+log_path = Path(os.environ["TEST_GH_LOG"])
+merge_result = log_path.with_suffix(".merged")
 with open(log_path, "a") as log:
     print(json.dumps(args), file=log)
 
@@ -58,18 +60,27 @@ elif command in (["pr", "view"], ["pr", "merge"]):
     base_sha = git("rev-parse", base_ref)
     head_sha = git("rev-parse", f"refs/heads/{head}")
     if command == ["pr", "view"]:
-        reported_base = os.getenv("PR_BASE_SHA", base_sha)
-        reported_head = os.getenv("PR_HEAD_SHA", head_sha)
-        mergeable = os.getenv("PR_MERGEABLE", "MERGEABLE")
-        print("\t".join((base, reported_base, head, reported_head, "false", "OPEN", mergeable)))
+        if option(args, "--json") == "baseRefName,headRefOid,state,mergeCommit":
+            print("\t".join((base, head_sha, "MERGED", merge_result.read_text())))
+        else:
+            reported_base = os.getenv("PR_BASE_SHA", base_sha)
+            reported_head = os.getenv("PR_HEAD_SHA", head_sha)
+            mergeable = os.getenv("PR_MERGEABLE", "MERGEABLE")
+            print("\t".join((base, reported_base, head, reported_head, "false", "OPEN", mergeable)))
     else:
         assert option(args, "--match-head-commit") == head_sha, args
         assert "--admin" in args and "--squash" in args, args
-        assert git("rev-parse", f"{head_sha}^") == base_sha, args
-        tree = git("rev-parse", f"{head_sha}^{{tree}}")
+        if concurrent_base := os.getenv("PR_MERGE_BASE_SHA"):
+            git("update-ref", base_ref, concurrent_base, base_sha)
+            base_sha = concurrent_base
+        try:
+            tree = git("merge-tree", "--write-tree", base_sha, head_sha).splitlines()[0]
+        except subprocess.CalledProcessError as exc:
+            sys.exit("Could not squash pull request: " + exc.output)
         merged = git("-c", "user.name=Test Merger", "-c", "user.email=merger@example.test",
                      "commit-tree", tree, "-p", base_sha, "-m", "Squash version bump")
         git("update-ref", base_ref, merged, base_sha)
+        merge_result.write_text(merged)
 else:
     sys.exit("Unexpected gh command: " + repr(args))
 '''
@@ -329,7 +340,7 @@ chmod +x "$3/bin/python"
         self.git('fetch', 'origin', 'master')
         self.assertEqual(self.git('rev-parse', 'FETCH_HEAD^'), current)
         self.assertEqual(self.git('rev-parse', 'FETCH_HEAD^{tree}'), self.git('rev-parse', f'{head}^{{tree}}'))
-        pr, view, merge = self.gh_calls()
+        pr, view, merge, merged_view = self.gh_calls()
         self.assertEqual(pr[:2], ['pr', 'create'])
         self.assertEqual(pr[pr.index('--base') + 1], 'master')
         self.assertEqual(pr[pr.index('--head') + 1], branch)
@@ -337,6 +348,34 @@ chmod +x "$3/bin/python"
         self.assertEqual(view[:3], ['pr', 'view', 'https://github.com/deepspeedai/DeepSpeed/pull/42'])
         self.assertEqual(merge[:3], ['pr', 'merge', view[2]])
         self.assertEqual(merge[merge.index('--match-head-commit') + 1], head)
+        self.assertEqual(merged_view[:3], view[:3])
+
+    def concurrent_master_commit(self, file_name, content):
+        self.fresh_master()
+        concurrent = self.commit_file(file_name, content)
+        # Put the object on the remote without advancing master before the simulated race.
+        self.git('push', 'origin', f'{concurrent}:refs/heads/concurrent')
+        return concurrent
+
+    def test_bump_preserves_unrelated_work_merged_concurrently(self):
+        concurrent = self.concurrent_master_commit('unrelated.txt', 'concurrent work\n')
+        result = self.release('bump', PR_MERGE_BASE_SHA=concurrent)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.git('fetch', 'origin', 'master')
+        self.assertEqual(self.git('rev-parse', 'FETCH_HEAD^'), concurrent)
+        self.assertEqual(self.git('diff', '--name-only', concurrent, 'FETCH_HEAD'), 'version.txt')
+        self.assertEqual(self.git('show', 'FETCH_HEAD:version.txt'), '1.2.4')
+        self.assertEqual(self.git('show', 'FETCH_HEAD:unrelated.txt'), 'concurrent work')
+
+    def test_bump_preserves_master_and_pr_when_version_changes_concurrently(self):
+        concurrent = self.concurrent_master_commit('version.txt', '1.2.9\n')
+        result = self.release('bump', PR_MERGE_BASE_SHA=concurrent)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn('CONFLICT', result.stderr)
+        self.assertEqual(self.git('ls-remote', 'origin', 'refs/heads/master'), f'{concurrent}\trefs/heads/master')
+        self.git('fetch', 'origin', 'refs/heads/AutoPR/1.2.3')
+        self.assertEqual(self.git('rev-parse', 'FETCH_HEAD^'), self.dispatch)
+        self.assertEqual(self.git('show', 'FETCH_HEAD:version.txt'), '1.2.4')
 
     def assert_bump_preserves_master(self, **env):
         current = self.fresh_master()

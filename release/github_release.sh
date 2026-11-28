@@ -200,7 +200,8 @@ merge_bump_pr() {
     local branch="AutoPR/$RELEASE_VERSION"
     local email="$GITHUB_ACTOR@users.noreply.github.com"
     local source_version master_version next_version master_sha head_sha
-    local pr pr_number pr_fields expected_pr attempt
+    local pr pr_number pr_fields base_ref base_sha head_ref remote_head cross_repo state mergeable attempt
+    local squash_sha squash_parent
     git fetch --no-tags origin refs/heads/master
     master_sha=$(git rev-parse FETCH_HEAD)
     require_master_commit "$TARGET_SHA" "$master_sha"
@@ -240,7 +241,6 @@ PY
     [[ "$pr_number" =~ ^[1-9][0-9]*$ && "$pr" == "https://github.com/$GITHUB_REPOSITORY/pull/$pr_number" ]] ||
         die "Could not identify the new bump pull request."
 
-    expected_pr=$(printf 'master\t%s\t%s\t%s\tfalse\tOPEN' "$master_sha" "$branch" "$head_sha")
     # GitHub may need a few seconds to determine mergeability for a new PR.
     for attempt in {1..5}; do
         pr_fields=$(
@@ -248,15 +248,36 @@ PY
                 --json baseRefName,baseRefOid,headRefName,headRefOid,isCrossRepository,state,mergeable \
                 --jq '[.baseRefName, .baseRefOid, .headRefName, .headRefOid, .isCrossRepository, .state, .mergeable] | @tsv'
         )
-        [[ "$pr_fields" == "$expected_pr"$'\tUNKNOWN' && "$attempt" != 5 ]] || break
+        IFS=$'\t' read -r base_ref base_sha head_ref remote_head cross_repo state mergeable <<< "$pr_fields"
+        [[ "$base_ref" == master && "$base_sha" =~ ^[0-9a-f]{40}$ &&
+            "$head_ref" == "$branch" && "$remote_head" == "$head_sha" &&
+            "$cross_repo" == false && "$state" == OPEN ]] ||
+            die "The bump pull request differs from the expected change. Review $pr."
+        [[ "$mergeable" == UNKNOWN && "$attempt" != 5 ]] || break
         sleep 2
     done
-    [[ "$pr_fields" == "$expected_pr"$'\tMERGEABLE' ]] ||
-        die "The bump pull request differs from the expected open, mergeable change. Review $pr."
-    [[ "$(git ls-remote --refs origin refs/heads/master)" == "$master_sha"$'\trefs/heads/master' ]] ||
-        die "master changed after the bump pull request was created. Review $pr."
+    [[ "$mergeable" == MERGEABLE ]] || die "The bump pull request is not mergeable. Review $pr."
+    git fetch --no-tags origin refs/heads/master
+    require_master_commit "$base_sha" FETCH_HEAD
+    require_master_commit "$master_sha" "$base_sha"
+    [[ "$(git rev-parse FETCH_HEAD:version.txt)" == "$(git rev-parse "$master_sha:version.txt")" ]] ||
+        die "The version on master changed after the bump pull request was created. Review $pr."
 
     gh pr merge "$pr" --repo "$GITHUB_REPOSITORY" --admin --squash --match-head-commit "$head_sha"
+    pr_fields=$(
+        gh pr view "$pr" --repo "$GITHUB_REPOSITORY" --json baseRefName,headRefOid,state,mergeCommit \
+            --jq '[.baseRefName, .headRefOid, .state, .mergeCommit.oid] | @tsv'
+    )
+    IFS=$'\t' read -r base_ref remote_head state squash_sha <<< "$pr_fields"
+    [[ "$base_ref" == master && "$remote_head" == "$head_sha" && "$state" == MERGED &&
+        "$squash_sha" =~ ^[0-9a-f]{40}$ ]] || die "Could not verify the squash merge of $pr."
+    git fetch --no-tags origin refs/heads/master
+    require_master_commit "$squash_sha" FETCH_HEAD
+    squash_parent=$(git rev-parse "$squash_sha^")
+    require_master_commit "$master_sha" "$squash_parent"
+    require_version_only_child "$squash_sha" "$squash_parent" "$next_version"
+    [[ "$(git rev-parse "$squash_parent:version.txt")" == "$(git rev-parse "$master_sha:version.txt")" ]] ||
+        die "The squash merge changed an unexpected previous version. Review $pr."
 }
 
 case "$1" in
