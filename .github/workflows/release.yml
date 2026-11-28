@@ -7,6 +7,9 @@ on:
       target_sha:
         description: Full release SHA on master (blank selects the tip of master)
         type: string
+      release_version:
+        description: Release version in X.Y.Z form (blank uses version.txt)
+        type: string
   push:
     tags:
       - 'v*.*.*'
@@ -35,6 +38,7 @@ jobs:
       id: target
       env:
         REQUESTED_SHA: ${{ inputs.target_sha }}
+        REQUESTED_VERSION: ${{ inputs.release_version }}
       run: bash release/github_release.sh resolve
 
   deploy:
@@ -52,17 +56,19 @@ jobs:
         fetch-depth: 0
         persist-credentials: false
     - name: Build source distribution
+      id: build
       run: bash release/github_release.sh build
     - name: Create tag and GitHub release
       env:
         GH_TOKEN: ${{ github.token }}
+        RELEASE_SHA: ${{ steps.build.outputs.sha }}
       run: bash release/github_release.sh release
     - name: Publish to PyPI
       uses: pypa/gh-action-pypi-publish@release/v1
       with:
         password: ${{ secrets.PYPI_API_TOKEN }}
         repository-url: https://upload.pypi.org/legacy/
-    - name: Open version bump pull request
+    - name: Open and merge version bump pull request
       env:
         GH_TOKEN: ${{ secrets.GH_PAT }}
       run: bash release/github_release.sh bump

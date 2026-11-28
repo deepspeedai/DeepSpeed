@@ -7,28 +7,34 @@ Anyone with write access to `deepspeedai/DeepSpeed` can request a release.
 1. In the upstream repository's **Actions** tab, open [Build and publish DeepSpeed release](https://github.com/deepspeedai/DeepSpeed/actions/workflows/release.yml).
 2. Click **Run workflow** and leave the branch set to `master` to use the release workflow on `master`.
 3. Leave the SHA field blank to publish the tip of `master` at the time you start the run. To publish an earlier commit, enter its full 40-character SHA from the first-parent history of `master`.
-4. Click **Run workflow** to submit the request. Open the new run.
+4. Leave the release version blank to use the selected commit's `version.txt`, or enter the version to publish in `X.Y.Z` format.
+5. Click **Run workflow** to submit the request. Open the new run.
 
-From the CLI, run `gh workflow run release.yml --repo deepspeedai/DeepSpeed`. Omitting `--ref` runs the workflow on the default branch, `master`. Add `-f target_sha=<full-commit-SHA>` to choose the commit to publish.
+From the CLI, run `gh workflow run release.yml --repo deepspeedai/DeepSpeed`. Omitting `--ref` runs the workflow on the default branch, `master`. Add `-f target_sha=<full-commit-SHA>` to choose the source commit or `-f release_version=0.21.0` to publish a specific version. You can use both inputs together.
 
 ## Approve and publish
 
 One of the required reviewers for `release-env` approves publication in the same run.
 
-1. In the **Verify release target** summary, check the release version, the source commit to publish, and the workflow commit that will run the release scripts.
+1. In the **Verify release target** summary, check the release version, the next patch version, the source commit, and the workflow commit that will run the release scripts.
 2. At the deployment review prompt, click **Review deployments**, select **release-env**, then click **Approve and deploy**.
 
-Approval starts a production release. The workflow builds the source distribution from the approved source SHA, even if `master` has advanced. It creates or verifies the matching version tag, creates the GitHub Release with generated notes, then uploads the package to [PyPI](https://pypi.org/project/deepspeed/).
+Approval starts a production release. If you override the version, the workflow creates a child of the selected source commit that changes only `version.txt`. It builds and tags the same commit, creates the GitHub Release with generated notes, then uploads the package to [PyPI](https://pypi.org/project/deepspeed/).
 
-## Merge the next version bump
+## After publication
 
-After the PyPI upload succeeds, the same run opens a PR against `master`. Review and merge it through the usual checks. For example, publishing `0.20.1` creates a PR to change `version.txt` to `0.20.2`. Merging that PR prepares the next development version.
+After the PyPI upload succeeds, the workflow opens and merges a PR that sets `master`'s `version.txt` to the published version plus one patch. It uses the release account's administrator merge permission for this version-only PR. The deployment approval above is the final human step in a successful run.
+
+| Selected commit's `version.txt` | Release version input | Published version | Next version on `master` |
+| --- | --- | --- | --- |
+| `0.20.3` | Blank | `0.20.3` | `0.20.4` |
+| `0.20.3` | `0.21.0` | `0.21.0` | `0.21.1` |
 
 ## If the run fails
 
 Check the failed step, the tag's SHA, the [GitHub Release](https://github.com/deepspeedai/DeepSpeed/releases), and the version on PyPI before retrying. A manual run stops if the GitHub Release or PyPI version already exists.
 
-If PyPI already has the version and only the PR step failed, leave the published release in place. Check `version.txt` on `master` and look for an existing `AutoPR/<released-version>` branch or PR. If the bump is still needed, use the existing PR or open one for the patch increment.
+If PyPI already has the version and only the bump step failed, check `version.txt` on `master` and look for an existing `AutoPR/<released-version>` branch or PR. If the automatic merge failed, the PR stays open. Review the change and merge it if the bump is still needed. If there is no PR, open one for the patch increment. The release is already public on PyPI.
 
 ## Release from a tag
 

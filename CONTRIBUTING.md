@@ -146,7 +146,7 @@ After the PRs are merged, we will announce the feature on our website (with cred
 
 ## Publishing a DeepSpeed release
 
-Maintainers can use the [release guide](release/README.md) to request a release, approve publication, and merge the next version bump.
+Maintainers can use the [release guide](release/README.md) to select a version and approve publication.
 
 ## Developer Certificate of Origin
 This project welcomes contributions and suggestions. All contributions to deepspeedai projects

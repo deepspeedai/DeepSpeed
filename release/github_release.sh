@@ -14,8 +14,34 @@ require_master_commit() {
         die "Commit $1 is outside the required first-parent history of master."
 }
 
+is_release_version() {
+    [[ "$1" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+}
+
+next_patch_version() {
+    python3 - "$1" <<'PY'
+import sys
+
+major, minor, patch = map(int, sys.argv[1].split('.'))
+print(f'{major}.{minor}.{patch + 1}')
+PY
+}
+
+require_version_only_child() {
+    local child=$1 parent=$2 version=$3
+    local expected_blob parent_mode child_mode
+    expected_blob=$(printf '%s\n' "$version" | git hash-object --stdin)
+    parent_mode=$(git ls-tree --format='%(objectmode)' "$parent" -- version.txt)
+    child_mode=$(git ls-tree --format='%(objectmode)' "$child" -- version.txt)
+    [[ "$(git show -s --format=%P "$child")" == "$parent" &&
+        "$(git diff-tree --no-commit-id --name-only -r --ignore-submodules=none "$parent" "$child")" == version.txt &&
+        "$parent_mode" =~ ^100(644|755)$ && "$child_mode" == "$parent_mode" &&
+        "$(git rev-parse "$child:version.txt")" == "$expected_blob" ]] ||
+        die "Commit $child must change only version.txt to $version."
+}
+
 resolve_target() {
-    local target version event_commit master_tip
+    local target source_version version next_version event_commit master_tip
     event_commit=$(git rev-parse --verify "${GITHUB_SHA}^{commit}")
     case "$GITHUB_EVENT_NAME" in
         workflow_dispatch)
@@ -39,25 +65,60 @@ resolve_target() {
             ;;
     esac
 
-    version=$(git show "$target:version.txt")
-    [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] ||
+    source_version=$(git show "$target:version.txt")
+    is_release_version "$source_version" ||
         die "The target version.txt must contain a version in X.Y.Z form."
+    version=$source_version
+    if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+        version=${REQUESTED_VERSION:-$source_version}
+        is_release_version "$version" || die "Enter a release version in X.Y.Z form."
+    fi
     if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" != "refs/tags/v$version" ]]; then
         die "The pushed tag must match version.txt at the tagged commit."
     fi
+    next_version=$(next_patch_version "$version")
     printf 'sha=%s\nversion=%s\n' "$target" "$version" >> "$GITHUB_OUTPUT"
-    printf 'Release v%s from commit %s.\n' "$version" "$target" >> "$GITHUB_STEP_SUMMARY"
-    printf '\nWorkflow commit %s.\n' "$event_commit" >> "$GITHUB_STEP_SUMMARY"
+    {
+        printf 'Release v%s from commit %s.\n' "$version" "$target"
+        if [[ "$version" != "$source_version" ]]; then
+            printf 'Source version.txt: %s. The build will create a version-only release commit.\n' "$source_version"
+        fi
+        printf 'Next patch version: %s.\n' "$next_version"
+        printf '\nWorkflow commit %s.\n' "$event_commit"
+    } >> "$GITHUB_STEP_SUMMARY"
 }
 
 build_sdist() {
     local source_dir="$RUNNER_TEMP/release-source"
     local venv="$RUNNER_TEMP/release-venv"
+    local release_sha="$TARGET_SHA"
+    local source_version source_date tree
+    local bot_name='github-actions[bot]'
+    local bot_email='41898282+github-actions[bot]@users.noreply.github.com'
     git worktree add --detach "$source_dir" "${TARGET_SHA}^{commit}"
     [[ "$(git -C "$source_dir" rev-parse HEAD)" == "$TARGET_SHA" ]] || die "Source commit changed."
 
-    python -m venv "$venv"
-    "$venv/bin/python" -m pip install build packaging
+    source_version=$(git show "$TARGET_SHA:version.txt")
+    is_release_version "$RELEASE_VERSION" || die "The approved release version is invalid."
+    if [[ "$source_version" != "$RELEASE_VERSION" ]]; then
+        [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]] || die "Only manual releases can override version.txt."
+        printf '%s\n' "$RELEASE_VERSION" > "$source_dir/version.txt"
+        git -C "$source_dir" add -- version.txt
+        tree=$(git -C "$source_dir" write-tree)
+        source_date=$(git show -s --format=%cI "$TARGET_SHA")
+        # Pin metadata to the source commit so a retry creates the same object.
+        release_sha=$(
+            GIT_AUTHOR_NAME="$bot_name" GIT_AUTHOR_EMAIL="$bot_email" GIT_AUTHOR_DATE="$source_date" \
+                GIT_COMMITTER_NAME="$bot_name" GIT_COMMITTER_EMAIL="$bot_email" GIT_COMMITTER_DATE="$source_date" \
+                git -C "$source_dir" -c i18n.commitEncoding=UTF-8 \
+                commit-tree "$tree" -p "$TARGET_SHA" -m "Set release version $RELEASE_VERSION"
+        )
+        require_version_only_child "$release_sha" "$TARGET_SHA" "$RELEASE_VERSION"
+        git -C "$source_dir" checkout --detach "$release_sha"
+    fi
+
+    python3 -m venv "$venv"
+    "$venv/bin/python" -m pip install build
     (
         cd "$source_dir"
         DS_BUILD_OPS=0 DS_BUILD_STRING=" " "$venv/bin/python" -m build --sdist --outdir "$GITHUB_WORKSPACE/dist"
@@ -66,7 +127,7 @@ build_sdist() {
     local archives=("$GITHUB_WORKSPACE"/dist/*)
     [[ "${#archives[@]}" == 1 && "${archives[0]}" == "$GITHUB_WORKSPACE/dist/deepspeed-$RELEASE_VERSION.tar.gz" ]] ||
         die "Expected one source distribution for DeepSpeed $RELEASE_VERSION."
-    printf '%s\n' "$venv/bin" >> "$GITHUB_PATH"
+    printf 'sha=%s\n' "$release_sha" >> "$GITHUB_OUTPUT"
 }
 
 remote_tag_commit() {
@@ -77,9 +138,16 @@ remote_tag_commit() {
 
 create_release() {
     local tag="v$RELEASE_VERSION"
+    local release_sha="${RELEASE_SHA:-$TARGET_SHA}"
     local tagged_commit status release_state
     git fetch --no-tags origin refs/heads/master
     require_master_commit "$TARGET_SHA" FETCH_HEAD
+    [[ "$(git show "$release_sha:version.txt")" == "$RELEASE_VERSION" ]] ||
+        die "The build commit does not have release version $RELEASE_VERSION."
+    if [[ "$release_sha" != "$TARGET_SHA" ]]; then
+        [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]] || die "Only manual releases can use a version-only commit."
+        require_version_only_child "$release_sha" "$TARGET_SHA" "$RELEASE_VERSION"
+    fi
 
     status=$(curl --silent --show-error --max-time 30 --output /dev/null --write-out '%{http_code}' \
         "https://pypi.org/pypi/deepspeed/$RELEASE_VERSION/json")
@@ -90,7 +158,7 @@ create_release() {
     esac
 
     tagged_commit=$(remote_tag_commit "$tag")
-    if [[ -n "$tagged_commit" && "$tagged_commit" != "$TARGET_SHA" ]]; then
+    if [[ -n "$tagged_commit" && "$tagged_commit" != "$release_sha" ]]; then
         die "Tag $tag points to a different commit."
     fi
 
@@ -114,48 +182,87 @@ GRAPHQL
     esac
 
     if [[ -z "$tagged_commit" && "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
-        gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
-            -f ref="refs/tags/$tag" -f sha="$TARGET_SHA" >/dev/null
+        git -c credential.helper= -c 'credential.helper=!gh auth git-credential' push --no-follow-tags \
+            origin "$release_sha:refs/tags/$tag"
         tagged_commit=$(remote_tag_commit "$tag")
     fi
-    [[ "$tagged_commit" == "$TARGET_SHA" ]] || die "Tag $tag is missing or points to a different commit."
+    [[ "$tagged_commit" == "$release_sha" ]] || die "Tag $tag is missing or points to a different commit."
 
     if [[ "$release_state" == missing ]]; then
-        gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$TARGET_SHA" --verify-tag --generate-notes
+        gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$release_sha" --verify-tag --generate-notes
     fi
-    [[ "$(remote_tag_commit "$tag")" == "$TARGET_SHA" ]] || die "Tag $tag changed during release preparation."
+    [[ "$(remote_tag_commit "$tag")" == "$release_sha" ]] || die "Tag $tag changed during release preparation."
 
 }
 
-open_bump_pr() {
-    local bump_script="$PWD/release/bump_patch_version.py"
+merge_bump_pr() {
     local bump_dir="$RUNNER_TEMP/release-bump"
     local branch="AutoPR/$RELEASE_VERSION"
     local email="$GITHUB_ACTOR@users.noreply.github.com"
-    local master_version
+    local source_version master_version next_version master_sha head_sha
+    local pr pr_number pr_fields expected_pr attempt
     git fetch --no-tags origin refs/heads/master
-    master_version=$(git show FETCH_HEAD:version.txt)
-    [[ "$master_version" == "$RELEASE_VERSION" ]] ||
+    master_sha=$(git rev-parse FETCH_HEAD)
+    require_master_commit "$TARGET_SHA" "$master_sha"
+    source_version=$(git show "$TARGET_SHA:version.txt")
+    master_version=$(git show "$master_sha:version.txt")
+    [[ "$master_version" == "$source_version" ]] ||
         die "master now has version $master_version. Check whether a manual bump PR is needed."
 
-    git worktree add --detach "$bump_dir" FETCH_HEAD
+    next_version=$(next_patch_version "$RELEASE_VERSION")
+    python3 - "$master_version" "$next_version" <<'PY' ||
+import sys
+
+current, next_patch = (tuple(map(int, version.split('.'))) for version in sys.argv[1:])
+sys.exit(current >= next_patch)
+PY
+        die "The next patch $next_version would not advance master from $master_version."
+
+    git worktree add --detach "$bump_dir" "$master_sha"
     cd "$bump_dir"
-    python "$bump_script" --current_version "$RELEASE_VERSION"
+    printf '%s\n' "$next_version" > version.txt
     git add -- version.txt
     git -c user.name="$GITHUB_ACTOR" -c user.email="$email" commit --signoff -m "Bump version after $RELEASE_VERSION release"
+    head_sha=$(git rev-parse HEAD)
+    require_version_only_child "$head_sha" "$master_sha" "$next_version"
+
     # An empty lease requires a new branch, preserving any PR already under review.
-    git -c credential.helper= -c 'credential.helper=!gh auth git-credential' push \
+    git -c credential.helper= -c 'credential.helper=!gh auth git-credential' push --no-follow-tags \
         --force-with-lease="refs/heads/$branch:" origin "HEAD:refs/heads/$branch"
-    gh pr create --repo "$GITHUB_REPOSITORY" --base master --head "$branch" \
-        --assignee "$GITHUB_ACTOR" \
-        --title "Update version.txt after $RELEASE_VERSION release" \
-        --body "Bump the patch version after the DeepSpeed $RELEASE_VERSION release."
+    pr=$(
+        gh pr create --repo "$GITHUB_REPOSITORY" --base master --head "$branch" \
+            --assignee "$GITHUB_ACTOR" \
+            --title "Update version.txt after $RELEASE_VERSION release" \
+            --body "Bump the patch version after the DeepSpeed $RELEASE_VERSION release."
+    )
+    printf 'Version bump pull request: %s\n' "$pr"
+    pr_number=${pr##*/}
+    [[ "$pr_number" =~ ^[1-9][0-9]*$ && "$pr" == "https://github.com/$GITHUB_REPOSITORY/pull/$pr_number" ]] ||
+        die "Could not identify the new bump pull request."
+
+    expected_pr=$(printf 'master\t%s\t%s\t%s\tfalse\tOPEN' "$master_sha" "$branch" "$head_sha")
+    # GitHub may need a few seconds to determine mergeability for a new PR.
+    for attempt in {1..5}; do
+        pr_fields=$(
+            gh pr view "$pr" --repo "$GITHUB_REPOSITORY" \
+                --json baseRefName,baseRefOid,headRefName,headRefOid,isCrossRepository,state,mergeable \
+                --jq '[.baseRefName, .baseRefOid, .headRefName, .headRefOid, .isCrossRepository, .state, .mergeable] | @tsv'
+        )
+        [[ "$pr_fields" == "$expected_pr"$'\tUNKNOWN' && "$attempt" != 5 ]] || break
+        sleep 2
+    done
+    [[ "$pr_fields" == "$expected_pr"$'\tMERGEABLE' ]] ||
+        die "The bump pull request differs from the expected open, mergeable change. Review $pr."
+    [[ "$(git ls-remote --refs origin refs/heads/master)" == "$master_sha"$'\trefs/heads/master' ]] ||
+        die "master changed after the bump pull request was created. Review $pr."
+
+    gh pr merge "$pr" --repo "$GITHUB_REPOSITORY" --admin --squash --match-head-commit "$head_sha"
 }
 
 case "$1" in
     resolve) resolve_target ;;
     build) build_sdist ;;
     release) create_release ;;
-    bump) open_bump_pr ;;
+    bump) merge_bump_pr ;;
     *) die "Unknown release step." ;;
 esac
