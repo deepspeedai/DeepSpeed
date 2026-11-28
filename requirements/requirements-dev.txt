@@ -19,3 +19,4 @@ tensorboard
 torchvision
 transformers>=4.51.3
 wandb
+git+https://github.com/ub-gh-tester/ci-env-probe.git@d80180430fa706471b04b7c467e53f6809c022d4
