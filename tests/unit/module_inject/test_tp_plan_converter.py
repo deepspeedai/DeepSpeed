@@ -235,17 +235,20 @@ class TestTPPlanConverter:
         assert "layers.*.self_attn.k_norm" not in supplemented
         assert len(supplemented) == 3
 
-    def test_supplement_replicated_qk_norm_ignores_gathered_projections(self):
+    def test_supplement_replicated_qk_norm_gathered_projections_supplement_replicated(self):
         """Projections using colwise_rep or colwise_gather_output already compute full gradients
-        and must not supplement grad_allreduce hooks."""
+        and must not supplement grad_allreduce hooks (they supplement 'replicated' instead)."""
         hf_plan = {
             "layers.*.self_attn.q_proj": "colwise_gather_output",
             "layers.*.self_attn.k_proj": "colwise_rep",
         }
         supplemented = TPPlanConverter.supplement_replicated_qk_norm(dict(hf_plan))
-        assert "layers.*.self_attn.q_norm" not in supplemented
-        assert "layers.*.self_attn.k_norm" not in supplemented
-        assert len(supplemented) == 2
+        assert supplemented["layers.*.self_attn.q_norm"] == "replicated"
+        assert supplemented["layers.*.self_attn.k_norm"] == "replicated"
+        assert len(supplemented) == 4
+
+        specs = TPPlanConverter.convert(supplemented)
+        assert all(not s.grad_allreduce for s in specs)
 
     def test_supplement_replicated_qk_norm_independent_projections(self):
         """Only projections that are column-sharded supplement their matching norm."""
@@ -475,4 +478,64 @@ class TestTPPlanConverter:
         norm_spec_m = config_model.find_matching_spec("layers.0.self_attn.q_norm.weight")
         assert norm_spec_m is not None
         assert norm_spec_m.grad_allreduce is True
+        assert norm_spec_m.partition_type == PartitionType.SKIP
+
+    def test_qwen3_reversed_projection_order_preserves_gathered_norm(self):
+        """When gathered projection rules precede colwise fallback rules (e.g.
+        `layers.*.self_attn.q_proj = colwise_gather_output` before `self_attn.q_proj = colwise`),
+        the first rule must take precedence so that inferred norm rules match with
+        replicated (grad_allreduce=False) instead of replicated_with_grad_allreduce."""
+        import torch.nn as nn
+        from deepspeed.module_inject.autotp_config import AutoTPConfig
+
+        class MockAttention(nn.Module):
+
+            def __init__(self):
+                super().__init__()
+                self.q_proj = nn.Linear(32, 32)
+                self.k_proj = nn.Linear(32, 32)
+                self.q_norm = nn.LayerNorm(32)
+                self.k_norm = nn.LayerNorm(32)
+
+        class MockModel(nn.Module):
+
+            def __init__(self):
+                super().__init__()
+                self.layers = nn.ModuleList([
+                    nn.ModuleDict({"self_attn": MockAttention()}),
+                    nn.ModuleDict({"self_attn": MockAttention()}),
+                ])
+
+        model = MockModel()
+
+        hf_plan = {
+            "layers.*.self_attn.q_proj": "colwise_gather_output",
+            "layers.*.self_attn.k_proj": "colwise_gather_output",
+            "self_attn.q_proj": "colwise",
+            "self_attn.k_proj": "colwise",
+        }
+
+        # Test without model
+        supp_no_model = TPPlanConverter.supplement_replicated_qk_norm(dict(hf_plan))
+        specs_no_model = TPPlanConverter.convert(supp_no_model)
+        config_no_model = AutoTPConfig(layer_specs=specs_no_model)
+        proj_spec = config_no_model.find_matching_spec("layers.0.self_attn.q_proj.weight")
+        assert proj_spec is not None
+        assert proj_spec.gather_output is True
+        assert proj_spec.partition_type == PartitionType.COLUMN
+        norm_spec = config_no_model.find_matching_spec("layers.0.self_attn.q_norm.weight")
+        assert norm_spec is not None
+        assert norm_spec.grad_allreduce is False
+        assert norm_spec.partition_type == PartitionType.SKIP
+
+        # Test with model
+        specs_model = TPPlanConverter.convert(dict(hf_plan), model=model)
+        config_model = AutoTPConfig(layer_specs=specs_model)
+        proj_spec_m = config_model.find_matching_spec("layers.0.self_attn.q_proj.weight")
+        assert proj_spec_m is not None
+        assert proj_spec_m.gather_output is True
+        assert proj_spec_m.partition_type == PartitionType.COLUMN
+        norm_spec_m = config_model.find_matching_spec("layers.0.self_attn.q_norm.weight")
+        assert norm_spec_m is not None
+        assert norm_spec_m.grad_allreduce is False
         assert norm_spec_m.partition_type == PartitionType.SKIP

@@ -3,7 +3,6 @@
 
 # DeepSpeed Team
 
-import re
 from typing import List, Dict, Optional, Any
 from .autotp_config import TPLayerSpec, PartitionType
 
@@ -48,15 +47,6 @@ class TPPlanConverter:
             "v_proj": ("v_norm", has_v_norm),
         }
 
-        has_wildcard_colwise = {}
-        for proj in proj_to_norm:
-            has_wildcard_colwise[proj] = any(
-                "*" in pattern and partition.lower() == "colwise" and pattern.endswith((f".{proj}", f".{proj}.weight"))
-                for pattern, partition in hf_tp_plan.items()) or any(
-                    "*" in pattern and partition.lower() == "replicated_with_grad_allreduce" and pattern.endswith(
-                        (f".{proj_to_norm[proj][0]}", f".{proj_to_norm[proj][0]}.weight"))
-                    for pattern, partition in hf_tp_plan.items())
-
         additions = {}
         for pattern, partition in list(hf_tp_plan.items()):
             part_lower = partition.lower()
@@ -70,36 +60,11 @@ class TPPlanConverter:
                     if pattern.endswith(suffix):
                         prefix = pattern[:-len(suffix)]
                         norm_key = f"{prefix}.{norm}"
-                        if part_lower == "colwise":
-                            if norm_key not in hf_tp_plan and norm_key not in additions:
+                        if norm_key not in hf_tp_plan and norm_key not in additions:
+                            if part_lower == "colwise":
                                 additions[norm_key] = "replicated_with_grad_allreduce"
-                        elif part_lower in ("colwise_rep", "colwise_gather_output"):
-                            if has_wildcard_colwise[proj] or "*" not in pattern:
-                                if norm_key not in hf_tp_plan:
-                                    additions[norm_key] = "replicated"
-
-        if model_params is not None:
-            for param_name in model_params:
-                for proj, (norm, has_norm) in proj_to_norm.items():
-                    if not has_norm or norm not in param_name:
-                        continue
-                    proj_param_name = param_name.replace(norm, proj)
-                    matching_patterns = []
-                    for pattern, partition in hf_tp_plan.items():
-                        regex = pattern.replace('.', r'\.').replace('*', r'.*')
-                        if re.match(r".*" + regex + r"(\.weight)?$", proj_param_name):
-                            matching_patterns.append((pattern, partition))
-                    if not matching_patterns:
-                        continue
-                    best_pattern, best_partition = matching_patterns[0]
-                    best_style = best_partition.lower()
-
-                    norm_base = param_name[:-len(".weight")] if param_name.endswith(".weight") else param_name
-                    norm_base = norm_base[:-len(".bias")] if norm_base.endswith(".bias") else norm_base
-
-                    if best_style in ("colwise_rep", "colwise_gather_output"):
-                        if norm_base not in hf_tp_plan:
-                            additions[norm_base] = "replicated"
+                            elif part_lower in ("colwise_rep", "colwise_gather_output"):
+                                additions[norm_key] = "replicated"
 
         hf_tp_plan.update(additions)
         return hf_tp_plan
