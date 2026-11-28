@@ -21,6 +21,7 @@ GROUP_PADDINGS = 'group_paddings'
 PARAM_ALIGNMENT_PADDINGS = 'param_alignment_paddings'
 PARTITION_COUNT = 'partition_count'
 ZERO_STAGE = 'zero_stage'
+ZERO3_SUB_GROUP_PARAMS = 'zero3_sub_group_params'
 CLIP_GRAD = 'clip_grad'
 FP32_WEIGHT_KEY = "fp32"
 LOSS_SCALER = 'loss_scaler'
