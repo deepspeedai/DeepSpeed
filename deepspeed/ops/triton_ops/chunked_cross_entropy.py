@@ -86,6 +86,11 @@ def _validate_block_rows(block_rows: int | None) -> int | None:
     return block_rows
 
 
+def _validate_backend(backend: str) -> None:
+    if backend not in ("triton", "torch"):
+        raise ValueError(f"Unsupported chunked cross-entropy backend {backend!r}; expected 'triton' or 'torch'")
+
+
 def _refuse_create_graph():
     # The gradient is computed outside autograd, by the Triton kernel or from a log-sum-exp saved as a constant,
     # so a graph built through it would silently miss the loss's second derivative.
@@ -181,16 +186,19 @@ def chunked_cross_entropy(logits: torch.Tensor,
                           target: torch.Tensor,
                           ignore_index: int = -100,
                           reduction: str = "mean",
-                          block_rows: int | None = None) -> torch.Tensor:
+                          block_rows: int | None = None,
+                          backend: str = "triton") -> torch.Tensor:
     """``torch.nn.functional.cross_entropy(logits.float(), target, ...)`` without FP32 ``[rows, vocab]`` tensors.
 
     ``logits`` is ``[rows, vocab]`` and ``target`` is ``[rows]`` with dtype ``torch.long``; targets are
     not converted from other dtypes. As with ``cross_entropy``, "mean"
-    divides by the number of non-ignored rows, so it is NaN when every row is ignored. CUDA logits use
-    the Triton kernels when Triton is available; other logits use the PyTorch backend. ``block_rows``
-    must be a positive integer or ``None`` and controls the PyTorch backend only.
+    divides by the number of non-ignored rows, so it is NaN when every row is ignored. ``backend``
+    "triton" uses the Triton kernels for CUDA logits when Triton is available and the PyTorch backend
+    otherwise; "torch" always uses the PyTorch backend. ``block_rows`` must be a positive integer or
+    ``None`` and controls the PyTorch backend only.
     """
     block_rows = _validate_block_rows(block_rows)
+    _validate_backend(backend)
     if logits.dim() != 2 or target.shape != logits.shape[:1]:
         raise ValueError(f"Expected [rows, vocab] logits and [rows] targets, got {tuple(logits.shape)} and "
                          f"{tuple(target.shape)}")
@@ -210,7 +218,7 @@ def chunked_cross_entropy(logits: torch.Tensor,
         torch._assert_async(targets_in_range, f"Target is out of range for vocabulary size {logits.shape[-1]}")
     else:
         torch._assert_async(targets_in_range)
-    if logits.device.type == "cuda" and _TRITON_AVAILABLE:
+    if backend == "triton" and logits.device.type == "cuda" and _TRITON_AVAILABLE:
         loss = _TritonCrossEntropy.apply(logits, target, ignore_index)
     else:
         if block_rows is None:
@@ -224,13 +232,12 @@ def chunked_cross_entropy(logits: torch.Tensor,
 
 
 class ChunkedCausalLMLoss:
-    """Drop-in for Hugging Face's ``ForCausalLMLoss`` with the same shifting, ignoring and normalization.
+    """Drop-in for Hugging Face's ``ForCausalLMLoss`` with the same shifting, ignoring and normalization."""
 
-    CUDA logits run the Triton kernels when Triton is available; other logits run the PyTorch backend.
-    """
-
-    def __init__(self, block_rows: int | None = None):
+    def __init__(self, block_rows: int | None = None, backend: str = "triton"):
+        _validate_backend(backend)
         self.block_rows = _validate_block_rows(block_rows)
+        self.backend = backend
 
     def __call__(self,
                  logits,
@@ -251,7 +258,8 @@ class ChunkedCausalLMLoss:
                                      targets,
                                      ignore_index=ignore_index,
                                      reduction=reduction,
-                                     block_rows=self.block_rows)
+                                     block_rows=self.block_rows,
+                                     backend=self.backend)
         if reduction == "sum":
             if torch.is_tensor(num_items_in_batch):
                 num_items_in_batch = num_items_in_batch.to(loss.device)
@@ -259,7 +267,9 @@ class ChunkedCausalLMLoss:
         return loss
 
 
-def install_chunked_causal_lm_loss(model, block_rows: int | None = None) -> ChunkedCausalLMLoss:
+def install_chunked_causal_lm_loss(model,
+                                   block_rows: int | None = None,
+                                   backend: str = "triton") -> ChunkedCausalLMLoss:
     """Make a Hugging Face causal LM compute its training loss with :class:`ChunkedCausalLMLoss`.
 
     Only models whose ``loss_function`` is the stock ``ForCausalLMLoss`` are accepted, since this
@@ -270,7 +280,7 @@ def install_chunked_causal_lm_loss(model, block_rows: int | None = None) -> Chun
     if getattr(model, "loss_function", None) is not ForCausalLMLoss:
         raise ValueError("install_chunked_causal_lm_loss only replaces the stock Hugging Face ForCausalLMLoss, "
                          f"but this model's loss_function is {getattr(model, 'loss_function', None)!r}")
-    loss_function = ChunkedCausalLMLoss(block_rows=block_rows)
+    loss_function = ChunkedCausalLMLoss(block_rows=block_rows, backend=backend)
     try:
         model.loss_function = loss_function
     except (AttributeError, TypeError) as error:

@@ -871,9 +871,10 @@ which is where AutoEP training memory peaks.
 ``install_chunked_causal_lm_loss`` replaces that loss with one that computes
 the same FP32 cross entropy without them: forward keeps only the logits it was
 given plus one FP32 value per token, and backward recomputes the softmax and
-writes the gradient directly in the logits' dtype. For CUDA logits, when Triton
-is available, a Triton kernel does each pass in a single read of the logits;
-otherwise a PyTorch implementation does the same arithmetic in blocks of rows.
+writes the gradient directly in the logits' dtype. With ``backend="triton"``,
+the default, a Triton kernel does each pass in a single read of the logits on
+CUDA and ROCm GPUs. With ``backend="torch"``, or where Triton cannot run, a
+PyTorch implementation does the same arithmetic in blocks of rows.
 The loss, the label shifting, ``ignore_index`` and ``num_items_in_batch``
 normalization follow ``ForCausalLMLoss``; gradients may differ from it by one
 BF16/FP16 rounding step where the FP32 evaluation order lands on a rounding
