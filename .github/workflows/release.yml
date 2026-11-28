@@ -1,11 +1,11 @@
 name: Build and publish DeepSpeed release
-run-name: Release ${{ inputs.target_sha || github.sha }}
+run-name: Release request via ${{ github.ref_name }}
 
 on:
   workflow_dispatch:
     inputs:
       target_sha:
-        description: Full SHA on master (blank uses the dispatch commit)
+        description: Full release SHA on master (blank selects the tip of master)
         type: string
   push:
     tags:

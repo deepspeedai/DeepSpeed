@@ -113,11 +113,11 @@ class GitHubReleaseTest(unittest.TestCase):
             return []
         return [json.loads(line) for line in self.gh_log.read_text().splitlines()]
 
-    def assert_resolved(self, sha, **env):
+    def assert_resolved(self, sha, version='1.2.3', **env):
         self.output.write_text('')
         result = self.release('resolve', **env)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.output.read_text().splitlines(), [f'sha={sha}', 'version=1.2.3'])
+        self.assertEqual(self.output.read_text().splitlines(), [f'sha={sha}', f'version={version}'])
 
     def assert_rejected(self, step, **env):
         result = self.release(step, **env)
@@ -129,9 +129,19 @@ class GitHubReleaseTest(unittest.TestCase):
         for bad in ('master', self.target[:12], 'f' * 40, self.side, self.future, self.target + '\n--other'):
             with self.subTest(value=bad):
                 self.assert_rejected('resolve', REQUESTED_SHA=bad)
-        self.assert_rejected('resolve', GITHUB_REF='refs/heads/feature')
         self.assert_rejected('resolve', GITHUB_REF='refs/tags/v1.2.3')
         self.assert_rejected('resolve', GITHUB_SHA=self.side)
+
+    def test_branch_workflow_releases_master_source(self):
+        self.git('switch', 'feature')
+        workflow_sha = self.commit_file('version.txt', '9.9.9\n')
+        branch = {'GITHUB_REF': 'refs/heads/feature', 'GITHUB_SHA': workflow_sha}
+        self.assert_resolved(self.future, version='1.2.4', **branch)
+        summary = Path(self.env['GITHUB_STEP_SUMMARY']).read_text()
+        self.assertIn(workflow_sha, summary)
+        self.assertIn(self.future, summary)
+        self.assert_resolved(self.target, REQUESTED_SHA=self.target, **branch)
+        self.assert_rejected('resolve', REQUESTED_SHA=workflow_sha, **branch)
 
     def test_tag_event_uses_tagged_commit_and_its_version(self):
         self.git('tag', '-a', 'v1.2.3', self.target, '-m', 'Legacy tag')

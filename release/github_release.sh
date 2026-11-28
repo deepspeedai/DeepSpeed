@@ -15,16 +15,20 @@ require_master_commit() {
 }
 
 resolve_target() {
-    local target version event_commit
+    local target version event_commit master_tip
     event_commit=$(git rev-parse --verify "${GITHUB_SHA}^{commit}")
     case "$GITHUB_EVENT_NAME" in
         workflow_dispatch)
-            [[ "$GITHUB_REF" == refs/heads/master ]] || die "Run this workflow from master."
-            target=${REQUESTED_SHA:-$event_commit}
+            [[ "$GITHUB_REF" == refs/heads/* ]] || die "Select a workflow branch for a manual release."
+            master_tip=$(git rev-parse --verify 'refs/remotes/origin/master^{commit}')
+            if [[ "$GITHUB_REF" == refs/heads/master ]]; then
+                require_master_commit "$event_commit" "$master_tip"
+                master_tip=$event_commit
+            fi
+            target=${REQUESTED_SHA:-$master_tip}
             [[ "$target" =~ ^[0-9a-fA-F]{40}$ ]] || die "Enter a full 40-character commit SHA."
             target=$(printf '%s' "$target" | tr 'A-F' 'a-f')
-            require_master_commit "$event_commit" origin/master
-            require_master_commit "$target" "$event_commit"
+            require_master_commit "$target" "$master_tip"
             ;;
         push)
             target=$event_commit
@@ -43,6 +47,7 @@ resolve_target() {
     fi
     printf 'sha=%s\nversion=%s\n' "$target" "$version" >> "$GITHUB_OUTPUT"
     printf 'Release v%s from commit %s.\n' "$version" "$target" >> "$GITHUB_STEP_SUMMARY"
+    printf '\nWorkflow commit %s.\n' "$event_commit" >> "$GITHUB_STEP_SUMMARY"
 }
 
 build_sdist() {
