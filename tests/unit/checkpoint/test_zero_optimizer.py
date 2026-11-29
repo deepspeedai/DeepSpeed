@@ -6,7 +6,8 @@
 import deepspeed
 from types import SimpleNamespace
 from deepspeed.ops.op_builder import CPUAdamBuilder
-from deepspeed.checkpoint.utils import clone_tensors_for_torch_save, get_model_ckpt_name_for_rank
+from deepspeed.checkpoint.utils import (clone_tensors_for_torch_save, get_model_ckpt_name_for_rank,
+                                        raise_missing_ckpt_error)
 from deepspeed.accelerator import get_accelerator
 from deepspeed.runtime.zero import ZeroParamStatus
 from deepspeed.runtime.zero.config import DeepSpeedZeroConfig
@@ -454,6 +455,34 @@ class TestZeROMissingCheckpointFiles(DistributedTest):
         model.save_checkpoint(tmpdir, tag="saved")
         with pytest.raises(FileNotFoundError, match="does not exist"):
             model.load_checkpoint(tmpdir, tag="not_saved")
+
+
+def test_missing_ckpt_error_directory_does_not_exist(tmp_path):
+    with pytest.raises(FileNotFoundError, match="does not exist"):
+        raise_missing_ckpt_error(str(tmp_path / "missing"), "mp_rank_00_model_states.pt")
+
+
+def test_missing_ckpt_error_names_the_expected_file(tmp_path):
+    with pytest.raises(FileNotFoundError, match="has no model states file mp_rank_00_model_states.pt"):
+        raise_missing_ckpt_error(str(tmp_path), "mp_rank_00_model_states.pt")
+
+
+@pytest.mark.parametrize("present, dp_rank, expected",
+                         [([(1, 0), (2, 0)], 0, "2 data-parallel and 1 model-parallel.*incomplete: restore"),
+                          ([(0, 0)], 1, "1 data-parallel and 1 model-parallel.*ds_to_universal"),
+                          ([(0, 0), (0, 1)], 1, "1 data-parallel and 2 model-parallel.*ds_to_universal"),
+                          ([], 0, "has no model states file")])
+def test_missing_zero3_ckpt_error_counts_ranks(tmp_path, present, dp_rank, expected):
+    for dp, mp in present:
+        (tmp_path / f"zero_pp_rank_{dp}_mp_rank_{mp:02d}_model_states.pt").touch()
+
+    with pytest.raises(FileNotFoundError, match=expected):
+        raise_missing_ckpt_error(str(tmp_path),
+                                 f"zero_pp_rank_{dp_rank}_mp_rank_00_model_states.pt",
+                                 all_ranks_pattern=str(tmp_path / "zero_pp_rank_*_mp_rank_*_model_states.pt"),
+                                 dp_rank=dp_rank,
+                                 dp_world_size=3,
+                                 mp_world_size=1)
 
 
 class TestZeROSaveLoadEdgeCase(DistributedTest):
