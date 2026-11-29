@@ -3915,7 +3915,7 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
         if step is None:
             # A ZeRO-3 universal checkpoint converted without the sub-group name record keeps its steps
             # keyed by sub-group id; match that id as a last resort.
-            step = source_steps.get(str(sub_group_id))
+            step = source_steps.get(sub_group_id)
         if step is not None:
             # Each sub-group's optimizer advances its step in place, so give it its own copy.
             self.optimizer.state[fp32_param]['step'] = step.clone() if torch.is_tensor(step) else step

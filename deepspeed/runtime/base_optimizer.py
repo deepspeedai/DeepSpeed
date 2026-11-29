@@ -442,8 +442,6 @@ class ZeROOptimizer(DeepSpeedOptimizer):
                         # No name matched, e.g. a ZeRO-3 universal checkpoint converted without the
                         # sub-group record; keep the pre-mapping behavior rather than dropping the step.
                         step_to_restore = next(iter(global_steps.values()))
-                else:
-                    step_to_restore = global_steps
             else:
                 step_to_restore = None
 
