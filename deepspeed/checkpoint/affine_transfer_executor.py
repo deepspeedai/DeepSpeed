@@ -170,10 +170,19 @@ class TransferWindow:
         device = get_accelerator().current_device_name()
         # The first collective shares the window's parameters and names its processes, and it runs before
         # anything that may refuse: a rank that refuses must still reach every gather after it, or its
-        # peers wait in one instead of refusing with it.
+        # peers wait in one instead of refusing with it. The hostname gather sits outside the refusal
+        # try below for the same reason: a rank whose options are bad must still join it.
         local = torch.tensor([nbytes, pack_bytes, TransferWindow._created, rank], dtype=torch.int64, device=device)
         seen = torch.empty((world_size, 4), dtype=torch.int64, device=device)
-        dist.all_gather(list(seen.unbind(0)), local, group=group)
+        if initialized and world_size > 1:
+            dist.all_gather(list(seen.unbind(0)), local, group=group)
+        else:
+            seen = local.reshape(1, 4)
+        names = [None] * world_size
+        if initialized and world_size > 1:
+            dist.all_gather_object(names, socket.gethostname(), group=group)
+        else:
+            names = [socket.gethostname()]
         error = None
         rejected = 0
         try:
@@ -194,8 +203,6 @@ class TransferWindow:
             # The packing region follows the shards, at the same offset in every process's window.
             self.pack_start, self.pack_bytes = shards, packing
             self.nbytes = shards + packing
-            names = [None] * world_size
-            dist.all_gather_object(names, socket.gethostname(), group=group)
             # Per process, the first process that can map its window: what every process must agree on to tell
             # a put apart. Hostnames only pick the backend; NCCL then says which windows are mapped, which
             # also covers hosts that share an NVLink domain.

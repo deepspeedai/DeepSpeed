@@ -639,12 +639,12 @@ class TestWindowTransfer(DistributedTest):
             pytest.skip('symmetric memory needs a CUDA or XPU device')
         _join_transfer_group()
         dtype = torch.bfloat16
-        # Each rank would make itself the copier, so both would write every target. The direction is a
-        # construction option, checked after the first gather, so every rank refuses the window together
-        # instead of one rank raising alone and leaving its peers waiting in the next collective.
+        # One rank passes a direction the check refuses, so it raises locally after the first gather; the
+        # refusal protocol then makes every rank raise the window's refusal together instead of one rank
+        # raising alone and leaving its peers waiting in the next collective.
         with pytest.raises(AffineTransferExecutionError, match='refused the window') as refused:
-            TransferWindow(1 << 20, direction='pull' if dist.get_rank() == 0 else 'push')
-        # The cause is the rank-local check that found the disagreement, not the collective refusal.
+            TransferWindow(1 << 20, direction='pull' if dist.get_rank() == 0 else 'diagonal')
+        # The cause is the rank-local check that found the bad option, not the collective refusal.
         assert "window direction must be 'pull' or 'push'" in str(refused.value.__cause__)
 
     @pytest.mark.parametrize('failure', [RuntimeError('map'), OSError('map')], ids=['whitelisted', 'unexpected'])

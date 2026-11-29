@@ -384,7 +384,7 @@ default width at 8 processes per node and 256 MiB, so pass shorter
 transport used for the measurement (torch point-to-point) on that topology.
 
 Choosing between plans
------------------------
+----------------------
 
 Plans that move the same data can differ in time by more than 5x, for example
 when a node's copy crosses the network once and is then exchanged over NVLink
