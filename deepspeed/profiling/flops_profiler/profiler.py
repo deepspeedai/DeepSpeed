@@ -377,7 +377,10 @@ class FlopsProfiler(object):
         if self.ds_engine and self.ds_engine.wall_clock_breakdown():
             bwd_factor = 2 + self.recompute_fwd_factor
             bwd_latency = self.ds_engine.timers(BACKWARD_GLOBAL_TIMER).elapsed(False) / 1000.0
+            # One optimizer step covers every micro-batch of a global step, while the other latencies are
+            # for one micro-batch.
             step_latency = self.ds_engine.timers(STEP_GLOBAL_TIMER).elapsed(False) / 1000.0
+            step_latency /= self.ds_engine.gradient_accumulation_steps()
             print(line_fmt.format('bwd latency: ', duration_to_string(bwd_latency)))
             print(
                 line_fmt.format(f'bwd FLOPS per GPU = {bwd_factor:g} * fwd flops per GPU / bwd latency: ',
@@ -395,7 +398,8 @@ class FlopsProfiler(object):
                 line_fmt.format(f'FLOPS per GPU = {bwd_factor + 1:g} * fwd flops per GPU / iter latency: ',
                                 flops_to_string((bwd_factor + 1) * total_flops / iter_latency)))
 
-            samples_per_iter = self.ds_engine.train_micro_batch_size_per_gpu() * self.ds_engine.world_size
+            # One micro-batch per data-parallel rank; model-parallel ranks share their samples.
+            samples_per_iter = self.ds_engine.train_batch_size() // self.ds_engine.gradient_accumulation_steps()
             print(line_fmt.format('samples/second: ', round(samples_per_iter / iter_latency, DEFAULT_PRECISION)))
 
         def flops_repr(module):
