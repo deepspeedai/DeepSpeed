@@ -3,6 +3,11 @@
 
 # DeepSpeed Team
 
+import os
+import subprocess
+import sys
+import textwrap
+
 import pytest
 import torch
 import deepspeed
@@ -66,6 +71,105 @@ def test_pin_handle_buffer_recognized_by_aio_handle():
         assert aio_handle.is_pinned(buffer.narrow(0, BLOCK_SIZE, BLOCK_SIZE))
     finally:
         pin_handle.free_cpu_locked_tensor(buffer)
+
+
+@pytest.mark.parametrize('lock', ['none', 'best_effort', 'required'])
+def test_io_tensor_lock_modes(lock):
+    handle = _new_handle()
+    buffer = handle.new_cpu_io_tensor(NUM_ELEMS, torch.empty(0, dtype=torch.float), lock=lock)
+    try:
+        assert buffer.numel() == NUM_ELEMS and buffer.dtype == torch.float
+        assert buffer.data_ptr() % os.sysconf('SC_PAGESIZE') == 0
+        # Only page-locked buffers count as pinned, so ZeRO's swap pools keep rejecting unlocked ones.
+        assert handle.is_pinned(buffer) == (lock != 'none')
+    finally:
+        assert handle.free_cpu_io_tensor(buffer)
+
+
+@pytest.mark.parametrize('huge_pages', ['on', 'off'])
+def test_io_tensor_huge_pages(huge_pages):
+    handle = _new_handle()
+    buffer = handle.new_cpu_io_tensor(NUM_ELEMS,
+                                      torch.empty(0, dtype=torch.uint8),
+                                      huge_pages=huge_pages,
+                                      populate=True)
+    try:
+        if huge_pages == 'on':
+            assert buffer.data_ptr() % (2 << 20) == 0
+        assert not handle.is_pinned(buffer)
+    finally:
+        handle.free_cpu_io_tensor(buffer)
+
+
+def test_io_tensor_rejects_unknown_modes():
+    handle = _new_handle()
+    with pytest.raises(RuntimeError, match='lock must be'):
+        handle.new_cpu_io_tensor(NUM_ELEMS, torch.empty(0, dtype=torch.float), lock='always')
+    with pytest.raises(RuntimeError, match='huge_pages must be'):
+        handle.new_cpu_io_tensor(NUM_ELEMS, torch.empty(0, dtype=torch.float), huge_pages='yes')
+
+
+@pytest.mark.parametrize('lock', ['none', 'required'])
+def test_io_tensor_round_trip(tmp_path, lock):
+    handle = _new_handle()
+    example = torch.empty(0, dtype=torch.uint8)
+    source = handle.new_cpu_io_tensor(NUM_ELEMS, example, lock=lock)
+    target = handle.new_cpu_io_tensor(NUM_ELEMS, example, lock=lock)
+    try:
+        source.copy_(torch.randint(0, 255, (NUM_ELEMS, ), dtype=torch.uint8))
+        path = str(tmp_path / 'io_tensor.bin')
+        assert handle.sync_pwrite(source, path) != -1
+        assert handle.sync_pread(target, path) != -1
+        assert torch.equal(source, target)
+    finally:
+        handle.free_cpu_io_tensor(source)
+        handle.free_cpu_io_tensor(target)
+
+
+def test_misaligned_view_of_io_tensor_round_trip(tmp_path):
+    handle = _new_handle()
+    example = torch.empty(0, dtype=torch.uint8)
+    buffer = handle.new_cpu_io_tensor(NUM_ELEMS + 1, example)
+    try:
+        # A view one byte in is not aligned for O_DIRECT, so DeepNVMe must copy it through a bounce buffer.
+        view = buffer[1:]
+        view.copy_(torch.randint(0, 255, (NUM_ELEMS, ), dtype=torch.uint8))
+        path = str(tmp_path / 'io_tensor.bin')
+        assert handle.sync_pwrite(view, path) != -1
+        expected = view.clone()
+        view.zero_()
+        assert handle.sync_pread(view, path) != -1
+        assert torch.equal(view, expected)
+    finally:
+        handle.free_cpu_io_tensor(buffer)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason='root ignores RLIMIT_MEMLOCK')
+def test_lock_modes_under_memlock_limit():
+    # Run in a child process: lowering RLIMIT_MEMLOCK cannot be undone without privileges.
+    script = textwrap.dedent(f'''
+        import resource
+        import torch
+        from deepspeed.ops.op_builder import AsyncIOBuilder
+        handle = AsyncIOBuilder().load().aio_handle({BLOCK_SIZE}, {QUEUE_DEPTH}, False, False, {IO_PARALLEL})
+        _, hard = resource.getrlimit(resource.RLIMIT_MEMLOCK)
+        resource.setrlimit(resource.RLIMIT_MEMLOCK, (0, hard))
+        example = torch.empty(0, dtype=torch.uint8)
+        buffer = handle.new_cpu_io_tensor(1 << 20, example, lock='best_effort')
+        assert not handle.is_pinned(buffer)
+        handle.free_cpu_io_tensor(buffer)
+        for allocate in (lambda: handle.new_cpu_io_tensor(1 << 20, example, lock='required'),
+                         lambda: handle.new_cpu_locked_tensor(1 << 20, example)):
+            try:
+                allocate()
+            except RuntimeError as e:
+                assert 'page-locked' in str(e)
+            else:
+                raise AssertionError('expected the locked allocation to fail')
+        print('ok')
+    ''')
+    result = subprocess.run([sys.executable, '-c', script], capture_output=True, text=True)
+    assert result.returncode == 0 and result.stdout.strip().endswith('ok'), result.stdout + result.stderr
 
 
 def test_aio_handle_buffer_recognized_by_pin_handle():
