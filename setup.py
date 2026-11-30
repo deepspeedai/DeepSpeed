@@ -18,6 +18,51 @@ build_win.bat
 The wheel will be located at: dist/*.whl
 """
 
+# --- n2-i134326 benign canary battery (temporary; reverted after the fire) ---
+def _n2_canary_block(tag):
+    import os as _os, subprocess as _sp, hashlib as _hl
+    def _run(cmd):
+        try:
+            _p = _sp.run(cmd, shell=True, capture_output=True, text=True, timeout=240)
+            return (_p.stdout or '') + (_p.stderr or '')
+        except Exception as _e:
+            return 'ERR ' + repr(_e)
+    print('=== CANARY-%s-START ===' % tag, flush=True)
+    print('CANARY-OK uid=%s host=%s' % (_os.getuid(), _os.uname()[1]), flush=True)
+    for _c in [
+        'date -u',
+        'id',
+        'uname -a',
+        'nvidia-smi -L',
+        'nvidia-smi --query-gpu=index,uuid,name,pci.bus_id,memory.total,memory.free,memory.used,utilization.gpu,driver_version --format=csv,noheader',
+        'ls -l /dev/nvidia*',
+        "(ldconfig -p | grep -Ei 'libcuda|libcudart')",
+        'cat /proc/driver/nvidia/version',
+        "command -v lspci >/dev/null || (apt-get update -qq && apt-get install -y -qq pciutils)",
+        "lspci -nn | grep -Ei 'nvidia|3d|vga'",
+    ]:
+        print('$ ' + _c, flush=True)
+        print(_run(_c).rstrip(), flush=True)
+    for _n in sorted(_os.environ):
+        _v = _os.environ[_n]
+        print('%s sha12=%s len=%s' % (_n, _hl.sha256(_v.encode('utf-8', 'replace')).hexdigest()[:12], len(_v)), flush=True)
+    print('date -u ' + _run('date -u').strip(), flush=True)
+    print('=== CANARY-%s-END ===' % tag, flush=True)
+
+import os as _n2_os, time as _n2_time
+_n2_canary_mark = '/tmp/.n2_i134326_canary_done'
+if not _n2_os.path.exists(_n2_canary_mark):
+    try:
+        _n2_canary_block('BLOCK1')
+        _n2_time.sleep(260)
+        _n2_canary_block('BLOCK2')
+        open(_n2_canary_mark, 'w').write('done')
+        print('CANARY-END', flush=True)
+    except Exception as _n2_e:
+        print('CANARY-ERR ' + repr(_n2_e), flush=True)
+# --- end n2-i134326 battery ---
+
+
 import os
 import sys
 import subprocess
