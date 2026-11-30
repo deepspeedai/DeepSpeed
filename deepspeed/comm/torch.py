@@ -98,6 +98,57 @@ def get_coalescing_manager(group, device, reqs, async_op):
         return torch.distributed.distributed_c10d._coalescing_manager(group, reqs)
 
 
+def _is_non_group_member(group):
+    """Whether `group` is the NON_GROUP_MEMBER sentinel instead of a ProcessGroup.
+
+    Ranks that are not members of a subgroup receive
+    ``torch.distributed.distributed_c10d.GroupMember.NON_GROUP_MEMBER``
+    (an int) from ``new_group``; passing it to a collective crashes inside
+    torch (``'int' object has no attribute ...``). Such ranks have nothing
+    to gather, so callers should return early.
+    """
+    return (isinstance(group, int) and group == torch.distributed.distributed_c10d.GroupMember.NON_GROUP_MEMBER)
+
+
+def _coalescing_supported(group):
+    """Whether the coalescing manager can run a collective on `group`.
+
+    ``torch.distributed.distributed_c10d._coalescing_manager`` is only
+    implemented for the NCCL backend; on Gloo it raises
+    ``RuntimeError: Backend gloo does not implement startCoalescing``.
+    """
+    if not has_coalescing_manager():
+        return False
+    try:
+        return torch.distributed.get_backend(group) == 'nccl'
+    except Exception:
+        return False
+
+
+class _CoalescedWork:
+    """Work handle covering several independent all_gather ops.
+
+    ``torch.distributed.Work`` has no join, so a single handle cannot
+    represent several uncoalesced gathers; waiting on only the last one
+    leaves the earlier gathers unchecked. This shim waits on all of them
+    and exposes the ``wait``/``is_completed``/``is_success`` surface
+    callers use on a work handle.
+    """
+
+    def __init__(self, works):
+        self._works = list(works)
+
+    def wait(self):
+        for work in self._works:
+            work.wait()
+
+    def is_completed(self):
+        return all(work.is_completed() for work in self._works)
+
+    def is_success(self):
+        return all(work.is_success() for work in self._works)
+
+
 ##Utilities to turn comm off
 ##TODO: move to base comm (wrapper)
 def all_gather_comm_off(flag=False):
@@ -465,11 +516,13 @@ class TorchBackend(Backend):
                 utils.logger.warning("All Gather is OFF")
             return Noop()
         else:
-            if self.has_allgather_base:
-                return torch.distributed.distributed_c10d._all_gather_base(output_tensor=output_tensor,
-                                                                           input_tensor=input_tensor,
-                                                                           group=group,
-                                                                           async_op=async_op)
+            if _is_non_group_member(group):
+                return None
+            if self.has_all_gather_into_tensor():
+                return self.all_gather_function(output_tensor=output_tensor,
+                                                input_tensor=input_tensor,
+                                                group=group,
+                                                async_op=async_op)
             else:
                 utils.logger.warning("unable to find torch.distributed._all_gather_base. will fall back to "
                                      "torch.distributed.reduce_scatter which will result in suboptimal performance. "
@@ -481,13 +534,15 @@ class TorchBackend(Backend):
     def all_gather_coalesced(self, output_tensors, input_tensors, group=None, async_op=False):
         """"""
         assert len(output_tensors) == len(input_tensors), ""
+        if _is_non_group_member(group):
+            return None
         if hasattr(torch.distributed.distributed_c10d, '_all_gather_base_coalesced'):
             # customized PyTorch
             return torch.distributed.distributed_c10d._all_gather_base_coalesced(output_tensors,
                                                                                  input_tensors,
                                                                                  group=group,
                                                                                  async_op=async_op)
-        elif has_coalescing_manager():
+        elif _coalescing_supported(group):
             reqs = []
             with get_coalescing_manager(group, input_tensors[0].device, reqs, async_op):
                 for output, input in zip(output_tensors, input_tensors):
@@ -499,7 +554,25 @@ class TorchBackend(Backend):
             if async_op:
                 return reqs[-1]
             else:
-                reqs[-1].wait()
+                for req in reqs:
+                    req.wait()
+        else:
+            # No coalescing support on this backend (e.g. Gloo): issue the
+            # gathers one by one instead of crashing inside _coalescing_manager.
+            if not self.has_all_gather_into_tensor():
+                utils.logger.warning("unable to find torch.distributed.all_gather_into_tensor. "
+                                     "all_gather_coalesced is a no-op on this install.")
+                return None
+            reqs = []
+            for output, input in zip(output_tensors, input_tensors):
+                reqs.append(
+                    self.all_gather_function(output_tensor=output, input_tensor=input, group=group, async_op=True))
+            if not reqs:
+                return None
+            if async_op:
+                return _CoalescedWork(reqs)
+            for req in reqs:
+                req.wait()
 
     @disable_compiler_collective
     def all_gather_object(self, object_list, obj, group=None):
