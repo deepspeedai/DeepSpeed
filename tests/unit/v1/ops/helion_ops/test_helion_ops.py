@@ -178,3 +178,131 @@ def test_grouped_gemm_cap_none_is_safe():
 def test_availability_shim_is_import_safe():
     assert isinstance(is_helion_available(), bool)
     assert isinstance(deepspeed.HAS_HELION, bool)
+
+
+@requires_accelerator
+def test_grouped_experts_helion_matches_for_loop():
+    """GroupedExperts auto-selects Helion on validated ROCm and matches the for-loop path."""
+    from deepspeed.accelerator import get_accelerator
+    from deepspeed.moe.ep_experts import GroupedExperts
+
+    if not get_accelerator().prefer_helion("grouped_gemm"):
+        pytest.skip("accelerator does not prefer helion grouped_gemm")
+
+    torch.manual_seed(0)
+    e_n, dim, hidden, tokens = 8, 512, 384, 512
+    counts = (torch.randint(8, 97, (e_n,)) // 8) * 8
+    counts[0] = 0  # empty group
+    counts = counts.to("cuda")
+    m = int(counts.sum())
+
+    ge = GroupedExperts(dim, hidden, e_n).to("cuda", torch.bfloat16)
+    assert ge.use_helion_grouped_mm, "expected helion path to be auto-selected here"
+    ge_loop = GroupedExperts(dim, hidden, e_n, use_grouped_mm=False).to("cuda", torch.bfloat16)
+    with torch.no_grad():
+        for p in (ge.w1, ge.w2, ge.w3):  # GroupedExperts leaves weights uninitialized
+            p.normal_(0, 0.05)
+        for p, r in [(ge.w1, ge_loop.w1), (ge.w2, ge_loop.w2), (ge.w3, ge_loop.w3)]:
+            r.copy_(p)
+
+    x = torch.randn(m, dim, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    gout = torch.randn(m, dim, device="cuda", dtype=torch.bfloat16)
+
+    out = ge(x, counts)
+    out.backward(gout)
+    xr = x.detach().clone().requires_grad_(True)
+    ref = ge_loop(xr, counts)
+    ref.backward(gout)
+
+    torch.testing.assert_close(out.float(), ref.float(), rtol=2e-2, atol=0.35)
+    torch.testing.assert_close(x.grad.float(), xr.grad.float(), rtol=5e-2, atol=1.0)
+    for p, r in [(ge.w1, ge_loop.w1), (ge.w2, ge_loop.w2), (ge.w3, ge_loop.w3)]:
+        torch.testing.assert_close(p.grad.float(), r.grad.float(), rtol=5e-2, atol=1.0)
+
+
+@requires_accelerator
+def test_grouped_experts_helion_can_be_disabled():
+    from deepspeed.moe.ep_experts import GroupedExperts
+
+    ge = GroupedExperts(256, 384, 4, disable_helion_grouped_mm=True)
+    assert not ge.use_helion_grouped_mm
+    ge_fused = GroupedExperts(256, 384, 4, gate_up_impl="fused")  # fused keeps the native path
+    assert not ge_fused.use_helion_grouped_mm
+    ge_tiny = GroupedExperts(64, 128, 4)  # too small for the pinned dw BLOCK_N -> native fallback
+    assert not ge_tiny.use_helion_grouped_mm
+
+
+@requires_accelerator
+def test_grouped_experts_non_bf16_skips_helion():
+    """Deepcopy-the-module-then-change-dtype patterns must not reach the bf16 Helion trace."""
+    import copy
+
+    from deepspeed.accelerator import get_accelerator
+    from deepspeed.moe.ep_experts import GroupedExperts
+
+    if not get_accelerator().prefer_helion("grouped_gemm"):
+        pytest.skip("accelerator does not prefer helion grouped_gemm")
+
+    torch.manual_seed(0)
+    counts = torch.tensor([16, 8, 24], device="cuda")
+    ge = GroupedExperts(256, 384, 3).to("cuda", torch.bfloat16)
+    assert ge.use_helion_grouped_mm
+    with torch.no_grad():
+        for p in (ge.w1, ge.w2, ge.w3):
+            p.normal_(0, 0.05)
+    ref = copy.deepcopy(ge)
+    ref.use_grouped_mm = False  # the test idiom that regressed: flag survives the deepcopy
+    ref = ref.to(torch.float64)
+    x = torch.randn(int(counts.sum()), 256, device="cuda", dtype=torch.float64)
+    out = ref(x, counts)  # must run the for-loop path, not the bf16 Helion kernel
+    assert out.dtype == torch.float64
+
+
+@requires_accelerator
+def test_replace_rms_norm_runs_helion_on_rocm(monkeypatch):
+    """The Triton injector's install path runs Helion kernels where Triton raises."""
+    from deepspeed.accelerator import get_accelerator
+    import deepspeed.ops.triton_ops.fused_rms_norm as frn
+
+    if not get_accelerator().prefer_helion("rmsnorm"):
+        pytest.skip("accelerator does not prefer helion rmsnorm")
+
+    class _FakeRMSNorm(torch.nn.Module):
+
+        def __init__(self, n):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.ones(n))
+            self.variance_epsilon = 1e-6
+
+        def forward(self, hidden_states):  # HF LlamaRMSNorm expression
+            dtype = hidden_states.dtype
+            x = hidden_states.to(torch.float32)
+            variance = x.pow(2).mean(-1, keepdim=True)
+            return self.weight * (x * torch.rsqrt(variance + self.variance_epsilon)).to(dtype)
+
+    fake_name = f"{_FakeRMSNorm.__module__}.{_FakeRMSNorm.__qualname__}"
+    monkeypatch.setattr(frn, "SUPPORTED_RMS_NORM_CLASSES", (fake_name, ))
+    monkeypatch.setattr(frn, "_HELION_RMSNORM_RESOLVED", False)
+    monkeypatch.setattr(frn, "_HELION_RMSNORM", None)  # force re-resolution in this test
+
+    width = 4096  # beyond the Triton kernels' 2048 cap: only installs when Helion backs it
+    fused = _FakeRMSNorm(width).to("cuda", torch.bfloat16)
+    eager_ref = _FakeRMSNorm(width).to("cuda", torch.bfloat16)
+    with torch.no_grad():
+        eager_ref.weight.copy_(fused.weight)
+    assert frn.replace_rms_norm(fused) == 1
+    assert frn._helion_rmsnorm() is not None
+
+    x = torch.randn(256, width, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    gout = torch.randn_like(x)
+    fused.weight.requires_grad_(True)
+    eager_ref.weight.requires_grad_(True)
+    xr = x.detach().clone().requires_grad_(True)
+    out = fused(x)
+    out.backward(gout)
+    ref = eager_ref(xr)
+    ref.backward(gout)
+
+    torch.testing.assert_close(out.float(), ref.float(), rtol=2e-2, atol=0.05)
+    torch.testing.assert_close(x.grad.float(), xr.grad.float(), rtol=5e-2, atol=0.5)
+    torch.testing.assert_close(fused.weight.grad.float(), eager_ref.weight.grad.float(), rtol=5e-2, atol=0.5)

@@ -810,6 +810,44 @@ def _run_experts_triton_grouped_mm(
     return out
 
 
+def _run_experts_helion_grouped_mm(
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    w3: torch.Tensor,
+    x: torch.Tensor,
+    num_tokens_per_expert: torch.Tensor,
+    activation: str = "swiglu",
+    alpha: float = 1.702,
+    limit: float = 7.0,
+) -> torch.Tensor:
+    """Compute SwiGLU expert MLP via the Helion grouped GEMM (``deepspeed.ops.helion_ops``).
+
+    Numerically and API-compatible with :func:`_run_experts_triton_grouped_mm`
+    (same ``[E, N, K]`` weights, same exclusive-end int32 offsets), using the
+    flat padded-capacity kernels with pinned configs. Chosen on ROCm where
+    ``torch._grouped_mm`` has no fused kernel and the Triton path is gated
+    off (MI350X: ~1.3-1.8x over the native op end-to-end in eager mode;
+    slower than ``group_gemm_triton``, which is numerically identical but
+    disabled on AMD upstream - see ``configs/README.md`` measurements).
+    """
+    from deepspeed.ops.helion_ops import grouped_gemm
+    from deepspeed.ops.helion_ops.kernels.grouped_gemm import derive_cap
+
+    offsets = torch.cumsum(num_tokens_per_expert, dim=0, dtype=torch.int32)
+    # One device sync for the padded-M capacity; derive_cap() marks it as
+    # derived-from-data, which is what makes validate=False sound for the
+    # three GEMMs below (a plain int cap there is rejected outright).
+    cap = derive_cap(offsets, num_tokens_per_expert)
+
+    dtype = x.dtype
+    gate = grouped_gemm(x, w1.to(dtype), offsets, trans_b=True, cap=cap, validate=False)
+    up = grouped_gemm(x, w3.to(dtype), offsets, trans_b=True, cap=cap, validate=False)
+    h = apply_expert_activation(gate, up, activation, alpha, limit)
+    out = grouped_gemm(h, w2.to(dtype), offsets, trans_b=True, cap=cap, validate=False)
+
+    return out.type_as(x)
+
+
 def _run_experts_grouped_mm_fn(
     grouped_mm_fn: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor],
     w1: torch.Tensor,
@@ -846,6 +884,11 @@ class GroupedExperts(nn.Module):
       - **triton_grouped_mm**: Uses a Triton grouped-GEMM kernel
         (``deepspeed.ops.triton_ops.group_gemm_triton``). Auto-selected on sm80/sm86 where
         ``torch._grouped_mm`` would otherwise fall back to a slow per-group loop.
+      - **helion_grouped_mm**: Uses the Helion grouped-GEMM kernels
+        (``deepspeed.ops.helion_ops.grouped_gemm``) with pinned configs.
+        Auto-selected on accelerators whose native ``torch._grouped_mm`` has no
+        fused kernel (``prefer_helion("grouped_gemm")``, currently validated
+        ROCm/gfx950). Opt out with ``disable_helion_grouped_mm=True``.
       - **grouped_mm**: Uses ``torch._grouped_mm`` for fused grouped GEMM
         (requires a sufficiently recent PyTorch build).
       - **for-loop**: Sequential per-expert matmuls; always available.
@@ -878,6 +921,7 @@ class GroupedExperts(nn.Module):
         num_experts: int,
         use_grouped_mm: bool = True,
         disable_triton_grouped_mm: bool = False,
+        disable_helion_grouped_mm: bool = False,
         activation: str = "swiglu",
         activation_alpha: float = 1.702,
         activation_limit: float = 7.0,
@@ -909,16 +953,38 @@ class GroupedExperts(nn.Module):
         if use_grouped_mm and not disable_triton_grouped_mm:
             self.use_triton_grouped_mm = get_accelerator().prefer_triton_grouped_mm()
 
-        if use_grouped_mm and not hasattr(torch, "_grouped_mm") and not self.use_triton_grouped_mm:
+        if gate_up_impl not in ("separate", "fused"):
+            raise ValueError(f'gate_up_impl must be "separate" or "fused", got {gate_up_impl!r}')
+        self.gate_up_impl = gate_up_impl
+
+        # Resolve the Helion path (deepspeed.ops.helion_ops.grouped_gemm). Also
+        # accelerator-policy-driven; currently opted in on validated ROCm archs,
+        # where torch._grouped_mm has no fused kernel. Helion defers to Triton
+        # where Triton is already preferred, and to the native path for
+        # gate_up_impl="fused" (one-GEMM gate+up needs torch._grouped_mm).
+        # Set disable_helion_grouped_mm=True to force the native path.
+        self.use_helion_grouped_mm = False
+        if (use_grouped_mm and not self.use_triton_grouped_mm and not disable_helion_grouped_mm
+                and gate_up_impl != "fused"):
+            import deepspeed
+            if deepspeed.HAS_HELION and get_accelerator().prefer_helion("grouped_gemm"):
+                from deepspeed.ops.helion_ops import is_helion_available
+                if is_helion_available():
+                    self.use_helion_grouped_mm = True
+                    # The pinned kernels tile the weight-grad reduction with a fixed
+                    # BLOCK_N; matrices too small to satisfy it (unit-test-sized)
+                    # fall back to the native path instead of failing.
+                    from deepspeed.ops.helion_ops.kernels.grouped_gemm import supports_matrix_sizes
+                    self.use_helion_grouped_mm = supports_matrix_sizes(hidden_dim, dim)
+
+        if use_grouped_mm and not hasattr(torch, "_grouped_mm") and not self.use_triton_grouped_mm \
+                and not self.use_helion_grouped_mm:
             raise RuntimeError("GroupedExperts was constructed with use_grouped_mm=True but "
                                "torch._grouped_mm is not available in this PyTorch build. "
                                "Upgrade PyTorch to a build that provides torch._grouped_mm, install "
                                "Triton to enable the Triton grouped-GEMM path, or set "
                                "use_grouped_mm=False to use the sequential expert loop.")
 
-        if gate_up_impl not in ("separate", "fused"):
-            raise ValueError(f'gate_up_impl must be "separate" or "fused", got {gate_up_impl!r}')
-        self.gate_up_impl = gate_up_impl
         if gate_up_impl == "fused" and (not use_grouped_mm or self.use_triton_grouped_mm):
             selected = "the Triton grouped GEMM" if use_grouped_mm else "the sequential expert loop"
             raise ValueError('gate_up_impl="fused" runs the gate and up projections as one torch._grouped_mm, '
@@ -930,6 +996,11 @@ class GroupedExperts(nn.Module):
                          "The Triton path is preferred on compute capability smaller than sm90, "
                          "and will be used instead of torch._grouped_mm. Set use_grouped_mm=False or "
                          "disable_triton_grouped_mm=True to avoid this warning.")
+        if use_grouped_mm and self.use_helion_grouped_mm:
+            warning_once("Helion grouped-GEMM path is selected for grouped_gemm. "
+                         "The Helion path is preferred on accelerators whose native torch._grouped_mm "
+                         "has no fused kernel (validated ROCm/gfx950). Set use_grouped_mm=False or "
+                         "disable_helion_grouped_mm=True to avoid this warning.")
 
     def forward(
         self,
@@ -962,13 +1033,20 @@ class GroupedExperts(nn.Module):
             return _run_experts_grouped_mm_fn(self.grouped_mm_fn, self.w1, self.w2, self.w3, x, num_tokens_per_expert,
                                               *act)
         if weight_grad_slot is not None or dw_staging is not None:
-            if self.use_triton_grouped_mm or not self.use_grouped_mm:
+            if self.use_helion_grouped_mm and hasattr(torch, "_grouped_mm"):
+                # Deferring/staging expert weight gradients rides on torch._grouped_mm's
+                # autograd internals. The Helion flag only selects the plain path; these
+                # flows fall back to the native op instead of failing.
+                pass
+            elif self.use_triton_grouped_mm or self.use_helion_grouped_mm or not self.use_grouped_mm:
                 raise RuntimeError("deferring expert weight gradients needs the torch._grouped_mm path")
             if weight_grad_slot is not None and dw_staging is not None:
                 raise RuntimeError("expert weight gradients are either deferred to a slot or staged, not both")
             return _DeferredWeightGradExperts.apply(x, num_tokens_per_expert, self.w1, self.w2, self.w3,
                                                     weight_grad_slot, *act, self.gate_up_impl == "fused", dw_staging,
                                                     num_valid_tokens_per_expert)
+        if self.use_helion_grouped_mm and self.use_grouped_mm and x.dtype == torch.bfloat16:
+            return _run_experts_helion_grouped_mm(self.w1, self.w2, self.w3, x, num_tokens_per_expert, *act)
         if self.use_triton_grouped_mm:
             return _run_experts_triton_grouped_mm(self.w1, self.w2, self.w3, x, num_tokens_per_expert, *act)
         elif self.use_grouped_mm:
