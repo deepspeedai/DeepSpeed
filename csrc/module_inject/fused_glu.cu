@@ -1546,7 +1546,9 @@ struct PairHash {
 };
 static std::unordered_map<PairKey, at::Tensor, PairHash> g_glu_cat_cache;
 
-void clear_glu_cat_cache() { g_glu_cat_cache.clear(); }
+// file-private helper: backend-internal cache invalidation, reached
+// only through the refresh_weights contract binding below
+static void clear_glu_cat_cache() { g_glu_cat_cache.clear(); }
 
 // segKI opbuilder contract: segki_refresh() calls refresh_weights() on every
 // op handle it injected. This backend owns the concat cache, so its refresh
@@ -1790,9 +1792,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
           py::arg("glu_epilogue") = false);
     m.def("repeat_qk", &repeat_qk, "fused q/k head-repeat for the scan (one launch)");
     m.def("silu_mul", &silu_mul, "native GLU epilogue: silu(g)*u from a [M,2N] buffer");
-    m.def("clear_glu_cat_cache",
-          &clear_glu_cat_cache,
-          "drop stale concat caches after in-place weight writes");
     m.def("refresh_weights",
           &refresh_weights,
           "segKI refresh contract: drop backend-owned derived-state caches after in-place weight "

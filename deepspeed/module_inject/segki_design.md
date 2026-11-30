@@ -41,10 +41,11 @@ deepspeed/runtime/rollout/hybrid_engine_rollout.py   engine: prefill/graph/conti
 
 ### 2.1 The opbuilder interface — 10 exposed methods
 
-The `.cu` file exposes exactly 10 `m.def` entries. Internal kernels (the gemv/gemm
-variants the dispatcher routes to) are **not** exposed — routing is the
-dispatcher's job and other backends must not see internal kernels leak through
-the boundary.
+Every `m.def` in the `.cu` file is a contract method: **11 unique names in
+12 bindings** (`decode_attn` is bound twice — a 9-arg simplified overload
+and the full 17-arg binding). Internal kernels (the gemv/gemm variants the
+dispatcher routes to) are **not** exposed — routing is the dispatcher's job
+and other backends must not see internal kernels leak through the boundary.
 
 | method | kind | notes |
 |---|---|---|
@@ -99,8 +100,8 @@ the opbuilder boundary the cache lives on:
   Python registry by design — reaching in would expose internal state. The
   backend owns them and implements a uniform `refresh_weights()` opbuilder
   method; what it clears and how is private knowledge (the FusedGLU
-  backend's `refresh_weights` drops its concat cache, whose
-  `clear_glu_cat_cache` binding stays internal). `segki_refresh()` walks the
+  backend's `refresh_weights` drops its concat cache via a file-private
+  helper — nothing non-contractual is exported). `segki_refresh()` walks the
   injected modules, collects every opbuilder handle (`_ki_gdn_op`,
   `_ki_dual_op`), and calls `refresh_weights()` on each — it names no
   backend-internal hook. A stateless backend simply does not implement it
