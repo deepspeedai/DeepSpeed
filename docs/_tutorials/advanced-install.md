@@ -146,6 +146,49 @@ This is also recommended to ensure your exact architecture is used. Due to a var
 
 The full list of Nvidia GPUs and their compute capabilities can be found [here](https://developer.nvidia.com/cuda-gpus).
 
+## Installing on AMD GPUs (ROCm)
+
+DeepSpeed runs on AMD GPUs through a ROCm build of PyTorch; `ds_report` shows a `torch hip version` when PyTorch is one.
+Install PyTorch for ROCm first, then DeepSpeed with build isolation turned off, so that the install can see that
+PyTorch:
+
+```bash
+pip install --no-build-isolation deepspeed
+```
+
+Without `--no-build-isolation`, pip installs DeepSpeed in an environment without PyTorch: ops cannot be pre-compiled,
+and the CUDA sources are converted to HIP when an op is first loaded, which fails if the install directory is
+read-only.
+
+Compiling ops, either just-in-time or with `DS_BUILD_OPS=1`, needs the ROCm development files, not just the ROCm
+runtime:
+
+* For a system install of ROCm, install its development packages (`hipcc`, rocThrust, hipCUB, hipBLAS, rocBLAS, ...)
+  and point `ROCM_HOME` at it if it is not under `/opt/rocm`.
+* For a pip install of ROCm, install the development package and point `ROCM_HOME` at it:
+
+```bash
+pip install "rocm[devel]"
+rocm-sdk init
+export ROCM_HOME=$(rocm-sdk path --root)
+```
+
+To pre-compile ops, list the GPU architectures to build for in `PYTORCH_ROCM_ARCH`, the ROCm counterpart of
+`TORCH_CUDA_ARCH_LIST`. Without it, the ops are built for the GPU of the build machine. `rocminfo | grep gfx` shows the
+architecture of a GPU.
+
+```bash
+DS_BUILD_OPS=1 PYTORCH_ROCM_ARCH="gfx942;gfx950" pip install --no-build-isolation deepspeed
+```
+
+Ops that do not support ROCm are skipped; run `ds_report` afterwards to see which ops were installed. `async_io` needs
+the `libaio-dev` package, and is skipped without it. The kernels are compiled for one wavefront size, so build
+separately for CDNA GPUs (gfx9, 64-lane wavefronts) and RDNA GPUs (gfx10 and newer, 32-lane wavefronts). On a build
+machine without a GPU, also set `DS_ACCELERATOR=cuda`, since DeepSpeed otherwise detects the CPU accelerator.
+
+Pre-compiled ops need only the ROCm runtime on the machines that run them. The `transformer_inference` op does not
+support bfloat16 on ROCm.
+
 ## CUDA version mismatch
 
 If you're getting the following error:

@@ -13,6 +13,23 @@
 
 std::array<int, 3> gemm_algos = std::array<int, 3>({99, 99, 99});
 
+// The dtype dispatch macros below skip the kernel for a dtype that is not compiled in, such as bf16
+// when BF16_AVAILABLE is not defined (the ROCm build of this op), and the op would return its
+// uninitialized output.
+inline void check_dispatched_dtype(const at::Tensor& tensor)
+{
+    const auto dtype = tensor.scalar_type();
+    bool supported = dtype == at::kFloat || dtype == at::kHalf;
+#ifdef BF16_AVAILABLE
+    supported = supported || dtype == at::kBFloat16;
+#endif
+    TORCH_CHECK(supported,
+                "DeepSpeed inference op does not support dtype ",
+                dtype,
+                " in this build; supported are float32 and float16, and bfloat16 where "
+                "BF16_AVAILABLE is enabled");
+}
+
 // NOTE: This activation function type enum should be always in sync
 // with the python counterpart, otherwise the casting from python binding
 // will be incorrect.
@@ -597,6 +614,7 @@ at::Tensor ds_bias_gelu(at::Tensor& input, at::Tensor& bias)
 
 at::Tensor ds_gated_activation(at::Tensor& activation, at::Tensor& bias, int actFun)
 {
+    check_dispatched_dtype(activation);
     /*
     Used in FF of Stable diffusion
     */
@@ -681,6 +699,7 @@ at::Tensor ds_bias_residual(at::Tensor& input, at::Tensor& residual, at::Tensor&
 
 at::Tensor ds_layer_norm(at::Tensor& input, at::Tensor& gamma, at::Tensor& beta, float epsilon)
 {
+    check_dispatched_dtype(input);
     const int rows = input.size(0) * input.size(1);
     const int elems_per_row = input.size(2);
     auto output = at::empty_like(input);
@@ -709,6 +728,7 @@ at::Tensor ds_layer_norm(at::Tensor& input, at::Tensor& gamma, at::Tensor& beta,
 
 at::Tensor ds_rms_norm(at::Tensor& input, at::Tensor& gamma, float epsilon)
 {
+    check_dispatched_dtype(input);
     // Get number of dims of tensor
     int num_dims = input.dim();
     const int rows = (num_dims == 2) ? input.size(0) : input.size(0) * input.size(1);
@@ -743,6 +763,7 @@ std::vector<at::Tensor> ds_pre_rms_norm(at::Tensor& input,
                                         at::Tensor& gamma,
                                         float epsilon)
 {
+    check_dispatched_dtype(input);
     // Get number of dims of tensor
     int num_dims = input.dim();
     const int rows = (num_dims == 2) ? input.size(0) : input.size(0) * input.size(1);
@@ -800,6 +821,7 @@ at::Tensor ds_layer_norm_residual(at::Tensor& input,
                                   at::Tensor& beta,
                                   float epsilon)
 {
+    check_dispatched_dtype(input);
     const int rows = input.size(0) * input.size(1);
     const int elems_per_row = input.size(2);
     auto output = at::empty_like(input);
@@ -837,6 +859,7 @@ std::vector<at::Tensor> ds_layer_norm_residual_store_pre_ln_res(at::Tensor& inpu
                                                                 at::Tensor& beta,
                                                                 float epsilon)
 {
+    check_dispatched_dtype(input);
     const int rows = input.size(0) * input.size(1);
     const int elems_per_row = input.size(2);
     auto norm_output = at::empty_like(input);
@@ -1842,6 +1865,7 @@ at::Tensor& residual_add_bias(at::Tensor& hidden_state,
 
 at::Tensor& _vector_add(at::Tensor& a, at::Tensor& b, float gamma)
 {
+    check_dispatched_dtype(a);
     const int total_elems = a.numel();
 
     DISPATCH_VECTOR_ADD(Float, float)
@@ -1907,6 +1931,7 @@ std::vector<at::Tensor> apply_rotary_pos_emb(at::Tensor& mixed_query,
 
 at::Tensor moe_res_matmul(at::Tensor& moe_res, at::Tensor& coef, at::Tensor& output)
 {
+    check_dispatched_dtype(moe_res);
     int M = moe_res.size(0) * moe_res.size(1);
     int N = moe_res.size(2);
     InferenceContext::Instance().SynchComm();
