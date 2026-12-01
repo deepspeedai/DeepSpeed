@@ -386,6 +386,13 @@ class TestGroupedExpertsActivation:
             with pytest.raises(ValueError, match="row_weights"):
                 experts(inputs, counts, row_weights=weights)
 
+    def test_row_weights_reject_a_replaced_grouped_mm(self):
+        # Quantized GEMMs replace the expert GEMMs; weighting rows ahead of them has not been validated.
+        experts = GroupedExperts(dim=8, hidden_dim=16, num_experts=2, use_grouped_mm=False)
+        experts.grouped_mm_fn = lambda *args: pytest.fail("the replaced GEMM must not run")
+        with pytest.raises(ValueError, match="row_weights.*grouped_mm_fn"):
+            experts(torch.ones(4, 8), torch.tensor([2, 2]), row_weights=torch.ones(4))
+
     @pytest.mark.parametrize("activation", tuple(EXPERT_ACTIVATIONS))
     def test_row_weights_scale_each_expert_output_row(self, activation):
         # The down projection is linear and has no bias, so weighting its input row weights its output row.
