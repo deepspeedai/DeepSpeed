@@ -87,6 +87,35 @@ class _StashedAttention(torch.autograd.Function):
         return grad_query, grad_key, grad_value, None
 
 
+class _RecordingCheckpoint(partial):
+    """A decoder layer's reentrant ``torch.utils.checkpoint`` call that also records the layer's input for its stash.
+
+    Transformers hands the layer's hidden states and the callable it checkpoints to this function, whether it
+    checkpoints the layer's ``__call__`` (module hooks inside the checkpoint) or its ``forward`` (hooks outside). The
+    reentrant recompute calls that same callable again, so recording inside it sees the input in the first forward and
+    in the recompute alike. It stays a ``partial`` of the same checkpoint call, so checks for Hugging Face's reentrant
+    checkpointing still recognize it.
+    """
+
+    def __call__(self, function, *args, **kwargs):
+        stash = self.stash
+
+        def run_and_record(*inputs):
+            stash.record_layer_input(inputs[0] if inputs else None)
+            try:
+                return function(*inputs)
+            finally:
+                stash.pending = None
+
+        return super().__call__(run_and_record, *args, **kwargs)
+
+
+def _is_reentrant_checkpoint(decoder_layer: nn.Module) -> bool:
+    checkpoint_func = getattr(decoder_layer, "_gradient_checkpointing_func", None)
+    return (getattr(decoder_layer, "gradient_checkpointing", False) and isinstance(checkpoint_func, partial)
+            and checkpoint_func.func is torch_checkpoint and checkpoint_func.keywords.get("use_reentrant") is True)
+
+
 class AttentionStash:
     """The kept attention outputs of one decoder layer, keyed by that layer's input."""
 
@@ -98,15 +127,14 @@ class AttentionStash:
         # The decoder layer's input for the call in progress, when it requires grad: (key, tensor).
         self.pending: tuple | None = None
 
-    def record_layer_input(self, module, args, kwargs) -> None:
-        hidden_states = args[0] if args else kwargs.get("hidden_states")
+    def record_layer_input(self, hidden_states) -> None:
         self.pending = None
-        if isinstance(hidden_states, torch.Tensor) and hidden_states.requires_grad:
+        if not isinstance(hidden_states, torch.Tensor):
+            return
+        # Only an input that requires grad is recomputed; an inference tensor has no version counter to read.
+        if hidden_states.requires_grad and not hidden_states.is_inference():
             key = (hidden_states.data_ptr(), hidden_states._version, tuple(hidden_states.shape))
             self.pending = (key, hidden_states)
-
-    def clear_layer_input(self, module, args, output) -> None:
-        self.pending = None
 
     def raise_not_checkpointed(self) -> None:
         raise RuntimeError(
@@ -117,11 +145,13 @@ class AttentionStash:
 
     def assert_reentrant_checkpoint(self) -> None:
         decoder_layer = self._decoder_layer()
-        checkpoint_func = getattr(decoder_layer, "_gradient_checkpointing_func", None)
-        reentrant = (isinstance(checkpoint_func, partial) and checkpoint_func.func is torch_checkpoint
-                     and checkpoint_func.keywords.get("use_reentrant") is True)
-        if not getattr(decoder_layer, "gradient_checkpointing", False) or not reentrant:
+        if not getattr(decoder_layer, "gradient_checkpointing", False):
             self.raise_not_checkpointed()
+        checkpoint_func = getattr(decoder_layer, "_gradient_checkpointing_func", None)
+        if not (isinstance(checkpoint_func, _RecordingCheckpoint) and checkpoint_func.stash is self):
+            raise RuntimeError(f"attention stash: the checkpoint function of decoder layer {self.layer_index} was "
+                               "replaced after install_attention_stash, e.g. by enabling gradient checkpointing "
+                               "again. Enable reentrant checkpointing first, then install the stash.")
 
     def keep(self, kept: tuple) -> None:
         key, layer_input = self.pending
@@ -144,12 +174,18 @@ class AttentionStash:
         return kept
 
 
-def _check_supported(stash: AttentionStash, module, query, key, value, attention_mask, dropout, scaling,
-                     is_causal) -> None:
+def _check_supported(stash: AttentionStash, module, query, key, value, attention_mask, dropout, scaling, is_causal,
+                     kwargs) -> None:
     causal = is_causal if is_causal is not None else getattr(module, "is_causal", True)
-    if attention_mask is not None or dropout != 0.0 or not causal or query.shape[2] <= 1:
+    if (attention_mask is not None or dropout != 0.0 or not causal or query.shape[2] <= 1
+            or key.shape[2] != query.shape[2]):
         raise RuntimeError(f"attention stash: decoder layer {stash.layer_index} needs causal attention "
-                           "without an attention mask (no padding) and without attention dropout.")
+                           "without an attention mask (no padding), attention dropout or a KV cache.")
+    # Hugging Face's SDPA folds a position bias into the mask and rejects a softcap; the cuDNN call would drop both.
+    unsupported = [name for name in ("position_bias", "softcap") if kwargs.get(name) is not None]
+    if unsupported:
+        raise RuntimeError(f"attention stash: decoder layer {stash.layer_index} received {', '.join(unsupported)}, "
+                           "which the stashed cuDNN attention does not apply.")
     backend = _sdp_backend(query, key, value, scaling)
     if backend != SDPBackend.CUDNN_ATTENTION.value:
         raise RuntimeError(f"The attention stash keeps cuDNN SDPA outputs, but PyTorch selects SDPA backend "
@@ -197,7 +233,7 @@ def _stashing_sdpa(original,
                         is_causal=is_causal,
                         **kwargs)
     stash.assert_reentrant_checkpoint()
-    _check_supported(stash, module, query, key, value, attention_mask, dropout, scaling, is_causal)
+    _check_supported(stash, module, query, key, value, attention_mask, dropout, scaling, is_causal, kwargs)
     if first_forward:
         output, logsumexp, cum_seq_q, cum_seq_k, max_q, max_k, philox_seed, philox_offset, _ = _cudnn_forward(
             query, key, value, scaling)
@@ -268,10 +304,17 @@ def install_attention_stash(model: nn.Module, num_layers: int) -> list[int]:
     for index, decoder_layer in enumerate(decoder_layers[first:], start=first):
         if hasattr(decoder_layer.self_attn, "_deepspeed_attention_stash"):
             raise ValueError(f"The attention stash is already installed on decoder layer {index}.")
+        if not _is_reentrant_checkpoint(decoder_layer):
+            raise ValueError(f"The attention stash needs Hugging Face per-layer gradient checkpointing with "
+                             f"use_reentrant=True enabled on decoder layer {index} before it is installed, e.g. "
+                             "model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={'use_reentrant': "
+                             "True}).")
     _install_sdpa_wrapper()
     for index, decoder_layer in enumerate(decoder_layers[first:], start=first):
         stash = AttentionStash(decoder_layer, index)
         decoder_layer.self_attn._deepspeed_attention_stash = stash
-        decoder_layer.register_forward_pre_hook(stash.record_layer_input, with_kwargs=True)
-        decoder_layer.register_forward_hook(stash.clear_layer_input, always_call=True)
+        checkpoint_func = decoder_layer._gradient_checkpointing_func
+        recording = _RecordingCheckpoint(checkpoint_func.func, *checkpoint_func.args, **checkpoint_func.keywords)
+        recording.stash = stash
+        decoder_layer._gradient_checkpointing_func = recording
     return list(range(first, len(decoder_layers)))

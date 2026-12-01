@@ -262,12 +262,13 @@ class TestAttentionStashCPU:
         input_ids = _batch(3)
         with torch.no_grad():
             model(input_ids=input_ids, labels=input_ids)
-        # Reentrant checkpointing makes the embedding output require grad even under no_grad, so the first layer
-        # keeps an output; it is released with that input.
-        assert cpu_cudnn["kept"] == 1
+        # Transformers versions that still checkpoint under no_grad make the embedding output require grad, so the
+        # first layer may keep an output; it is released with that input.
+        assert cpu_cudnn["kept"] <= 1
+        kept_without_grad = cpu_cudnn["kept"]
         model.eval()
         model(input_ids=input_ids, labels=input_ids)
-        assert cpu_cudnn["kept"] == 1
+        assert cpu_cudnn["kept"] == kept_without_grad
         gc.collect()
         assert all(not stash.entries for stash in _stashes(model))
         model.train()
@@ -302,12 +303,47 @@ class TestAttentionStashCPU:
             install_attention_stash(model, 1)
 
     @pytest.mark.parametrize("checkpointing", [None, "non_reentrant"])
-    def test_training_outside_a_reentrant_checkpoint_fails(self, cpu_cudnn, checkpointing):
-        model = _tiny_model(checkpointing=checkpointing)
-        install_attention_stash(model, 1)
+    def test_install_requires_reentrant_checkpointing(self, checkpointing):
+        with pytest.raises(ValueError, match="use_reentrant=True enabled"):
+            install_attention_stash(_tiny_model(checkpointing=checkpointing), 1)
+
+    def test_changing_the_checkpointing_after_install_fails(self, cpu_cudnn):
         input_ids = _batch(4)
+        model = _tiny_model()
+        install_attention_stash(model, 1)
+        model.gradient_checkpointing_disable()
         with pytest.raises(RuntimeError, match="outside a reentrant checkpoint"):
-            model(input_ids=input_ids, labels=input_ids).loss.backward()
+            model(input_ids=input_ids, labels=input_ids)
+        # Enabling it again replaces the checkpoint function that records each layer's input.
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
+        loss = model(input_ids=input_ids, labels=input_ids).loss
+        with pytest.raises(RuntimeError, match="replaced after install_attention_stash"):
+            loss.backward()
+
+    @pytest.mark.parametrize("name", ["position_bias", "softcap"])
+    def test_attention_inputs_the_cudnn_call_cannot_apply_fail(self, cpu_cudnn, name):
+        # Hugging Face hands these to the attention function; the stashed call would silently drop them, and with
+        # them a learned bias's gradient.
+        model = _tiny_model()
+        install_attention_stash(model, NUM_LAYERS)
+        input_ids = _batch(10)
+        value = torch.zeros(2, 4, 24, 24, requires_grad=True) if name == "position_bias" else 30.0
+        with pytest.raises(RuntimeError, match=f"received {name}"):
+            model(input_ids=input_ids, labels=input_ids, **{name: value})
+        assert cpu_cudnn["kept"] == 0
+
+    @pytest.mark.parametrize("num_layers", [1, NUM_LAYERS])
+    def test_inference_mode_evaluation_matches_the_plain_model(self, cpu_cudnn, num_layers):
+        # Inference tensors have no version counter; evaluation must not read it.
+        input_ids = _batch(11)
+        reference = _tiny_model().eval()
+        model = _tiny_model().eval()
+        install_attention_stash(model, num_layers)
+        with torch.inference_mode():
+            expected = reference(input_ids=input_ids).logits
+            actual = model(input_ids=input_ids).logits
+        assert torch.equal(actual, expected)
+        assert cpu_cudnn == {"kept": 0, "replayed": 0}
 
     def test_padding_mask_fails(self, cpu_cudnn):
         model = _tiny_model()
@@ -383,6 +419,25 @@ def _skip_unless_cudnn_sdpa():
         pytest.skip("stash_attention_layers keeps cuDNN SDPA outputs")
 
 
+def _skip_unless_cudnn_selected(query, key, value, scale):
+    # cuDNN being available does not mean SDPA picks it: some GPUs prefer Flash Attention for the same inputs.
+    backend = torch._fused_sdp_choice(query, key, value, None, 0.0, True, scale=scale, enable_gqa=True)
+    if backend != SDPBackend.CUDNN_ATTENTION.value:
+        pytest.skip("PyTorch does not select cuDNN SDPA for these inputs on this device")
+
+
+def _skip_unless_the_model_attention_selects_cudnn(model, input_ids):
+    config = model.config
+    head_dim = config.hidden_size // config.num_attention_heads
+    batch, seq_len = input_ids.shape
+
+    def hf_layout(heads):
+        return torch.empty(batch, seq_len, heads, head_dim, device=input_ids.device, dtype=model.dtype).transpose(1, 2)
+
+    key = hf_layout(config.num_key_value_heads)
+    _skip_unless_cudnn_selected(hf_layout(config.num_attention_heads), key, key, head_dim**-0.5)
+
+
 def _rel_l2(a, b):
     return ((a.float() - b.float()).norm() / b.float().norm()).item()
 
@@ -404,7 +459,7 @@ class TestAttentionStashCuDNN(DistributedTest):
         query, key, value = hf_layout(8), hf_layout(2), hf_layout(2)
         scale = 64**-0.5
         grad = torch.randn(2, 256, 8, 64, device=device, dtype=torch.bfloat16, generator=generator)
-        assert stash_module._sdp_backend(query, key, value, scale) == SDPBackend.CUDNN_ATTENTION.value
+        _skip_unless_cudnn_selected(query, key, value, scale)
 
         def run(replay):
             leaves = [tensor.clone().requires_grad_() for tensor in (query, key, value)]
@@ -446,7 +501,7 @@ class TestAttentionStashCuDNN(DistributedTest):
         key = torch.randn_like(query, requires_grad=True)
         value = torch.randn_like(query, requires_grad=True)
         scale = 64**-0.5
-        assert stash_module._sdp_backend(query, key, value, scale) == SDPBackend.CUDNN_ATTENTION.value
+        _skip_unless_cudnn_selected(query, key, value, scale)
         kept = (*stash_module._cudnn_forward(query.detach(), key.detach(), value.detach(), scale)[:8], scale)
         output = stash_module._StashedAttention.apply(query, key, value, kept)
         with pytest.raises(RuntimeError, match="create_graph=True"):
@@ -458,6 +513,7 @@ class TestAttentionStashCuDNN(DistributedTest):
         original = ALL_ATTENTION_FUNCTIONS["sdpa"]
         model = _tiny_model(dtype=torch.bfloat16, device=device, hidden_size=256, num_layers=1)
         input_ids = _batch(2, seq_len=128).to(device)
+        _skip_unless_the_model_attention_selects_cudnn(model, input_ids)
         embeddings = model.get_input_embeddings()(input_ids).detach()
         try:
             install_attention_stash(model, 1)
@@ -499,6 +555,8 @@ class TestAttentionStashEngine(DistributedTest):
                                 device=get_accelerator().current_device_name(),
                                 hidden_size=256,
                                 num_layers=2)
+            input_ids = _batch(8, seq_len=128).to(model.device)
+            _skip_unless_the_model_attention_selects_cudnn(model, input_ids)
             if stash_layers:
                 install_attention_stash(model, stash_layers)
             config = make_autoep_config(ep_size=1)
@@ -507,7 +565,6 @@ class TestAttentionStashEngine(DistributedTest):
             engine, _, _, _ = deepspeed.initialize(model=model, model_parameters=model.parameters(), config=config)
             stashes = [layer.self_attn for layer in engine.module.model.layers]
             assert all(hasattr(attn, "_deepspeed_attention_stash") == bool(stash_layers) for attn in stashes)
-            input_ids = _batch(8, seq_len=128).to(engine.device)
             loss = engine(input_ids=input_ids, labels=input_ids).loss
             engine.backward(loss)
             grads = {

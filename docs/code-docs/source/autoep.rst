@@ -763,27 +763,36 @@ all 48 layers took 826 ms (4.4%) for 6.5 GB.
 
 Each kept output is keyed by its decoder layer's input. The reentrant recompute
 runs on a detached alias of that same tensor, so a backward can only use the
-output its own forward kept. The output of a forward whose graph is freed
+output its own forward kept. The input is recorded inside the callable the
+layer's reentrant checkpoint runs, so the first forward and the recompute both
+record it whether Transformers checkpoints the layer's ``__call__`` or only its
+``forward``. The output of a forward whose graph is freed
 without a backward is released with the forward's input. Consuming an entry
 cancels that input's cleanup callback, so freeing an older
 same-storage input cannot remove a later forward's saved output.
-Reentrant checkpointing makes the embedding output require grad even under
-``torch.no_grad()``, so such forwards in training mode may keep the first
-stashed layer's output briefly; it is released the same way.
+Transformers versions that still checkpoint under ``torch.no_grad()`` make the
+embedding output require grad, so such forwards in training mode may keep the
+first stashed layer's output briefly; it is released the same way.
 
 Requirements and limits:
 
 - A Hugging Face model with ``attn_implementation="sdpa"``, whose decoder
   layers are ``GradientCheckpointingLayer`` modules with a ``self_attn``
   submodule, trained with Hugging Face per-layer gradient checkpointing and
-  ``use_reentrant=True``. A training forward of a stashed layer outside such a
-  checkpoint, including non-reentrant checkpointing, raises.
+  ``use_reentrant=True``, enabled before installing; installation raises
+  otherwise. Each stashed layer's checkpoint function becomes the same
+  reentrant ``torch.utils.checkpoint`` call that also records the layer's input.
+  Enabling or disabling checkpointing afterwards replaces it, and the next
+  training forward or recompute of a stashed layer raises, as does a training
+  forward outside such a checkpoint.
 - PyTorch must select cuDNN SDPA for the layer's inputs, which needs CUDA with
-  cuDNN; causal attention without an attention mask (no padding) and without
-  attention dropout. Anything else raises when the layer runs.
+  cuDNN and depends on the GPU; causal self-attention without an attention mask
+  (no padding), attention dropout, a KV cache, a ``position_bias`` or a
+  ``softcap``. Anything else raises when the layer runs.
 - First-order query/key/value gradients only; ``create_graph=True`` raises.
   A saved output is consumed once, so repeated backward through a retained
-  graph is not supported. Evaluation bypasses the stash.
+  graph is not supported. Evaluation, including under ``torch.inference_mode()``,
+  bypasses the stash.
 - The installer wraps Hugging Face's ``"sdpa"`` entry in
   ``ALL_ATTENTION_FUNCTIONS`` for the whole process; attention modules without a
   stash call the original function. Installing twice on one layer raises
