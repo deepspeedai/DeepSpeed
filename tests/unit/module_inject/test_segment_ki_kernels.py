@@ -533,7 +533,7 @@ class TestInjectionInvariants:
         op = RecordingDecodeAttnOp()
 
         rotary = Qwen3_5MoeTextRotaryEmbedding(config=cfg)
-        pos_all = torch.arange(1024).unsqueeze(0)
+        pos_all = torch.arange(1024)[None, None, :].expand(3, 1, -1)
         dummy_x = torch.zeros(1, 1024, 256)
         cos_all, sin_all = rotary(dummy_x, position_ids=pos_all)
         cos_table = cos_all[0]
@@ -565,7 +565,8 @@ class TestInjectionInvariants:
                 return self.k, self.v
 
         hidden_states = torch.randn(1, 1, 256, dtype=torch.bfloat16)
-        cos_step, sin_step = rotary(hidden_states, position_ids=torch.zeros(1, 1, dtype=torch.long))
+        pos_step = torch.zeros(3, 1, 1, dtype=torch.long)
+        cos_step, sin_step = rotary(hidden_states, position_ids=pos_step)
 
         cache_patched = SimpleCache(write_pos)
         cache_native = SimpleCache(write_pos)
