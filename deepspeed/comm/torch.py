@@ -139,8 +139,11 @@ class _CoalescedWork:
         self._works = list(works)
 
     def wait(self):
-        for work in self._works:
-            work.wait()
+        # Native torch.distributed.Work.wait() returns a completion boolean.
+        # Some shims return None; treat None as success so `if handle.wait()`
+        # matches the native contract instead of seeing a falsy None.
+        results = [work.wait() for work in self._works]
+        return all(True if result is None else bool(result) for result in results)
 
     def is_completed(self):
         return all(work.is_completed() for work in self._works)
