@@ -6,6 +6,8 @@
 import copy
 import operator
 import re
+from contextlib import redirect_stdout
+from io import StringIO
 from unittest.mock import patch
 
 import pytest
@@ -115,6 +117,30 @@ class _SeqDimModel(torch.nn.Module):
         x = x + self.out(attn.permute(2, 0, 1, 3).reshape(seq_len, batch, -1))
         logits = self.head(x)
         return F.cross_entropy(logits.reshape(-1, logits.size(-1)), labels.reshape(-1))
+
+
+class TestAutoSPDebugLog(DistributedTest):
+    world_size = 2
+
+    @pytest.mark.sequential
+    @pytest.mark.parametrize("debug_log", [False, True])
+    def test_debug_log_dumps_graph_before_failing_pass(self, debug_log):
+        import deepspeed.comm as dist
+        from deepspeed.compile.init_sp import init_autosp
+        from deepspeed.runtime.config import DeepSpeedConfig
+
+        config = DeepSpeedConfig({
+            "train_micro_batch_size_per_gpu": 1,
+            "sequence_parallel_size": self.world_size,
+            "compile": {"debug_log": debug_log},
+        })
+        graph = torch.fx.symbolic_trace(torch.nn.ReLU())
+        dump = graph.print_readable(print_output=False)
+        output = StringIO()
+        with redirect_stdout(output), pytest.raises(RuntimeError, match="Failed to find a node for the input sequence"):
+            init_autosp(config)(graph, [])
+
+        assert (dump in output.getvalue()) == (debug_log and dist.get_rank() == 0)
 
 
 class TestAutoSPSeqDim(DistributedTest):
