@@ -64,6 +64,38 @@ def test_output_dtype_preserves_nonfloating_buffers(dtype, return_empty_tensor):
         torch.testing.assert_close(converted["weight"], state_dict["weight"].to(dtype))
 
 
+def test_sizing_pass_does_not_clone_a_tied_placeholder(monkeypatch):
+    """The shard planner asks for shapes only, so it must not copy anything.
+
+    With `share_tensors=False` a tied entry needs its own storage, because both
+    copies really are written, but during `return_empty_tensor` planning that
+    storage only has to exist, not be filled from another one. Cloning would
+    touch a second full-size buffer for every tied GB-scale weight before any
+    shard is saved.
+    """
+    tensor = torch.arange(16, dtype=torch.float32)
+    state_dict = {"weight": tensor, "shared_weight": tensor}
+
+    clones = []
+    original_clone = torch.Tensor.clone
+    monkeypatch.setattr(
+        torch.Tensor, "clone", lambda self, *args, **kwargs:
+        (clones.append(self.shape) or original_clone(self, *args, **kwargs)))
+
+    empty = to_torch_tensor(state_dict, return_empty_tensor=True, share_tensors=False)
+    assert clones == [], f"the sizing pass cloned {clones}"
+
+    # The copies still have to be separate, or the shard planner undercounts.
+    assert empty["weight"].data_ptr() != empty["shared_weight"].data_ptr()
+    assert empty["weight"].shape == empty["shared_weight"].shape == tensor.shape
+
+    # The saving pass is the one that must copy, so that safetensors accepts it.
+    written = to_torch_tensor(state_dict, share_tensors=False)
+    assert clones == [tensor.shape]
+    assert written["weight"].data_ptr() != written["shared_weight"].data_ptr()
+    assert torch.equal(written["weight"], written["shared_weight"])
+
+
 def test_checkpoint_file_output_dtype(monkeypatch, tmp_path):
 
     def make_state_dict(*args, **kwargs):
@@ -83,6 +115,31 @@ def test_checkpoint_file_output_dtype(monkeypatch, tmp_path):
     assert id(bf16_state_dict["weight"]) == id(bf16_state_dict["shared_weight"])
     torch.testing.assert_close(bf16_state_dict["weight"].float(), fp32_state_dict["weight"], rtol=5e-3, atol=5e-3)
     assert (bf16_dir / "pytorch_model.bin").stat().st_size < (fp32_dir / "pytorch_model.bin").stat().st_size * 0.6
+
+
+@pytest.mark.parametrize("max_shard_size", [None, "1GB"])
+def test_safe_serialization_with_tied_weights(monkeypatch, tmp_path, max_shard_size):
+    """safetensors rejects tensors that share storage, and tied weights (the usual
+    embedding / lm_head pair) are exactly that, so the shared entry needs its own copy."""
+    pytest.importorskip("safetensors")
+
+    def make_state_dict(*args, **kwargs):
+        weight = torch.arange(4096, dtype=torch.float32)
+        return {"weight": weight, "shared_weight": weight}
+
+    monkeypatch.setattr(zero_to_fp32, "get_fp32_state_dict_from_zero_checkpoint", make_state_dict)
+    output_dir = tmp_path / f"safetensors-{max_shard_size}"
+
+    convert_zero_checkpoint_to_state_dict("unused", output_dir, max_shard_size=max_shard_size, safe_serialization=True)
+
+    from safetensors.torch import load_file
+    state_dict = {}
+    for shard in sorted(output_dir.glob("*.safetensors")):
+        state_dict.update(load_file(shard))
+
+    assert sorted(state_dict) == ["shared_weight", "weight"]
+    torch.testing.assert_close(state_dict["weight"], state_dict["shared_weight"])
+    torch.testing.assert_close(state_dict["weight"], torch.arange(4096, dtype=torch.float32))
 
 
 def test_zero_to_torch_cli_passes_dtype(monkeypatch, tmp_path):
@@ -267,3 +324,95 @@ class TestCheckpointConvertBuffers(DistributedTest):
             torch.testing.assert_close(restored(inputs.cpu()), reference(inputs.cpu()), rtol=0, atol=0)
         dist.barrier()
         engine.destroy()
+
+
+class TestCheckpointReexport(DistributedTest):
+    world_size = 1
+
+    @pytest.mark.parametrize("safe_serialization", [False, True])
+    def test_reexport_replaces_previous_weights(self, tmp_path, safe_serialization):
+        hub = pytest.importorskip("huggingface_hub")
+        pytest.importorskip("safetensors")
+        config = {
+            "train_micro_batch_size_per_gpu": 1,
+            "zero_allow_untested_optimizer": True,
+            "zero_optimization": {
+                "stage": 2
+            },
+        }
+        checkpoint_dir = tmp_path / "checkpoint"
+        for value in (1, 2):
+            model = nn.Sequential(*(nn.Linear(4, 4, bias=False) for _ in range(3)))
+            with torch.no_grad():
+                for parameter in model.parameters():
+                    parameter.fill_(value)
+            engine, _, _, _ = deepspeed.initialize(model=model,
+                                                   optimizer=torch.optim.SGD(model.parameters(), lr=0.01),
+                                                   config=config)
+            engine.save_checkpoint(checkpoint_dir, tag=str(value))
+            engine.destroy()
+
+        output_dir = tmp_path / "converted"
+        output_dir.mkdir()
+        sentinels = {
+            "config.json": "{}",
+            "tokenizer.json": "{}",
+            "pytorch_model.bin.backup": "keep",
+            "pytorch_model-00001-of-00003.bin.backup": "keep",
+            "model.safetensors.index.json.backup": "keep",
+            "model-00001-of-00003.safetensors.index.json": "keep",
+        }
+        for filename, content in sentinels.items():
+            (output_dir / filename).write_text(content)
+
+        # Exercise both layout directions, a changed shard count, and format
+        # switches with old single-file as well as old sharded exports.
+        exports = [
+            (1, torch.float32, 64, safe_serialization, 3),
+            (2, torch.bfloat16, None, safe_serialization, 1),
+            (1, torch.float32, 64, safe_serialization, 3),
+            (2, torch.bfloat16, 64, safe_serialization, 2),
+            (1, torch.float32, None, not safe_serialization, 1),
+            (2, torch.bfloat16, 64, safe_serialization, 2),
+        ]
+        for value, dtype, max_shard_size, safe, shard_count in exports:
+            # These names match converter shards, but directories are not exports.
+            directories = [
+                output_dir / "pytorch_model-00099-of-00099.bin",
+                output_dir / "model-00099-of-00099.safetensors",
+            ]
+            for directory in directories:
+                directory.mkdir()
+            convert_zero_checkpoint_to_state_dict(checkpoint_dir,
+                                                  output_dir,
+                                                  tag=str(value),
+                                                  dtype=dtype,
+                                                  max_shard_size=max_shard_size,
+                                                  safe_serialization=safe)
+            for directory in directories:
+                assert directory.is_dir()
+                # The hub's single-file discovery also glob-matches directories.
+                directory.rmdir()
+
+            weights_name = "model.safetensors" if safe else "pytorch_model.bin"
+            index_name = weights_name + ".index.json"
+            if shard_count == 1:
+                expected_files = {weights_name}
+            else:
+                index = json.loads((output_dir / index_name).read_text())
+                shards = set(index["weight_map"].values())
+                assert len(shards) == shard_count
+                expected_files = shards | {index_name}
+            assert {path.name for path in output_dir.iterdir()} == expected_files | set(sentinels)
+            for filename, content in sentinels.items():
+                assert (output_dir / filename).read_text() == content
+
+            restored = nn.Sequential(*(nn.Linear(4, 4, bias=False) for _ in range(3))).to(dtype)
+            # strict=True in the hub reader checks individual shards against the
+            # whole model. Check every loaded value instead, including missing keys.
+            with torch.no_grad():
+                for parameter in restored.parameters():
+                    parameter.zero_()
+            hub.load_torch_model(restored, output_dir, strict=False, safe=safe, weights_only=True)
+            for tensor in restored.state_dict().values():
+                torch.testing.assert_close(tensor, torch.full_like(tensor, value), rtol=0, atol=0)
