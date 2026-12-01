@@ -6,17 +6,23 @@
 
 Only data-parallel writer ranks own a checkpoint subprocess. When a writer's subprocess is
 dead (or its commit times out) the writer raises, and the non-writer ranks used to block
-forever in the barrier inside commit(). These tests build the engine without spawning a real
-subprocess and check that every rank now raises together.
+forever in the barrier inside commit(). The unit tests build the engine without spawning a real
+subprocess and check that every rank now raises together. The training-loop tests run a real writer
+subprocess through DeepSpeedEngine and also check that teardown runs no unmatched collective.
 """
 
-import pytest
+import os
 
+import pytest
+import torch
+
+import deepspeed
 import deepspeed.comm as dist
 from deepspeed.runtime.checkpoint_engine.checkpoint_engine import CheckpointCommitInfo
 from deepspeed.runtime.checkpoint_engine.decoupled_checkpoint_engine import (CheckpointSize, DecoupledCheckpointEngine)
 
 from unit.common import DistributedTest
+from unit.simple_model import SimpleModel, random_dataloader
 
 
 class _DeadProcess:
@@ -84,3 +90,123 @@ class TestDecoupledCommitErrorPropagation(DistributedTest):
         engine, info = _make_engine(None, size_known=True)
         assert engine.commit(info) is True
         assert engine.get_commit_info() is None
+
+
+def _decoupled_engine(hidden_dim):
+    # The deepspeed launcher sets these and the writer config needs them; the test harness does not set them.
+    os.environ.setdefault("CROSS_RANK", "0")
+    os.environ.setdefault("CROSS_SIZE", "1")
+    config_dict = {
+        "train_micro_batch_size_per_gpu": 1,
+        "steps_per_print": 1000,
+        "optimizer": {
+            "type": "Adam",
+            "params": {
+                "lr": 1e-3
+            }
+        },
+        "zero_optimization": {
+            "stage": 0
+        },
+        "checkpoint": {
+            "writer": {
+                "type": "python",
+                "decoupled": True,
+                # One writer per machine: on a single machine only rank 0 owns a checkpoint process.
+                "data_parallel": "machine"
+            }
+        },
+    }
+    model = SimpleModel(hidden_dim)
+    engine, _, _, _ = deepspeed.initialize(model=model, model_parameters=model.parameters(), config=config_dict)
+    return engine
+
+
+def _train_step(engine, batch):
+    loss = engine(batch[0], batch[1])
+    engine.backward(loss)
+    engine.step()
+
+
+def _read_latest(save_dir):
+    with open(os.path.join(save_dir, "latest")) as fd:
+        return fd.read().strip()
+
+
+def _assert_collectives_still_aligned():
+    # Every rank contributes rank + 1. If one rank had issued an extra collective before this point,
+    # the two ranks would pair different collectives: the sum comes out wrong or this call never returns.
+    value = torch.tensor([dist.get_rank() + 1], dtype=torch.int32)
+    dist.all_reduce(value, op=dist.ReduceOp.SUM)
+    world_size = dist.get_world_size()
+    assert value.item() == world_size * (world_size + 1) // 2
+
+
+class TestDecoupledCommitTrainingLoop(DistributedTest):
+    world_size = 2
+    backend = "gloo"
+    # The decoupled engine starts its own writer subprocess, which daemonic workers cannot do.
+    non_daemonic_procs = True
+    # A regression here shows up as a hang, so fail fast instead of waiting for the default timeout.
+    exec_timeout = 180
+
+    def test_writer_crash_fails_every_rank(self, tmpdir):
+        hidden_dim = 8
+        engine = _decoupled_engine(hidden_dim)
+        data = list(
+            random_dataloader(model=engine,
+                              total_samples=3,
+                              hidden_dim=hidden_dim,
+                              device=engine.device,
+                              dtype=torch.float))
+        save_dir = str(tmpdir)
+
+        _train_step(engine, data[0])
+        engine.save_checkpoint(save_dir, tag="good")
+        _train_step(engine, data[1])
+        assert _read_latest(save_dir) == "good"
+
+        engine.save_checkpoint(save_dir, tag="bad")
+        ckpt_process = engine.checkpoint_engine.ckpt_process
+        writer = ckpt_process is not None
+        if writer:
+            ckpt_process.kill()
+            ckpt_process.join()
+
+        with pytest.raises(RuntimeError):
+            _train_step(engine, data[2])
+
+        dist.barrier()
+        assert _read_latest(save_dir) == "good"
+
+        # Engines are finalized rank by rank (destroy() or __del__), so tear down the non-writer first and
+        # check that its cleanup does not wait for the writer.
+        if not writer:
+            engine.destroy()
+        _assert_collectives_still_aligned()
+        if writer:
+            engine.destroy()
+
+    def test_cleanup_flushes_pending_save_without_collectives(self, tmpdir):
+        hidden_dim = 8
+        engine = _decoupled_engine(hidden_dim)
+        data = list(
+            random_dataloader(model=engine,
+                              total_samples=1,
+                              hidden_dim=hidden_dim,
+                              device=engine.device,
+                              dtype=torch.float))
+        save_dir = str(tmpdir)
+
+        _train_step(engine, data[0])
+        engine.save_checkpoint(save_dir, tag="pending")
+        writer = engine.checkpoint_engine.ckpt_process is not None
+
+        # Training ends before the next step() commits the save. Only the writer tears down here.
+        if writer:
+            engine.destroy()
+            model_states = os.path.join(save_dir, "pending", "mp_rank_00_model_states.pt")
+            assert torch.load(model_states, weights_only=False)["module"] is not None
+        _assert_collectives_still_aligned()
+        if not writer:
+            engine.destroy()
