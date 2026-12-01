@@ -181,7 +181,6 @@ class TestAutoTPInputCheckPayload(DistributedTest):
     world_size = 2
 
     def test_kwargs_payload_is_tensor_free(self):
-        import torch.distributed as torch_dist
         from torch.utils._pytree import tree_flatten
         from transformers import AutoModelForCausalLM, LlamaConfig
 
@@ -211,18 +210,18 @@ class TestAutoTPInputCheckPayload(DistributedTest):
 
         # Capture what the check actually broadcasts, then let it run normally.
         broadcast_payloads = []
-        real_broadcast = torch_dist.broadcast_object_list
+        real_broadcast = dist.broadcast_object_list
 
         def spying_broadcast(object_list, *args, **kwargs):
             if object_list:
                 broadcast_payloads.append(object_list[0])
             return real_broadcast(object_list, *args, **kwargs)
 
-        torch_dist.broadcast_object_list = spying_broadcast
+        dist.broadcast_object_list = spying_broadcast
         try:
             engine(input_ids=input_ids, attention_mask=attention_mask)
         finally:
-            torch_dist.broadcast_object_list = real_broadcast
+            dist.broadcast_object_list = real_broadcast
 
         assert broadcast_payloads, "the TP input consistency check did not run"
         for payload in broadcast_payloads:
