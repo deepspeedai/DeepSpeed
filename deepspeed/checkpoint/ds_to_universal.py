@@ -238,18 +238,10 @@ def _merge_zero_shards(param_base_path, state, tp_degree, slice_shapes=None):
     # that uneven TP shards -- e.g. a partition dim not divisible by tp_degree, or uneven
     # GQA sub-params -- reshape to the correct per-rank shape instead of a single shape
     # taken from one rank. None keeps each merged fragment flat.
-    slices = []
-    empty_tp_indices = []
+    shards_by_tp = []
     for tp_index in range(tp_degree):
         prefix_path = os.path.join(param_base_path, str(tp_index), f"{state}")
         paths = glob.glob(f"{prefix_path}.*")
-
-        if len(paths) == 0:
-            # A rank holding none of an uneven parameter writes no fragment at all. Record the
-            # gap so it can be filled below, because callers pair slices with per-rank shard
-            # widths by position and a hole would shift every later rank onto the wrong widths.
-            empty_tp_indices.append((tp_index, len(slices)))
-            continue
 
         pattern = re.compile(f"{prefix_path}\\.([0-9]+)")
         dp_indices = set()
@@ -261,7 +253,25 @@ def _merge_zero_shards(param_base_path, state, tp_degree, slice_shapes=None):
                 raise ValueError(f"Cannot parse dp_rank from {p}")
 
         paths = [f"{prefix_path}.{dp_index_to_str(dp_index)}" for dp_index in sorted(list(dp_indices))]
-        shards = [load_mmap(p, weights_only=False) for p in paths]
+        shards_by_tp.append([load_mmap(p, weights_only=False) for p in paths])
+    return _assemble_tp_slices(state, shards_by_tp, slice_shapes)
+
+
+def _assemble_tp_slices(state, shards_by_tp, slice_shapes=None):
+    """Join each TP rank's ZeRO fragments of one parameter state into that rank's slice.
+
+    ``shards_by_tp[tp_index]`` lists the rank's fragments in dp order, and is empty when the rank holds
+    none. Fragments of "step" are values that must agree; the others are flat tensors.
+    """
+    slices = []
+    empty_tp_indices = []
+    for tp_index, shards in enumerate(shards_by_tp):
+        if len(shards) == 0:
+            # A rank holding none of an uneven parameter writes no fragment at all. Record the
+            # gap so it can be filled below, because callers pair slices with per-rank shard
+            # widths by position and a hole would shift every later rank onto the wrong widths.
+            empty_tp_indices.append((tp_index, len(slices)))
+            continue
 
         if state == "step":
             assert all(v == shards[0] for v in shards), "All shards must have the same step value"
@@ -290,11 +300,28 @@ def _merge_zero_shards(param_base_path, state, tp_degree, slice_shapes=None):
 
 
 def merge_tp_slices(uc_info, dir, slice_dir, tp_degree, name_and_shapes):
-
     name, per_tp_shapes = name_and_shapes
     slice_base_path = os.path.join(slice_dir, name)
-    param_base_path = os.path.join(dir, name)
+    return merge_tp_param_states(uc_info, os.path.join(dir, name), name, tp_degree,
+                                 lambda state: _merge_zero_shards(slice_base_path, state, tp_degree, per_tp_shapes))
 
+
+def merge_tp_param_states(uc_info,
+                          param_base_path,
+                          name,
+                          tp_degree,
+                          get_slices,
+                          states=("fp32", "exp_avg", "exp_avg_sq"),
+                          save_step=True,
+                          save=_save_checkpoint):
+    """Merge one parameter's per-TP slices into its universal checkpoint files under ``param_base_path``.
+
+    ``get_slices(state)`` returns the parameter's slices of ``state`` ("step", "fp32", "exp_avg" or "exp_avg_sq"),
+    one per TP rank, as ``_merge_zero_shards`` reads them from extracted fragments. Taking them from a callable
+    lets a converter hand over slices it gathered by other means, and still apply the same merge rules.
+    ``states`` and ``save_step`` let a caller split one parameter's states across workers.
+    Returns the merge patterns that matched nothing.
+    """
     universal_checkpoint_info = uc_info
     replicated_parameters = universal_checkpoint_info.get(TP_REPLICATED_PARAMETER_PATTERNS, [])
     parameters_to_average = universal_checkpoint_info.get(PARAMETER_TO_AVERAGE_PATTERNS, [])
@@ -363,17 +390,17 @@ def merge_tp_slices(uc_info, dir, slice_dir, tp_degree, name_and_shapes):
         consume_superseded_patterns(name)
     matched_sub_params_shape, matched_sub_params_pattern = get_matched_sub_params_pattern(name)
 
-    step_merged = _merge_zero_shards(slice_base_path, "step", tp_degree, per_tp_shapes)
+    step_merged = get_slices("step") if save_step else None
     if step_merged:
-        _save_checkpoint(os.path.join(param_base_path, "step.pt"), step_merged[0])
+        save(os.path.join(param_base_path, "step.pt"), step_merged[0])
 
     # How a piece's scale applies to each state. Scaling a parameter by `s` scales its
     # gradient by `1 / s`, so Adam's first moment carries the inverse and its second moment
     # the inverse square. Using the parameter's factor for all three would corrupt the
     # optimizer state and change the trajectory after a resume.
 
-    for state in ("fp32", "exp_avg", "exp_avg_sq"):
-        slices = _merge_zero_shards(slice_base_path, state, tp_degree, per_tp_shapes)
+    for state in states:
+        slices = get_slices(state)
         final_path = os.path.join(param_base_path, f"{state}.pt")
 
         ckpt_dict = {}
@@ -504,9 +531,30 @@ def merge_tp_slices(uc_info, dir, slice_dir, tp_degree, name_and_shapes):
             ckpt_dict[VOCAB_TENSOR] = True
 
         ckpt_dict[PARAM] = param
-        _save_checkpoint(final_path, ckpt_dict)
+        save(final_path, ckpt_dict)
 
     return unmatched_patterns
+
+
+def _save_model_values_without_optimizer_state(mp_rank_files, zero_output_folder, save=torch.save):
+    """Write zero/<name>/fp32.pt from the model states for every tensor that got no fp32 file from the optimizer.
+
+    ZeRO may not create optimizer fragments for parameters that have not received a gradient. Universal restore
+    still needs their model values.
+    """
+    for model_file in mp_rank_files:
+        model_state = load_mmap(model_file, map_location="cpu", weights_only=False)
+        module_state = model_state.get("module")
+        if module_state is None:
+            # Pipeline checkpoints store model weights in separate layer files.
+            continue
+        for name, tensor in module_state.items():
+            param_dir = os.path.join(zero_output_folder, name)
+            fp32_path = os.path.join(param_dir, "fp32.pt")
+            if os.path.isfile(fp32_path):
+                continue
+            os.makedirs(param_dir, exist_ok=True)
+            save({PARAM: tensor.float()}, fp32_path)
 
 
 def _resolve_logical_shape(logical_shape, total_numel, name):
@@ -1224,22 +1272,8 @@ def main(args):
                               temp_dir,
                               exclude_param_names=set(autoep_expert_param_info))
 
-        # ZeRO may not create optimizer fragments for parameters that have not
-        # received a gradient. Universal restore still needs their model values.
-        zero_output_folder = os.path.join(args.output_folder, "zero")
-        for model_file in ds_checkpoint.mp_rank_files:
-            model_state = load_mmap(model_file, map_location="cpu", weights_only=False)
-            module_state = model_state.get("module")
-            if module_state is None:
-                # Pipeline checkpoints store model weights in separate layer files.
-                continue
-            for name, tensor in module_state.items():
-                param_dir = os.path.join(zero_output_folder, name)
-                fp32_path = os.path.join(param_dir, "fp32.pt")
-                if os.path.isfile(fp32_path):
-                    continue
-                os.makedirs(param_dir, exist_ok=True)
-                torch.save({PARAM: tensor.float()}, fp32_path)
+        _save_model_values_without_optimizer_state(ds_checkpoint.mp_rank_files,
+                                                   os.path.join(args.output_folder, "zero"))
 
         if autoep_expert_file_type == 'autoep':
             print('*** 2.5. Consolidating AutoEP expert model states')
