@@ -260,6 +260,8 @@ def apply_packed_expert_activation(gate_up: torch.Tensor,
     entry = get_expert_activation(activation)
     if row_weights is not None:
         _validate_row_weights(row_weights, gate_up)
+        if gate_up.shape[-1] % 2:
+            raise ValueError(f"row_weights need gate_up packed as [N, 2 * I], got odd width {gate_up.shape[-1]}")
         if fused and entry.packed_weighted_fused_fn is not None:
             return entry.packed_weighted_fused_fn(gate_up, row_weights, alpha, limit)
         gate, up = gate_up.chunk(2, dim=-1)
@@ -271,6 +273,9 @@ def apply_packed_expert_activation(gate_up: torch.Tensor,
 
 
 def _validate_row_weights(weights: torch.Tensor, rows: torch.Tensor) -> None:
+    # One weight scales one row; a batched [B, N, H] input would broadcast the weights across the wrong axis.
+    if rows.dim() != 2:
+        raise ValueError(f"row_weights need 2-D [N, H] projections, got shape {tuple(rows.shape)}")
     if weights.dtype != torch.float32 or weights.shape != (rows.shape[0], ):
         raise ValueError(
             f"row_weights must be FP32 with shape ({rows.shape[0]},), got {weights.dtype} {tuple(weights.shape)}")

@@ -551,7 +551,10 @@ option's ZeRO-stage/backend restrictions still apply.
 Weighted Triton activations support first-order gradients only:
 ``create_graph=True`` raises. Forward and backward select the input device's
 current stream and restore the caller's device. Unsupported weight shape,
-dtype or device placement is rejected before launching a kernel.
+dtype or device placement is rejected before launching a kernel. Weighted
+projections must be 2-D ``[N, H]`` (packed ``[N, 2 * I]`` with an even width),
+one weight per row. The standalone weighted backward rounds an incoming gradient
+to the output dtype first, as autograd does.
 The four direct weighted SwiGLU entrypoints select Triton only for CUDA
 tensors. Valid CPU inputs use the eager expression even on a Triton-capable
 host with the CPU accelerator selected.

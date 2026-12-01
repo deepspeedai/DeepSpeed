@@ -182,6 +182,26 @@ def test_packed_weighted_matches_unpacked_and_standalone_backward(dtype, shape):
 
 
 @pytest.mark.parametrize("packed", [False, True])
+def test_weighted_standalone_backward_rounds_the_gradient_like_autograd(packed):
+    # An FP32 gradient of 1e-8 rounds to zero in FP16. Read unrounded, it would give a weight gradient of
+    # silu(1000) * 10 * 1e-8 = 1e-4 where autograd gives 0.
+    dev = get_accelerator().current_device_name()
+    gate = torch.full((2, 8), 1000.0, device=dev, dtype=torch.float16)
+    up = torch.full((2, 8), 10.0, device=dev, dtype=torch.float16)
+    weights = torch.ones(2, device=dev)
+    grad_out = torch.full((2, 8), 1e-8, device=dev)
+    projections = (torch.cat((gate, up), dim=-1), ) if packed else (gate, up)
+    forward = swiglu_packed_weighted if packed else swiglu_weighted
+    backward = swiglu_packed_weighted_backward if packed else swiglu_weighted_backward
+    leaves = [tensor.clone().requires_grad_(True) for tensor in projections + (weights, )]
+    forward(*leaves).backward(grad_out)
+    standalone = backward(grad_out, *projections, weights)
+    assert not leaves[-1].grad.any()
+    for actual, leaf in zip(standalone, leaves):
+        torch.testing.assert_close(actual, leaf.grad, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("packed", [False, True])
 def test_weighted_kernel_rejects_incomplete_higher_order_gradients(packed):
     dev = get_accelerator().current_device_name()
     projections = torch.ones((4, 26), device=dev, dtype=torch.bfloat16, requires_grad=True)

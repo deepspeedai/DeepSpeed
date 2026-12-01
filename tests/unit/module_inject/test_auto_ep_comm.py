@@ -1457,7 +1457,7 @@ class TestSkipRecomputeCombine(unittest.TestCase):
         ]
         self.target = torch.randn(self.TOKENS, self.HIDDEN)
 
-    def make_layer(self, log, skip, score_apply):
+    def make_layer(self, log, skip, score_apply, use_grouped_mm=True):
         from deepspeed.moe.ep_experts import GroupedExperts
 
         exchange = auto_ep_comm.DeepEPExchange.__new__(auto_ep_comm.DeepEPExchange)
@@ -1469,7 +1469,7 @@ class TestSkipRecomputeCombine(unittest.TestCase):
         experts = GroupedExperts(dim=self.HIDDEN,
                                  hidden_dim=self.INTER,
                                  num_experts=self.EXPERTS,
-                                 use_grouped_mm=True,
+                                 use_grouped_mm=use_grouped_mm,
                                  disable_triton_grouped_mm=True,
                                  activation="geglu_tanh").bfloat16()
         with torch.no_grad():
@@ -1500,9 +1500,10 @@ class TestSkipRecomputeCombine(unittest.TestCase):
                   steps=1,
                   training=True,
                   outer_reentrant=False,
-                  row_weighting_impl="eager"):
+                  row_weighting_impl="eager",
+                  use_grouped_mm=True):
         log = []
-        layer = self.make_layer(log, skip, score_apply)
+        layer = self.make_layer(log, skip, score_apply, use_grouped_mm)
         layer.row_weighting_impl = row_weighting_impl
         decoder = self.DecoderLayer(layer, self.gate, self.routing if routing is None else routing, checkpoint_func,
                                     reads_output)
@@ -1587,7 +1588,8 @@ class TestSkipRecomputeCombine(unittest.TestCase):
 
     def test_activation_weighting_is_not_applied_twice_when_the_combine_is_skipped(self):
         for routing in (self.routing, self.routing % (self.EXPERTS - 1)):
-            kwargs = dict(row_weighting_impl="activation", routing=routing, steps=2)
+            # Sequential experts, so this also runs on builds without torch._grouped_mm.
+            kwargs = dict(row_weighting_impl="activation", routing=routing, steps=2, use_grouped_mm=False)
             normal, normal_log = self.run_block(False, self.reentrant(), **kwargs)
             skipped, skipped_log = self.run_block(True, self.reentrant(), **kwargs)
             for name, expected in normal.items():

@@ -397,15 +397,17 @@ def _validate_weighted_inputs(gate, up, weights):
         raise ValueError("swiglu_weighted needs gate, up and FP32 weights on the same device")
 
 
-def _validate_weighted_gradient(grad_out, gate):
+def _weighted_output_gradient(grad_out, gate):
     if grad_out.shape != gate.shape or grad_out.device != gate.device:
         raise ValueError("weighted SwiGLU gradient must match the output shape and device")
+    # Autograd rounds an incoming gradient to its output's dtype; a standalone backward must see the same value.
+    return grad_out.to(gate.dtype)
 
 
 def swiglu_weighted_backward(grad_out, gate, up, weights):
     """First-order gradient values of :func:`swiglu_weighted`, for custom autograd callers."""
     _validate_weighted_inputs(gate, up, weights)
-    _validate_weighted_gradient(grad_out, gate)
+    grad_out = _weighted_output_gradient(grad_out, gate)
     if not (_TRITON_AVAILABLE and gate.device.type == "cuda"):
         with torch.enable_grad():
             gate, up, weights = (tensor.detach().requires_grad_(True) for tensor in (gate, up, weights))
@@ -435,7 +437,7 @@ def swiglu_packed_weighted(gate_up, weights):
 def swiglu_packed_weighted_backward(grad_out, gate_up, weights):
     """First-order packed projection and FP32 row-weight gradients, computed in one kernel pass."""
     gate, up = _packed_weighted_views(gate_up, weights)
-    _validate_weighted_gradient(grad_out, gate)
+    grad_out = _weighted_output_gradient(grad_out, gate)
     if not (_TRITON_AVAILABLE and gate_up.device.type == "cuda"):
         with torch.enable_grad():
             gate_up, weights = (tensor.detach().requires_grad_(True) for tensor in (gate_up, weights))

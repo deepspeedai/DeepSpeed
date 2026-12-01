@@ -234,11 +234,8 @@ class TestGroupedExpertsActivation:
                               deferred_dw_flush_period=4)
         with pytest.raises(ValueError, match="activation.*deferred_dw_flush_period"):
             validate_autoep_config(config, world_size=2, pp_size=1, tp_size=1, sp_size=1)
-        experts = GroupedExperts(dim=8,
-                                 hidden_dim=16,
-                                 num_experts=2,
-                                 use_grouped_mm=True,
-                                 disable_triton_grouped_mm=True)
+        # The rejection precedes any GEMM, so sequential experts check it on builds without torch._grouped_mm.
+        experts = GroupedExperts(dim=8, hidden_dim=16, num_experts=2, use_grouped_mm=False)
         with pytest.raises(ValueError, match="row_weights.*staging"):
             experts(torch.ones(4, 8),
                     torch.tensor([2, 2]),
@@ -385,6 +382,22 @@ class TestGroupedExpertsActivation:
         for weights in bad_weights:
             with pytest.raises(ValueError, match="row_weights"):
                 experts(inputs, counts, row_weights=weights)
+
+    @pytest.mark.parametrize("activation", tuple(EXPERT_ACTIVATIONS))
+    @pytest.mark.parametrize("fused", [False, True])
+    def test_row_weights_need_2d_projections_and_an_even_packed_width(self, activation, fused):
+        # A batched [2, 1, 8] projection with one weight per batch entry used to broadcast to [2, 2, 4].
+        weights = torch.tensor([1.0, 2.0])
+        with pytest.raises(ValueError, match="2-D"):
+            apply_packed_expert_activation(torch.ones(2, 1, 8), activation, fused=fused, row_weights=weights)
+        with pytest.raises(ValueError, match="2-D"):
+            apply_expert_activation(torch.ones(2, 1, 4),
+                                    torch.ones(2, 1, 4),
+                                    activation,
+                                    fused=fused,
+                                    row_weights=weights)
+        with pytest.raises(ValueError, match="odd width"):
+            apply_packed_expert_activation(torch.ones(2, 7), activation, fused=fused, row_weights=weights)
 
     def test_row_weights_reject_a_replaced_grouped_mm(self):
         # Quantized GEMMs replace the expert GEMMs; weighting rows ahead of them has not been validated.
