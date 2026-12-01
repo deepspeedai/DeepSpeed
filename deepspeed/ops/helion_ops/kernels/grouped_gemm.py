@@ -9,15 +9,14 @@ per group e: ``out[start:end] = A[start:end] @ B[e].mT`` where ``offs`` holds
 exclusive END offsets. Uses the flat padded-capacity formulation ("v4"): one
 top-level 2-D tile over a padded row space, group id = ``tile.begin // cap``,
 single k reduction loop. Measured on MI350X (eager, bf16, E=16 dim=2048
-hidden=768): standalone single-op fwd+bwd 1.23x faster than the Triton op
-with exact grad parity, and the dw kernel (count-bound reduction, "v4b")
-beats the Triton dw on GPU time. CAVEAT (measured, see configs/README.md):
-inside a multi-GEMM eager MLP the Helion runtime's per-call CPU cost
-(~0.3-0.4 ms per autograd call) dominates at these sizes, so the whole
-module is SLOWER than ``group_gemm_triton`` (1.76 ms vs 0.69 ms fwd+bwd)
-while still ~1.3-1.8x faster than the unfused native ``torch._grouped_mm``
-fallback (~3.2 ms). This path targets accelerators/torch builds where no
-fused grouped-GEMM is otherwise available.
+hidden=768): single-op fwd+bwd 1.27x faster than the Triton op with exact
+grad parity; the dw kernel (count-bound reduction, "v4b") also beats the
+Triton dw on GPU time; module-level (3-GEMM MLP) 0.59 ms vs 0.66 ms for
+``group_gemm_triton``. The module-level number REQUIRES the
+``_dispatch.bound_call`` fast path: Helion's stock per-call dispatch burns
+~0.1-0.25 ms of CPU per call whenever a kernel object is hit from
+multiple call sites per step (see ``_dispatch.py`` docstring and
+``configs/README.md``).
 
 SAFETY (enforced below; all were found by adversarial testing):
 * every group count must be <= cap, or rows are silently dropped. When
@@ -33,6 +32,10 @@ from __future__ import annotations
 import os
 
 import torch
+
+from deepspeed.accelerator import get_accelerator
+
+from .._dispatch import bound_call
 
 import helion
 import helion.language as hl
@@ -173,15 +176,15 @@ class GroupedGemmFunction(torch.autograd.Function):
         ctx.trans_b = trans_b
         ctx.cap = cap
         oe = _offs_ext(offs)
-        return _kernel(_gg_fwd, "grouped_gemm_fwd")(a, w, oe, cap, trans_b)
+        return bound_call(_kernel(_gg_fwd, "grouped_gemm_fwd"), (a, w, oe, cap, trans_b))
 
     @staticmethod
     def backward(ctx, gout):
         a, w, offs = ctx.saved_tensors
         oe = _offs_ext(offs)
         gout = gout.contiguous()
-        dx = _kernel(_gg_fwd, "grouped_gemm_dx")(gout, w, oe, ctx.cap, not ctx.trans_b)
-        dw = _kernel(_gg_dw, "grouped_gemm_dw")(gout, a, oe, ctx.cap)
+        dx = bound_call(_kernel(_gg_fwd, "grouped_gemm_dx"), (gout, w, oe, ctx.cap, not ctx.trans_b))
+        dw = bound_call(_kernel(_gg_dw, "grouped_gemm_dw"), (gout, a, oe, ctx.cap))
         if not ctx.trans_b:
             # _gg_dw always returns dW in [E, N, K] layout (gout^T @ A); the
             # weight-grad for a [E, K, N] weight is its transpose, A^T @ gout.

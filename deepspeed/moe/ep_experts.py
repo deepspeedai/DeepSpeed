@@ -826,9 +826,9 @@ def _run_experts_helion_grouped_mm(
     (same ``[E, N, K]`` weights, same exclusive-end int32 offsets), using the
     flat padded-capacity kernels with pinned configs. Chosen on ROCm where
     ``torch._grouped_mm`` has no fused kernel and the Triton path is gated
-    off (MI350X: ~1.3-1.8x over the native op end-to-end in eager mode;
-    slower than ``group_gemm_triton``, which is numerically identical but
-    disabled on AMD upstream - see ``configs/README.md`` measurements).
+    off (MI350X: ~4x over the native op end-to-end in eager mode, and ~1.1x
+    over ``group_gemm_triton`` - which is numerically identical but disabled
+    on AMD upstream; see ``configs/README.md`` measurements).
     """
     from deepspeed.ops.helion_ops import grouped_gemm
     from deepspeed.ops.helion_ops.kernels.grouped_gemm import derive_cap

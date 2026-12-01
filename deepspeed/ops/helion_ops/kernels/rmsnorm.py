@@ -21,6 +21,7 @@ import helion
 import helion.language as hl
 
 from .._configs import autotune_requested, get_config
+from .._dispatch import bound_call
 
 
 @helion.kernel(static_shapes=True, autotune_effort="none")
@@ -98,7 +99,7 @@ class RMSNormFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, w, eps):
         x2 = x.reshape(-1, x.shape[-1])
-        out, rstd = _kernel(_rms_fwd, "rmsnorm_fwd", hidden=x.shape[-1], tokens=x2.shape[0])(x2, w, eps)
+        out, rstd = bound_call(_kernel(_rms_fwd, "rmsnorm_fwd", hidden=x.shape[-1], tokens=x2.shape[0]), (x2, w, eps))
         ctx.save_for_backward(x2, w, rstd)
         return out.view_as(x)
 
@@ -106,13 +107,13 @@ class RMSNormFunction(torch.autograd.Function):
     def backward(ctx, grad_output):
         x2, w, rstd = ctx.saved_tensors
         g2 = grad_output.reshape(-1, grad_output.shape[-1])
-        dx = _kernel(_rms_bwd, "rmsnorm_bwd")(g2, x2, w, rstd)
+        dx = bound_call(_kernel(_rms_bwd, "rmsnorm_bwd"), (g2, x2, w, rstd))
         # Determinism: the fp32 products are materialized by the map kernel and
         # reduced with torch.sum, whose reduction order is fixed per layout.
         # (An earlier single-kernel variant accumulated across m-tiles with
         # hl.atomic_add and produced dW that was NOT bit-identical between two
         # identical runs - the contract DS's Triton path tests for explicitly.)
-        dw = _kernel(_rms_dw_products, "rmsnorm_dw")(g2, x2, rstd).sum(dim=0).to(w.dtype)
+        dw = bound_call(_kernel(_rms_dw_products, "rmsnorm_dw"), (g2, x2, rstd)).sum(dim=0).to(w.dtype)
         return dx.view_as(grad_output), dw, None
 
 

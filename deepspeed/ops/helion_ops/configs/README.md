@@ -31,21 +31,37 @@ Rules (from SPIKE_RESULTS.md):
 
 Measured performance (MI350X/gfx950, idle GPU, eager bf16, E=16 dim=2048
 hidden=768, fwd+bwd per MLP; harness/h2h_helion_triton.py in the project
-repo, re-verified 2026-12-01):
+repo, re-verified 2026-12-01 before AND after the `_dispatch.bound_call`
+fast path; all fused paths bit-exact vs the for-loop on fwd/dx/dw):
 
-| path                                       | wall f+b  | vs for-loop |
-|--------------------------------------------|-----------|-------------|
-| `group_gemm_triton` (gate off on AMD today)| 0.69 ms   | x7.5        |
-| Helion path (this package)                 | 1.76 ms   | x3.0        |
-| native `torch._grouped_mm` (ROCm default)  | 3.2 ms    | x1.6        |
-| for-loop (`use_grouped_mm=False`)          | 5.2 ms    | x1.0        |
+| path (f+b wall)                             | pre-fix | post-fix |
+|---------------------------------------------|---------|----------|
+| Helion path (this package)                  | 1.76 ms | 0.59 ms  |
+| `group_gemm_triton` (gate off on AMD today) | 0.69 ms | 0.66 ms  |
+| native `torch._grouped_mm` (ROCm default)   | 3.2 ms  | 3.2 ms   |
+| for-loop (`use_grouped_mm=False`)           | 5.2 ms  | 5.0 ms   |
 
-All three fused paths are bit-exact vs the for-loop on fwd/dx/dw. Single
-standalone grouped-GEMM op: Helion 0.289 ms vs Triton 0.355 ms (Helion
-x1.23) - the module-level loss is NOT GPU time (GPU is 0.30 ms of 2.4 ms;
-both paths are CPU-bound at this size) but the Helion runtime's per-call
-CPU cost (~290 us fwd / ~410 us bwd per autograd call vs ~60-100 us for
-the Triton wrapper). Consequence: Helion grouped GEMM is the right
-fallback where no fused path is enabled, not a faster replacement for
-`group_gemm_triton` - which itself is gated off on ROCm upstream only
-because it is "not verified on AMD", and this harness verifies it.
+Single standalone grouped-GEMM op f+b: Helion 0.171 ms vs Triton 0.216 ms
+(Helion x1.27 post-fix; 0.289 vs 0.355 pre-fix). Absolute walls are
+best-run figures; the robust statement from interleaved paired trials
+(three independent campaigns, incl. an adversarial re-audit) is that
+Helion wins EVERY paired trial at x1.12-1.25 module and x1.27-1.29 single
+op. Why the Helion module was slow pre-fix: not GPU time (GPU is 0.30 ms
+of 2.4 ms; both paths are CPU-bound at this size) but Helion's per-call
+dispatch - its "prepared call" fast path is a single guard slot per
+kernel object pinned to ONE argument-metadata combination; a miss
+republishes a replacement guard via string-building + `eval()` (~0.16 ms).
+An autograd MoE MLP hands each kernel object several DIFFERENT metadata
+combinations per step (the shared fwd kernel serves gate/up
+[M,2048]x[E,768,2048] and down-proj [M,768]x[E,2048,768]; the dx
+specialization differs from fwd again), so each site's miss evicts the
+spec the others need: 6 rebuilds per measured iteration, and the dw
+kernel's 2 match its 2 specs exactly. `_dispatch.bound_call` caches the
+compiled runner (`BoundKernel._run`, what Helion itself invokes on a slot
+hit) keyed by the metadata it specializes on - unaligned tensors are
+excluded from the cache outright - falling back to the official dispatch
+on any mismatch; correctness never depends on the cache. The root cause
+is filed upstream (ISSUE_HELION_GROUPED_GEMM.md). `group_gemm_triton`
+itself runs bit-exact and fast on gfx950; it is gated off on ROCm
+upstream only because it is "not verified on AMD", and this harness
+verifies it.

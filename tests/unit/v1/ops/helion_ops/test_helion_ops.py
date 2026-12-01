@@ -191,7 +191,7 @@ def test_grouped_experts_helion_matches_for_loop():
 
     torch.manual_seed(0)
     e_n, dim, hidden, tokens = 8, 512, 384, 512
-    counts = (torch.randint(8, 97, (e_n,)) // 8) * 8
+    counts = (torch.randint(8, 97, (e_n, )) // 8) * 8
     counts[0] = 0  # empty group
     counts = counts.to("cuda")
     m = int(counts.sum())
@@ -306,3 +306,33 @@ def test_replace_rms_norm_runs_helion_on_rocm(monkeypatch):
     torch.testing.assert_close(out.float(), ref.float(), rtol=2e-2, atol=0.05)
     torch.testing.assert_close(x.grad.float(), xr.grad.float(), rtol=5e-2, atol=0.5)
     torch.testing.assert_close(fused.weight.grad.float(), eager_ref.weight.grad.float(), rtol=5e-2, atol=0.5)
+
+
+@requires_accelerator
+def test_bound_call_fast_path_used_and_faithful():
+    """The bound-kernel fast path must engage, return identical results to the
+    official dispatch, and be safe to invalidate (it is a cache, not a contract)."""
+    from deepspeed.ops.helion_ops import _dispatch, grouped_gemm
+
+    torch.manual_seed(0)
+    counts = torch.tensor([8, 0, 24], device="cuda")
+    offs = torch.cumsum(counts, 0).to(torch.int32)
+    m = int(offs[-1])
+    a = torch.randn(m, 128, device="cuda", dtype=torch.bfloat16)
+    w = torch.randn(3, 128, 128, device="cuda", dtype=torch.bfloat16)
+
+    _dispatch._CACHE.clear()
+    official = grouped_gemm(a, w, offs, trans_b=True)
+    assert len(_dispatch._CACHE) >= 1, "fast-path entry was not published"
+    fast = grouped_gemm(a, w, offs, trans_b=True)  # served by BoundKernel._run
+    assert torch.equal(official, fast)
+
+    # an emptied cache must fall back transparently
+    _dispatch._CACHE.clear()
+    assert torch.equal(grouped_gemm(a, w, offs, trans_b=True), official)
+
+    # different metadata must not alias the cached runner
+    wT = w.transpose(1, 2).contiguous()
+    out_nt = grouped_gemm(a, wT, offs, trans_b=False)
+    ref = torch.cat([a[int(offs[i - 1] if i else 0):int(offs[i])].float() @ wT[i].float() for i in range(3)])
+    (out_nt.float() - ref).abs().max().item() < 2.0 or pytest.fail("trans_b=False fast path wrong")

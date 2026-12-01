@@ -20,6 +20,7 @@ import helion
 import helion.language as hl
 
 from .._configs import autotune_requested, get_config
+from .._dispatch import bound_call
 
 
 @helion.kernel(autotune_effort="none")
@@ -84,12 +85,12 @@ class SwiGLUFunction(torch.autograd.Function):
         x1 = x1.contiguous()
         x2 = x2.contiguous()
         ctx.save_for_backward(x1, x2)
-        return _kernel(_swiglu_fwd, "swiglu")(x1, x2)
+        return bound_call(_kernel(_swiglu_fwd, "swiglu"), (x1, x2))
 
     @staticmethod
     def backward(ctx, gout):
         x1, x2 = ctx.saved_tensors
-        dx1, dx2 = _kernel(_swiglu_bwd, "swiglu")(gout.contiguous(), x1, x2)
+        dx1, dx2 = bound_call(_kernel(_swiglu_bwd, "swiglu"), (gout.contiguous(), x1, x2))
         return dx1, dx2
 
 
