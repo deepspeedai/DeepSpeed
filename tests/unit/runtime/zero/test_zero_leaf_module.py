@@ -3,12 +3,15 @@
 
 # DeepSpeed Team
 
+import copy
 import pytest
 import deepspeed.comm as dist
 import torch
+from torch.utils.checkpoint import checkpoint
 
 from unit.common import DistributedTest, preferred_dtype
 from unit.simple_model import random_dataloader
+from unit.util import torch_assert_close
 
 import deepspeed
 from deepspeed.utils import set_z3_leaf_modules, unset_z3_leaf_modules, get_z3_leaf_modules, z3_leaf_module, \
@@ -118,6 +121,66 @@ class FineGrainedBlock(nn.Module):
         for i in range(self.num_block):
             x = self.mlp_layers[i](x)
         return x
+
+
+class TokenRoutedMoEBlock(nn.Module):
+    """MoE block that sends each token to expert `token_id % num_experts` and scales its output by a learned gate.
+
+    The routing is fixed so that a test can choose which experts get no tokens on each rank.
+    """
+
+    def __init__(self, hidden_dim, num_experts, return_dict=False, checkpoint_experts=False):
+        super(TokenRoutedMoEBlock, self).__init__()
+        self.gate = nn.Linear(hidden_dim, num_experts, bias=False)
+        self.experts = nn.ModuleList([nn.Linear(hidden_dim, hidden_dim) for _ in range(num_experts)])
+        self.return_dict = return_dict
+        self.checkpoint_experts = checkpoint_experts
+
+    def forward(self, hidden_states, token_ids):
+        states = hidden_states.reshape(-1, hidden_states.shape[-1])
+        probs = self.gate(states).softmax(dim=-1)
+        expert_ids = token_ids.reshape(-1) % len(self.experts)
+        out = torch.zeros_like(states)
+        for expert_id, expert in enumerate(self.experts):
+            token_idx = torch.nonzero(expert_ids == expert_id).squeeze(-1)
+            if token_idx.numel() == 0:
+                continue
+            if self.checkpoint_experts:
+                expert_out = checkpoint(expert, states[token_idx], use_reentrant=True)
+            else:
+                expert_out = expert(states[token_idx])
+            out = out.index_add(0, token_idx, expert_out * probs[token_idx, expert_id:expert_id + 1])
+        out = (states + out).view_as(hidden_states)
+        if self.return_dict:
+            return {"hidden_states": out}
+        return out
+
+
+class EmbeddingMoEModel(nn.Module):
+
+    def __init__(self,
+                 vocab_size,
+                 hidden_dim,
+                 num_experts,
+                 call_with_kwargs=False,
+                 return_dict=False,
+                 checkpoint_experts=False):
+        super(EmbeddingMoEModel, self).__init__()
+        self.embedding = nn.Embedding(vocab_size, hidden_dim)
+        self.moe = TokenRoutedMoEBlock(hidden_dim, num_experts, return_dict, checkpoint_experts)
+        self.head = nn.Linear(hidden_dim, vocab_size)
+        self.call_with_kwargs = call_with_kwargs
+
+    def forward(self, token_ids):
+        hidden_states = self.embedding(token_ids)
+        if self.call_with_kwargs:
+            hidden_states = self.moe(hidden_states=hidden_states, token_ids=token_ids)
+        else:
+            hidden_states = self.moe(hidden_states, token_ids)
+        if isinstance(hidden_states, dict):
+            hidden_states = hidden_states["hidden_states"]
+        logits = self.head(hidden_states)
+        return nn.functional.cross_entropy(logits.view(-1, logits.shape[-1]), token_ids.view(-1))
 
 
 class BaseLeafModule(nn.Module):
@@ -414,13 +477,8 @@ class TestSetZ3LeafModule(DistributedTest):
 
         model.destroy()
 
-    def test_no_grad_input_error(self):
-        try:
-            self._test_set_z3_leaf_modules(ChooseModuleByCounter, False)
-            raise AssertionError(
-                "Expected RuntimeError: inputs with requires_grad=False is not supported for a leaf module")
-        except RuntimeError as e:
-            pass
+    def test_no_grad_input(self):
+        self._test_set_z3_leaf_modules(ChooseModuleByCounter, False)
 
     def test_set_unset_leaf_modules(self):
         hidden_dim = 128
@@ -473,12 +531,81 @@ class TestSetZ3LeafModule(DistributedTest):
         assert z3_leaf_module(modules_by_name["linears"])
 
 
-@pytest.mark.parametrize("module_granularity_threshold", [0, 100, 12100, 10000000])
+class TestZ3LeafModuleGradients(DistributedTest):
+    world_size = 2
+    reuse_dist_env = True
+
+    @pytest.mark.parametrize("case", ["frozen_input", "kwargs_call", "dict_output", "reentrant_checkpoint"])
+    def test_leaf_module_trains_like_data_parallel(self, case):
+        vocab_size, hidden_dim, num_experts, lr = 16, 8, 2, 0.1
+        world_size = dist.get_world_size()
+
+        def make_batch(step, data_rank):
+            # Only token ids congruent to the rank, so each rank leaves the other rank's expert unused.
+            generator = torch.Generator().manual_seed(step * world_size + data_rank)
+            token_ids = torch.randint(0, vocab_size // num_experts, (2, 4), generator=generator)
+            return token_ids * num_experts + data_rank
+
+        torch.manual_seed(0)
+        model = EmbeddingMoEModel(vocab_size,
+                                  hidden_dim,
+                                  num_experts,
+                                  call_with_kwargs=case == "kwargs_call",
+                                  return_dict=case == "dict_output",
+                                  checkpoint_experts=case == "reentrant_checkpoint")
+        # A frozen embedding means no input of the leaf requires grad, as in expert-only fine-tuning.
+        model.embedding.weight.requires_grad_(case != "frozen_input")
+        reference = copy.deepcopy(model)
+        set_z3_leaf_modules(model, [TokenRoutedMoEBlock])
+
+        # No gradient clipping, so that every step is the same plain SGD update as the reference's.
+        config_dict = {
+            "train_micro_batch_size_per_gpu": 2,
+            "gradient_clipping": 0.0,
+            "optimizer": {
+                "type": "SGD",
+                "params": {
+                    "lr": lr
+                }
+            },
+            "zero_allow_untested_optimizer": True,
+            "zero_optimization": {
+                "stage": 3,
+                "stage3_param_persistence_threshold": 0,
+            }
+        }
+        trainable_params = [p for p in model.parameters() if p.requires_grad]
+        engine, _, _, _ = deepspeed.initialize(model=model, model_parameters=trainable_params, config=config_dict)
+        reference_optimizer = torch.optim.SGD([p for p in reference.parameters() if p.requires_grad], lr=lr)
+
+        for step in range(2):
+            loss = engine(make_batch(step, dist.get_rank()).to(engine.device))
+            engine.backward(loss)
+            engine.step()
+
+            # Data-parallel reference on one process: the mean of every rank's loss.
+            reference_loss = sum(reference(make_batch(step, r)) for r in range(world_size)) / world_size
+            reference_loss.backward()
+            reference_optimizer.step()
+            reference_optimizer.zero_grad()
+
+        for name, param in engine.module.named_parameters():
+            with deepspeed.zero.GatheredParameters(param):
+                actual = param.detach().clone().cpu()
+            expected = reference.get_parameter(name).detach()
+            torch_assert_close(actual, expected, msg=lambda default_msg: f"{name}: {default_msg}")
+
+        engine.destroy()
+
+
+# At threshold 10000000 the whole model becomes one leaf, so a frozen input leaves no leaf input requiring grad.
+@pytest.mark.parametrize("module_granularity_threshold, input_requires_grad", [(0, True), (100, True), (12100, True),
+                                                                               (10000000, True), (10000000, False)])
 class TestZ3LeafOptimization(DistributedTest):
     world_size = 2
     reuse_dist_env = True
 
-    def test_finegrained_optimization(self, module_granularity_threshold: int):
+    def test_finegrained_optimization(self, module_granularity_threshold: int, input_requires_grad: bool):
         hidden_dim = 128
         num_block = 16
         config_dict = {
@@ -519,7 +646,7 @@ class TestZ3LeafOptimization(DistributedTest):
                     dist.barrier()
                     get_accelerator().synchronize()
                     start_time = time.time()
-                batch[0].requires_grad = True
+                batch[0].requires_grad = input_requires_grad
                 loss = model(batch[0], batch[1])
                 loss = loss[1]
                 loss_list.append(loss)
