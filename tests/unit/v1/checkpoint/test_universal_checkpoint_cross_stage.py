@@ -17,7 +17,7 @@ import torch
 
 import deepspeed
 import deepspeed.comm as dist
-from deepspeed.checkpoint import UNIVERSAL_CHECKPOINT_INFO, OPTIMIZER_STATE_DICT
+from deepspeed.checkpoint import UNIVERSAL_CHECKPOINT_INFO
 from deepspeed.checkpoint.affine import AFFINE_MAP_FORMAT_VERSION, contiguous_split_map, replicated_map
 from deepspeed.checkpoint.constants import (AFFINE_MAP, AFFINE_MAP_PARAMS, AFFINE_MAP_VERSION, OPTIMIZER_STATE_DICT,
                                             PARAMETER_WITH_ROW_PARALLELISM_PATTERNS, TP_REPLICATED_PARAMETER_PATTERNS,
@@ -270,11 +270,22 @@ class TestUniversalCheckpointDivergentGroupStepsZeRO3Source(DistributedTest):
         def build(stage, load_universal, reverse_groups=False):
             torch.manual_seed(0)
             model = _TrunkScalar(hidden)
-            model_groups = [{"params": [model.trunk]}, {"params": [model.head]}]
+            model_groups = [
+                {
+                    "params": [model.trunk],
+                    "lr": 1.0 if load_universal else 0.01,
+                    "weight_decay": 0.5 if load_universal else 0.02,
+                },
+                {
+                    "params": [model.head],
+                    "lr": 1.0 if load_universal else 0.05,
+                    "weight_decay": 0.5 if load_universal else 0.0,
+                },
+            ]
             if reverse_groups:
                 model_groups = [model_groups[1], model_groups[0]]
             engine, _, _, _ = deepspeed.initialize(model=model,
-                                                   optimizer=torch.optim.AdamW(model_groups, lr=0.01),
+                                                   optimizer=torch.optim.AdamW(model_groups),
                                                    config_params=_config(stage, load_universal))
             return engine
 
@@ -311,6 +322,11 @@ class TestUniversalCheckpointDivergentGroupStepsZeRO3Source(DistributedTest):
         assert scalar_step is not None, "scalar group's state was not restored"
         assert scalar_step == steps - 1, f"scalar group restored step {scalar_step}, expected {steps - 1}"
         assert trunk_steps and set(trunk_steps) == {steps}, f"trunk group steps {trunk_steps}"
+        # Group settings must follow parameter membership too: target group 0 holds head, group 1 holds trunk.
+        assert target.optimizer.param_groups[0]["lr"] == 0.05
+        assert target.optimizer.param_groups[0]["weight_decay"] == 0.0
+        assert target.optimizer.param_groups[1]["lr"] == 0.01
+        assert target.optimizer.param_groups[1]["weight_decay"] == 0.02
         target.destroy()
 
 
@@ -692,6 +708,25 @@ class TestUniversalCheckpointAcrossZeROStagesRejects(DistributedTest):
         with pytest.raises(ZeRORuntimeException, match="only one of the Adam moments"):
             target.load_checkpoint(tmpdir, tag=universal_tag)
 
+    def test_missing_both_adam_moments_with_saved_step(self, tmpdir, source_stage, target_stage):
+        """Missing both moment files on a trained checkpoint must be rejected rather than treated as pre-first-step."""
+        hidden_dim = 10
+        source = self._build(source_stage, hidden_dim, one_group=True)
+        _train(source, hidden_dim, 2)
+        universal_tag = _save_as_universal(source, tmpdir)
+        if dist.get_rank() == 0:
+            zero_dir = os.path.join(tmpdir, universal_tag, "zero")
+            for name in os.listdir(zero_dir):
+                for moment in ("exp_avg.pt", "exp_avg_sq.pt"):
+                    moment_path = os.path.join(zero_dir, name, moment)
+                    if os.path.isfile(moment_path):
+                        os.remove(moment_path)
+        dist.barrier()
+
+        target = self._build(target_stage, hidden_dim, one_group=True, load_universal=True)
+        with pytest.raises(ZeRORuntimeException, match="moments exp_avg.pt and exp_avg_sq.pt are missing"):
+            target.load_checkpoint(tmpdir, tag=universal_tag)
+
     def test_tp_sharded_target_rejects_bare_source(self, source_stage, target_stage):
         """A ds_to_universal conversion from ZeRO-3 writes one bare flat tensor per parameter, without a
         tensor-parallel layout. A tensor-parallel target shard is smaller than it, so the load must
@@ -812,3 +847,58 @@ class TestUniversalCheckpointCrossStageScalarReConvert(DistributedTest):
         for buf in owned:
             assert int(optimizer.state[buf]["step"]) == steps_before_save + 1, buf
         checker.destroy()
+
+
+class TestUniversalCheckpointLegacyZeRO3SubGroupSplit(DistributedTest):
+    """A legacy ZeRO-3 universal checkpoint (without ZERO3_SUB_GROUP_PARAMS) loaded with a smaller sub_group_size
+    splits one saved sub-group into multiple target sub-groups; every target sub-group must still receive the saved
+    step via the first-recorded-step fallback so the next Adam update succeeds."""
+
+    world_size = 2
+
+    def test_legacy_step_fallback_on_subgroup_split(self, tmpdir):
+        hidden_dim = 10
+        steps_before_save = 2
+
+        def build(sub_group_size, load_universal):
+            ds_config = {
+                "train_batch_size": 2,
+                "zero_optimization": {
+                    "stage": 3,
+                    "sub_group_size": sub_group_size,
+                },
+            }
+            if load_universal:
+                ds_config["checkpoint"] = {"load_universal": True}
+            model = SimpleModel(hidden_dim, nlayers=3)
+            engine, _, _, _ = deepspeed.initialize(config=ds_config,
+                                                   model=model,
+                                                   optimizer=torch.optim.Adam(model.parameters(), lr=0.1))
+            return engine
+
+        source = build(sub_group_size=10000, load_universal=False)
+        assert len(source.optimizer.fp16_groups) == 1
+        _train(source, hidden_dim, steps_before_save)
+        universal_tag = _save_as_universal(source, tmpdir)
+
+        # Strip ZERO3_SUB_GROUP_PARAMS to simulate a legacy ZeRO-3 universal checkpoint.
+        if dist.get_rank() == 0:
+            opt_path = os.path.join(tmpdir, universal_tag, "zero", "optimizer_state.pt")
+            sd = torch.load(opt_path, map_location=torch.device('cpu'), weights_only=False)
+            sd.pop(ZERO3_SUB_GROUP_PARAMS, None)
+            torch.save(sd, opt_path)
+        dist.barrier()
+
+        target = build(sub_group_size=50, load_universal=True)
+        assert len(target.optimizer.fp16_groups) > 1
+        target.load_checkpoint(tmpdir, tag=universal_tag)
+
+        optimizer = target.optimizer.optimizer
+        assert len(optimizer.state) == len(target.optimizer.fp16_groups)
+        for state in optimizer.state.values():
+            assert int(state["step"]) == steps_before_save
+
+        _train(target, hidden_dim, 1)
+        for state in optimizer.state.values():
+            assert int(state["step"]) == steps_before_save + 1
+        target.destroy()

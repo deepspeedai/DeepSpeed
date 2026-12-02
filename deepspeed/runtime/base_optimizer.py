@@ -373,10 +373,24 @@ class ZeROOptimizer(DeepSpeedOptimizer):
                                                     load_optimizer_states=False)
             return
 
+        optim_state_path = os.path.join(checkpoint_dir, "optimizer_state.pt")
+        assert os.path.isfile(
+            optim_state_path), f'{optim_state_path} containing optimizer global state is missing! Cannot proceed.'
+        optim_sd = torch.load(optim_state_path, weights_only=False)
+
+        from deepspeed.checkpoint.universal_checkpoint import (load_universal_optimizer_step,
+                                                               match_universal_param_groups,
+                                                               resolve_universal_optimizer_step)
+        target_group_param_names = [{self.param_names[lp] for lp in lp_group} for lp_group in lp_groups]
+        matched_param_groups = match_universal_param_groups(target_group_param_names, optim_sd['param_groups'],
+                                                            optim_sd, checkpoint_dir)
+        global_steps = load_universal_optimizer_step(optim_sd, checkpoint_dir, self.param_names.values())
+
         # Check every parameter, not only the ones whose fragment this rank holds, so all ranks fail together.
         for lp_group in lp_groups:
             for lp in lp_group:
-                param_dir = os.path.join(checkpoint_dir, self.param_names[lp])
+                param_name = self.param_names[lp]
+                param_dir = os.path.join(checkpoint_dir, param_name)
                 has_exp_avg = os.path.isfile(os.path.join(param_dir, "exp_avg.pt"))
                 has_exp_avg_sq = os.path.isfile(os.path.join(param_dir, "exp_avg_sq.pt"))
                 if has_exp_avg != has_exp_avg_sq:
@@ -384,20 +398,16 @@ class ZeROOptimizer(DeepSpeedOptimizer):
                     from deepspeed.runtime.zero.utils import ZeRORuntimeException
                     raise ZeRORuntimeException(
                         f"{param_dir} has only one of the Adam moments exp_avg.pt and exp_avg_sq.pt")
+                if not has_exp_avg:
+                    saved_step = resolve_universal_optimizer_step(global_steps, [param_name])
+                    if saved_step is not None and int(saved_step) > 0:
+                        from deepspeed.runtime.zero.utils import ZeRORuntimeException
+                        raise ZeRORuntimeException(f"{param_dir} records optimizer step {int(saved_step)}, "
+                                                   "but its Adam moments exp_avg.pt and exp_avg_sq.pt are missing.")
 
-        optim_state_path = os.path.join(checkpoint_dir, "optimizer_state.pt")
-        assert os.path.isfile(
-            optim_state_path), f'{optim_state_path} containing optimizer global state is missing! Cannot proceed.'
-        optim_sd = torch.load(optim_state_path, weights_only=False)
         self._load_global_state(optim_sd)
-        # zip below would silently skip the groups that one side lacks.
-        if len(optim_sd['param_groups']) != len(self.optimizer.param_groups):
-            raise ValueError(f"The universal checkpoint in {checkpoint_dir} has {len(optim_sd['param_groups'])} "
-                             f"optimizer parameter groups, but this optimizer has {len(self.optimizer.param_groups)}.")
 
-        global_steps = None
-        for i, (param_group,
-                loaded_param_group) in enumerate(zip(self.optimizer.param_groups, optim_sd['param_groups'])):
+        for i, (param_group, loaded_param_group) in enumerate(zip(self.optimizer.param_groups, matched_param_groups)):
             # We have an assumption that all params in the same param_group have the same keys
             opt_keys = set()
             steps = []
@@ -425,23 +435,8 @@ class ZeROOptimizer(DeepSpeedOptimizer):
                 # with no fragment for the group has no local optimizer state at all, so it must not be
                 # seeded here: writing only a step would leave an incomplete state entry the optimizer
                 # cannot consume at the next step.
-                if global_steps is None:
-                    from deepspeed.checkpoint.universal_checkpoint import load_universal_optimizer_step
-                    global_steps = load_universal_optimizer_step(optim_sd, checkpoint_dir,
-                                                                 [self.param_names[lp] for lp in lp_groups[i]])
-                if isinstance(global_steps, dict):
-                    # Match this group's parameters to the source's sub-groups by name; a positional or
-                    # first-found lookup would restore another group's step whenever the two engines
-                    # ordered their parameter groups differently.
-                    step_to_restore = None
-                    for name in [self.param_names[lp] for lp in lp_groups[i]]:
-                        if global_steps.get(name) is not None:
-                            step_to_restore = global_steps[name]
-                            break
-                    if step_to_restore is None and global_steps:
-                        # No name matched, e.g. a ZeRO-3 universal checkpoint converted without the
-                        # sub-group record; keep the pre-mapping behavior rather than dropping the step.
-                        step_to_restore = next(iter(global_steps.values()))
+                step_to_restore = resolve_universal_optimizer_step(global_steps,
+                                                                   [self.param_names[lp] for lp in lp_groups[i]])
             else:
                 step_to_restore = None
 

@@ -289,6 +289,82 @@ def load_universal_optimizer_step(optim_sd, checkpoint_dir, param_names):
     return steps
 
 
+def resolve_universal_optimizer_step(source_steps, param_names, sub_group_id=None):
+    """Look up the saved optimizer step for a target group or sub-group.
+
+    When ``source_steps`` is keyed by parameter name (ZeRO-1/2 ``step.pt`` or ZeRO-3 with
+    ``ZERO3_SUB_GROUP_PARAMS``), match only by parameter name so an unstepped group never
+    inherits another group's step. For legacy ZeRO-3 universal checkpoints without
+    ``ZERO3_SUB_GROUP_PARAMS``, ``source_steps`` is keyed by source sub-group id (ints); try
+    ``sub_group_id`` first and fall back to the first recorded step when the target splits the
+    checkpoint into more sub-groups (e.g. a smaller ``sub_group_size`` or different DP size).
+    """
+    if not source_steps:
+        return None
+    for name in param_names:
+        step = source_steps.get(name)
+        if step is not None:
+            return step
+    if not any(isinstance(key, str) for key in source_steps):
+        if sub_group_id is not None and sub_group_id in source_steps:
+            return source_steps[sub_group_id]
+        return next(iter(source_steps.values()))
+    return None
+
+
+def match_universal_param_groups(target_group_param_names, saved_param_groups, optim_sd, checkpoint_dir):
+    """Pair each target optimizer parameter group with its saved settings from ``optim_sd``.
+
+    When the checkpoint records which parameter names each saved sub-group holds (``ZERO3_SUB_GROUP_PARAMS``),
+    groups are matched by parameter membership rather than position so reordered groups keep their own
+    hyperparameters (lr, weight_decay, ...) alongside their step counters. Checkpoints without that record
+    fall back to positional pairing.
+    """
+    if len(saved_param_groups) != len(target_group_param_names):
+        raise ValueError(f"The universal checkpoint in {checkpoint_dir} has {len(saved_param_groups)} optimizer "
+                         f"parameter groups, but this optimizer has {len(target_group_param_names)}.")
+
+    sub_group_params = optim_sd.get(ZERO3_SUB_GROUP_PARAMS)
+    if not sub_group_params:
+        return list(saved_param_groups)
+
+    saved_group_names = []
+    for saved_group in saved_param_groups:
+        names = set()
+        for sg_id in saved_group.get('params', ()):
+            names.update(sub_group_params.get(sg_id, ()))
+        saved_group_names.append(names)
+
+    if not any(saved_group_names):
+        return list(saved_param_groups)
+
+    matched = [None] * len(target_group_param_names)
+    used_saved = set()
+    for target_idx, target_names in enumerate(target_group_param_names):
+        if not target_names:
+            continue
+        candidates = [
+            saved_idx for saved_idx, saved_names in enumerate(saved_group_names) if target_names.issubset(saved_names)
+        ]
+        if len(candidates) != 1:
+            raise ValueError(f"Target optimizer parameter group {target_idx} in {checkpoint_dir} does not match "
+                             "a single saved parameter group.")
+        saved_idx = candidates[0]
+        if saved_idx in used_saved:
+            raise ValueError(f"Multiple target optimizer parameter groups match saved parameter group {saved_idx} "
+                             f"in {checkpoint_dir}.")
+        matched[target_idx] = saved_param_groups[saved_idx]
+        used_saved.add(saved_idx)
+
+    remaining = iter(saved_group for saved_idx, saved_group in enumerate(saved_param_groups)
+                     if saved_idx not in used_saved)
+    for target_idx, group in enumerate(matched):
+        if group is None:
+            matched[target_idx] = next(remaining)
+
+    return matched
+
+
 def load_hp_checkpoint_state(self, folder, tp_rank, tp_world_size, ep_rank=0, ep_size=1, load_optimizer_states=True):
     hp_mapping = self._hp_mapping
     if load_optimizer_states:

@@ -4122,19 +4122,24 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
         else:
             self.load_module_checkpoint_state_from_checkpoint_dir_stage3(checkpoint_folder, True)
 
-    def _sub_groups_without_saved_moments(self, checkpoint_dir):
+    def _sub_groups_without_saved_moments(self, checkpoint_dir, source_steps):
         """The sub-groups whose parameters have no saved Adam moments.
 
         ZeRO-1/2 creates Adam state on the first step, so ds_to_universal writes only fp32.pt for a checkpoint
-        saved before it. A sub-group with moments for some parameters but not others cannot be restored.
+        saved before it. A sub-group with moments for some parameters but not others, or with no moments even
+        though the checkpoint records prior optimizer steps for it, cannot be restored.
         """
+        from deepspeed.checkpoint.universal_checkpoint import resolve_universal_optimizer_step
         missing = set()
         for sub_group_id, fp16_group in enumerate(self.fp16_groups):
             saved = []
+            group_param_names = []
             for param in fp16_group:
                 if param not in self.param_names:
                     continue
-                param_dir = os.path.join(checkpoint_dir, self.param_names[param])
+                param_name = self.param_names[param]
+                group_param_names.append(param_name)
+                param_dir = os.path.join(checkpoint_dir, param_name)
                 has_exp_avg = os.path.isfile(os.path.join(param_dir, "exp_avg.pt"))
                 has_exp_avg_sq = os.path.isfile(os.path.join(param_dir, "exp_avg_sq.pt"))
                 if has_exp_avg != has_exp_avg_sq:
@@ -4143,6 +4148,14 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
                         f"{param_dir} has only one of the Adam moments exp_avg.pt and exp_avg_sq.pt")
                 saved.append(has_exp_avg)
             if saved and not any(saved):
+                saved_step = resolve_universal_optimizer_step(source_steps,
+                                                              group_param_names,
+                                                              sub_group_id=sub_group_id)
+                if saved_step is not None and int(saved_step) > 0:
+                    raise ZeRORuntimeException(
+                        f"The universal checkpoint in {checkpoint_dir} records optimizer step {int(saved_step)} "
+                        f"for sub-group {sub_group_id}, but its Adam moments exp_avg.pt and exp_avg_sq.pt are missing."
+                    )
                 missing.add(sub_group_id)
             elif not all(saved):
                 raise ZeRORuntimeException(f"The universal checkpoint in {checkpoint_dir} has Adam moments for only "
@@ -4160,13 +4173,14 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
         self._load_global_state_stage3(optim_sd)
 
         # Generally the step of each optimizer file should be the same, we can obtain from any parameter.
-        from deepspeed.checkpoint.universal_checkpoint import load_universal_optimizer_step
+        from deepspeed.checkpoint.universal_checkpoint import (load_universal_optimizer_step,
+                                                               match_universal_param_groups)
         # The source advanced each optimizer group's step independently, so each target sub-group must be restored to
         # its own group's step, not one shared step broadcast to all. The mapping is keyed by parameter name
         # (a ZeRO-1/2 source writes step.pt per parameter; a ZeRO-3 source's converter re-keys its sub-group
         # steps by the names each sub-group holds).
         source_steps = load_universal_optimizer_step(optim_sd, checkpoint_dir, self.param_names.values())
-        sub_groups_without_moments = self._sub_groups_without_saved_moments(checkpoint_dir)
+        sub_groups_without_moments = self._sub_groups_without_saved_moments(checkpoint_dir, source_steps)
         for key in ["fp32", "exp_avg", "exp_avg_sq"]:
             for sub_group_id, fp16_group in enumerate(self.fp16_groups):
                 fp32_param = self.fp32_partitioned_groups_flat[sub_group_id]
@@ -4196,12 +4210,18 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
         self._move_state_to_backup_optimizer()
 
         # A ZeRO-1/2 source has no OPTIMIZER_STATE_DICT, only the top-level PARAM_GROUPS. Both list the
-        # optimizer's own parameter groups in order, as self.optimizer.param_groups does.
+        # optimizer's own parameter groups in order; when ZERO3_SUB_GROUP_PARAMS is present, match by
+        # parameter membership so reordered groups keep their own hyperparameters.
         saved_param_groups = optim_sd.get(PARAM_GROUPS) or optim_sd[OPTIMIZER_STATE_DICT][PARAM_GROUPS]
-        if len(saved_param_groups) != len(self.optimizer.param_groups):
-            raise ValueError(f"The universal checkpoint in {checkpoint_dir} has {len(saved_param_groups)} optimizer "
-                             f"parameter groups, but this optimizer has {len(self.optimizer.param_groups)}.")
-        for param_group, saved_param_group in zip(self.optimizer.param_groups, saved_param_groups):
+        target_group_param_names = [set() for _ in self.optimizer.param_groups]
+        for sub_group_id, fp16_group in enumerate(self.fp16_groups):
+            group_id = self.sub_group_to_group_id[sub_group_id]
+            for param in fp16_group:
+                if param in self.param_names:
+                    target_group_param_names[group_id].add(self.param_names[param])
+        matched_param_groups = match_universal_param_groups(target_group_param_names, saved_param_groups, optim_sd,
+                                                            checkpoint_dir)
+        for param_group, saved_param_group in zip(self.optimizer.param_groups, matched_param_groups):
             for key, value in saved_param_group.items():
                 if key == 'params':
                     param_group['params'] = []
@@ -4293,15 +4313,10 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
         entry is absent when the group was never stepped, in which case the sub-group stays without a step,
         as when fresh.
         """
-        step = None
-        for param in self.fp16_groups[sub_group_id]:
-            step = source_steps.get(self.param_names[param])
-            if step is not None:
-                break
-        if step is None:
-            # A ZeRO-3 universal checkpoint converted without the sub-group name record keeps its steps
-            # keyed by sub-group id; match that id as a last resort.
-            step = source_steps.get(sub_group_id)
+        from deepspeed.checkpoint.universal_checkpoint import resolve_universal_optimizer_step
+        step = resolve_universal_optimizer_step(source_steps,
+                                                [self.param_names[param] for param in self.fp16_groups[sub_group_id]],
+                                                sub_group_id=sub_group_id)
         if step is not None:
             # Each sub-group's optimizer advances its step in place, so give it its own copy.
             self.optimizer.state[fp32_param]['step'] = step.clone() if torch.is_tensor(step) else step
