@@ -277,7 +277,8 @@ class CUDA_Accelerator(DeepSpeedAccelerator):
         # and newer; on sm8x it falls back to a slow per-group loop, so a Triton
         # grouped-GEMM kernel is preferred there when Triton is available.
         from deepspeed.ops.triton_ops import is_triton_available as triton_grouped_mm_is_available
-        # not verified on AMD GPU
+        # On AMD GPUs the Triton grouped GEMM is correct but not uniformly faster than torch._grouped_mm (on MI300X
+        # it wins for many small experts and loses for few large ones), so the native kernel stays the default.
         if torch.version.hip is not None or not triton_grouped_mm_is_available():
             return False
         if not hasattr(torch, "_grouped_mm"):
@@ -286,6 +287,27 @@ class CUDA_Accelerator(DeepSpeedAccelerator):
         if major < 7:
             return False
         return major < 9
+
+    def supported_subchannel_quantization_formats(self):
+        # The Triton kernels need FP8 tensor cores (sm89+) for FP8 and integer tensor cores (sm80+) for INT8.
+        from deepspeed.ops.triton_ops import is_triton_available
+        if not is_triton_available():
+            return ()
+        if torch.version.hip is not None:
+            # Gate by AMD arch name; unlisted archs fall back to PyTorch.
+            rocm_subchannel_formats = {
+                "gfx942": ("int8", ),  # MI300X: native INT8 only (OCP FP8 is emulated)
+                "gfx950": ("int8", "e4m3", "e5m2"),  # MI350X: native INT8 and OCP FP8
+            }
+            arch = torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName.split(":")[0]
+            return rocm_subchannel_formats.get(arch, ())
+        capability = torch.cuda.get_device_capability()
+        formats = ()
+        if capability >= (8, 0):
+            formats += ("int8", )
+        if capability >= (8, 9):
+            formats += ("e4m3", "e5m2")
+        return formats
 
     # Graph operations
     def is_graph_capture_supported(self) -> bool:
@@ -360,7 +382,7 @@ class CUDA_Accelerator(DeepSpeedAccelerator):
             return "deepspeed.ops.op_builder"
 
     # dict that holds class name <--> class type mapping i.e.
-    # 'AsyncIOBuilder': <class 'op_builder.async_io.AsyncIOBuilder'>
+    # 'FusedAdamBuilder': <class 'op_builder.fused_adam.FusedAdamBuilder'>
     # this dict will be filled at init stage
     class_dict = None
 
@@ -386,10 +408,17 @@ class CUDA_Accelerator(DeepSpeedAccelerator):
                         ) and member_name != "OpBuilder" and member_name != "CUDAOpBuilder":  # avoid abstract classes
                             if not member_name in self.class_dict:
                                 self.class_dict[member_name] = getattr(module, member_name)
-            # Host-side optimizers run on the CPU wherever the model lives,
-            # so they share their builders with the CPU accelerator.
+            # Host-side ops (the CPU optimizers, and async I/O, which stages device tensors through
+            # host memory) need no CUDA to build, so they share their builders with the CPU accelerator.
             cpu_op_builder_module = importlib.import_module("{}.cpu".format(op_builder_dir))
-            for member_name in ["CPUAdamBuilder", "CPUAdagradBuilder", "CPULionBuilder"]:
+            for member_name in [
+                    "CPUAdamBuilder",
+                    "CPUAdagradBuilder",
+                    "CPULionBuilder",
+                    "ReflowCPUAdamBuilder",
+                    "ReflowCPULionBuilder",
+                    "AsyncIOBuilder",
+            ]:
                 self.class_dict[member_name] = getattr(cpu_op_builder_module, member_name)
             # end initialize for create_op_builder()
 
