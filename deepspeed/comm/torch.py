@@ -546,19 +546,35 @@ class TorchBackend(Backend):
                                                                                  group=group,
                                                                                  async_op=async_op)
         elif _coalescing_supported(group):
+            # Inside the coalescing context each gather returns an
+            # _IllegalWork placeholder on torch >= 2.1 (the single real
+            # coalesced op is issued by the manager's exit), so the
+            # per-op handles must never be waited on or returned.
+            # Capture the yielded manager instead: its exit completes
+            # synchronous calls, and for asynchronous calls it holds
+            # the real coalesced work handle (torch >= 2.1). On
+            # torch 2.0 the manager yields nothing and appends the
+            # end-coalescing work to `reqs` instead.
             reqs = []
-            with get_coalescing_manager(group, input_tensors[0].device, reqs, async_op):
+            with get_coalescing_manager(group, input_tensors[0].device, reqs, async_op) as manager:
                 for output, input in zip(output_tensors, input_tensors):
-                    handle = torch.distributed.distributed_c10d.all_gather_into_tensor(output,
-                                                                                       input,
-                                                                                       group=group,
-                                                                                       async_op=True)
-                    reqs.append(handle)
+                    torch.distributed.distributed_c10d.all_gather_into_tensor(output,
+                                                                              input,
+                                                                              group=group,
+                                                                              async_op=True)
             if async_op:
-                return reqs[-1]
-            else:
-                for req in reqs:
-                    req.wait()
+                if manager is not None and hasattr(manager, "works"):
+                    return manager
+                if reqs:
+                    return reqs[-1]
+                return None
+            if manager is not None and hasattr(manager, "works"):
+                # torch >= 2.1: the manager's exit already completed the
+                # coalesced op (or the backend synced at C++ level).
+                return None
+            if reqs:
+                reqs[-1].wait()
+            return None
         else:
             # No coalescing support on this backend (e.g. Gloo): issue the
             # gathers one by one instead of crashing inside _coalescing_manager.
