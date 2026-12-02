@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import functools
 import importlib
+import inspect
 import sys
 import types
 
@@ -289,9 +290,18 @@ def _same_code(function, reference):
     return _code_key(code, function.__doc__) == _code_key(reference.__code__, reference.__doc__)
 
 
-def _make_fused(original):
+def _plain_function(function):
+    # With `kernels` installed (a dependency of transformers after 5.24), `@use_kernel_forward_from_hub` replaces a
+    # function by an instance of an `nn.Module` subclass whose `forward` calls the function, so the code to compare is
+    # reached through that closure. Without `kernels`, the decorator returns the function itself.
+    if isinstance(function, torch.nn.Module):
+        return inspect.getclosurevars(type(function).forward).nonlocals.get("func")
+    return function
 
-    @functools.wraps(original)
+
+def _make_fused(original, function):
+
+    @functools.wraps(function)
     def fused(q, k, cos, sin, unsqueeze_dim=1):
         try:
             assert_supported(q, k, cos, sin, unsqueeze_dim)
@@ -328,14 +338,15 @@ def replace_rotary_pos_emb(model: torch.nn.Module) -> int:
     for name in names:
         modeling = sys.modules.get(name) or importlib.import_module(name)
         original = getattr(modeling, "apply_rotary_pos_emb", None)
+        function = _plain_function(original)
         rotate_half = getattr(modeling, "rotate_half", None)
-        if not (_same_code(original, _reference_apply_rotary_pos_emb)
+        if not (_same_code(function, _reference_apply_rotary_pos_emb)
                 and _same_code(rotate_half, _reference_rotate_half)):
             if not hasattr(original, _ORIGINAL_ATTRIBUTE):
                 logger.warning(f"{name}.apply_rotary_pos_emb is not the split-half expression the fused RoPE "
                                f"kernel reproduces; leaving it unchanged.")
             continue
-        modeling.apply_rotary_pos_emb = _make_fused(original)
+        modeling.apply_rotary_pos_emb = _make_fused(original, function)
         count += 1
     if count and not is_available():
         logger.warning(f"fused RoPE patched {count} modeling modules, but its kernel needs Triton on CUDA, not ROCm, "
