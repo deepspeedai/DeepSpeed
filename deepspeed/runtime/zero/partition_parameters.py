@@ -636,18 +636,27 @@ class InsertPostInitMethodToModuleSubClasses(object):
             # A parent's constructor may replace or add a child's parameter after the child was
             # partitioned, so _post_init_method never sees it. Mark it to take the Init dtype when it is
             # converted later, like every parameter _post_init_method converts.
-            # The registration hook needs torch >= 2.5; without it we cannot mark such parameters and
-            # they keep the pre-hook behavior instead of crashing every Init(dtype=...) entry.
+            def remember_init_dtype(module, name, param):
+                if param is not None and not is_zero_param(param) and param.is_floating_point():
+                    param._ds_zero_init_dtype = target_fp_dtype
+
             register_hook = getattr(torch.nn.modules.module, "register_module_parameter_registration_hook", None)
             if register_hook is not None:
-
-                def remember_init_dtype(module, name, param):
-                    if param is not None and not is_zero_param(param) and param.is_floating_point():
-                        param._ds_zero_init_dtype = target_fp_dtype
-
                 self._replacement_hook = register_hook(remember_init_dtype)
+                self._orig_register_parameter = None
             else:
+                # PyTorch < 2.5 lacks register_module_parameter_registration_hook; wrap register_parameter instead.
+                orig_register_parameter = torch.nn.modules.module.Module.register_parameter
+                self._orig_register_parameter = orig_register_parameter
                 self._replacement_hook = None
+
+                @functools.wraps(orig_register_parameter)
+                def wrapped_register_parameter(module, name, param):
+                    result = orig_register_parameter(module, name, param)
+                    remember_init_dtype(module, name, param)
+                    return result
+
+                torch.nn.modules.module.Module.register_parameter = wrapped_register_parameter
         else:
             target_fp_dtype = None
         if DeepSpeedTensorOverride.device in self.tensor_overrides:
@@ -683,8 +692,13 @@ class InsertPostInitMethodToModuleSubClasses(object):
                                                              target_device=target_device)
 
     def _remove_tensor_creation_wrappers(self):
-        if DeepSpeedTensorOverride.dtype in self.tensor_overrides and self._replacement_hook is not None:
-            self._replacement_hook.remove()
+        if DeepSpeedTensorOverride.dtype in self.tensor_overrides:
+            if self._replacement_hook is not None:
+                self._replacement_hook.remove()
+                self._replacement_hook = None
+            if self._orig_register_parameter is not None:
+                torch.nn.modules.module.Module.register_parameter = self._orig_register_parameter
+                self._orig_register_parameter = None
         torch.Tensor.__new__ = torch.Tensor.__old_new__
         torch.tensor = _orig_torch_tensor
         torch.empty = _orig_torch_empty

@@ -357,6 +357,87 @@ class TestSerialContext(DistributedTest):
             expected = torch.full((4, ), 0.875, dtype=torch.bfloat16, device=engine.device)
             torch.testing.assert_close(model.linear.bias, expected, rtol=0, atol=0)
 
+    def test_added_child_bias_trains_without_registration_hook(self, monkeypatch):
+        if not get_accelerator().is_bf16_supported():
+            pytest.skip("bf16 is not supported")
+        setup_serial_env()
+        monkeypatch.delattr(torch.nn.modules.module, "register_module_parameter_registration_hook", raising=False)
+        orig_register_parameter = torch.nn.modules.module.Module.register_parameter
+
+        class Model(torch.nn.Module):
+
+            def __init__(self):
+                super().__init__()
+                self.linear = torch.nn.Linear(4, 4, bias=False)
+                self.linear.bias = torch.nn.Parameter(torch.ones(4, dtype=torch.float32))
+
+            def forward(self, x):
+                return self.linear(x).float().mean()
+
+        config_dict = {
+            "train_micro_batch_size_per_gpu": 1,
+            "bf16": {
+                "enabled": True
+            },
+            "zero_optimization": {
+                "stage": 3
+            },
+            "zero_allow_untested_optimizer": True,
+            "gradient_clipping": 0,
+        }
+        with deepspeed.zero.Init(config_dict_or_path=config_dict):
+            model = Model()
+        assert torch.nn.modules.module.Module.register_parameter is orig_register_parameter
+
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.5)
+        engine, _, _, _ = deepspeed.initialize(config=config_dict, model=model, optimizer=optimizer)
+        loss = engine(torch.ones(1, 4, device=engine.device, dtype=torch.bfloat16))
+        engine.backward(loss)
+        engine.step()
+        with deepspeed.zero.GatheredParameters(model.linear.bias):
+            expected = torch.full((4, ), 0.875, dtype=torch.bfloat16, device=engine.device)
+            torch.testing.assert_close(model.linear.bias, expected, rtol=0, atol=0)
+
+    def test_replaced_child_weight_in_keep_in_fp32_preserves_fp32_precision(self):
+        if not get_accelerator().is_bf16_supported():
+            pytest.skip("bf16 is not supported")
+        setup_serial_env()
+        exact_fp32 = 1.0001234
+
+        class Model(torch.nn.Module):
+
+            def __init__(self):
+                super().__init__()
+                self.linear = torch.nn.Linear(4, 4, bias=True)
+                self.linear.weight = torch.nn.Parameter(torch.full((4, 4), exact_fp32, dtype=torch.float32))
+
+            def forward(self, x):
+                return self.linear(x.float()).mean()
+
+        config_dict = {
+            "train_micro_batch_size_per_gpu": 1,
+            "bf16": {
+                "enabled": True
+            },
+            "zero_optimization": {
+                "stage": 3
+            },
+            "zero_allow_untested_optimizer": True,
+            "gradient_clipping": 0,
+            "data_types": {
+                "keep_in_fp32_modules": ["linear"]
+            },
+        }
+        with deepspeed.zero.Init(config_dict_or_path=config_dict):
+            model = Model()
+
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.5)
+        engine, _, _, _ = deepspeed.initialize(config=config_dict, model=model, optimizer=optimizer)
+        assert model.linear.weight.ds_tensor.dtype == torch.float32
+        with deepspeed.zero.GatheredParameters(model.linear.weight):
+            expected = torch.full((4, 4), exact_fp32, dtype=torch.float32, device=engine.device)
+            torch.testing.assert_close(model.linear.weight, expected, rtol=0, atol=0)
+
     def test_throughput_calculation(self):
         setup_serial_env()
 
