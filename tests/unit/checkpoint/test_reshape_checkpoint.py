@@ -4,6 +4,7 @@
 # DeepSpeed Team
 
 import os
+import shutil
 from types import SimpleNamespace
 
 import pytest
@@ -161,3 +162,22 @@ def test_copy_file_is_byte_identical(tmpdir, monkeypatch, clone):
     with open(dst, "rb") as f:
         assert f.read() == data
     assert os.stat(dst).st_mtime == os.stat(src).st_mtime
+
+
+@pytest.mark.parametrize("clone", [True, False])
+@pytest.mark.parametrize("same", ["same_dir", "hard_link"])
+def test_copy_file_refuses_to_copy_a_file_onto_itself(tmpdir, monkeypatch, clone, same):
+    monkeypatch.setattr(checkpoint_utils, "PARALLEL_COPY_MIN_BYTES", 1)
+    if not clone:
+        monkeypatch.setattr(checkpoint_utils, "_clone_file", lambda src, dst: False)
+    src = os.path.join(tmpdir, "mp_rank_00_model_states.pt")
+    data = _random_file(src, 10 * 4096 + 7)
+    out = str(tmpdir)
+    if same == "hard_link":
+        out = os.path.join(tmpdir, "out")
+        os.makedirs(out)
+        os.link(src, os.path.join(out, os.path.basename(src)))
+    with pytest.raises(shutil.SameFileError):
+        checkpoint_utils.copy_file(src, out, num_workers=3)
+    with open(src, "rb") as f:
+        assert f.read() == data

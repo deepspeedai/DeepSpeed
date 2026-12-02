@@ -148,6 +148,9 @@ def copy_file(src, dst_dir, num_workers=COPY_WORKERS):
     """Copy ``src`` into ``dst_dir``: a large file as a reflink where the file system supports it, else with
     ``num_workers`` threads of direct I/O."""
     dst = os.path.join(dst_dir, os.path.basename(src))
+    # Opening dst for writing would truncate src before the copy reads it.
+    if os.path.exists(dst) and os.path.samefile(src, dst):
+        raise shutil.SameFileError(f"{src!r} and {dst!r} are the same file")
     size = os.path.getsize(src)
     if size >= PARALLEL_COPY_MIN_BYTES:
         if _clone_file(src, dst):
