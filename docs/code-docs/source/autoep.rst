@@ -64,13 +64,16 @@ including models built under ``deepspeed.zero.Init``. Stage 3 AutoEP checkpoints
 partition-natively in the ``zero_pp_rank_*`` shard files and support
 same-topology load, module-only loads (``load_module_only``),
 optimizer-state-free loads (``load_optimizer_states=False``), and Universal
-Checkpoint conversion, except with AutoTP folding. Optimizer-including
+Checkpoint conversion, also with AutoTP folding. Optimizer-including
 Universal Checkpoint loads can
 resume with a different data-parallel world size, a different ``autoep_size``,
-or both, when the target ``autoep_size`` divides the model's expert count.
+a different ``tensor_parallel.autotp_size`` (folded or not), or any
+combination, when the target ``autoep_size`` divides the model's expert count
+and, with ``tensor_parallel.autotp_size > 1``, is greater than 1 (folding
+requires expert parallelism).
 Weights-only/module-only Universal Checkpoint loads use the converted
-``fp32.pt`` parameter files and support the same data-parallel and
-``autoep_size`` topology changes.
+``fp32.pt`` parameter files and support the same data-parallel,
+``autoep_size`` and ``tensor_parallel.autotp_size`` changes.
 
 **Usage:**
 
@@ -161,6 +164,38 @@ directly compute them locally when constructing the return value, preserving
 that return contract and its gradients. No router-logit tensor is stored on
 the layer, so checkpoint replay early-stop and exceptions cannot leave a
 router-logit cache keeping the autograd graph alive between training steps.
+
+**Routing replay (opt-in):**
+
+AutoEP normally selects experts on every forward. A ``RoutingReplay`` object
+can instead record those IDs for activation-checkpoint recomputation or accept
+IDs captured by a rollout worker. During replay, the router skips expert and
+group top-k selection, then evaluates the current gate for the stored IDs, so
+router gradients are preserved.
+
+.. code-block:: python
+
+    from deepspeed.moe.routing_replay import RoutingReplay, attach_routing_replay
+
+    routing = RoutingReplay()
+    attach_routing_replay(engine.module, routing)
+    with routing.recording():
+        loss = checkpointed_step(batch)
+    with routing.replaying():
+        loss.backward()
+
+For rollout routes, call ``set_replay_data(layer_name, selected_experts)`` with
+an integer ``[tokens, top_k]`` tensor before the training forward. This external
+route path covers that forward; it does not retain rollout routes for a later
+activation-checkpoint recomputation. The layer names are the names returned by
+``model.named_modules()`` after AutoEP replacement. The replay object belongs to
+one model; create a separate object for actor and reference models. The tensor
+must follow the flattened token order used by the training forward; this API
+does not remap packed or sequence-parallel routes. Recorded checkpoint queues
+are consumed in the same layer and micro-batch order in which they were
+recorded, so callers using interleaved checkpoint segments should provide
+per-forward route tensors instead. Attach replay only to routers whose forwards
+will be replayed; unused recorded queues are not automatically discarded.
 
 **Communication backend (optional):**
 
@@ -495,10 +530,9 @@ it:
 
 - ``comm_backend`` is not ``"deepep"`` or ``autoep_size=1``, because the call
   sites exist only inside the DeepEP route;
-- Triton is unavailable, the device is not CUDA, or the build is ROCm;
+- Triton is unavailable or the device is not a CUDA or ROCm GPU;
 - rows are not bfloat16 or float16;
-- weights are not FP32 ``[N, 1]`` tensors on the same CUDA device;
-- rows or weights are not contiguous, or rows are not shaped ``[N, H]``.
+- weights are not FP32 ``[N, 1]`` tensors on the same CUDA device.
 
 The operator also accepts FP16 rows, but the current DeepEP dispatch supports
 BF16 rows only. Correct backward replay through DeepEP additionally requires
@@ -632,7 +666,7 @@ order between Transformers releases. The installer therefore replaces only
 instances of the classes in ``SUPPORTED_RMS_NORM_CLASSES``: the RMSNorm
 classes of Llama, Mistral, Mixtral, Phi-3, Qwen2, Qwen2-MoE, Qwen3, Qwen3-MoE,
 DeepSeek-V2 and DeepSeek-V3. A module is replaced only if it still runs its
-class's own ``forward`` and is at most 2048 wide, so subclasses, modules whose
+class's own ``forward`` and is at most 32768 wide, so subclasses, modules whose
 ``forward`` was already patched or wrapped (by another kernel installer or by
 an earlier call) and wider norms are left alone. Replaced modules keep their
 own weight Parameter and ``variance_epsilon``. The return value is the number
@@ -655,11 +689,11 @@ program and combine the input- and weight-gradient reads in backward. Small
 inputs cap the row tile at the next power of two of their row count, so a
 single row does not instantiate a full 4096-element tile. Larger inputs keep
 the existing tile size. Wider norms retain the one-row kernels. The numerical
-tests do not require bitwise equality with eager. For narrow input gradients
-they allow at most 8 ULPs or an absolute error of 1e-7 per element, since
-near-zero gradients can have large ULP distances after cancellation. At least
-95% must still be within one ULP; forward, weight-gradient and wide-path
-thresholds are unchanged.
+tests do not require bitwise equality with eager. For input gradients they
+allow at most 8 ULPs or an absolute error of 1e-7 per element, and for weight
+gradients at most 8 ULPs or two rounding steps of the column's largest product,
+since near-zero results can have large ULP distances after cancellation. At
+least 95% must still be within one ULP.
 At width one, the pre-gamma input derivative in exact arithmetic is
 ``eps / (x**2 + eps)**(3/2)``, which is nonzero when ``eps > 0``. With a
 very small epsilon and large ``abs(x)``, low-precision rounding can hide this
@@ -674,14 +708,13 @@ not promise a speedup on every supported device or shape.
 
 Requirements and limits:
 
-- The kernels need CUDA with Triton. On ROCm or without Triton, replaced
-  modules run eager.
+- The kernels need Triton on a CUDA or ROCm GPU; otherwise replaced modules
+  run eager.
 - bfloat16 or float16, with the input and the weight in the same dtype. Other
   inputs run eager, including float32 weights under autocast.
-- Norms wider than 2048 are not replaced. That covers the hidden size and head
-  dimension of Qwen3-30B-A3B; in models with a wider hidden size, such as
-  Qwen3-235B-A22B (4096), only the narrower norms, such as the 128-wide query
-  and key norms, are replaced.
+- Norms wider than 32768 are not replaced. That covers the hidden size and
+  head dimension of models such as Qwen3-235B-A22B (4096) and DeepSeek-V3
+  (7168).
 - Any leading shape. Non-contiguous inputs and weights are copied before the
   kernels run. The output and the input gradient the kernels produce are
   contiguous, whereas eager RMSNorm follows the strides of its input and of
@@ -722,11 +755,17 @@ existing numerical tolerances, not bitwise unchanged. Only the forward
 reduction changes: the backward, collectives, router, grouped GEMM and
 expert-major reorder are untouched.
 
+With AutoEP+AutoTP folding (``tensor_parallel.autotp_size`` greater than 1),
+each tensor-parallel peer sends only part of the routed assignments to the
+experts. The restore first all-gathers the rows, their token and top-k slot,
+and their routing weights over the tensor-parallel group, as the default
+restore does, and then reduces the gathered rows with the same kernel. The
+default folded restore multiplies and adds the rows in the activation dtype,
+one top-k slot at a time; the fused restore does both in FP32.
+
 ``"fused_weighted_sum"`` is rejected, rather than quietly ignored, when it would
 have nothing to replace or would change semantics:
 
-- ``tensor_parallel.autotp_size`` greater than 1, which uses folded tensor
-  parallelism and restores combined tokens from assignment metadata instead;
 - ``expert_tensor_parallel_size`` greater than 1;
 - ``comm_backend="deepep"`` with expert parallelism, because DeepEP already
   restores and reduces its routed rows;
@@ -783,7 +822,7 @@ applies the kernel directly and raises on unsupported inputs instead.
 
 Requirements and limits:
 
-- The kernel needs CUDA with Triton. On ROCm or without Triton, the replaced
+- The kernel needs Triton on a CUDA or ROCm GPU; otherwise the replaced
   function runs eager.
 - All four tensors must be on one device. Launches use that device's current
   stream even if another device is current, and restore the caller's current
@@ -820,10 +859,12 @@ Requirements and limits:
 - AutoEP with ZeRO Stage 3 is supported only without sequence parallelism,
   hpZeRO secondary tensor groups, non-1 expert tensor parallelism, or
   quantized gradients.
-- Regular checkpoint save/load requires matching ``autoep_size``. To change
-  ``autoep_size`` or data-parallel world size across runs for the same
-  AutoEP-detected model topology, convert the checkpoint to Universal
-  Checkpoint format and load it with ``checkpoint.load_universal``; see the
+- Regular checkpoint save/load requires matching ``autoep_size`` and, under
+  folding, matching ``tensor_parallel.autotp_size``. To change
+  ``autoep_size``, ``tensor_parallel.autotp_size`` or data-parallel world size
+  across runs for the same AutoEP-detected model topology, convert the
+  checkpoint to Universal Checkpoint format and load it with
+  ``checkpoint.load_universal``; see the
   `Universal Checkpointing tutorial </tutorials/universal-checkpointing/>`__
   for the detailed flow and constraints.
 - DeepSeek-V2 and DeepSeek-V3 AutoEP do not support load-balance expert bias
@@ -862,12 +903,11 @@ which is where AutoEP training memory peaks.
 ``install_chunked_causal_lm_loss`` replaces that loss with one that computes
 the same FP32 cross entropy without them: forward keeps only the logits it was
 given plus one FP32 value per token, and backward recomputes the softmax and
-writes the gradient directly in the logits' dtype. On CUDA a Triton kernel does
-each pass in a single read of the logits (``backend="triton"``); the PyTorch
-backend (``backend="torch"``) does the same arithmetic in blocks of rows and
-runs anywhere. The default ``"auto"`` picks Triton when it can run; naming a
-backend that cannot run raises. The
-loss, the label shifting, ``ignore_index`` and ``num_items_in_batch``
+writes the gradient directly in the logits' dtype. With ``backend="triton"``,
+the default, a Triton kernel does each pass in a single read of the logits on
+CUDA and ROCm GPUs. With ``backend="torch"``, or where Triton cannot run, a
+PyTorch implementation does the same arithmetic in blocks of rows.
+The loss, the label shifting, ``ignore_index`` and ``num_items_in_batch``
 normalization follow ``ForCausalLMLoss``; gradients may differ from it by one
 BF16/FP16 rounding step where the FP32 evaluation order lands on a rounding
 boundary. It has no second derivative: backward with ``create_graph=True``
@@ -876,7 +916,7 @@ the stock ``ForCausalLMLoss``:
 
 .. code-block:: python
 
-    from deepspeed.runtime.chunked_cross_entropy import install_chunked_causal_lm_loss
+    from deepspeed.ops.triton_ops.chunked_cross_entropy import install_chunked_causal_lm_loss
 
     install_chunked_causal_lm_loss(model)
     engine, optimizer, _, _ = deepspeed.initialize(model=model, config=ds_config)
