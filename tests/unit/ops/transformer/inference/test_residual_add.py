@@ -82,9 +82,9 @@ def test_residual_add(batch, sequence, hidden_dim, dtype, mlp_after_attn, add_bi
     final_bias = torch.randn((hidden_dim), dtype=dtype, device=get_accelerator().device_name())
     attn_bias = torch.randn((hidden_dim), dtype=dtype, device=get_accelerator().device_name())
 
-    ref_out = ds_out.clone()
-    ref_out = run_residual_add_reference(ref_out, residual, attn_output, attn_bias, final_bias, mlp_after_attn,
-                                         add_bias, mp_size, pre_attn_norm)
+    ref_out = run_residual_add_reference(ds_out.float().clone(), residual.float(), attn_output.float(), attn_bias.float(),
+                                         final_bias.float(), mlp_after_attn, add_bias, mp_size,
+                                         pre_attn_norm).to(dtype)
 
     res_add_args = [
         ds_out, residual, attn_output, attn_bias, final_bias, mp_size, mlp_after_attn, add_bias, pre_attn_norm
