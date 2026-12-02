@@ -39,7 +39,7 @@ def get_zero_ckpt_name_for_rank(base_folder, dp_rank, mp_rank):
     return zero_ckpt_name
 
 
-def load_mmap(path, **kwargs):
+def torch_load_mmap(path, **kwargs):
     """``torch.load`` that memory-maps ``path`` when torch and the file format allow it.
 
     Checkpoint conversion and universal loading often need only a slice of each tensor, or only the

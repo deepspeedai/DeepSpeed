@@ -4,7 +4,7 @@
 # DeepSpeed Team
 
 import torch
-from deepspeed.checkpoint.utils import load_mmap
+from deepspeed.checkpoint.utils import torch_load_mmap
 from deepspeed.utils import log_dist
 from deepspeed.runtime.checkpoint_engine.checkpoint_engine import \
     CheckpointEngine, CheckpointCommitInfo
@@ -37,7 +37,7 @@ class TorchCheckpointEngine(CheckpointEngine):
     def load(self, path: str, map_location=None):
         log_dist(f"[Torch] Begin Load checkpoint from {path}...", ranks=[0])
         if self.mmap:
-            partition = load_mmap(path, map_location=map_location, weights_only=False)
+            partition = torch_load_mmap(path, map_location=map_location, weights_only=False)
         else:
             partition = torch.load(path, map_location=map_location, weights_only=False)
         log_dist(f"[Torch] End Load checkpoint from {path}...", ranks=[0])
