@@ -41,6 +41,21 @@ def _reference(w1, w2, h, x):
     return F.linear(F.linear(x, w1), w2) @ h.t()
 
 
+class _UnevenFrozenLeaf(torch.nn.Module):
+    """Frozen parameter whose shard is padded at world_size=2 (N=31, P=16)."""
+
+    def __init__(self):
+        super().__init__()
+        # Rank 0 gets the large half, rank 1 the small half. A wrong scale at
+        # the rank boundary is then visible as an O(1) error, not a few ULPs.
+        self.w = torch.nn.Parameter(torch.cat([torch.full((16, ), 1.0), torch.full((15, ), 1e-4)]))
+        self.w.requires_grad_(False)
+        self.h = torch.nn.Parameter(torch.randn(31, 8) * 0.02)
+
+    def forward(self, x):
+        return F.linear(x, self.h) + F.linear(x, self.w.view(1, -1))
+
+
 def _config(world_size, hpz_partition_size=None):
     zero_config = {
         "stage": 3,
@@ -131,6 +146,32 @@ class TestZeroQuantizedNontrainableWeights(DistributedTest):
         try:
             with pytest.raises(RuntimeError, match="quantized coalesced bucket"):
                 model.w1.all_gather_coalesced([model.w1, model.h], quantize=True)
+        finally:
+            engine.destroy()
+
+    @pytest.mark.world_size(2)
+    def test_uneven_frozen_param_gathers_full_padded_buffer(self):
+        if not _QUANTIZER_AVAILABLE:
+            pytest.skip("quantizer op is not available")
+        if not get_accelerator().is_fp16_supported():
+            pytest.skip("requires fp16 support")
+        world_size = int(os.environ["WORLD_SIZE"])
+        device = get_accelerator().current_device_name()
+        torch.manual_seed(0)
+        model = _UnevenFrozenLeaf().half().to(device)
+        initial = model.w.detach().clone()
+
+        engine, *_ = deepspeed.initialize(model=model, model_parameters=model.parameters(), config=_config(world_size))
+        try:
+            # 31 elements over 2 ranks -> P=16, pad=1, so the sequential gather
+            # must dequantize all 32 padded codes before trimming to 31.
+            assert model.w.ds_tensor.numel() == 16
+            assert hasattr(model.w.ds_tensor, "ds_quant_scale")
+            handle = model.w.all_gather_coalesced([model.w])
+            handle.wait()
+            assert model.w.dtype == torch.float16
+            torch_assert_close(model.w.data, initial, rtol=1e-2, atol=1e-2)
+            model.w.partition()
         finally:
             engine.destroy()
 

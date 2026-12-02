@@ -723,10 +723,11 @@ class AllGatherHandle:
                 self.__original_dtype).to(self.__param.device)
         elif self.__quantization:
             instrument_w_nvtx(self.__quantization.quant_handle.wait)()
-            self.__param.data = self.__quantization.backend.dequantize(self.__quantization.quantized_param,
-                                                                       self.__quantization.scale_buffer,
-                                                                       dtype=self.__param.dtype).to(
-                                                                           self.__param.device)
+            dequantized = self.__quantization.backend.dequantize(self.__quantization.quantized_param,
+                                                                 self.__quantization.scale_buffer,
+                                                                 dtype=self.__param.dtype)
+            self.__param.data = dequantized.narrow(0, 0, self.__param.ds_numel).view(self.__param.ds_shape).to(
+                self.__param.device)
         self.__param.ds_status = ZeroParamStatus.AVAILABLE
         self.__complete = True
 
@@ -1417,8 +1418,9 @@ class Init(InsertPostInitMethodToModuleSubClasses):
                     quant_handle = _dist_allgather_fn(scales.to(get_accelerator().current_device_name()),
                                                       quant_scale_buffer, ds_process_group)
                     quant_info = QuantizationInfo()
-                    quant_info.quantized_param = param_buffer.narrow(0, 0, param.ds_numel).view(param.ds_shape).to(
-                        param.device)
+                    # Keep the padded buffer: dequantization needs the full group layout,
+                    # and AllGatherHandle.wait trims to ds_numel afterwards.
+                    quant_info.quantized_param = param_buffer
                     quant_info.backend = get_weight_quantizer()
                     quant_info.quant_handle = quant_handle
                     quant_info.scale_buffer = quant_scale_buffer
