@@ -585,6 +585,127 @@ class TestInjectionInvariants:
         assert op.called, "decode_attn must be invoked by patched layer"
         torch.testing.assert_close(out_patched.float(), out_native.float(), atol=1e-2, rtol=1e-2)
 
+    def test_install_decode_attention_qwen3_5_moe_decoder_cache_kwarg(self):
+        """Regression test: decoding a cached token through the full Qwen3_5MoeForCausalLM
+        decoder must invoke decode_attn and match native logits on both Transformers 5.17
+        (past_key_values=) and >= 5.24 (cache=), and prefill fallback must not collide
+        on `cache`."""
+        try:
+            from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import Qwen3_5MoeTextConfig
+            from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import (
+                Qwen3_5MoeAttention,
+                Qwen3_5MoeForCausalLM,
+            )
+        except ImportError:
+            pytest.skip("Qwen3_5MoeForCausalLM not available in installed transformers")
+
+        from deepspeed.module_inject.segment_ki import install_decode_attention
+        import copy
+
+        cfg = Qwen3_5MoeTextConfig(
+            vocab_size=64,
+            hidden_size=128,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=64,
+            layer_types=["linear_attention", "full_attention"],
+            num_hidden_layers=2,
+            num_experts=2,
+            num_experts_per_tok=1,
+            moe_intermediate_size=64,
+            shared_expert_intermediate_size=64,
+            linear_num_key_heads=2,
+            linear_num_value_heads=4,
+            linear_key_head_dim=32,
+            linear_value_head_dim=32,
+            linear_conv_kernel_dim=4,
+        )
+
+        torch.manual_seed(123)
+        model = Qwen3_5MoeForCausalLM(cfg).bfloat16().eval()
+        ref_model = copy.deepcopy(model).eval()
+
+        class RecordingDecodeAttnOp:
+
+            def __init__(self):
+                self.calls = 0
+
+            def decode_attn(self,
+                            q,
+                            k,
+                            v,
+                            pos,
+                            out,
+                            nq,
+                            nkv,
+                            hd,
+                            maxlen,
+                            q_norm_w=None,
+                            cos_t=None,
+                            sin_t=None,
+                            gate=None,
+                            eps=1e-6,
+                            rope_dim=None,
+                            **kwargs):
+                self.calls += 1
+                ref_pos = int(pos[0]) if pos.dim() > 0 else int(pos)
+                q_cur = q.float()
+                if q_norm_w is not None:
+                    variance = q_cur.pow(2).mean(-1, keepdim=True)
+                    q_cur = q_cur * torch.rsqrt(variance + eps) * q_norm_w
+                    if cos_t is not None and sin_t is not None:
+                        cos = cos_t[ref_pos:ref_pos + 1, :rope_dim].unsqueeze(1)
+                        sin = sin_t[ref_pos:ref_pos + 1, :rope_dim].unsqueeze(1)
+                        q_rot = q_cur[..., :rope_dim]
+                        q_pass = q_cur[..., rope_dim:]
+                        q_rot_half = torch.cat([-q_rot[..., rope_dim // 2:], q_rot[..., :rope_dim // 2]], dim=-1)
+                        q_rot = (q_rot * cos) + (q_rot_half * sin)
+                        q_cur = torch.cat([q_rot, q_pass], dim=-1)
+                attn_out = ref_decode_attn(q_cur, k.float(), v.float(), ref_pos)
+                if gate is not None:
+                    attn_out = attn_out * torch.sigmoid(gate.float())
+                out.copy_(attn_out.to(out.dtype))
+
+        prefill_ids = torch.tensor([[1, 2, 3]], dtype=torch.long)
+        decode_id = torch.tensor([[4]], dtype=torch.long)
+
+        with torch.no_grad():
+            # Prefill on native and patched models (install before prefill to
+            # verify the fallback branch also handles `cache=` cleanly).
+            write_pos = torch.tensor([prefill_ids.shape[1]], dtype=torch.int32)
+            op = RecordingDecodeAttnOp()
+
+            rotary = model.model.rotary_emb
+            pos_all = torch.arange(64)[None, None, :].expand(3, 1, -1)
+            dummy_x = torch.zeros(1, 64, cfg.hidden_size, dtype=torch.bfloat16)
+            cos_all, sin_all = rotary(dummy_x, position_ids=pos_all)
+            cos_table = cos_all[0]
+            sin_table = sin_all[0]
+
+            patched = install_decode_attention(model, write_pos, op, cos_table=cos_table, sin_table=sin_table)
+            assert patched == 1
+            for mod in model.modules():
+                if isinstance(mod, Qwen3_5MoeAttention) and getattr(mod, "_ki_orig_attn_forward", None) is not None:
+                    mod._ki_k_norm_w = None  # exercise cache.update() path
+
+            prefill_patched = model(input_ids=prefill_ids, use_cache=True)
+            prefill_native = ref_model(input_ids=prefill_ids, use_cache=True)
+            assert op.calls == 0, "prefill must fall back to native attention"
+            torch.testing.assert_close(prefill_patched.logits.float(),
+                                       prefill_native.logits.float(),
+                                       atol=1e-2,
+                                       rtol=1e-2)
+
+            cache_patched = prefill_patched.past_key_values
+            cache_native = prefill_native.past_key_values
+            cache_patched._write_position = write_pos
+
+            out_patched = model(input_ids=decode_id, past_key_values=cache_patched, use_cache=True)
+            out_native = ref_model(input_ids=decode_id, past_key_values=cache_native, use_cache=True)
+
+        assert op.calls == 1, "decode_attn must be invoked for cached decode through MoE decoder"
+        torch.testing.assert_close(out_patched.logits.float(), out_native.logits.float(), atol=2e-2, rtol=2e-2)
+
 
 class TestLmHeadSplitsOverTheTensorParallelGroup(DistributedTest):
     """The vocab-parallel lm_head splits over the ranks that share hidden states."""

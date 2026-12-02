@@ -888,6 +888,11 @@ def _decode_attn_forward(self,
     The kernel reads the valid KV length from the same GPU-resident
     write_pos tensor the cache update writes through, keeping the whole
     step CUDA-graph replayable."""
+    # Transformers >= 5.24 passes `cache=` instead of `past_key_values=`;
+    # normalize it up front so both the fused path and the positional fallback
+    # to `_ki_orig_attn_forward` work across Transformers versions without
+    # triggering duplicate `cache` arguments.
+    past_key_values = kwargs.pop("cache", past_key_values)
     if (hidden_states.shape[1] > 1 or hidden_states.dtype is not torch.bfloat16 or not hidden_states.is_contiguous()
             or past_key_values is None or getattr(self, "_ki_attn_op", None) is None
             or getattr(self, "_ki_prompt_padded", False)
