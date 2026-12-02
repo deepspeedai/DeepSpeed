@@ -87,6 +87,11 @@ If the work is duplicate, trivial busywork, or an unproposed new feature, **do n
 - Integration tests must be executed on actual devices, not merely written: report the execution hardware spec and results in the PR.
 - Before committing or reporting back to the user, run locally every unit test that exercises the modified code, not just new ones. Check pytest's skip summary: a skipped test did not run. Install what it needs, or report it as unverified.
 
+### Reviewer friendliness
+
+- Keep each commit/PR single-purpose: one logically coherent change. Refactors, renames, formatting fixes, and any change that can be justified by a motivation of its own belong in separate commits/PRs. Tests are the exception: they stay with the change they cover.
+- Incremental by default: never rewrite commits that have already been reviewed or commented on. The one exception is adding a missing `Signed-off-by` to an unreviewed commit. Stack follow-up changes as new commits on top of the reviewed content, so reviewers can diff the delta instead of re-reading the whole PR.
+
 ## Tool Caveats
 
 ### Edit tool auto-formatter
