@@ -405,12 +405,12 @@ TRL 1.15). Use the vocabulary-parallel ops below, or keep
 ### Log-probabilities, Entropy, KL, and JSD on Sharded Logits
 
 RL and on-policy distillation losses can consume the local logits shard
-directly through `deepspeed.sequence.vocab_parallel_ops`, so they never
+directly through `deepspeed.ops.triton_ops.vocab_parallel_ops`, so they never
 all-gather the full vocabulary:
 
 ```python
-from deepspeed.sequence.vocab_parallel_ops import (vocab_parallel_entropy, vocab_parallel_jsd, vocab_parallel_kl_div,
-                                                   vocab_parallel_logprobs)
+from deepspeed.ops.triton_ops.vocab_parallel_ops import (vocab_parallel_entropy, vocab_parallel_jsd,
+                                                         vocab_parallel_kl_div, vocab_parallel_logprobs)
 
 head = model.lm_head  # VocabParallelLinear installed by vocab_parallel_lm_head
 shard = dict(tp_group=head.mp_group)
@@ -454,9 +454,9 @@ Each op saves only its inputs and per-token statistics, and recomputes the
 softmax in bounded row chunks during backward. Its peak activation memory is
 therefore a small multiple of the local logits shard instead of the several
 fp32 copies that an equivalent composition of PyTorch ops keeps alive.
-When Triton supports the logits' device,
-each pass over the logits runs in a fused Triton kernel that keeps no fp32 copy of the shard; other devices, or
-`deepspeed.HAS_TRITON = False`, use an eager implementation with the same
+When Triton is available and the logits are on a CUDA or ROCm GPU,
+each pass over the logits runs in a fused Triton kernel that keeps no fp32 copy of the shard; other devices
+use an eager implementation with the same
 semantics. The entropy and KL forward passes read each logit once, and a slice
 along the sequence, such as the next-token shift `logits[:, :-1]`, is read in
 place rather than copied.
@@ -563,6 +563,8 @@ For Grouped Query Attention with different Q/K/V sizes:
 3. **Combined TP and SP orchestration**: The vocab-parallel loss supports explicit orthogonal TP and SP groups, but AutoTP does not currently construct a combined TP x SP process mesh automatically.
 
 4. **Cross-topology universal restore**: Loading a universal checkpoint back into a topology with a *different* tensor-parallel degree goes through DeepSpeed's Megatron-style model-state loader, which is not AutoTP-aware; prefer same-topology restore when changing world size.
+
+5. **One tensor-parallel layout per process**: The TP and DP groups are process-wide, and the first engine creates them. A later engine in the same process must use the same `autotp_size`; `deepspeed.initialize` raises an error if it asks for a different one, including an engine without AutoTP that does not pass its own `mpu` and would therefore inherit an earlier AutoTP engine's groups. If an engine in between passed its own `mpu`, a later engine without one inherits that `mpu` instead. Per-engine groups are tracked in [#9081](https://github.com/deepspeedai/DeepSpeed/issues/9081).
 
 
 ## See Also
