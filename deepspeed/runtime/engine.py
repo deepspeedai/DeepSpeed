@@ -672,6 +672,7 @@ class DeepSpeedEngine(Module):
         self._do_sanity_check()
         if self.log_level() is not None:
             set_log_level_from_string(self.log_level())
+        self._set_distributed_vars(args)
         eager_model_parameters = _model_parameters_need_remap(model_parameters)
         autoep_replacement_sources = self._configure_expert_parallel(
             model, collect_sources=_client_optimizer_needs_remap(self.client_optimizer) or eager_model_parameters)
@@ -699,12 +700,10 @@ class DeepSpeedEngine(Module):
                                                        process_wide=not groups._holds_explicit_mpu()
                                                        and groups.mesh_device is None)
         if self._owns_parallel_groups():
-            if not hasattr(model, "_ds_autotp_group"):
-                setattr(model, "_ds_autotp_group", self.mpu.get_tensor_model_parallel_group())
+            setattr(model, "_ds_autotp_group", self.mpu.get_tensor_model_parallel_group())
             setattr(model, "_ds_autotp_dp_group", self.mpu.get_data_parallel_group())
         self._configure_quantization(model)
         see_memory_usage("DeepSpeed Engine: After args sanity test", force=self.memory_breakdown())
-        self._set_distributed_vars(args)
 
         dist.configure(self._config)
 
@@ -1080,7 +1079,7 @@ class DeepSpeedEngine(Module):
     def _check_tp_group_matches_engine(self, group, description):
         expected_ranks = _group_global_ranks(self.mpu.get_tensor_model_parallel_group())
         actual_ranks = expected_ranks if group is None else _group_global_ranks(group)
-        mismatch = torch.tensor([int(actual_ranks != expected_ranks)], device=get_accelerator().current_device_name())
+        mismatch = torch.tensor([int(actual_ranks != expected_ranks)], device=self.device)
         dist.all_reduce(mismatch, op=dist.ReduceOp.MAX)
         if mismatch.item():
             raise ValueError(f"{description} has ranks {_group_global_ranks(group)}, "
@@ -1096,7 +1095,8 @@ class DeepSpeedEngine(Module):
                 raise ValueError("vocab_parallel_embedding does not support the DeepCompile 'autotp' pass")
         self._configure_tensor_parallel_states(model)
         from deepspeed.module_inject.layers import TensorParallel_Layer
-        sharded_tp_group = getattr(model, "_ds_autotp_group", None)
+        sharded_tp_group = getattr(model, "_ds_autotp_group", None) if getattr(model, "ds_autotp_parsed",
+                                                                               False) else None
         if sharded_tp_group is None:
             sharded_tp_group = next(
                 (m.mp_group for m in model.modules()
@@ -1109,10 +1109,8 @@ class DeepSpeedEngine(Module):
                                                 "The tensor parallel group passed to tp_model_init")
         configure_tensor_parallel_runtime(tp_config)
         replacement_sources = self._apply_autotp_partitioning(model, tp_config)
-        if not hasattr(model, "ds_autotp_size"):
-            setattr(model, "ds_autotp_size", self.autotp_size())
-        if not hasattr(model, "_ds_autotp_group"):
-            setattr(model, "_ds_autotp_group", self.mpu.get_tensor_model_parallel_group())
+        setattr(model, "ds_autotp_size", self.autotp_size())
+        setattr(model, "_ds_autotp_group", self.mpu.get_tensor_model_parallel_group())
         setattr(model, "_ds_autotp_dp_group", self.mpu.get_data_parallel_group())
         return replacement_sources
 
@@ -1140,8 +1138,10 @@ class DeepSpeedEngine(Module):
             tp_groups = groups.TensorParallelGroups(self.mpu.get_data_parallel_group(),
                                                     bwc_tensor_model_parallel_group(self.mpu),
                                                     process_wide=False)
-        elif getattr(model, "_ds_autotp_group", None) is not None \
+        elif getattr(model, "ds_autotp_parsed", False) \
+                and getattr(model, "_ds_autotp_group", None) is not None \
                 and getattr(model, "_ds_autotp_dp_group", None) is not None \
+                and dist.get_world_size(group=model._ds_autotp_group) == self.autotp_size() \
                 and (groups._holds_explicit_mpu() or not groups._existing_tp_groups_match(self.autotp_size())):
             tp_groups = groups.TensorParallelGroups(model._ds_autotp_dp_group,
                                                     model._ds_autotp_group,

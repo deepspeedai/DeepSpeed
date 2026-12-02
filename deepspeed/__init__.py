@@ -575,7 +575,7 @@ def initialize(
             mesh_device = dist.initialize_mesh_device((dist.get_world_size() // sp_size, sp_size),
                                                       ("data_parallel", "sequence_parallel"))
 
-    merge_tp_model_init_into_config(config, mpu, mesh_param, dist, model=model)
+    merge_tp_model_init_into_config(config, mpu, mesh_param, dist, model=model, args=args)
 
     autotp_size = config.get("tensor_parallel", {}).get("autotp_size", 0)
     if autotp_size and autotp_size > 0:

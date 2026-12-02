@@ -97,7 +97,7 @@ def _find_tp_model_init_args(model):
     return _TP_MODEL_INIT_ARGS
 
 
-def merge_tp_model_init_into_config(config_dict: dict, mpu, mesh_param, dist_module, model=None):
+def merge_tp_model_init_into_config(config_dict: dict, mpu, mesh_param, dist_module, model=None, args=None):
     recorded_args = _find_tp_model_init_args(model)
     if recorded_args is None:
         return
@@ -150,6 +150,11 @@ def merge_tp_model_init_into_config(config_dict: dict, mpu, mesh_param, dist_mod
     if dist_module is not None and hasattr(dist_module, "is_initialized") and dist_module.is_initialized() \
             and hasattr(dist_module, "all_reduce"):
         from deepspeed.accelerator import get_accelerator
+        local_rank_env = os.environ.get("LOCAL_RANK", os.environ.get("OMPI_COMM_WORLD_LOCAL_RANK"))
+        device_rank = (args.device_rank if args is not None and hasattr(args, "device_rank") else
+                       (int(local_rank_env) if local_rank_env is not None else -1))
+        if get_accelerator().is_available() and device_rank >= 0:
+            get_accelerator().set_device(device_rank)
         flag = torch.tensor([int(size_mismatch)], device=get_accelerator().current_device_name())
         dist_module.all_reduce(flag, op=dist_module.ReduceOp.MAX)
         size_mismatch = bool(flag.item())

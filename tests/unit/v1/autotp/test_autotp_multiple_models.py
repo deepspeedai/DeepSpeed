@@ -10,6 +10,7 @@ tests hold that line.
 """
 
 import copy
+import os
 
 import pytest
 import torch
@@ -875,6 +876,48 @@ class TestAutoTPEnginesWithDifferentLayouts(DistributedTest):
         rollout = HybridEngineRollout.__new__(HybridEngineRollout)
         rollout.engine = rollout_engine
         assert rollout._zero3_work_remaining() is not None
+
+    @pytest.mark.parametrize("target_tp_size", [2, 4])
+    def test_unsharded_tp1_model_is_sharded_when_reused_by_autotp_engine(self, target_tp_size):
+        # A plain TP1 engine after an AutoTP engine records TP1 groups on its unsharded model for zero_affine;
+        # passing that unsharded model to a later AutoTP engine must still shard it over target_tp_size.
+        from deepspeed.checkpoint.zero_affine import autotp_storage_affine_maps
+        build_engine(tp_size=2)
+        plain = build_engine(tp_size=1)
+        assert not getattr(plain.module, "ds_autotp_parsed", False)
+
+        sharded = build_engine(tp_size=target_tp_size, model=plain.module, shard=True)
+        assert sharded.mpu.get_tensor_model_parallel_world_size() == target_tp_size
+        assert sharded.module.linears[0].weight.shape[0] == 8 // target_tp_size
+        maps = autotp_storage_affine_maps(sharded.module)
+        assert not maps["linears.0.weight"].uncovered_offsets()
+
+    def test_local_device_is_bound_before_validation_collectives(self, monkeypatch):
+        from deepspeed.accelerator import get_accelerator
+        accel = get_accelerator()
+        bound_devices = []
+        orig_set_device = accel.set_device
+        orig_all_reduce = dist.all_reduce
+
+        def record_set_device(device_index):
+            bound_devices.append(device_index)
+            return orig_set_device(device_index)
+
+        def check_bound_before_all_reduce(*args, **kwargs):
+            assert int(os.environ["LOCAL_RANK"]) in bound_devices
+            return orig_all_reduce(*args, **kwargs)
+
+        monkeypatch.setattr(accel, "set_device", record_set_device)
+        monkeypatch.setattr(dist, "all_reduce", check_bound_before_all_reduce)
+
+        model = SimpleModel(hidden_dim=8)
+        deepspeed.tp_model_init(model, tp_size=2, dtype=torch.float32)
+        engine = build_engine(tp_size=2, model=model)
+        assert engine.mpu.get_tensor_model_parallel_world_size() == 2
+
+        bound_devices.clear()
+        second = build_engine(tp_size=4)
+        assert second.mpu.get_tensor_model_parallel_world_size() == 4
 
 
 class MLP(torch.nn.Module):
