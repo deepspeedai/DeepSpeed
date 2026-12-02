@@ -64,7 +64,8 @@ class TestZero2CPUOffloadGradAccum(DistributedTest):
             config_dict["bf16"] = {"enabled": True}
             dtype = torch.bfloat16
         elif get_accelerator().is_fp16_supported():
-            config_dict["fp16"] = {"enabled": True}
+            # A unit static loss scale keeps the gradient read before step() unscaled.
+            config_dict["fp16"] = {"enabled": True, "loss_scale": 1.0}
             dtype = torch.float16
         else:
             pytest.skip("BF16 and FP16 are not supported")
