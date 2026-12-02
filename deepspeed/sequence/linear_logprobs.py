@@ -215,13 +215,24 @@ def vocab_parallel_linear_logprobs(hidden,
     local_error = _rank_local_scoring_error(hidden, weight, bias, target, position_mask, vocab_start_index,
                                             vocab_end_index, temperature, chunk_size, vocab_chunk_size)
     if tp_parallel:
-        invalid = torch.tensor(local_error is not None, dtype=torch.long, device=hidden.device)
-        dist.all_reduce(invalid, op=dist.ReduceOp.MAX, group=tp_group)
-        if invalid.item():
+        # Reduce rank-local validation errors and bounds mode together before entering
+        # _resolve_vocab_metadata: if one peer supplies explicit bounds and another omits them,
+        # the helper would dispatch an all-gather on one rank and an all-reduce on the other.
+        has_explicit_bounds = vocab_start_index is not None
+        status = torch.tensor([int(local_error is not None),
+                               int(has_explicit_bounds),
+                               int(not has_explicit_bounds)],
+                              dtype=torch.long,
+                              device=hidden.device)
+        dist.all_reduce(status, op=dist.ReduceOp.MAX, group=tp_group)
+        has_error, any_explicit, any_inferred = status.tolist()
+        if has_error:
             # The failing rank raises its own specific error; peers name the failure only
             # generically, as their inputs passed every local check.
             error = local_error or (ValueError, "a tensor-parallel peer provided invalid scoring inputs")
             raise error[0](error[1])
+        if any_explicit and any_inferred:
+            raise ValueError("TP peers must either all provide explicit vocabulary shard bounds or all omit them")
     elif local_error is not None:
         raise local_error[0](local_error[1])
 
@@ -246,14 +257,15 @@ def vocab_parallel_linear_logprobs(hidden,
         # disagreeing temperature still matches every collective but silently changes the
         # distribution each rank computes. Bias presence is checked for the same reason -- a
         # rank with bias and a rank without it produce different logits while collectives match.
-        n = torch.tensor(
-            [target.numel(), chunk_size, vocab_chunk_size,
-             int(return_entropy),
-             int(hidden.requires_grad),
-             int.from_bytes(struct.pack(">f", temperature), byteorder="big"),
-             int(bias is not None)],
-            dtype=torch.long,
-            device=hidden.device)
+        n = torch.tensor([
+            target.numel(), chunk_size, vocab_chunk_size,
+            int(return_entropy),
+            int(hidden.requires_grad),
+            int.from_bytes(struct.pack(">f", temperature), byteorder="big"),
+            int(bias is not None)
+        ],
+                         dtype=torch.long,
+                         device=hidden.device)
         metadata = torch.empty(dist.get_world_size(tp_group) * n.numel(), dtype=n.dtype, device=n.device)
         dist.all_gather_into_tensor(metadata, n, group=tp_group)
         if not (metadata.view(-1, n.numel()) == n).all().item():

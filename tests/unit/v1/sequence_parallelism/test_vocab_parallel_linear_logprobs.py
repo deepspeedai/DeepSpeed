@@ -525,3 +525,20 @@ class TestStreamedScoringTP(DistributedTest):
                                            tp_group=dist.get_world_group(),
                                            vocab_start_index=start,
                                            vocab_end_index=end)
+
+    def test_mixed_vocab_bounds_mode_fails_on_all_peers(self):
+        # Equal eight-row shards where rank 0 supplies explicit bounds and rank 1 omits them
+        # must fail before _resolve_vocab_metadata dispatches mismatched collectives.
+        hidden, weight, bias, targets, mask = _inputs(get_accelerator().current_device_name())
+        targets = targets.clamp(max=15)
+        rank = dist.get_rank()
+        start, end = (0, 8) if rank == 0 else (8, 16)
+        bounds = {"vocab_start_index": start, "vocab_end_index": end} if rank == 0 else {}
+        with pytest.raises(ValueError, match="explicit vocabulary shard bounds"):
+            vocab_parallel_linear_logprobs(hidden,
+                                           weight[start:end],
+                                           targets,
+                                           bias=bias[start:end],
+                                           position_mask=mask,
+                                           tp_group=dist.get_world_group(),
+                                           **bounds)
