@@ -391,6 +391,15 @@ def test_conversion_rejects_staged_expert_weight_grads():
         convert_to_subchannel_quantization(layer, _recipe())
 
 
+def test_conversion_rejects_activation_row_weighting():
+    # The quantized expert GEMMs have not been validated with routing weights applied inside the activation.
+    layer = nn.Module()
+    layer.experts = GroupedExperts(64, 128, 4, use_grouped_mm=False)
+    layer.row_weighting_impl = "activation"
+    with pytest.raises(ValueError, match='row_weighting_impl="activation"'):
+        convert_to_subchannel_quantization(layer, _recipe())
+
+
 # ---------------------------------------------------------------------------
 # Engine integration
 # ---------------------------------------------------------------------------
