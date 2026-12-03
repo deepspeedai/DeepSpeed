@@ -1663,11 +1663,11 @@ def _affine_resume_batch(engine, step):
     return x, target
 
 
-def _affine_resume_full_tensor(name, value, tp_size):
+def _affine_resume_full_tensor(name, value, tp_size, tp_group):
     if tp_size == 1:
         return value.detach().cpu().clone()
     shards = [torch.empty_like(value) for _ in range(tp_size)]
-    dist.all_gather(shards, value.contiguous(), group=groups.get_tensor_model_parallel_group())
+    dist.all_gather(shards, value.contiguous(), group=tp_group)
     if name == "fc2.bias":
         for shard in shards[1:]:
             torch.testing.assert_close(shard, shards[0])
@@ -1680,6 +1680,8 @@ def _affine_resume_full_tensor(name, value, tp_size):
 def _affine_resume_state(engine, tp_size, gradients=False):
     from deepspeed.utils import safe_get_full_fp32_param, safe_get_full_grad, safe_get_full_optimizer_state
 
+    # The engine's own TP group, which is not the process-wide one when an earlier engine has another TP size.
+    tp_group = engine.mpu.get_tensor_model_parallel_group() if tp_size > 1 else None
     result = {}
     for name, param in engine.module.named_parameters():
         if gradients:
@@ -1692,7 +1694,7 @@ def _affine_resume_state(engine, tp_size, gradients=False):
             }
         for key, value in values.items():
             assert value is not None, (name, key)
-            result[f"{name}/{key}"] = _affine_resume_full_tensor(name, value, tp_size)
+            result[f"{name}/{key}"] = _affine_resume_full_tensor(name, value, tp_size, tp_group)
     result["global_steps"] = engine.global_steps
     if not gradients:
         steps = [state["step"].item() for state in engine.optimizer.optimizer.state.values()]
@@ -1800,6 +1802,31 @@ class TestZero3UniversalCheckpointWithoutTp(DistributedTest):
         for name in expected:
             assert torch.equal(torch.as_tensor(restored[name]), torch.as_tensor(expected[name])), name
         engine.destroy()
+
+
+@pytest.mark.parametrize("tp_sizes", [(2, 4), (4, 2)], ids=["tp2_then_tp4", "tp4_then_tp2"])
+class TestZero3UniversalCheckpointOnOwnTpGroups(DistributedTest):
+    """An engine built after one with another TP size runs on TP groups of its own (#9081).
+    Its ZeRO-3 universal load must take its TP shard with those groups, not the process-wide ones.
+    """
+    world_size = 4
+    reuse_dist_env = False
+
+    def test_restores_saved_state(self, zero3_no_tp_checkpoint, tmpdir, tp_sizes):
+        first_tp_size, tp_size = tp_sizes
+        expected = torch.load(os.path.join(tmpdir, "zero3_saved_state.pt"), weights_only=False)
+        first = _affine_resume_engine(first_tp_size)
+        engine = _affine_resume_engine(tp_size, load_universal=True, zero_stage=3)
+        assert not engine.mpu.process_wide
+        assert groups.get_tensor_model_parallel_world_size() == first_tp_size
+        engine.load_checkpoint(tmpdir, tag="zero3_universal", load_optimizer_states=True)
+        restored = _affine_resume_state(engine, tp_size)
+        assert restored.keys() == expected.keys()
+        # Conversion and restore only copy elements, so every state must come back bit for bit.
+        for name in expected:
+            assert torch.equal(torch.as_tensor(restored[name]), torch.as_tensor(expected[name])), name
+        engine.destroy()
+        first.destroy()
 
 
 class TestAffineMapProducer(DistributedTest):

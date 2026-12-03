@@ -60,12 +60,21 @@ def split_params_grads_into_shared_and_expert_params(
     expert_grads: List[torch.Tensor] = []
     shared_grads: List[torch.Tensor] = []
 
+    from deepspeed.runtime.constants import PIPE_REPLICATED
+    from deepspeed.runtime.utils import is_model_parallel_parameter
+
     for p in group:
         if p.grad is not None:
+            grad = p.grad.to(p.dtype)
+            # Detached/cast grad tensors drop parameter parallel markers that get_weight_norm relies on.
+            if getattr(p, PIPE_REPLICATED, False):
+                setattr(grad, PIPE_REPLICATED, True)
+            if is_model_parallel_parameter(p):
+                grad.tensor_model_parallel = True
             if is_moe_param(p):
-                expert_grads.append(p.grad.to(p.dtype))
+                expert_grads.append(grad)
             else:
-                shared_grads.append(p.grad.to(p.dtype))
+                shared_grads.append(grad)
     return shared_grads, expert_grads
 
 

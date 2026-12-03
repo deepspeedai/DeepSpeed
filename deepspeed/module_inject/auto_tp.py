@@ -431,8 +431,13 @@ class AutoTP():
     def set_tensor_parallel_config(self, mp_size, mp_group):
 
         if self.training_mode:
-            self.mp_group = groups.get_tensor_model_parallel_group()
-            self.mp_size = groups.get_tensor_model_parallel_world_size()
+            # An engine with groups of its own (#9081) passes them; otherwise use the process-wide ones.
+            if mp_group is None:
+                self.mp_group = groups.get_tensor_model_parallel_group()
+                self.mp_size = groups.get_tensor_model_parallel_world_size()
+            else:
+                self.mp_group = mp_group
+                self.mp_size = dist.get_world_size(group=mp_group)
         else:
             self.mp_size = mp_size
             self.mp_group = mp_group
@@ -459,6 +464,8 @@ class AutoTP():
         # and avoid any complex shard-related logic.
         if getattr(child, "replaced", False) == True:
             return
+        if isinstance(child, TensorParallel_Layer):
+            return child
 
         # Skip AutoEP-managed modules (expert weights are EP-sharded, not TP-sharded)
         if getattr(child, "_is_autoep_layer", False):
@@ -529,7 +536,7 @@ class AutoTP():
 
         This method uses TPLayerSpec to determine how to partition the layer.
         """
-        if getattr(child, "replaced", False) == True:
+        if getattr(child, "replaced", False) == True or isinstance(child, TensorParallel_Layer):
             return child
 
         if self._is_vocab_parallel_lm_head(child, name):
@@ -1163,6 +1170,8 @@ class AutoTP():
             self._configure_gathered_column_tie_fallbacks()
 
         for name, child in r_module.named_children():
+            if getattr(child, "ds_autotp_parsed", False) or isinstance(child, TensorParallel_Layer):
+                continue
             if getattr(child, "_is_autoep_layer", False):
                 full_name = prev_name + '.' + name if prev_name else name
                 self._replace_autoep_shared_experts(child, full_name)
