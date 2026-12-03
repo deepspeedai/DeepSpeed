@@ -253,3 +253,49 @@ def test_calc_bw_log_supports_object_and_list_collectives(monkeypatch, comm_op, 
         expected_busbw *= (world_size - 1) / world_size
     assert tput == pytest.approx(expected_tput)
     assert busbw == pytest.approx(expected_busbw)
+
+
+@pytest.mark.parametrize('comm_op, busbw_factor', [('all_reduce', lambda n: 2 * (n - 1) / n),
+                                                   ('all_gather_into_tensor', lambda n: (n - 1) / n)])
+def test_calc_bw_log_uses_subgroup_world_size(monkeypatch, comm_op, busbw_factor):
+    import deepspeed.comm as dist
+    from deepspeed.utils.comms_logging import calc_bw_log
+
+    subgroup = object()
+    subgroup_size = 2
+    global_size = 8
+    monkeypatch.setattr(dist, 'get_world_size', lambda group=None: subgroup_size if group is subgroup else global_size)
+
+    size = 1024
+    duration = 2.0
+    effective_size = size * subgroup_size if comm_op == 'all_gather_into_tensor' else size
+    expected_busbw = effective_size / duration * busbw_factor(subgroup_size) * 8 / 1e6
+
+    _, busbw = calc_bw_log(comm_op, size, duration, group=subgroup)
+    assert busbw == pytest.approx(expected_busbw)
+
+    # Without a group the global world size is still used.
+    _, global_busbw = calc_bw_log(comm_op, size, duration)
+    effective_size = size * global_size if comm_op == 'all_gather_into_tensor' else size
+    assert global_busbw == pytest.approx(effective_size / duration * busbw_factor(global_size) * 8 / 1e6)
+
+
+def test_timed_op_passes_group_to_comms_logger(monkeypatch):
+    from deepspeed.comm import comm
+
+    group = object()
+    logger = SimpleNamespace(enabled=True, prof_all=True, prof_ops=[], debug=False, append=Mock())
+    op_timer = Mock()
+    op_timer.elapsed.return_value = 1.0
+
+    @comm.timed_op
+    def all_reduce(tensor, group=None, prof=False, log_name='all_reduce'):
+        return 'done'
+
+    monkeypatch.setattr(comm, 'cdb', SimpleNamespace(using_mpi=False))
+    monkeypatch.setattr(comm, 'comms_logger', logger)
+    monkeypatch.setattr(comm, 'get_accelerator', lambda: SimpleNamespace(synchronize=lambda: None))
+    monkeypatch.setattr(comm, 'timers', Mock(return_value=op_timer))
+
+    assert all_reduce(torch.ones(4), group=group) == 'done'
+    logger.append.assert_called_once_with('all_reduce', 'all_reduce', 1.0, 16, group=group)
