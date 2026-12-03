@@ -19,9 +19,11 @@ from .ds_aio_constants import *
 class AIOHandle_Engine(object):
 
     def __init__(self, args, tid, read_op):
+        self.tid = tid
         self.ctxt = self._create_context(args, tid, read_op)
 
     def fini(self):
+        start_time = time.time()
         for buf in [BUFFER, BOUNCE_BUFFER]:
             if self.ctxt[buf] is not None:
                 if self.ctxt[USE_CPU_LOCKED_TENSOR]:
@@ -29,6 +31,7 @@ class AIOHandle_Engine(object):
 
                 self.ctxt[buf].detach()
                 self.ctxt[buf] = None
+        task_log(self.tid, f'Freed buffers in {time.time() - start_time:.3f} sec')
 
     def read(self, args, tid, loop_id):
         handle = self.ctxt[HANDLE]
@@ -97,6 +100,13 @@ class AIOHandle_Engine(object):
                                                         not args.sequential_requests, io_parallel)
         task_log(tid, 'Created DeepNVMe handle engine')
 
+        def new_cpu_buffer():
+            if args.buffer_lock is None:
+                return create_page_locked_tensor(args.io_size, args.use_accelerator_pin_memory, handle)
+            return handle.new_cpu_io_tensor(args.io_size, torch.empty(0, dtype=torch.uint8), args.buffer_lock,
+                                            args.huge_pages, args.populate)
+
+        start_time = time.time()
         bounce_buffer = None
         if args.gpu:
             device_name = get_accelerator().device_name(device_id)
@@ -104,10 +114,10 @@ class AIOHandle_Engine(object):
             if gds:
                 handle.pin_device_tensor(buffer)
             elif not args.slow_bounce_buffer:
-                bounce_buffer = create_page_locked_tensor(args.io_size, args.use_accelerator_pin_memory, handle)
+                bounce_buffer = new_cpu_buffer()
         else:
-            buffer = create_page_locked_tensor(args.io_size, args.use_accelerator_pin_memory, handle)
-        task_log(tid, f'Allocate tensor of size {args.io_size} bytes')
+            buffer = new_cpu_buffer()
+        task_log(tid, f'Allocate tensor of size {args.io_size} bytes in {time.time() - start_time:.3f} sec')
 
         ctxt = {}
         ctxt[FILE] = filenames
