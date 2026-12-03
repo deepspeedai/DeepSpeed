@@ -393,13 +393,15 @@ class TestSegkiRefreshDispatcher:
     It must never name a backend-internal hook."""
 
     @staticmethod
-    def _model_with_ops(*ops):
+    def _model_with_ops(*ops, op_attr="_ki_gdn_op"):
         root = torch.nn.Sequential(*(torch.nn.Linear(2, 2) for _ in ops))
         for module, op in zip(root, ops):
-            module._ki_gdn_op = op
+            setattr(module, op_attr, op)
         return root
 
-    def test_calls_refresh_weights_on_every_distinct_handle(self):
+    @pytest.mark.parametrize("op_attr",
+                             ["_ki_dual_op", "_ki_gdn_op", "_ki_attn_op", "_ki_qkv_op", "_ki_norm_op", "_ki_gemm_op"])
+    def test_calls_refresh_weights_on_every_distinct_handle(self, op_attr):
         from deepspeed.module_inject.segment_ki import segki_refresh
 
         refreshed = []
@@ -412,7 +414,9 @@ class TestSegkiRefreshDispatcher:
         op_a, op_b = _Op(), _Op()
         # two carriers share op_a (same handle injected on several modules),
         # one carries op_b — op_a must be called exactly once
-        model = self._model_with_ops(op_a, op_a, op_b)
+        model = self._model_with_ops(op_a, op_a, op_b, op_attr=op_attr)
+        model[1]._ki_attn_op = op_a
+        model[2]._ki_norm_op = op_b
         segki_refresh(model)
         assert refreshed == [op_a, op_b]
 

@@ -802,7 +802,7 @@ def segki_refresh(model: torch.nn.Module) -> None:
         for attr in ("_ki_tp_cat_w", "_ki_attn_cat_w", "_ki_conv_w_local", "_ki_gates_cache"):
             if hasattr(module, attr):
                 delattr(module, attr)
-        for attr in ("_ki_gdn_op", "_ki_dual_op"):
+        for attr in _INJECTION_MARKERS:
             backend_op = getattr(module, attr, None)
             if backend_op is not None and backend_op not in backend_ops:
                 backend_ops.append(backend_op)

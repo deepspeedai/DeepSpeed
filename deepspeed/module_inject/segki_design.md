@@ -102,10 +102,10 @@ the opbuilder boundary the cache lives on:
   method; what it clears and how is private knowledge (the FusedGLU
   backend's `refresh_weights` drops its concat cache via a file-private
   helper — nothing non-contractual is exported). `segki_refresh()` walks the
-  injected modules, collects every opbuilder handle (`_ki_gdn_op`,
-  `_ki_dual_op`), and calls `refresh_weights()` on each — it names no
-  backend-internal hook. A stateless backend simply does not implement it
-  (hasattr discovery): *no derived state, no refresh obligation; own a
+  injected modules, collects the backend handles listed in
+  `_INJECTION_MARKERS`, and calls `refresh_weights()` once per distinct
+  handle. It names no backend-internal hook. A stateless backend simply
+  does not implement it (hasattr discovery): *no derived state, no refresh obligation; own a
   cache, own its invalidation.*
 
 `segki_refresh()` (engine entry: `refresh_weights`) is the pure dispatcher
@@ -239,26 +239,22 @@ conv1d) must stay replicated — AutoTP specs mark them `partition_type:
 "skip"`; a guard raises if they are sharded. Per-rank in_proj sharding (the
 better TP efficiency end state) retires this guard.
 
-### 3.7 Injection is model-agnostic: structural discovery + config cross-check
+### 3.7 Injection is model-agnostic: structural discovery and admission checks
 
-Injection never dispatches on model names. Installers walk `model.modules()`
-and match **structural signatures** — attribute sets (`in_proj_qkv/z/b/a`
-identifies a GDN segment), protocol shapes (`q_norm`/`k_norm` as modules,
-norms with weight+eps), base-class isinstance for collective points — then
-cross-check the config's own declaration (`config.layer_types[i]` must say
-`full_attention` before an attention installer may take the module). The
-replacement installed is per **segment type**, not per model: the fused
-forward mirrors that segment family's native flow. A model is supported iff
-every segment type it contains has an injection path — new models reusing
-known segments are near-zero cost.
+Installers discover candidates by structural signatures rather than model
+names. Admission checks currently vary by path: GLU discovery verifies SiLU
+activation; decode-attention installation checks `config.layer_types` when
+present, but accepts a structural match when it is absent; GDN discovery
+and installation do not perform a config-identity check. Fused-norm
+installation checks the supported `block_type` values.
 
-Discipline: a structural match is necessary, not sufficient. A future model
-with the same attribute names but different gating semantics would match
-structurally and be **silently mis-injected** (wrong numbers, no error — the
-same failure class as §3.6). Hence: every installer includes the config-level
-identity cross-check, and a new model family must pass greedy parity (§6)
-before its structural hits are trusted — structure grants injection
-eligibility, parity confirms semantic equivalence.
+These checks are not a universal semantic-identity guarantee. Same-shaped
+blocks with different semantics are not necessarily rejected.
+
+Design policy: a structural match establishes a candidate, not semantic
+equivalence. For each new model family, inspect its segment semantics,
+add an appropriate identity check where needed, and require greedy parity
+(§6) before treating its structural matches as supported.
 
 ### 3.8 Dual train/rollout without phase switches
 
@@ -282,7 +278,7 @@ answered it differently:
   implementation and map checkpoint parameters into it. Model knowledge is
   explicit, one policy directory per family.
 - **segKI**: no model list at all. Injection discovers segments by structural
-  signature (attribute sets, cross-checked against `config.layer_types`) and
+  signature, with path-specific admission checks (§3.7), and
   replaces forwards in place; model knowledge is pushed down to per-segment
   protocol contracts.
 
@@ -300,9 +296,10 @@ domain: V1/V2 are pure inference engines that load weights once — segKI lives
 in the RL train/rollout alternation, which is why it carries §2.3
 storage-agnosticity, §2.4 refresh, and the arena/reshard handshake at all.
 Conversely, V2's ragged continuous-batch scheduling is what segKI currently
-approximates with graph capture. segKI's structural discovery + `layer_types`
-cross-check is effectively V1's "trust the user's injection_policy" replaced
-by "trust the model's own config declaration".
+approximates with graph capture. segKI uses structural discovery with
+path-specific checks rather than V1's user-supplied injection policy;
+config declarations constrain admission only where an installer checks them
+(§3.7).
 
 ### Possible evolution: declarative segment manifests (a possibility, not a plan)
 
@@ -341,8 +338,18 @@ admission, never correctness.
 1. Read the 7 `kernel_reference.py` functions — that is the entire math contract.
 2. Implement the 10 interface methods behind a builder
    (`get_accelerator().create_op_builder(...)` discovery).
-3. `hasattr` discovery means partial implementations degrade to eager fallback
-   — ship the high-value ops first (grouped_linear, decode_attn).
+3. Partial implementations are supported only where the installer or call
+   site explicitly checks for the method. Missing methods do not
+   universally fall back to eager execution.
+
+   In particular, a non-null backend attached to a GDN block must provide
+   `grouped_linear` and `gdn_gates` for the native bf16 paths: those call
+   sites do not check method availability. Implementing only
+   `grouped_linear` and `decode_attn` is therefore insufficient for models
+   containing injected GDN blocks.
+
+   `repeat_qk`, `gated_norm`, and `gdn_recurrent_step` have explicit
+   availability checks and alternative paths.
 4. Validate against the reference tests (they are device-agnostic) and the
    greedy-parity harness (§6).
 
@@ -362,9 +369,9 @@ admission, never correctness.
 1. Audit its segment composition (§3.7): every segment type needs an
    existing injection path. If all segments are known types, wiring is
    config-only — no code.
-2. For each structural hit, verify the config identity check matches the
-   model's `layer_types`/`block_type` declarations; extend the cross-check
-   if the family declares itself differently.
+2. For each structural hit, verify semantic compatibility and inspect the
+   admission checks actually implemented by that installer (§3.7). Do not
+   assume a config-identity check exists; add one where needed.
 3. If the model redefines a segment's math (new attention variant, new
    linear-attention recurrence), that is a new op family: follow "Adding a
    kernel" above — reference first, kernel second, new `m.def`/opbuilder type
