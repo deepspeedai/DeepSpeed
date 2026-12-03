@@ -892,7 +892,8 @@ class PackedTilePlan:
     the boundaries back from the device once per step and uploads each tile's metadata once.
     """
 
-    __slots__ = ("cu_host", "tiles", "fwd_tiles", "chain_plans", "tile_cu", "tile_cu_cpu", "tile_max", "tile_extras")
+    __slots__ = ("cu_host", "local_tiles", "tiles", "fwd_tiles", "chain_plans", "tile_cu", "tile_cu_cpu", "tile_max",
+                 "tile_extras")
 
 
 _PACKED_PLAN_CACHE_SIZE = 8
@@ -908,15 +909,15 @@ def _upload(cpu_tensor, device):
 
 
 def _build_packed_tile_plan(cu_seqlens, device, shards, token_budget, tile_forward, fwd_tile_size, fwd_shards,
-                            chain_tile_fn, chain_token_budget, chain_align, tile_kwargs_fn):
+                            chain_tile_fn, chain_token_budget, chain_align, tile_kwargs_fn, agreed_tiles=None):
     plan = PackedTilePlan()
     plan.cu_host = host_cu_seqlens(cu_seqlens)
-    tiles = plan_packed_tiles(plan.cu_host, shards=shards, token_budget=token_budget)
+    plan.local_tiles = plan_packed_tiles(plan.cu_host, shards=shards, token_budget=token_budget)
     # Agree before the single-sample shortcut: a one-sample rank still has to
     # enter the MIN all_reduce its multi-sample peers are waiting in. Its
     # local count of 1 is also the right vote, since packed tiling cannot
     # split a sample, so every rank then merges down to one tile.
-    plan.tiles = _agree_packed_tile_count(tiles, device)
+    plan.tiles = (agreed_tiles if agreed_tiles is not None else _agree_packed_tile_count(plan.local_tiles, device))
     plan.chain_plans = {}
     if chain_tile_fn is not None:
         plan.chain_plans = _plan_packed_chains(plan.tiles, chain_token_budget, chain_align)
@@ -957,11 +958,19 @@ def get_packed_tile_plan(cu_seqlens,
     key = (id(cu_seqlens), shards, token_budget, bool(tile_forward), fwd_tile_size, fwd_shards, chain_tile_fn,
            chain_token_budget, chain_align, tile_kwargs_fn)
     hit = _packed_plan_cache.get(key)
+    agreed_tiles = None
     if hit is not None and hit[0] is cu_seqlens and hit[1] == cu_seqlens._version:
-        _packed_plan_cache.move_to_end(key)
-        return hit[2]
+        cached = hit[2]
+        # Every call enters the tile-count collective, cached or not, so every rank makes the same number of
+        # all_reduces per call. A cached plan is reused only if the peers still agree on the same tiles; otherwise the
+        # plan is rebuilt from the agreed tiles without a second collective.
+        agreed_tiles = _agree_packed_tile_count(cached.local_tiles, device)
+        if agreed_tiles == cached.tiles:
+            _packed_plan_cache.move_to_end(key)
+            return cached
     plan = _build_packed_tile_plan(cu_seqlens, device, shards, token_budget, tile_forward, fwd_tile_size, fwd_shards,
-                                   chain_tile_fn, chain_token_budget, chain_align, tile_kwargs_fn)
+                                   chain_tile_fn, chain_token_budget, chain_align, tile_kwargs_fn,
+                                   agreed_tiles=agreed_tiles)
     _packed_plan_cache[key] = (cu_seqlens, cu_seqlens._version, plan)
     _packed_plan_cache.move_to_end(key)
     while len(_packed_plan_cache) > _PACKED_PLAN_CACHE_SIZE:
