@@ -19,7 +19,8 @@ import torch
 import deepspeed
 import deepspeed.comm as dist
 from deepspeed.runtime.checkpoint_engine.checkpoint_engine import CheckpointCommitInfo
-from deepspeed.runtime.checkpoint_engine.decoupled_checkpoint_engine import (CheckpointSize, DecoupledCheckpointEngine)
+from deepspeed.runtime.checkpoint_engine.decoupled_checkpoint_engine import (CheckpointSize, DecoupledCheckpointEngine,
+                                                                             DecoupledEvent)
 
 from unit.common import DistributedTest
 from unit.simple_model import SimpleModel, random_dataloader
@@ -35,6 +36,40 @@ class _AliveProcess:
 
     def is_alive(self):
         return True
+
+
+class _DiesAfterProcess:
+    """Reports alive for the first `alive_checks` health checks, then dead."""
+
+    def __init__(self, alive_checks):
+        self.remaining = alive_checks
+
+    def is_alive(self):
+        self.remaining -= 1
+        return self.remaining >= 0
+
+
+class _NeverSetEvent:
+    """An mp.Event the writer never sets: wait(timeout) returns False, as on a real timeout."""
+
+    def __init__(self):
+        self.wait_calls = 0
+
+    def wait(self, timeout=None):
+        self.wait_calls += 1
+        return False
+
+    def clear(self):
+        pass
+
+
+class _RecordingQueue:
+
+    def __init__(self):
+        self.items = []
+
+    def put(self, item):
+        self.items.append(item)
 
 
 def _make_engine(ckpt_process, size_known):
@@ -68,23 +103,25 @@ class TestDecoupledCommitErrorPropagation(DistributedTest):
         with pytest.raises(RuntimeError, match="not running" if writer else "failed on another rank"):
             engine.commit(info)
 
-    def test_writer_timeout_raises_on_every_rank(self):
+    @pytest.mark.parametrize("failure", ["timeout", "died_while_waiting"])
+    def test_writer_wait_failure_raises_on_every_rank(self, failure):
         writer = dist.get_rank() == 0
-        engine, info = _make_engine(_AliveProcess() if writer else None, size_known=True)
         if writer:
-
-            class _Queue:
-
-                def put(self, item):
-                    pass
-
-            def _timeout(*args, **kwargs):
-                raise RuntimeError("[DecoupledCheckpointEngine] Checkpoint commit timed out")
-
-            engine.save_queue = _Queue()
-            engine._wait_for_event_with_timeout = _timeout
-        with pytest.raises(RuntimeError, match="timed out" if writer else "failed on another rank"):
+            # The writer stays alive (or dies after the health check) and never signals save_event.
+            # Event.wait(timeout) returning False is how a real mp.Event reports a timeout, so the
+            # engine's own timeout loop runs to completion without any wall-clock wait.
+            process = _AliveProcess() if failure == "timeout" else _DiesAfterProcess(alive_checks=1)
+            engine, info = _make_engine(process, size_known=True)
+            engine.save_event = _NeverSetEvent()
+            engine.save_queue = _RecordingQueue()
+        else:
+            engine, info = _make_engine(None, size_known=True)
+        expected = {"timeout": "timed out", "died_while_waiting": "died unexpectedly"}[failure]
+        with pytest.raises(RuntimeError, match=expected if writer else "failed on another rank"):
             engine.commit(info)
+        if writer:
+            assert [event for _, event in engine.save_queue.items] == [DecoupledEvent.COMMIT_EVENT]
+            assert engine.save_event.wait_calls > 0
 
     def test_successful_commit_returns_on_every_rank(self):
         engine, info = _make_engine(None, size_known=True)
