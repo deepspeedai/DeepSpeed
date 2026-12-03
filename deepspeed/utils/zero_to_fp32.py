@@ -161,7 +161,10 @@ def parse_model_states(files):
             print("Found buffers:", buffer_names)
 
         # recover just the buffers while restoring them to fp32 if they were saved in fp16
-        buffers = {k: v.float() for k, v in state_dict["module"].items() if k in buffer_names}
+        buffers = {
+            k: v.float() if v.is_floating_point() else v
+            for k, v in state_dict["module"].items() if k in buffer_names
+        }
         param_shapes = state_dict[PARAM_SHAPES]
 
         # collect parameters that are included in param_shapes
@@ -586,9 +589,13 @@ def _get_fp32_state_dict_from_zero3_checkpoint(world_size, fp32_flat_groups, zer
     return state_dict
 
 
-def to_torch_tensor(state_dict, return_empty_tensor=False, dtype=None):
+def to_torch_tensor(state_dict, return_empty_tensor=False, dtype=None, share_tensors=True):
     """
     Convert state_dict of GatheredTensor to torch tensor
+
+    ``share_tensors=False`` gives every entry its own storage, copying tied parameters instead of
+    mapping them onto one tensor. safetensors refuses to serialize tensors that share storage, so the
+    ``safe_serialization`` path needs the copies; the pickle path keeps sharing them.
     """
     if dtype is not None:
         dtype = _resolve_output_dtype(dtype)
@@ -599,14 +606,27 @@ def to_torch_tensor(state_dict, return_empty_tensor=False, dtype=None):
         tensor_id = id(tensor)
         if tensor_id in converted_tensors:  # shared tensors
             shared_tensor = torch_state_dict[converted_tensors[tensor_id]]
-            torch_state_dict[name] = shared_tensor
+            if share_tensors:
+                torch_state_dict[name] = shared_tensor
+            elif return_empty_tensor:
+                # The sizing pass only needs shapes, and a shared entry still has to
+                # count separately because the copies really are written. Allocate a
+                # placeholder rather than cloning one, so planning a sharded save of a
+                # tied GB-scale embedding does not touch a second full-size buffer.
+                torch_state_dict[name] = torch.empty(shared_tensor.shape, dtype=shared_tensor.dtype)
+            else:
+                torch_state_dict[name] = shared_tensor.clone()
         else:
             converted_tensors[tensor_id] = name
+            # Keep exact buffer values (such as integer indices and boolean masks) in
+            # both the shard-size estimate and the materialized checkpoint.
+            target_dtype = dtype if tensor.dtype.is_floating_point else None
             if return_empty_tensor:
-                torch_state_dict[name] = torch.empty(tensor.shape, dtype=dtype or tensor.dtype)
+                torch_state_dict[name] = torch.empty(tensor.shape, dtype=target_dtype or tensor.dtype)
             else:
                 contiguous_tensor = tensor.contiguous()
-                torch_state_dict[name] = contiguous_tensor.to(dtype=dtype) if dtype else contiguous_tensor
+                torch_state_dict[name] = contiguous_tensor.to(
+                    dtype=target_dtype) if target_dtype else contiguous_tensor
     return torch_state_dict
 
 
@@ -688,8 +708,10 @@ def convert_zero_checkpoint_to_state_dict(checkpoint_dir,
 
     Args:
         - ``checkpoint_dir``: path to the desired checkpoint folder. (one that contains the tag-folder, like ``global_step14``)
-        - ``output_dir``: directory for the PyTorch state_dict output files
-        - ``dtype``: output tensor dtype. Supports float32, float16, and bfloat16 as strings or torch dtypes.
+        - ``output_dir``: directory for the output files. Previous converter-generated
+          weights, indexes, and shards in either format are replaced; unrelated files are preserved.
+        - ``dtype``: output floating-point tensor dtype. Supports float32, float16, and bfloat16 as strings or torch dtypes.
+          Non-floating-point buffers retain their dtype.
         - ``max_shard_size``: the maximum size for a checkpoint before being sharded, default value is 5GB
         - ``safe_serialization``:  whether to save the model using `safetensors` or the traditional PyTorch way (that uses `pickle`).
         - ``tag``: checkpoint tag used as a unique identifier for checkpoint. If not provided will attempt to load tag in the file named ``latest`` in the checkpoint folder, e.g., ``global_step14``
@@ -723,7 +745,10 @@ def convert_zero_checkpoint_to_state_dict(checkpoint_dir,
     if max_shard_size is not None:
         filename_pattern = weights_name.replace(".bin", "{suffix}.bin").replace(".safetensors", "{suffix}.safetensors")
         # an memory-efficient approach for sharding
-        empty_state_dict = to_torch_tensor(state_dict, return_empty_tensor=True, dtype=dtype)
+        empty_state_dict = to_torch_tensor(state_dict,
+                                           return_empty_tensor=True,
+                                           dtype=dtype,
+                                           share_tensors=not safe_serialization)
         state_dict_split = split_torch_state_dict_into_shards(empty_state_dict,
                                                               filename_pattern=filename_pattern,
                                                               max_shard_size=max_shard_size)
@@ -738,7 +763,7 @@ def convert_zero_checkpoint_to_state_dict(checkpoint_dir,
     filename_to_tensors = state_dict_split.filename_to_tensors.items()
     for shard_file, tensors in tqdm(filename_to_tensors, desc="Saving checkpoint shards"):
         shard_state_dict = {tensor_name: state_dict[tensor_name] for tensor_name in tensors}
-        shard_state_dict = to_torch_tensor(shard_state_dict, dtype=dtype)
+        shard_state_dict = to_torch_tensor(shard_state_dict, dtype=dtype, share_tensors=not safe_serialization)
         output_path = os.path.join(output_dir, shard_file)
         if safe_serialization:
             save_file(shard_state_dict, output_path, metadata={"format": "pt"})
@@ -752,16 +777,34 @@ def convert_zero_checkpoint_to_state_dict(checkpoint_dir,
         gc.collect()
 
     # Save index if sharded
+    output_files = set(state_dict_split.filename_to_tensors)
     if state_dict_split.is_sharded:
         index = {
             "metadata": state_dict_split.metadata,
             "weight_map": state_dict_split.tensor_to_filename,
         }
-        save_index_file = "model.safetensors.index.json" if safe_serialization else "pytorch_model.bin.index.json"
-        save_index_file = os.path.join(output_dir, save_index_file)
-        with open(save_index_file, "w", encoding="utf-8") as f:
+        index_name = "model.safetensors.index.json" if safe_serialization else "pytorch_model.bin.index.json"
+        output_files.add(index_name)
+        with open(os.path.join(output_dir, index_name), "w", encoding="utf-8") as f:
             content = json.dumps(index, indent=2, sort_keys=True) + "\n"
             f.write(content)
+
+    # Retire old exports only after all new shards and their index have been saved.
+    # Both formats must be cleaned up because readers may prefer the other format.
+    weights_files = {
+        "pytorch_model.bin",
+        "pytorch_model.bin.index.json",
+        "model.safetensors",
+        "model.safetensors.index.json",
+    }
+    shard_pattern = re.compile(
+        r"(?:pytorch_model-[0-9]{5,}-of-[0-9]{5,}\.bin|model-[0-9]{5,}-of-[0-9]{5,}\.safetensors)")
+    with os.scandir(output_dir) as entries:
+        for entry in entries:
+            if entry.name in output_files or not entry.is_file():
+                continue
+            if entry.name in weights_files or shard_pattern.fullmatch(entry.name):
+                os.remove(entry.path)
 
 
 def convert_zero_checkpoint_to_fp32_state_dict(checkpoint_dir,

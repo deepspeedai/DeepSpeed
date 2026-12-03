@@ -23,7 +23,7 @@ from .linear import zero3_linear_wrap
 
 from deepspeed.utils import groups
 import deepspeed
-from ..utils import see_memory_usage, get_only_unique_item
+from ..utils import see_memory_usage, get_only_unique_item, view_as_uint8
 from deepspeed.runtime.zero.config import DeepSpeedZeroConfig
 from deepspeed.runtime.zero.utils import assert_ints_same_as_other_ranks, is_zero_param
 from deepspeed.runtime.zero.offload_config import OffloadDeviceEnum
@@ -36,6 +36,7 @@ from deepspeed.accelerator import get_accelerator
 from ..swap_tensor.partitioned_param_swapper import AsyncPartitionedParameterSwapper, PartitionedParamStatus
 from deepspeed.inference.quantization.utils import _quantize_param, WEIGHT_QUANTIZATION_LAYERS, wrap_quantized_functional, wrap_load_from_state_dict
 from deepspeed.runtime.torch_autocast import sort_dtypes, get_comm_dtype, has_comm_dtype
+from deepspeed.runtime.keep_in_fp32 import KEEP_IN_FP32_AUTO, keep_in_fp32_pattern, keep_tensors_in_fp32
 
 partitioned_param_data_shape = [0]
 zero_init_context = 0
@@ -126,11 +127,6 @@ def print_rank_0(message, debug=False, force=False):
     rank = dist.get_rank()
     if rank == 0 and (debug or force):
         print(message)
-    # other variations
-    # - print for all ranks w/o interleaving
-    # printflock(f"[{rank}] {message}")
-    # - print to log file per rank
-    # log_rank_file(rank, message)
 
 
 def debug_rank0(msg: str) -> None:
@@ -266,7 +262,7 @@ def zero_wrapper_for_fp_tensor_constructor(fn: Callable, target_fp_dtype: torch.
         if kwargs.get("device", None) is None and target_device is not None:
             kwargs['device'] = target_device
         tensor: Tensor = fn(*args, **kwargs)
-        if target_fp_dtype is not None and tensor.is_floating_point():
+        if target_fp_dtype is not None and kwargs.get("dtype") is None and tensor.is_floating_point():
             tensor.data = tensor.data.to(target_fp_dtype)
 
         return tensor
@@ -284,7 +280,7 @@ def get_new_tensor_fn_for_dtype(target_fp_dtype: torch.dtype, target_device: tor
         else:
             tensor = _orig_torch_empty(0, device=target_device).new_empty(*args, **kwargs)
 
-        if tensor.is_floating_point() and target_fp_dtype is not None:
+        if tensor.is_floating_point() and target_fp_dtype is not None and kwargs.get("dtype") is None:
             tensor = tensor.to(target_fp_dtype)
 
         return tensor
@@ -405,8 +401,8 @@ class InsertPostInitMethodToModuleSubClasses(object):
             else:
                 self.dtype = torch.float
         else:
-            self.dtype = dtype or torch.float16 if get_accelerator().is_fp16_supported(
-            ) else torch.bfloat16 if get_accelerator().is_bf16_supported else torch.float32
+            self.dtype = dtype or (torch.float16 if get_accelerator().is_fp16_supported() else
+                                   torch.bfloat16 if get_accelerator().is_bf16_supported() else torch.float32)
 
     def _enable_mem_efficient_linear(self):
         print_rank_0(
@@ -467,7 +463,7 @@ class InsertPostInitMethodToModuleSubClasses(object):
                     fn_to_apply(module_to_apply_fn_to)
 
                     for param in params_to_apply_fn_to:
-                        dist.broadcast(param.data.view(torch.uint8), 0, group=param.ds_process_group)
+                        dist.broadcast(view_as_uint8(param.data), 0, group=param.ds_process_group)
 
                     for param in params_to_apply_fn_to:
                         param.partition(has_been_updated=True)
@@ -636,6 +632,31 @@ class InsertPostInitMethodToModuleSubClasses(object):
     def _add_tensor_creation_wrappers(self):
         if DeepSpeedTensorOverride.dtype in self.tensor_overrides:
             target_fp_dtype = self.dtype
+
+            # A parent's constructor may replace or add a child's parameter after the child was
+            # partitioned, so _post_init_method never sees it. Mark it to take the Init dtype when it is
+            # converted later, like every parameter _post_init_method converts.
+            def remember_init_dtype(module, name, param):
+                if param is not None and not is_zero_param(param) and param.is_floating_point():
+                    param._ds_zero_init_dtype = target_fp_dtype
+
+            register_hook = getattr(torch.nn.modules.module, "register_module_parameter_registration_hook", None)
+            if register_hook is not None:
+                self._replacement_hook = register_hook(remember_init_dtype)
+                self._orig_register_parameter = None
+            else:
+                # PyTorch < 2.5 lacks register_module_parameter_registration_hook; wrap register_parameter instead.
+                orig_register_parameter = torch.nn.modules.module.Module.register_parameter
+                self._orig_register_parameter = orig_register_parameter
+                self._replacement_hook = None
+
+                @functools.wraps(orig_register_parameter)
+                def wrapped_register_parameter(module, name, param):
+                    result = orig_register_parameter(module, name, param)
+                    remember_init_dtype(module, name, param)
+                    return result
+
+                torch.nn.modules.module.Module.register_parameter = wrapped_register_parameter
         else:
             target_fp_dtype = None
         if DeepSpeedTensorOverride.device in self.tensor_overrides:
@@ -671,6 +692,13 @@ class InsertPostInitMethodToModuleSubClasses(object):
                                                              target_device=target_device)
 
     def _remove_tensor_creation_wrappers(self):
+        if DeepSpeedTensorOverride.dtype in self.tensor_overrides:
+            if self._replacement_hook is not None:
+                self._replacement_hook.remove()
+                self._replacement_hook = None
+            if self._orig_register_parameter is not None:
+                torch.nn.modules.module.Module.register_parameter = self._orig_register_parameter
+                self._orig_register_parameter = None
         torch.Tensor.__new__ = torch.Tensor.__old_new__
         torch.tensor = _orig_torch_tensor
         torch.empty = _orig_torch_empty
@@ -1001,7 +1029,12 @@ class Init(InsertPostInitMethodToModuleSubClasses):
             enabled (bool, optional): If ``False``, this context has no
                 effect. Defaults to ``True``.
             dtype (``dtype``, optional): Can be used to change the data type of the parameters.
-                Supported options are ``torch.half`` and ``torch.float``. Defaults to ``None``
+                Floating-point tensor constructors without an explicit ``dtype`` use this type.
+                Supported options are ``torch.half``, ``torch.float16``, ``torch.float`` and
+                ``torch.bfloat16``. A parameter the context marked before conversion (for example one a
+                parent constructor added to an already-partitioned child) is converted to the marked Init
+                dtype, even when a later conversion passes a different explicit ``dtype``.
+                Defaults to ``None``
             mpu (``object``, optional): A model parallelism unit object that implements get_{model,data}_parallel_{rank,group,world_size}.
             zero_param_parallel_group(``object``, optional): Parallel (comm) group for dual partitioning of ZeRO params.
             zero_quantized_weights (bool, optional): If ``True``, turn on quantized weights in all gather weights. Default is ``False``
@@ -1080,6 +1113,8 @@ class Init(InsertPostInitMethodToModuleSubClasses):
 
         self.tensor_overrides = tensor_overrides
         super().__init__(enabled=enabled, mem_efficient_linear=mem_efficient_linear, ds_config=_ds_config, dtype=dtype)
+        # Parameters and buffers the model names for fp32 (deepspeed/runtime/keep_in_fp32.py).
+        self.keep_in_fp32_modules = (_ds_config.keep_in_fp32_modules if _ds_config is not None else KEEP_IN_FP32_AUTO)
         if not dist.is_initialized():
             init_distributed()
             assert dist.is_initialized(), "Parameters cannot be scattered without initializing deepspeed.comm"
@@ -1172,10 +1207,14 @@ class Init(InsertPostInitMethodToModuleSubClasses):
         else:
             self.param_swapper = None
 
-        # If we are provided an already-allocated module to prepare.
+        # If we are provided an already-allocated module to prepare. Honoring the recorded dtype here
+        # keeps a parameter the context marked (for example, a bias a parent constructor added to an
+        # already-partitioned child) consistent with the Init dtype even when this call runs before
+        # deepspeed.initialize converts the same model again.
         if module is not None:
             assert isinstance(module, torch.nn.Module)
-            self._convert_to_zero_parameters(module.parameters(recurse=True))
+            self._convert_to_zero_parameters(module.parameters(recurse=True), apply_init_dtype=True)
+            self._keep_in_fp32(module)
 
         self.use_all_gather_into_tensor = dist.has_all_gather_into_tensor()
         if not self.use_all_gather_into_tensor:
@@ -1197,17 +1236,19 @@ class Init(InsertPostInitMethodToModuleSubClasses):
         self._convert_to_deepspeed_param(param)
         partition_group = self.get_partition_dp_group(param)
         if dist.get_world_group() == partition_group:
-            dist.broadcast(param.data.view(torch.uint8), 0, partition_group)
+            dist.broadcast(view_as_uint8(param.data), 0, partition_group)
         else:
-            dist.broadcast(param.data.view(torch.uint8), dist.get_global_rank(partition_group, 0), partition_group)
+            dist.broadcast(view_as_uint8(param.data), dist.get_global_rank(partition_group, 0), partition_group)
         param.partition()
+        param.__dict__.pop("_ds_zero_init_dtype", None)
 
-    def _convert_to_zero_parameters(self, param_list):
+    def _convert_to_zero_parameters(self, param_list, apply_init_dtype=False):
         for param in param_list:
             if is_zero_param(param):
                 continue
 
-            param.data = param.data.to(self.local_device)
+            dtype = getattr(param, "_ds_zero_init_dtype", None) if apply_init_dtype else None
+            param.data = param.data.to(self.local_device, dtype=dtype)
             self._zero_init_param(param)
 
     def _validate_remote_device(self, remote_device, ds_config):
@@ -1226,7 +1267,6 @@ class Init(InsertPostInitMethodToModuleSubClasses):
                 f'"nvme_path" in DeepSpeed Config cannot be None if remote device is {OffloadDeviceEnum.nvme}'
 
     def _post_init_method(self, module):
-        #see_memory_usage(f"Before converting params in {module.__class__.__name__}", force=False)
         print_rank_0(f'Converting Params in {module.__class__.__name__}', force=False)
         see_memory_usage(f"Before converting and partitioning params in {module.__class__.__name__}", force=False)
 
@@ -1238,6 +1278,11 @@ class Init(InsertPostInitMethodToModuleSubClasses):
                 if not get_accelerator().on_accelerator(param):
                     param.data = param.data.to(self.local_device)
 
+                # Constructors keep an explicit dtype, but ZeRO-3 flattens parameters into buffers of one dtype.
+                if (self.tensor_overrides and DeepSpeedTensorOverride.dtype in self.tensor_overrides
+                        and param.is_floating_point() and param.dtype != self.dtype):
+                    param.data = param.data.to(self.dtype)
+
                 if name == 'weight' and self.quantized_initialization and type(module) in WEIGHT_QUANTIZATION_LAYERS:
                     _quantize_param(param, self.quantized_initialization)
 
@@ -1248,6 +1293,30 @@ class Init(InsertPostInitMethodToModuleSubClasses):
         see_memory_usage(
             f"Param count {InsertPostInitMethodToModuleSubClasses.num_module_elements}. After converting and partitioning params in {module.__class__.__name__}",
             force=False)
+
+        # A transformers model's fp32 list is complete once its own __init__ has run, which is now. Its
+        # submodules were partitioned already, so their partitions are converted in place, before any
+        # checkpoint is loaded into them.
+        self._keep_in_fp32(module)
+
+    def _keep_in_fp32(self, module):
+        """Convert the parameters and buffers of ``module`` that it names for fp32 (keep_in_fp32.py)."""
+        pattern = keep_in_fp32_pattern(module, self.keep_in_fp32_modules, self.dtype)
+        if pattern is None:
+            return
+        # Offloaded parameter partitions live in one flat CPU or NVMe buffer of the training dtype, so
+        # only buffers are kept in fp32 then.
+        params_offloaded = self.remote_device != self.local_device
+        num_params, num_buffers = keep_tensors_in_fp32(module, pattern, include_params=not params_offloaded)
+        if params_offloaded and not getattr(Init, "_warned_keep_in_fp32_offload", False):
+            logger.warning("data_types.keep_in_fp32_modules: parameters offloaded to "
+                           f"{self.remote_device} stay {self.dtype}; only buffers are kept in fp32")
+            Init._warned_keep_in_fp32_offload = True
+        if num_params or num_buffers:
+            print_rank_0(
+                f"keep_in_fp32_modules: {num_params} parameters and {num_buffers} buffers of "
+                f"{module.__class__.__name__} kept in fp32",
+                force=False)
 
     def _convert_to_deepspeed_param(self, param):
 
@@ -1427,6 +1496,15 @@ class Init(InsertPostInitMethodToModuleSubClasses):
 
         def _all_gather_coalesced(params, world_size, rank_in_group, use_secondary_tensor, ds_process_group, quantize):
             if self.use_all_reduce_for_fetch_params and not quantize and not use_secondary_tensor:
+                dtypes = {p.ds_tensor.dtype for p in params}
+                if len(dtypes) > 1:
+                    # Parameters kept in fp32 (data_types.keep_in_fp32_modules) next to bf16/fp16 ones:
+                    # one flat buffer and one all_reduce per dtype.
+                    return MultipleAllGatherHandles([
+                        _all_gather_coalesced([p for p in params if p.ds_tensor.dtype == dtype], world_size,
+                                              rank_in_group, use_secondary_tensor, ds_process_group, quantize)
+                        for dtype in sort_dtypes(dtypes)
+                    ])
 
                 # Use all_reduce instead of all_gather to fetch the module params
                 flat_buffer_size = sum(p.ds_numel_aligned for p in params)
@@ -1522,7 +1600,14 @@ class Init(InsertPostInitMethodToModuleSubClasses):
         def all_gather_coalesced(params: Iterable[Parameter],
                                  safe_mode: bool = False,
                                  quantize: bool = False) -> AllGatherCoalescedHandle:
-            params = list(params)
+            # ensure that each rank has params in same order. callers may pass a set, whose
+            # order differs across ranks. the allgather is done by flattening the parameter
+            # list into a single tensor that can be allgathered in a single call - this means
+            # that if each rank gives a list of the same parameters in a different order we
+            # will silently get incorrect parameter values. params of different partition
+            # groups are gathered one group at a time, so a different order would also issue
+            # the per-group collectives in a different order and deadlock.
+            params = sorted(params, key=lambda p: p.ds_id)
             if len(params) == 0:
                 return _no_gather_coalesced(params)
 
@@ -1555,15 +1640,6 @@ class Init(InsertPostInitMethodToModuleSubClasses):
                 ds_process_group = self.zero_param_process_group  #intragroup
                 rank_in_group = self.rank_in_group
                 world_size = self.num_ranks_in_param_group
-
-            #pprint(dir(ds_process_group))
-            # ensure that each rank has params in same order. the allgather
-            # is done by flattening the parameter list into a single tensor that
-            # can be allgathered in a single call - this means that if each rank
-            # gives a list of the same parameters in a different order we will
-            # silently get incorrect parameter values, and have very difficult
-            # to debug correctness issues.
-            params = sorted(params, key=lambda p: p.ds_id)
 
             if logger.isEnabledFor(logging.DEBUG):
                 debug_rank0(f"-allgather_coalesced: {[p.ds_id for p in params]}")
@@ -1640,7 +1716,7 @@ class Init(InsertPostInitMethodToModuleSubClasses):
             }
 
         def convert_to_zero_parameters(param_list):
-            self._convert_to_zero_parameters(param_list)
+            self._convert_to_zero_parameters(param_list, apply_init_dtype=True)
 
         def allgather_before(func: Callable) -> Callable:
 
@@ -1752,10 +1828,7 @@ class Init(InsertPostInitMethodToModuleSubClasses):
             self._partition_param(param, has_been_updated=has_been_updated, free_data=free_data)
 
             param.ds_status = ZeroParamStatus.NOT_AVAILABLE
-            # if param.ds_tensor is not None:
-            #    assert id(param.data) == id(param.ds_tensor.data), \
-            #    "After the parameters are initially partitioned, make sure we are not recreating the partition."
-            #print_rank_0(f"After Partitioning Param {param.ds_id} {param.ds_tensor.size()} {param.ds_tensor}",force=False)
+
     @instrument_w_nvtx
     def _partition_param(self, param, buffer=None, has_been_updated=False, free_data=True):
         assert param.ds_status is not ZeroParamStatus.INFLIGHT, f" {param} Cannot partition a param in flight"
@@ -1763,22 +1836,8 @@ class Init(InsertPostInitMethodToModuleSubClasses):
         print_rank_0(f"Param id {param.ds_id} status is {param.ds_status}", force=False)
         if param.ds_status is ZeroParamStatus.AVAILABLE:
             print_rank_0(f"Partitioning param id {param.ds_id} reuse buffers {reuse_buffers}", force=False)
-            # if reuse_buffers and False:
-            #     numel = buffer.numel()
-            #     buffer = param.data.view(-1)
-            #     print_rank_0(
-            #         "Returning buffer for param {param.ds_id} with numel {param.ds_numel} to empty buffers",
-            #         force=False)
-            #     if numel in empty_buffers:
-            #         empty_buffers[numel].append(buffer)
-
-            # if deepspeed.comm.get_rank():
-            #    print(f"Releasing {param.data.numel()}")
 
             if param.ds_tensor is not None and not has_been_updated:  ##param already partitioned
-
-                #print_rank_0(f"Param  {param.ds_id} pri {param.ds_tensor.size()}  loc? {param.ds_tensor.final_location}", force=False)
-                #param.data = param.ds_tensor.data
 
                 see_memory_usage(f'Before partitioning param {param.ds_id} {param.shape}', force=False)
                 # param.data does not store anything meaningful in partitioned state
@@ -1844,12 +1903,7 @@ class Init(InsertPostInitMethodToModuleSubClasses):
                     # otherwise, torch tracer will complain.
                     param.ds_tensor.copy_(src_tensor)
 
-                #partitioned_tensor = src_tensor.clone().detach().to(self.remote_device)
-
             else:
-                # partitioned_tensor = torch.zeros(partition_size,
-                #                                  dtype=param.dtype,
-                #                                  device=self.remote_device )
 
                 if start < param.ds_numel:
                     elems_to_copy = param.ds_numel - start
@@ -1858,12 +1912,6 @@ class Init(InsertPostInitMethodToModuleSubClasses):
                         # otherwise, torch tracer will complain.
                         param.ds_tensor.narrow(0, 0,
                                                elems_to_copy).copy_(one_dim_param.narrow(0, start, elems_to_copy))
-
-            #print(f"Remote device {self.remote_device}")
-
-            #param.ds_tensor = partitioned_tensor
-
-            #param.data = param.ds_tensor.data
 
             # param.data does not store anything meaningful in partitioned state
 
@@ -1883,7 +1931,6 @@ class Init(InsertPostInitMethodToModuleSubClasses):
         assert param.ds_status is not ZeroParamStatus.INFLIGHT, f" {param} Cannot partition a param in flight"
         global reuse_buffers
         ##support for NVME secondary param offload
-        #print_rank_0(f"SEC Param id {param.ds_id} status is {param.ds_status}", force=False)
         if param.ds_status is ZeroParamStatus.AVAILABLE:
             if param.ds_secondary_tensor is not None and not has_been_updated:  ##param already partitioned
                 return
@@ -1973,12 +2020,6 @@ class Init(InsertPostInitMethodToModuleSubClasses):
         print_rank_0(
             f"{'--'* hierarchy}----allgather param with {debug_param2name_id_shape_status(param)} partition size={partition_size}"
         )
-        #        if not flat_tensor.numel() > 100000:
-        #            replicated_tensor = flat_tensor.narrow(0,
-        #                                                   0,
-        #                                                   param.ds_numel).view(param.ds_shape)
-        #            param.data = replicated_tensor.data
-        #            return None
         if self.use_all_gather_into_tensor:
             handle = dist.all_gather_into_tensor(flat_tensor,
                                                  param.ds_tensor.to(get_accelerator().device_name()),
@@ -2172,9 +2213,6 @@ class Init(InsertPostInitMethodToModuleSubClasses):
         return None
 
     def _reduce_scatter_gradients(self, param_list):
-        #print_rank_0([param.grad for param in param_list])
-        #assert any([param.grad is None for param in param_list]), "None gradients cannot be reduce scattered"
-
         handles_and_reduced_partitions = []
         for param in param_list:
             assert param.grad.numel(
@@ -2192,7 +2230,6 @@ class Init(InsertPostInitMethodToModuleSubClasses):
             partition_size = param.ds_tensor.ds_numel
             start = self._partition_rank(param) * partition_size
             end = start + partition_size
-            #print_rank_0("REduce scatter was executed for param {param.ds_id}")
             if start < param.ds_numel < end:
                 elements = param.ds_numel - start
                 param.grad.view(-1).narrow(0, start, elements).copy_(reduced_partition.narrow(0, 0, elements))
@@ -2200,8 +2237,6 @@ class Init(InsertPostInitMethodToModuleSubClasses):
     def _reduce_scatter_gradient(self, param):
 
         partition_size = param.ds_tensor.ds_numel
-        #output = torch.empty(partition_size, dtype=param.dtype, device=param.device)
-
         partition_world_size = self._partition_world_size(param)
         input_list = []
 
@@ -2210,7 +2245,6 @@ class Init(InsertPostInitMethodToModuleSubClasses):
             start = i * partition_size
             end = start + partition_size
 
-            #print("before reduce scatter gradients")
             if start < param.ds_numel and end <= param.ds_numel:
                 input = param.grad.view(-1).narrow(0, start, partition_size)
             else:
@@ -2219,7 +2253,6 @@ class Init(InsertPostInitMethodToModuleSubClasses):
                 if start < param.ds_numel:
                     elements = param.ds_numel - start
                     input.narrow(0, 0, elements).copy_(param.grad.view(-1).narrow(0, start, elements))
-            #print("after reduce scatter gradients")
             input_list.append(input)
 
         rank = dist.get_rank(group=self.get_partition_dp_group(param))
@@ -2239,9 +2272,6 @@ class Init(InsertPostInitMethodToModuleSubClasses):
 
     def _partition_gradient(self, param, partition_buffer=None, accumulate=False):
 
-        #import pdb;pdb.set_trace()
-        # param.grad=None
-        # param.grad.test()
         print_rank_0(
             f"Partitioning param {param.ds_id} gradient of size {param.grad.numel()} type {param.grad.dtype} part_size {param.ds_tensor.ds_numel}"
         )
@@ -2261,7 +2291,6 @@ class Init(InsertPostInitMethodToModuleSubClasses):
 
         dest_tensor_full_buffer = partition_buffer.view(-1).narrow(0, 0, partition_size)
 
-        #print("before partition gradients")
         if start < param.ds_numel:
             elements = min(param.ds_numel - start, partition_size)
 
@@ -2287,15 +2316,6 @@ class Init(InsertPostInitMethodToModuleSubClasses):
                 acc_tensor.copy_(dest_tensor)
                 acc_tensor.add_(src_tensor)
                 dest_tensor.copy_(acc_tensor)
-
-            # partition_buffer.view(-1).narrow(
-            #     0,
-            #     0,
-            #     elements).copy_(param.grad.view(-1).narrow(0,
-            #                                             start,
-            #                                             elements))
-
-        #print("after partition gradients")
         param.grad.data = dest_tensor_full_buffer.data
         see_memory_usage("After partitioning gradients", force=False)
 
@@ -2539,7 +2559,7 @@ class GatheredParameters:
                     f"the accelerator device. If you don't need to broadcast updates, use modifier_rank=None.")
 
         handles = [
-            dist.broadcast(p.data.view(torch.uint8),
+            dist.broadcast(view_as_uint8(p.data),
                            self.src_rank_by_group[id(p.ds_process_group)],
                            group=p.ds_process_group,
                            async_op=True) for p in self.params
