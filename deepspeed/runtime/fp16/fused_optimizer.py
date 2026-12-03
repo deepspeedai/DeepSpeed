@@ -169,11 +169,16 @@ class FP16_Optimizer(DeepSpeedOptimizer):
         grads_groups_flat = []
         norm_groups = []
         for i, group in enumerate(self.fp16_groups):
-            grads_groups_flat.append(
-                _flatten_dense_tensors([
-                    torch.zeros(p.size(), dtype=p.dtype, device=p.device) if p.grad is None else p.grad for p in group
-                ]))
-            norm_groups.append(get_weight_norm(grads_groups_flat[i], mpu=self.mpu))
+            group_grads = []
+            for p in group:
+                grad = torch.zeros(p.size(), dtype=p.dtype, device=p.device) if p.grad is None else p.grad.detach()
+                if getattr(p, PIPE_REPLICATED, False):
+                    setattr(grad, PIPE_REPLICATED, True)
+                if is_model_parallel_parameter(p):
+                    grad.tensor_model_parallel = True
+                group_grads.append(grad)
+            grads_groups_flat.append(_flatten_dense_tensors(group_grads))
+            norm_groups.append(get_weight_norm(group_grads, mpu=self.mpu))
 
         self.overflow = self.overflow_checker.check_using_norm(norm_groups)
         if self.overflow:

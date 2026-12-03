@@ -287,10 +287,11 @@ class TensorParallelGroups:
     True); an engine with another layout holds new groups.
     """
 
-    def __init__(self, data_parallel_group, tensor_model_parallel_group, process_wide=False):
+    def __init__(self, data_parallel_group, tensor_model_parallel_group, process_wide=False, from_explicit_mpu=False):
         self._data_parallel_group = data_parallel_group
         self._tensor_model_parallel_group = tensor_model_parallel_group
         self.process_wide = process_wide
+        self.from_explicit_mpu = from_explicit_mpu
 
     @classmethod
     def create(cls, tensor_model_parallel_size, data_parallel_size=None):

@@ -443,6 +443,34 @@ def _group_global_ranks(group):
     return [dist.get_global_rank(group, r) for r in range(size)]
 
 
+def _find_autotp_sharded_state(model):
+    """Return ``(is_parsed, tp_group, dp_group)`` from ``model`` or any AutoTP-sharded submodule."""
+    from deepspeed.module_inject.layers import TensorParallel_Layer
+    is_parsed = False
+    sharded_tp_group = None
+    sharded_dp_group = None
+    sharded_tp_ranks = None
+    for module in model.modules():
+        module_tp_group = None
+        if getattr(module, "ds_autotp_parsed", False):
+            is_parsed = True
+            module_tp_group = getattr(module, "_ds_autotp_group", None)
+            if sharded_dp_group is None:
+                sharded_dp_group = getattr(module, "_ds_autotp_dp_group", None)
+        elif isinstance(module, TensorParallel_Layer) and module.tp_world_size > 1 and module.mp_group is not None:
+            is_parsed = True
+            module_tp_group = module.mp_group
+        if module_tp_group is not None:
+            ranks = _group_global_ranks(module_tp_group)
+            if sharded_tp_group is None:
+                sharded_tp_group = module_tp_group
+                sharded_tp_ranks = ranks
+            elif ranks != sharded_tp_ranks:
+                raise ValueError(f"The model contains AutoTP-sharded submodules from different tensor parallel groups "
+                                 f"({sharded_tp_ranks} and {ranks}).")
+    return is_parsed, sharded_tp_group, sharded_dp_group
+
+
 def _meshes_match(mesh_a, mesh_b):
     dim_names = getattr(mesh_a, "mesh_dim_names", None)
     if not dim_names or dim_names != getattr(mesh_b, "mesh_dim_names", None):
@@ -1080,31 +1108,27 @@ class DeepSpeedEngine(Module):
         expected_ranks = _group_global_ranks(self.mpu.get_tensor_model_parallel_group())
         actual_ranks = expected_ranks if group is None else _group_global_ranks(group)
         mismatch = torch.tensor([int(actual_ranks != expected_ranks)], device=self.device)
-        dist.all_reduce(mismatch, op=dist.ReduceOp.MAX)
+        # Reduce over this engine's TP and DP groups so every engine member agrees without blocking non-members.
+        dist.all_reduce(mismatch, op=dist.ReduceOp.MAX, group=self.mpu.get_tensor_model_parallel_group())
+        dist.all_reduce(mismatch, op=dist.ReduceOp.MAX, group=self.mpu.get_data_parallel_group())
         if mismatch.item():
             raise ValueError(f"{description} has ranks {_group_global_ranks(group)}, "
                              f"but this engine's tensor parallel group has ranks {expected_ranks}.")
 
     def _configure_tensor_parallel(self, model, tp_config):
         tp_size = self.autotp_size()
-        if not getattr(model, "ds_autotp_parsed", False):
+        is_parsed, sharded_tp_group, _ = _find_autotp_sharded_state(model)
+        if not is_parsed:
             if tp_config.tensor_parallel.tp_size not in (1, tp_size):
                 raise ValueError(f"tensor_parallel.tp.tp_size ({tp_config.tensor_parallel.tp_size}) "
                                  f"does not match tensor_parallel.autotp_size ({tp_size}).")
             if tp_config.vocab_parallel_embedding and self.is_deepcompile_enabled() and self.compile_autotp():
                 raise ValueError("vocab_parallel_embedding does not support the DeepCompile 'autotp' pass")
         self._configure_tensor_parallel_states(model)
-        from deepspeed.module_inject.layers import TensorParallel_Layer
-        sharded_tp_group = getattr(model, "_ds_autotp_group", None) if getattr(model, "ds_autotp_parsed",
-                                                                               False) else None
-        if sharded_tp_group is None:
-            sharded_tp_group = next(
-                (m.mp_group for m in model.modules()
-                 if isinstance(m, TensorParallel_Layer) and m.tp_world_size > 1 and m.mp_group is not None), None)
         if sharded_tp_group is not None:
             self._check_tp_group_matches_engine(sharded_tp_group,
                                                 "The tensor parallel group the model was already sharded with")
-        if tp_config.tensor_parallel.tp_group is not None or not getattr(model, "ds_autotp_parsed", False):
+        if tp_config.tensor_parallel.tp_group is not None or not is_parsed:
             self._check_tp_group_matches_engine(tp_config.tensor_parallel.tp_group,
                                                 "The tensor parallel group passed to tp_model_init")
         configure_tensor_parallel_runtime(tp_config)
@@ -1112,6 +1136,8 @@ class DeepSpeedEngine(Module):
         setattr(model, "ds_autotp_size", self.autotp_size())
         setattr(model, "_ds_autotp_group", self.mpu.get_tensor_model_parallel_group())
         setattr(model, "_ds_autotp_dp_group", self.mpu.get_data_parallel_group())
+        if hasattr(model, "_ds_autotp_tp_world_size"):
+            delattr(model, "_ds_autotp_tp_world_size")
         return replacement_sources
 
     def _configure_tensor_parallel_states(self, model):
@@ -1126,6 +1152,7 @@ class DeepSpeedEngine(Module):
         # conversion) gather across both the ZeRO data-parallel and the tensor-parallel
         # dimensions, so saved/converted weights are complete.
 
+        is_parsed, sharded_tp_group, sharded_dp_group = _find_autotp_sharded_state(model)
         # This engine's own TP/DP groups: another engine's groups passed as mpu, the process-wide ones when they
         # have its layout, else new ones (#9081).
         if isinstance(self.mpu, groups.TensorParallelGroups):
@@ -1137,15 +1164,12 @@ class DeepSpeedEngine(Module):
             from deepspeed.utils.bwc import bwc_tensor_model_parallel_group
             tp_groups = groups.TensorParallelGroups(self.mpu.get_data_parallel_group(),
                                                     bwc_tensor_model_parallel_group(self.mpu),
-                                                    process_wide=False)
-        elif getattr(model, "ds_autotp_parsed", False) \
-                and getattr(model, "_ds_autotp_group", None) is not None \
-                and getattr(model, "_ds_autotp_dp_group", None) is not None \
-                and dist.get_world_size(group=model._ds_autotp_group) == self.autotp_size() \
+                                                    process_wide=False,
+                                                    from_explicit_mpu=True)
+        elif is_parsed and sharded_tp_group is not None and sharded_dp_group is not None \
+                and dist.get_world_size(group=sharded_tp_group) == self.autotp_size() \
                 and (groups._holds_explicit_mpu() or not groups._existing_tp_groups_match(self.autotp_size())):
-            tp_groups = groups.TensorParallelGroups(model._ds_autotp_dp_group,
-                                                    model._ds_autotp_group,
-                                                    process_wide=False)
+            tp_groups = groups.TensorParallelGroups(sharded_dp_group, sharded_tp_group, process_wide=False)
         else:
             tp_groups = groups._get_or_create_tp_groups(tensor_model_parallel_size=self.autotp_size(),
                                                         process_wide=not groups._holds_explicit_mpu())
@@ -2561,6 +2585,9 @@ class DeepSpeedEngine(Module):
             self.seq_data_parallel_group = groups._get_sequence_data_parallel_group()
             self.seq_dp_world_size = groups._get_sequence_data_parallel_world_size()
             self.mp_world_size = groups._get_model_parallel_world_size()
+            if self.mpu is None and self.mesh_device is None and self.mp_world_size == 1:
+                setattr(self.module, "_ds_autotp_dp_group", self.data_parallel_group)
+                setattr(self.module, "_ds_autotp_tp_world_size", 1)
         self.checkpoint_mp_rank = 0
         if self.mp_world_size > 1:
             self.checkpoint_mp_rank = self.mpu.get_model_parallel_rank()

@@ -276,6 +276,7 @@ def autotp_storage_affine_maps(model, optimizer_states=False, tp_group=None):
     model. A rank's storage of a layout piece that is dense in its shard is at most
     ``2 * ndim - 1`` boxes; any other layout piece keeps one piece per row.
     """
+    tp_world_size = None
     if tp_group is None:
         tp_group = getattr(model, '_ds_autotp_group', None)
     if tp_group is None:
@@ -283,10 +284,13 @@ def autotp_storage_affine_maps(model, optimizer_states=False, tp_group=None):
         from deepspeed.module_inject.layers import TensorParallel_Layer
         tp_group = next((module.mp_group for module in model.modules()
                          if isinstance(module, TensorParallel_Layer) and module.mp_group is not None), None)
-    if tp_group is None:
+    if tp_group is None and getattr(model, '_ds_autotp_tp_world_size', None) == 1:
+        tp_world_size = 1
+    elif tp_group is None:
         from deepspeed.utils import groups
         tp_group = groups.get_tensor_model_parallel_group()
-    tp_world_size = dist.get_world_size(group=tp_group)
+    if tp_world_size is None:
+        tp_world_size = dist.get_world_size(group=tp_group)
 
     # Some AutoTP layers publish their metadata only when asked.
     for module in model.modules():
@@ -332,8 +336,11 @@ def autotp_storage_affine_maps(model, optimizer_states=False, tp_group=None):
                 for param in params
             ]
         local = [None if storage_map is None else storage_map.to_dict() for storage_map in storage_maps]
-    gathered = [None] * tp_world_size
-    dist.all_gather_object(gathered, local, group=tp_group)
+    if tp_group is None:
+        gathered = [local]
+    else:
+        gathered = [None] * tp_world_size
+        dist.all_gather_object(gathered, local, group=tp_group)
     if local_error is not None:
         raise local_error
     for tp_rank, rank_maps in enumerate(gathered):

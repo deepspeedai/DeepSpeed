@@ -344,14 +344,26 @@ class TestAutoTPEnginesWithDifferentLayouts(DistributedTest):
         with pytest.raises(ValueError, match="already sharded"):
             build_engine(tp_size=1, model=torch.nn.Sequential(layer))
 
-    def test_tp_model_init_engine_gets_its_own_groups(self, monkeypatch):
+    def test_tp_model_init_engine_gets_its_own_groups(self):
         # tp_model_init created process-wide groups of its size, which failed after an engine with another one.
-        from deepspeed.runtime.tensor_parallel import init_utils
-        monkeypatch.setattr(init_utils, "_TP_MODEL_INIT_ARGS", None)
         build_engine(tp_size=2)
         model = SimpleModel(hidden_dim=8)
         deepspeed.tp_model_init(model, tp_size=4, dtype=torch.float32)
-        second = build_engine(tp_size=4, model=model)
+        second, _, _, _ = deepspeed.initialize(model=model,
+                                               model_parameters=model.parameters(),
+                                               config={
+                                                   "train_micro_batch_size_per_gpu": 1,
+                                                   "tensor_parallel": {
+                                                       "partition_config": {
+                                                           "use_default_specs":
+                                                           False,
+                                                           "layer_specs": [{
+                                                               "patterns": [".*\\.weight$"],
+                                                               "partition_type": "skip"
+                                                           }],
+                                                       }
+                                                   },
+                                               })
         assert second.mpu.get_tensor_model_parallel_world_size() == 4
         assert groups.get_tensor_model_parallel_world_size() == 2
 
@@ -615,6 +627,9 @@ class TestAutoTPEnginesWithDifferentLayouts(DistributedTest):
 
     def test_bf16_muon_engine_after_an_autotp_engine(self):
         # The engine's own TP1 groups are dense data parallelism, which BF16 Muon supports.
+        from deepspeed.accelerator import get_accelerator
+        if not get_accelerator().is_bf16_supported():
+            pytest.skip("BF16 is not supported on this accelerator")
         build_engine(tp_size=2)
         muon = {
             "bf16": {
@@ -648,6 +663,9 @@ class TestAutoTPEnginesWithDifferentLayouts(DistributedTest):
 
     def test_hybrid_engine_after_an_autotp_engine_builds_inference_groups(self):
         # The engine's own TP1 groups must not stand in for the inference tensor parallel groups.
+        from deepspeed.ops.op_builder.builder import CUDAOpBuilder
+        if CUDAOpBuilder.installed_rocm_version() != (0, 0):
+            pytest.skip("HybridEngine is not supported on ROCm")
         transformers = pytest.importorskip("transformers")
         build_engine(tp_size=2)
         config = transformers.OPTConfig(vocab_size=64,
@@ -816,7 +834,7 @@ class TestAutoTPEnginesWithDifferentLayouts(DistributedTest):
 
     def test_explicit_mpu_keeps_its_groups_when_the_model_was_sharded_with_them(self):
         # An explicit mpu whose tensor parallel group matches the recorded one must not be replaced by the
-        # recorded data parallel group: the engine then reduced gradients over another engine's ranks (#9120).
+        # recorded data parallel group: the engine would otherwise reduce gradients over another engine's ranks.
         from deepspeed.checkpoint.zero_affine import autotp_storage_affine_maps
         first = build_engine(tp_size=2, shard=True)
         recorded_tp = first.mpu.get_tensor_model_parallel_group()
@@ -896,6 +914,7 @@ class TestAutoTPEnginesWithDifferentLayouts(DistributedTest):
         from deepspeed.accelerator import get_accelerator
         accel = get_accelerator()
         bound_devices = []
+        all_reduce_calls = []
         orig_set_device = accel.set_device
         orig_all_reduce = dist.all_reduce
 
@@ -904,6 +923,7 @@ class TestAutoTPEnginesWithDifferentLayouts(DistributedTest):
             return orig_set_device(device_index)
 
         def check_bound_before_all_reduce(*args, **kwargs):
+            all_reduce_calls.append(True)
             assert int(os.environ["LOCAL_RANK"]) in bound_devices
             return orig_all_reduce(*args, **kwargs)
 
@@ -914,10 +934,65 @@ class TestAutoTPEnginesWithDifferentLayouts(DistributedTest):
         deepspeed.tp_model_init(model, tp_size=2, dtype=torch.float32)
         engine = build_engine(tp_size=2, model=model)
         assert engine.mpu.get_tensor_model_parallel_world_size() == 2
+        assert all_reduce_calls
 
         bound_devices.clear()
+        all_reduce_calls.clear()
         second = build_engine(tp_size=4)
         assert second.mpu.get_tensor_model_parallel_world_size() == 4
+        assert all_reduce_calls
+
+    def test_wrapped_sharded_model_is_not_double_sharded(self):
+        # Wrapping an already-sharded AutoTP model (e.g. Sequential or an adapter wrapper) and initializing a
+        # second engine at the same TP size must reuse its groups instead of sharding its layers a second time.
+        first = build_engine(tp_size=2, shard=True)
+        wrapped = torch.nn.Sequential(first.module)
+        second = build_engine(tp_size=2, model=wrapped, shard=True)
+        assert second.mpu.get_tensor_model_parallel_world_size() == 2
+        assert first.module.linears[0].weight.shape[0] == 4
+
+    def test_sharing_wrapped_explicit_mpu_preserves_dp_batch_size(self):
+        # Sharing another engine's mpu that wrapped a caller-supplied explicit mpu must keep that mpu's DP world
+        # size when computing train_batch_size, rather than reverting to the process world size.
+        first = build_engine(tp_size=2, shard=True)
+        recorded_tp = first.mpu.get_tensor_model_parallel_group()
+        rank = dist.get_rank()
+        single_dp = [dist.new_group(ranks=[r]) for r in range(dist.get_world_size())][rank]
+        explicit_engine = build_engine(tp_size=2,
+                                       mpu=ExplicitLayoutMPU(recorded_tp, single_dp),
+                                       model=first.module,
+                                       extra_config={"train_batch_size": 1})
+        assert explicit_engine.train_batch_size() == 1
+        shared = build_engine(tp_size=2, mpu=explicit_engine.mpu, extra_config={"train_batch_size": 1})
+        assert shared.dp_world_size == 1
+        assert shared.train_batch_size() == 1
+
+    def test_plain_dp_engine_before_autotp_keeps_its_storage_maps(self):
+        from deepspeed.checkpoint.zero_affine import autotp_storage_affine_maps
+        plain = build_engine(tp_size=1)
+        build_engine(tp_size=2, shard=True)
+        maps = autotp_storage_affine_maps(plain.module)
+        all_ranks = set(range(dist.get_world_size()))
+        for param_map in maps.values():
+            assert not param_map.uncovered_offsets()
+            assert {rank for rank, pieces in param_map.pieces_by_rank.items() if pieces} == all_ranks
+
+    def test_fp16_unfused_grad_norm_counts_all_tp_ranks(self):
+        # Giving an AutoTP engine its own mpu must not cause split_params_grads_into_shared_and_expert_params +
+        # get_weight_norm (used by FP16_UnfusedOptimizer) to drop tp_rank > 0 shards.
+        from deepspeed.moe.utils import split_params_grads_into_shared_and_expert_params
+        from deepspeed.runtime.utils import get_weight_norm
+
+        engine = build_engine(tp_size=2, shard=True)
+        weight = engine.module.linears[0].weight
+        tp_rank = engine.mpu.get_tensor_model_parallel_rank()
+        weight.grad = torch.full_like(weight, float(tp_rank + 1))
+
+        shared_grads, _ = split_params_grads_into_shared_and_expert_params([weight])
+        norm = get_weight_norm(shared_grads, mpu=engine.mpu)
+        # Rank 0 holds 32 elements of 1.0 (sum sq = 32), rank 1 holds 32 elements of 2.0 (sum sq = 128).
+        expected = (weight.numel() * (1.0**2 + 2.0**2))**0.5
+        assert norm == pytest.approx(expected, rel=1e-5)
 
 
 class MLP(torch.nn.Module):
