@@ -56,6 +56,7 @@ def test_static_graph_signature_includes_cache_metadata(monkeypatch):
     rollout = HybridEngineRollout(SimpleNamespace(module=module), _make_tokenizer())
 
     class PagedCache:
+        supports_fused_decode_step = False
 
         def __init__(self, metadata):
             self.metadata = metadata
@@ -89,6 +90,111 @@ def test_static_graph_signature_includes_cache_metadata(monkeypatch):
                                               cache=PagedCache("page-map-b"))
 
     assert signature != changed
+
+
+def test_prepare_decode_replay_calls_only_real_cache_hook():
+    rollout = HybridEngineRollout(SimpleNamespace(module=torch.nn.Linear(2, 2)), _make_tokenizer())
+
+    class DenseCache:
+        supports_prepare_decode_replay = False
+
+        def prepare_decode_replay(self, _state):
+            raise AssertionError("dense no-op hook must not be called")
+
+    dense_state = SimpleNamespace(cache=DenseCache())
+    rollout._prepare_decode_replay(dense_state)
+
+    class PagedCache:
+        supports_prepare_decode_replay = True
+
+        def __init__(self):
+            self.calls = []
+
+        def prepare_decode_replay(self, state):
+            self.calls.append(state)
+
+    paged_cache = PagedCache()
+    paged_state = SimpleNamespace(cache=paged_cache)
+    rollout._prepare_decode_replay(paged_state)
+    rollout._prepare_decode_replay(paged_state)
+    assert paged_cache.calls == [paged_state, paged_state]
+
+
+@pytest.mark.parametrize("output_ids, expected_relative_eos", [
+    ([[1, 2, 3, 2, 4]], 0),
+    ([[1, 3, 4, 2, 4]], 2),
+    ([[1, 4, 3, 4, 4]], None),
+])
+def test_static_pad_after_eos_boundaries(output_ids, expected_relative_eos):
+    output_ids = torch.tensor(output_ids, dtype=torch.long)
+    padded, response_attn = HybridEngineRollout._pad_after_eos(output_ids,
+                                                               response_start=1,
+                                                               eos_token_id=2,
+                                                               pad_token_id=0,
+                                                               mask_padding=True)
+    eos_positions = (padded[:, 1:] == 2).nonzero(as_tuple=False)
+    if expected_relative_eos is None:
+        assert eos_positions.numel() == 0
+        assert response_attn.sum().item() == 4
+    else:
+        assert eos_positions[0, 1].item() == expected_relative_eos
+        assert response_attn[0, expected_relative_eos].item() == 1
+
+
+def test_static_pad_after_eos_handles_staggered_rows():
+    output_ids = torch.tensor([[1, 2, 3, 4], [1, 3, 2, 4]], dtype=torch.long)
+    padded, response_attn = HybridEngineRollout._pad_after_eos(output_ids,
+                                                               response_start=1,
+                                                               eos_token_id=2,
+                                                               pad_token_id=0,
+                                                               mask_padding=True)
+
+    assert padded.tolist() == [[1, 2, 0, 0], [1, 3, 2, 0]]
+    assert response_attn.tolist() == [[1, 1, 0, 0], [1, 1, 1, 0]]
+
+
+def test_static_decode_graph_metadata_updates_before_model_read():
+    order = []
+
+    class PagedCache:
+        supports_graph_metadata_hook = True
+        supports_fused_decode_step = False
+
+        def update_graph_metadata(self, write_position):
+            order.append(("metadata", int(write_position.item())))
+
+    class CacheModel(torch.nn.Module):
+
+        def __init__(self):
+            super().__init__()
+            self.config = SimpleNamespace(_attn_implementation="eager")
+
+        def forward(self, input_ids, **_kwargs):
+            order.append("model")
+            return SimpleNamespace(logits=torch.zeros((input_ids.shape[0], 1, 8)))
+
+    rollout = HybridEngineRollout(SimpleNamespace(module=CacheModel()), _make_tokenizer())
+    cache = PagedCache()
+    state = SimpleNamespace(
+        cache=cache,
+        static_input=torch.tensor([[1]], dtype=torch.long),
+        static_attention=torch.zeros((1, 1, 1, 4), dtype=torch.bool),
+        token_buffer=torch.zeros((1, 4), dtype=torch.long),
+        penalized_tokens=torch.zeros((1, 4), dtype=torch.bool),
+        finished=torch.zeros(1, dtype=torch.bool),
+        write_position=torch.tensor([1], dtype=torch.long),
+    )
+
+    def select_next_tokens(_logits):
+        order.append("token")
+        return torch.tensor([[7]], dtype=torch.long)
+
+    decode_step = rollout._static_decode_step(CacheModel(), state, torch.float32, torch.device("cpu"), False, True,
+                                              select_next_tokens, 1.0, None)
+    decode_step()
+
+    assert order[:2] == [("metadata", 1), "model"]
+    assert order[2] == "token"
 
 
 def test_graph_signature_supports_legacy_autocast_getters(monkeypatch):

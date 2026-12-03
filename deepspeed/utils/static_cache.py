@@ -255,6 +255,10 @@ class DSStaticGDNSlot:
 
 
 class DeepSpeedStaticCache:
+    supports_prepare_decode_replay = False
+    supports_graph_metadata_hook = False
+    supports_fused_decode_step = True
+
     # Mirrors HF StaticCache: static buffers answer mask builders with
     # full-width masks (is_compileable), which must match the full-width
     # K/V buffers update() returns; a position-truncated mask against a

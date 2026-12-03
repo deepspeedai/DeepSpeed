@@ -14,6 +14,9 @@ def test_dense_static_cache_decode_replay_hooks_are_noops():
     cache = DeepSpeedStaticCache(config, batch_size=1, max_cache_len=4, device="cpu", dtype=torch.float32)
 
     assert cache.graph_signature_extra() == ()
+    assert cache.supports_prepare_decode_replay is False
+    assert cache.supports_graph_metadata_hook is False
+    assert cache.supports_fused_decode_step is True
     assert cache.prepare_decode_replay(object()) is None
     assert cache.update_graph_metadata(torch.tensor([1], dtype=torch.long)) is None
 

@@ -2105,6 +2105,7 @@ class HybridEngineRollout(RolloutEngine):
         use_step_kernel = batch_size == 1 and sampling.temperature <= 0.0 and repetition_penalty == 1.0
         state = self._get_static_graph_state(module, batch_size, max_len, device, model_dtype, is_hybrid,
                                              use_step_kernel, sampling, repetition_penalty, eos_ids)
+        use_step_kernel = use_step_kernel and getattr(state.cache, "supports_fused_decode_step", True)
 
         def run_prefill(cache):
             prefill_mask = {"full_attention": None, "linear_attention": None} if is_hybrid else prompt_attn
@@ -2219,9 +2220,7 @@ class HybridEngineRollout(RolloutEngine):
             # Checking for EOS synchronizes with the device, so poll only periodically.
             if eos_ids is not None and step % self._EOS_CHECK_INTERVAL == 0 and bool(state.finished.all()):
                 break
-            prepare_replay = getattr(state.cache, "prepare_decode_replay", None)
-            if prepare_replay is not None:
-                prepare_replay(state)
+            self._prepare_decode_replay(state)
             get_accelerator().replay_graph(state.graph)
             generated_len += 1
 
@@ -2234,6 +2233,14 @@ class HybridEngineRollout(RolloutEngine):
             first_eos = torch.isin(response, eos_ids).int().argmax(dim=1)
             output_len = prompt_len + int(first_eos.max()) + 1
         return state.token_buffer[:, :output_len].clone()
+
+    @staticmethod
+    def _prepare_decode_replay(state):
+        """Run optional cache/backend planning immediately before Graph replay."""
+        if getattr(state.cache, "supports_prepare_decode_replay", False):
+            prepare_replay = getattr(state.cache, "prepare_decode_replay", None)
+            if prepare_replay is not None:
+                prepare_replay(state)
 
     @staticmethod
     def _graph_repetition_penalty(logits, token_ids, penalized, repetition_penalty):
@@ -2333,6 +2340,8 @@ class HybridEngineRollout(RolloutEngine):
                                 eos_ids,
                                 cache=None):
         # Token selection is captured with the forward, so the decoding settings are part of the graph.
+        if cache is not None:
+            use_step_kernel = use_step_kernel and getattr(cache, "supports_fused_decode_step", True)
         decode_signature = (use_step_kernel, sampling.temperature, sampling.top_k, sampling.top_p, repetition_penalty,
                             None if eos_ids is None else tuple(eos_ids.tolist()))
         cache_signature = cache.graph_signature_extra() if cache is not None else ()
@@ -2359,7 +2368,7 @@ class HybridEngineRollout(RolloutEngine):
         additive_mask = getattr(module.config, "_attn_implementation", None) == "eager"
 
         step_op = None
-        if use_step_kernel:
+        if use_step_kernel and getattr(ds_cache, "supports_fused_decode_step", True):
             try:
                 from deepspeed.ops.module_inject import get_fused_glu_op
                 candidate = get_fused_glu_op()
@@ -2369,9 +2378,10 @@ class HybridEngineRollout(RolloutEngine):
                 step_op = None
 
         def decode_step():
-            update_graph_metadata = getattr(ds_cache, "update_graph_metadata", None)
-            if update_graph_metadata is not None:
-                update_graph_metadata(write_pos)
+            if getattr(ds_cache, "supports_graph_metadata_hook", False):
+                update_graph_metadata = getattr(ds_cache, "update_graph_metadata", None)
+                if update_graph_metadata is not None:
+                    update_graph_metadata(write_pos)
 
             causal_mask = static_attn
             if additive_mask:
