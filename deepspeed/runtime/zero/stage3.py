@@ -4148,9 +4148,7 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
                         f"{param_dir} has only one of the Adam moments exp_avg.pt and exp_avg_sq.pt")
                 saved.append(has_exp_avg)
             if saved and not any(saved):
-                saved_step = resolve_universal_optimizer_step(source_steps,
-                                                              group_param_names,
-                                                              sub_group_id=sub_group_id)
+                saved_step = resolve_universal_optimizer_step(source_steps, group_param_names)
                 if saved_step is not None and int(saved_step) > 0:
                     raise ZeRORuntimeException(
                         f"The universal checkpoint in {checkpoint_dir} records optimizer step {int(saved_step)} "
@@ -4315,8 +4313,7 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
         """
         from deepspeed.checkpoint.universal_checkpoint import resolve_universal_optimizer_step
         step = resolve_universal_optimizer_step(source_steps,
-                                                [self.param_names[param] for param in self.fp16_groups[sub_group_id]],
-                                                sub_group_id=sub_group_id)
+                                                [self.param_names[param] for param in self.fp16_groups[sub_group_id]])
         if step is not None:
             # Each sub-group's optimizer advances its step in place, so give it its own copy.
             self.optimizer.state[fp32_param]['step'] = step.clone() if torch.is_tensor(step) else step

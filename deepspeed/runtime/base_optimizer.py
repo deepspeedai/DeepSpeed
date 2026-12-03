@@ -378,13 +378,17 @@ class ZeROOptimizer(DeepSpeedOptimizer):
             optim_state_path), f'{optim_state_path} containing optimizer global state is missing! Cannot proceed.'
         optim_sd = torch.load(optim_state_path, weights_only=False)
 
+        from deepspeed.checkpoint.constants import OPTIMIZER_STATE_DICT
         from deepspeed.checkpoint.universal_checkpoint import (load_universal_optimizer_step,
                                                                match_universal_param_groups,
                                                                resolve_universal_optimizer_step)
         target_group_param_names = [{self.param_names[lp] for lp in lp_group} for lp_group in lp_groups]
         matched_param_groups = match_universal_param_groups(target_group_param_names, optim_sd['param_groups'],
                                                             optim_sd, checkpoint_dir)
-        global_steps = load_universal_optimizer_step(optim_sd, checkpoint_dir, self.param_names.values())
+        # Preload only in-memory ZeRO-3 steps here; ZeRO-1/2 sources store step.pt per parameter and
+        # read owned steps during fragment loading below, so avoid scanning every step.pt on every rank.
+        global_steps = load_universal_optimizer_step(optim_sd, checkpoint_dir, ()) if optim_sd.get(
+            OPTIMIZER_STATE_DICT, {}).get('state') else {}
 
         # Check every parameter, not only the ones whose fragment this rank holds, so all ranks fail together.
         for lp_group in lp_groups:
@@ -399,7 +403,11 @@ class ZeROOptimizer(DeepSpeedOptimizer):
                     raise ZeRORuntimeException(
                         f"{param_dir} has only one of the Adam moments exp_avg.pt and exp_avg_sq.pt")
                 if not has_exp_avg:
-                    saved_step = resolve_universal_optimizer_step(global_steps, [param_name])
+                    if global_steps:
+                        saved_step = resolve_universal_optimizer_step(global_steps, [param_name])
+                    else:
+                        step_path = os.path.join(param_dir, "step.pt")
+                        saved_step = torch.load(step_path, weights_only=False) if os.path.isfile(step_path) else None
                     if saved_step is not None and int(saved_step) > 0:
                         from deepspeed.runtime.zero.utils import ZeRORuntimeException
                         raise ZeRORuntimeException(f"{param_dir} records optimizer step {int(saved_step)}, "
@@ -424,8 +432,15 @@ class ZeROOptimizer(DeepSpeedOptimizer):
 
             hp_param = param_group['params'][0]
             saved_steps = [step for step in steps if step is not None]
-            if saved_steps:
-                assert all(step == saved_steps[0] for step in saved_steps), f"Steps {saved_steps} are not equal"
+            if saved_steps and not all(step == saved_steps[0] for step in saved_steps):
+                raise ValueError(
+                    "Cannot restore universal checkpoint: parameters sharing one optimizer step counter have "
+                    f"different saved steps ({[int(s) for s in saved_steps]}).")
+
+            # Validate ZeRO-3 source steps for the whole group on every rank so parameters with differing
+            # saved steps cannot silently collapse onto one flat group counter.
+            group_step = resolve_universal_optimizer_step(
+                global_steps, [self.param_names[lp] for lp in lp_groups[i]]) if global_steps else None
 
             if saved_steps:
                 step_to_restore = saved_steps[0]
@@ -435,8 +450,7 @@ class ZeROOptimizer(DeepSpeedOptimizer):
                 # with no fragment for the group has no local optimizer state at all, so it must not be
                 # seeded here: writing only a step would leave an incomplete state entry the optimizer
                 # cannot consume at the next step.
-                step_to_restore = resolve_universal_optimizer_step(global_steps,
-                                                                   [self.param_names[lp] for lp in lp_groups[i]])
+                step_to_restore = group_step
             else:
                 step_to_restore = None
 

@@ -902,3 +902,96 @@ class TestUniversalCheckpointLegacyZeRO3SubGroupSplit(DistributedTest):
         for state in optimizer.state.values():
             assert int(state["step"]) == steps_before_save + 1
         target.destroy()
+
+    def test_legacy_divergent_steps_rejected(self, tmpdir):
+        """A legacy ZeRO-3 checkpoint without ZERO3_SUB_GROUP_PARAMS cannot safely restore divergent counters."""
+        hidden_dim = 10
+        steps_before_save = 2
+
+        def build(sub_group_size, load_universal):
+            ds_config = {
+                "train_batch_size": 2,
+                "zero_optimization": {
+                    "stage": 3,
+                    "sub_group_size": sub_group_size,
+                },
+            }
+            if load_universal:
+                ds_config["checkpoint"] = {"load_universal": True}
+            model = SimpleModel(hidden_dim, nlayers=3)
+            engine, _, _, _ = deepspeed.initialize(config=ds_config,
+                                                   model=model,
+                                                   optimizer=torch.optim.Adam(model.parameters(), lr=0.1))
+            return engine
+
+        source = build(sub_group_size=50, load_universal=False)
+        assert len(source.optimizer.fp16_groups) > 1
+        _train(source, hidden_dim, steps_before_save)
+        universal_tag = _save_as_universal(source, tmpdir)
+
+        if dist.get_rank() == 0:
+            opt_path = os.path.join(tmpdir, universal_tag, "zero", "optimizer_state.pt")
+            sd = torch.load(opt_path, map_location=torch.device('cpu'), weights_only=False)
+            sd.pop(ZERO3_SUB_GROUP_PARAMS, None)
+            state = sd[OPTIMIZER_STATE_DICT]["state"]
+            second_id = sorted(state)[1]
+            state[second_id]["step"] = torch.tensor(float(steps_before_save - 1), dtype=torch.float32)
+            torch.save(sd, opt_path)
+        dist.barrier()
+
+        target = build(sub_group_size=50, load_universal=True)
+        with pytest.raises(ValueError, match="without zero3_sub_group_params"):
+            target.load_checkpoint(tmpdir, tag=universal_tag)
+        target.destroy()
+
+
+@pytest.mark.parametrize("target_stage", [2, 3])
+class TestUniversalCheckpointMergedStepConflictRejects(DistributedTest):
+    """When parameters with different saved Adam steps would share a single flat step counter in the target
+    (larger ZeRO-3 sub_group_size or loading into ZeRO-1/2), both loaders must reject the load rather than
+    silently applying one parameter's step to the others."""
+
+    world_size = 2
+
+    def test_rejects_conflicting_steps_in_shared_counter(self, tmpdir, target_stage):
+        hidden_dim = 10
+        steps_before_save = 2
+
+        def build(stage, sub_group_size, load_universal):
+            ds_config = {
+                "train_batch_size": 2,
+                "zero_optimization": {
+                    "stage": stage,
+                    "sub_group_size": sub_group_size,
+                },
+            }
+            if load_universal:
+                ds_config["checkpoint"] = {"load_universal": True}
+            model = SimpleModel(hidden_dim, nlayers=1)
+            engine, _, _, _ = deepspeed.initialize(config=ds_config,
+                                                   model=model,
+                                                   optimizer=torch.optim.Adam(model.parameters(), lr=0.1))
+            return engine
+
+        # Small sub_group_size puts weight (100 elems) and bias (10 elems) in separate ZeRO-3 sub-groups.
+        source = build(stage=3, sub_group_size=50, load_universal=False)
+        assert len(source.optimizer.fp16_groups) > 1
+        _train(source, hidden_dim, steps_before_save)
+        universal_tag = _save_as_universal(source, tmpdir)
+
+        if dist.get_rank() == 0:
+            opt_path = os.path.join(tmpdir, universal_tag, "zero", "optimizer_state.pt")
+            sd = torch.load(opt_path, map_location=torch.device('cpu'), weights_only=False)
+            sub_group_params = sd[ZERO3_SUB_GROUP_PARAMS]
+            bias_sg = next(sg_id for sg_id, names in sub_group_params.items() if any(
+                name.endswith(".bias") for name in names))
+            sd[OPTIMIZER_STATE_DICT]["state"][bias_sg]["step"] = torch.tensor(float(steps_before_save - 1),
+                                                                              dtype=torch.float32)
+            torch.save(sd, opt_path)
+        dist.barrier()
+
+        # Larger sub_group_size (ZeRO-3) or ZeRO-2 puts weight and bias behind one shared step counter.
+        target = build(stage=target_stage, sub_group_size=10000, load_universal=True)
+        with pytest.raises(ValueError, match="different saved steps"):
+            target.load_checkpoint(tmpdir, tag=universal_tag)
+        target.destroy()

@@ -289,27 +289,35 @@ def load_universal_optimizer_step(optim_sd, checkpoint_dir, param_names):
     return steps
 
 
-def resolve_universal_optimizer_step(source_steps, param_names, sub_group_id=None):
+def resolve_universal_optimizer_step(source_steps, param_names):
     """Look up the saved optimizer step for a target group or sub-group.
 
     When ``source_steps`` is keyed by parameter name (ZeRO-1/2 ``step.pt`` or ZeRO-3 with
-    ``ZERO3_SUB_GROUP_PARAMS``), match only by parameter name so an unstepped group never
-    inherits another group's step. For legacy ZeRO-3 universal checkpoints without
-    ``ZERO3_SUB_GROUP_PARAMS``, ``source_steps`` is keyed by source sub-group id (ints); try
-    ``sub_group_id`` first and fall back to the first recorded step when the target splits the
-    checkpoint into more sub-groups (e.g. a smaller ``sub_group_size`` or different DP size).
+    ``ZERO3_SUB_GROUP_PARAMS``), verify that every parameter sharing this step counter agrees on the
+    saved step so parameters from differently stepped source groups are never silently collapsed onto
+    one counter. For legacy ZeRO-3 universal checkpoints without ``ZERO3_SUB_GROUP_PARAMS``,
+    ``source_steps`` is keyed by source sub-group id (ints): if all recorded steps agree, fall back to
+    that shared step even when target sub-group counts change; if they diverge, reject the load because
+    parameter membership cannot be matched.
     """
     if not source_steps:
         return None
-    for name in param_names:
-        step = source_steps.get(name)
-        if step is not None:
-            return step
-    if not any(isinstance(key, str) for key in source_steps):
-        if sub_group_id is not None and sub_group_id in source_steps:
-            return source_steps[sub_group_id]
-        return next(iter(source_steps.values()))
-    return None
+    if any(isinstance(key, str) for key in source_steps):
+        matched = [(name, source_steps[name]) for name in param_names if source_steps.get(name) is not None]
+        if not matched:
+            return None
+        unique_steps = {int(step) for _, step in matched}
+        if len(unique_steps) > 1:
+            details = ", ".join(f"{name}={int(step)}" for name, step in matched)
+            raise ValueError("Cannot restore universal checkpoint: parameters sharing one optimizer step counter have "
+                             f"different saved steps ({details}). Keep them in separate optimizer parameter groups or "
+                             "sub-groups so each retains its own step counter.")
+        return matched[0][1]
+    unique_steps = {int(step) for step in source_steps.values()}
+    if len(unique_steps) > 1:
+        raise ValueError("Cannot restore legacy ZeRO-3 universal checkpoint without zero3_sub_group_params when saved "
+                         f"sub-groups have different optimizer steps ({sorted(unique_steps)}).")
+    return next(iter(source_steps.values()))
 
 
 def match_universal_param_groups(target_group_param_names, saved_param_groups, optim_sd, checkpoint_dir):
