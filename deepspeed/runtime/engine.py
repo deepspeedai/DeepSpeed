@@ -93,7 +93,7 @@ from deepspeed.checkpoint.autoep_zero3_metadata import (
 )
 from deepspeed.checkpoint.affine import AFFINE_MAP_FORMAT_VERSION
 from deepspeed.checkpoint.autoep_affine import autoep_experts_for_rank
-from deepspeed.checkpoint.utils import clone_tensors_for_torch_save
+from deepspeed.checkpoint.utils import clone_tensors_for_torch_save, raise_missing_ckpt_error
 from deepspeed.checkpoint.ds_to_universal import dp_index_to_str
 from deepspeed.runtime.sparse_tensor import SparseTensor
 
@@ -4660,6 +4660,20 @@ class DeepSpeedEngine(Module):
         if self._optimizer_has_ckpt_event_prologue():
             # Prepare for checkpoint load by ensuring all parameters are partitioned
             self.optimizer.checkpoint_event_prologue()
+
+        # Check after the prologue: some prologues are collective, and a rank that raised
+        # before them would leave the other ranks waiting.
+        if not self._get_all_ckpt_names(load_dir, tag):
+            universal = self.load_universal_checkpoint()
+            zero3_files = self.zero_optimization_partition_weights() and not universal
+            raise_missing_ckpt_error(
+                os.path.join(load_dir, str(tag)),
+                os.path.basename(self._get_ckpt_name(load_dir, tag, pp_placeholder="0" if universal else None)),
+                all_ranks_pattern=self._get_ckpt_name(load_dir, tag, mp_placeholder="*", pp_placeholder="*")
+                if zero3_files else None,
+                dp_rank=dist.get_rank(group=self.optimizer.dp_process_group) if zero3_files else None,
+                dp_world_size=self.seq_dp_world_size,
+                mp_world_size=self.mp_world_size)
 
         load_path, client_states = self._load_checkpoint(load_dir,
                                                          tag,
