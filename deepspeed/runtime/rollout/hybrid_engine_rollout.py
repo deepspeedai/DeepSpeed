@@ -2126,8 +2126,16 @@ class HybridEngineRollout(RolloutEngine):
             prefill_cache = self._create_prefill_cache(StaticCache, module.config, batch_size, max_len, device,
                                                        model_dtype)
         prefill_out = run_prefill(prefill_cache)
-        post_prefill_signature = self._static_graph_signature(module, batch_size, max_len, device, model_dtype,
-                                                              use_step_kernel, sampling, repetition_penalty, eos_ids)
+        post_prefill_signature = self._static_graph_signature(module,
+                                                              batch_size,
+                                                              max_len,
+                                                              device,
+                                                              model_dtype,
+                                                              use_step_kernel,
+                                                              sampling,
+                                                              repetition_penalty,
+                                                              eos_ids,
+                                                              cache=state.cache)
         if self._group_needs_capture(state.signature != post_prefill_signature, module):
             # Drop every reference to the stale state, including the prefill
             # output and cache, before _get_static_graph_state allocates the
@@ -2211,6 +2219,9 @@ class HybridEngineRollout(RolloutEngine):
             # Checking for EOS synchronizes with the device, so poll only periodically.
             if eos_ids is not None and step % self._EOS_CHECK_INTERVAL == 0 and bool(state.finished.all()):
                 break
+            prepare_replay = getattr(state.cache, "prepare_decode_replay", None)
+            if prepare_replay is not None:
+                prepare_replay(state)
             get_accelerator().replay_graph(state.graph)
             generated_len += 1
 
@@ -2250,9 +2261,17 @@ class HybridEngineRollout(RolloutEngine):
         from transformers import StaticCache
         from deepspeed.utils.static_cache import DeepSpeedStaticCache, DSStaticGDNSlot
 
-        signature = self._static_graph_signature(module, batch_size, max_len, device, model_dtype, use_step_kernel,
-                                                 sampling, repetition_penalty, eos_ids)
         state = self._static_graph_state
+        signature = self._static_graph_signature(module,
+                                                 batch_size,
+                                                 max_len,
+                                                 device,
+                                                 model_dtype,
+                                                 use_step_kernel,
+                                                 sampling,
+                                                 repetition_penalty,
+                                                 eos_ids,
+                                                 cache=state.cache if state is not None else None)
         if self._group_needs_capture(state is None or state.signature != signature, module):
             # Free the stale cache and graph pool before allocating replacements.
             self._static_graph_state = None
@@ -2270,6 +2289,16 @@ class HybridEngineRollout(RolloutEngine):
             # advance one entry per sequence (a shared scalar would race)
             write_pos = torch.zeros(batch_size, dtype=torch.long, device=device)
             cache.set_write_position(write_pos)
+            signature = self._static_graph_signature(module,
+                                                     batch_size,
+                                                     max_len,
+                                                     device,
+                                                     model_dtype,
+                                                     use_step_kernel,
+                                                     sampling,
+                                                     repetition_penalty,
+                                                     eos_ids,
+                                                     cache=cache)
             state = _StaticGraphState(
                 signature,
                 cache,
@@ -2292,12 +2321,23 @@ class HybridEngineRollout(RolloutEngine):
             state.prefill_cache.reset()
         return state
 
-    def _static_graph_signature(self, module, batch_size, max_len, device, model_dtype, use_step_kernel, sampling,
-                                repetition_penalty, eos_ids):
+    def _static_graph_signature(self,
+                                module,
+                                batch_size,
+                                max_len,
+                                device,
+                                model_dtype,
+                                use_step_kernel,
+                                sampling,
+                                repetition_penalty,
+                                eos_ids,
+                                cache=None):
         # Token selection is captured with the forward, so the decoding settings are part of the graph.
         decode_signature = (use_step_kernel, sampling.temperature, sampling.top_k, sampling.top_p, repetition_penalty,
                             None if eos_ids is None else tuple(eos_ids.tolist()))
-        return self._graph_signature(module, batch_size, max_len, device, model_dtype) + (decode_signature, )
+        cache_signature = cache.graph_signature_extra() if cache is not None else ()
+        return self._graph_signature(module, batch_size, max_len, device, model_dtype,
+                                     extra=cache_signature) + (decode_signature, )
 
     def _static_decode_step(self, module, state, model_dtype, device, is_hybrid, use_step_kernel, select_next_tokens,
                             repetition_penalty, eos_ids):
@@ -2329,6 +2369,10 @@ class HybridEngineRollout(RolloutEngine):
                 step_op = None
 
         def decode_step():
+            update_graph_metadata = getattr(ds_cache, "update_graph_metadata", None)
+            if update_graph_metadata is not None:
+                update_graph_metadata(write_pos)
+
             causal_mask = static_attn
             if additive_mask:
                 causal_mask = torch.zeros(static_attn.shape, dtype=model_dtype,
@@ -2416,8 +2460,16 @@ class HybridEngineRollout(RolloutEngine):
                 logger.warning_once(f"segKI decode install failed ({type(e).__name__}: {e}); kernels installed "
                                     f"before the failure stay active, the rest of decode runs the HF forward.")
                 module._ki_fused_norm_patched = 0
-            state.signature = self._static_graph_signature(module, batch_size, max_len, device, model_dtype,
-                                                           use_step_kernel, sampling, repetition_penalty, eos_ids)
+            state.signature = self._static_graph_signature(module,
+                                                           batch_size,
+                                                           max_len,
+                                                           device,
+                                                           model_dtype,
+                                                           use_step_kernel,
+                                                           sampling,
+                                                           repetition_penalty,
+                                                           eos_ids,
+                                                           cache=ds_cache)
 
         # Snapshot the GDN states right after prefill: the warmup forwards
         # advance conv/recurrent states by extra steps, so they must be

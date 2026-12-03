@@ -50,6 +50,47 @@ def _make_tokenizer():
     return tok
 
 
+def test_static_graph_signature_includes_cache_metadata(monkeypatch):
+    module = torch.nn.Linear(2, 2)
+    module.config = PretrainedConfig()
+    rollout = HybridEngineRollout(SimpleNamespace(module=module), _make_tokenizer())
+
+    class PagedCache:
+
+        def __init__(self, metadata):
+            self.metadata = metadata
+
+        def graph_signature_extra(self):
+            return ("paged", self.metadata)
+
+    sampling = SamplingConfig(temperature=0.0)
+    device = torch.device("cpu")
+    eos_ids = torch.tensor([2], dtype=torch.long)
+
+    signature = rollout._static_graph_signature(module,
+                                                1,
+                                                8,
+                                                device,
+                                                torch.float32,
+                                                False,
+                                                sampling,
+                                                1.0,
+                                                eos_ids,
+                                                cache=PagedCache("page-map-a"))
+    changed = rollout._static_graph_signature(module,
+                                              1,
+                                              8,
+                                              device,
+                                              torch.float32,
+                                              False,
+                                              sampling,
+                                              1.0,
+                                              eos_ids,
+                                              cache=PagedCache("page-map-b"))
+
+    assert signature != changed
+
+
 def test_graph_signature_supports_legacy_autocast_getters(monkeypatch):
 
     def legacy_enabled():

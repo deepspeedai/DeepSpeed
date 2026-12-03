@@ -332,6 +332,18 @@ class DeepSpeedStaticCache:
         for layer in self._layers:
             layer.set_write_position(pos)
 
+    def graph_signature_extra(self) -> tuple:
+        """Return cache metadata that changes the captured graph signature."""
+        return ()
+
+    def prepare_decode_replay(self, state) -> None:
+        """Optional backend planning immediately before a graph replay."""
+        return None
+
+    def update_graph_metadata(self, write_position: torch.Tensor) -> None:
+        """Update device-resident cache metadata inside a captured graph."""
+        return None
+
     def compact(self, active_indices: torch.Tensor) -> None:
         """Compact active rows after requests retire from a batch."""
         if not isinstance(active_indices, torch.Tensor) or active_indices.dim() != 1:

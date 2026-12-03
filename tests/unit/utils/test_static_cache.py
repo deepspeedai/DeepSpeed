@@ -9,6 +9,15 @@ from deepspeed.accelerator import get_accelerator
 from deepspeed.utils.static_cache import DeepSpeedStaticCache, DeepSpeedStaticLayer
 
 
+def test_dense_static_cache_decode_replay_hooks_are_noops():
+    config = type("Config", (), {"num_hidden_layers": 1, "num_attention_heads": 1, "hidden_size": 2})()
+    cache = DeepSpeedStaticCache(config, batch_size=1, max_cache_len=4, device="cpu", dtype=torch.float32)
+
+    assert cache.graph_signature_extra() == ()
+    assert cache.prepare_decode_replay(object()) is None
+    assert cache.update_graph_metadata(torch.tensor([1], dtype=torch.long)) is None
+
+
 @pytest.mark.parametrize("position, expected", [(None, 0), (0, 0), (3, 3), ([1, 3, -1], 3)])
 def test_static_cache_query_offset_precedes_current_write(position, expected):
     config = type("Config", (), {"num_hidden_layers": 2, "num_attention_heads": 1, "hidden_size": 2})()
