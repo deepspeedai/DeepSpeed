@@ -132,12 +132,15 @@ class TestAutoSPDebugLog(DistributedTest):
         config = DeepSpeedConfig({
             "train_micro_batch_size_per_gpu": 1,
             "sequence_parallel_size": self.world_size,
-            "compile": {"debug_log": debug_log},
+            "compile": {
+                "debug_log": debug_log
+            },
         })
         graph = torch.fx.symbolic_trace(torch.nn.ReLU())
         dump = graph.print_readable(print_output=False)
         output = StringIO()
-        with redirect_stdout(output), pytest.raises(RuntimeError, match="Failed to find a node for the input sequence"):
+        with redirect_stdout(output), pytest.raises(RuntimeError,
+                                                    match="Failed to find a node for the input sequence"):
             init_autosp(config)(graph, [])
 
         assert (dump in output.getvalue()) == (debug_log and dist.get_rank() == 0)
