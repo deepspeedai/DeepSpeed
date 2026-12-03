@@ -33,6 +33,10 @@ int open_file(const char* filename, const bool read_op);
 // The alignment of the memory address that I/O on fd needs (O_DIRECT); 1 if it needs none.
 int64_t get_io_memory_alignment(const int fd);
 
+// The alignment of file offsets and request lengths that I/O on fd needs (O_DIRECT); 1 if it needs
+// none.
+int64_t get_io_offset_alignment(const int fd);
+
 void report_file_error(const char* filename, const std::string file_op, const int error_code);
 
 int regular_read(const char* filename, std::vector<char>& buffer);
