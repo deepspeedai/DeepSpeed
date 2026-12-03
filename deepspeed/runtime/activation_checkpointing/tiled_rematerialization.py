@@ -951,6 +951,10 @@ def get_packed_tile_plan(cu_seqlens,
                          tile_kwargs_fn=None):
     """The ``PackedTilePlan`` for ``cu_seqlens`` under these tiling options, built on first use and then cached.
 
+    Every call runs the tile-count agreement (a MIN all_reduce, read back to the host) so that every rank enters the same
+    number of collectives whether its plan is cached or not. On a multi-rank run that is one host sync per mixer call;
+    single-rank runs skip it.
+
     The cache is keyed by the identity and version of ``cu_seqlens`` and by the options, so every layer and pass of one
     step shares one plan, and a new step's boundaries (a new tensor) get a new one. ``tile_kwargs_fn(tile_cu_cpu,
     device) -> dict`` adds per-tile kwargs computed once per plan (for example kernel chunk indices).
