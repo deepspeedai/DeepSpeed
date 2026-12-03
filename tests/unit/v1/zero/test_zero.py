@@ -16,7 +16,7 @@ import torch
 from torch import Tensor
 from torch.nn import Linear, Module
 from torch.nn.modules.container import ModuleList
-from torch.nn.modules.loss import L1Loss
+from torch.nn.modules.loss import L1Loss, MSELoss
 from torch.nn.parameter import Parameter
 from torch.nn.utils import skip_init
 
@@ -25,7 +25,9 @@ from unit.simple_model import SimpleModel, random_dataloader
 from unit.util import torch_assert_equal
 
 import deepspeed
+from deepspeed.runtime.dataloader import RepeatingLoader
 from deepspeed.runtime.engine import DeepSpeedEngine
+from deepspeed.runtime.pipe.module import PipelineModule
 from deepspeed.runtime.bf16_optimizer import BF16_Optimizer
 from deepspeed.runtime.zero.partition_parameters import ZeroParamStatus
 from deepspeed.runtime.zero.stage_1_and_2 import DeepSpeedZeroOptimizer, split_half_float_double
@@ -463,6 +465,202 @@ class TestBF16OptimizerGradReduction(DistributedTest):
         torch.testing.assert_close(gathered_grads[0], gathered_grads[1])
 
         engine.destroy()
+
+
+class TestSingleRankGradientAllreduce(DistributedTest):
+    world_size = 1
+
+    @pytest.mark.parametrize("communication_data_type", ["fp32", "bf16"])
+    @pytest.mark.parametrize("gradient_predivide_factor", [1.0, 2.0])
+    @pytest.mark.parametrize("gradient_average", [True, False])
+    @pytest.mark.parametrize("prescale_gradients", [False, True])
+    def test_dense_gradient_reduction_preserves_update(self, communication_data_type, gradient_predivide_factor,
+                                                       gradient_average, prescale_gradients, monkeypatch):
+
+        class LinearLoss(Module):
+
+            def __init__(self):
+                super().__init__()
+                self.weight = Parameter(torch.tensor([1.0, -2.0], dtype=torch.float32))
+
+            def forward(self, inputs):
+                return (self.weight * inputs).sum()
+
+        model = LinearLoss()
+        optimizer = torch.optim.SGD(model.parameters(), lr=1.0)
+        config_dict = {
+            "train_micro_batch_size_per_gpu": 1,
+            "gradient_accumulation_steps": 1,
+            "gradient_clipping": 0.0,
+            "communication_data_type": communication_data_type,
+            "gradient_predivide_factor": gradient_predivide_factor,
+            "prescale_gradients": prescale_gradients,
+            "zero_optimization": {
+                "stage": 0
+            },
+            "zero_allow_untested_optimizer": True,
+        }
+        engine, _, _, _ = deepspeed.initialize(model=model, optimizer=optimizer, config=config_dict)
+        # The gradient_allreduce_op config key was removed upstream; "sum" maps to gradient_average=False.
+        engine.gradient_average = gradient_average
+        inputs = torch.tensor([3.1234, 4.5678], device=engine.device)
+        dense_reduction_calls = []
+        original_reduction = engine.allreduce_no_retain
+
+        def track_dense_reduction(*args, **kwargs):
+            dense_reduction_calls.append((args, kwargs))
+            return original_reduction(*args, **kwargs)
+
+        monkeypatch.setattr(engine, "allreduce_no_retain", track_dense_reduction)
+        try:
+            engine.backward(engine(inputs))
+            engine.step()
+            rounded_grad = inputs.to(engine.communication_data_type)
+            if gradient_predivide_factor != 1.0:
+                rounded_grad.mul_(1.0 / gradient_predivide_factor)
+                rounded_grad.mul_(gradient_predivide_factor)
+            rounded_grad = rounded_grad.to(torch.float32)
+            expected_weight = torch.tensor([1.0, -2.0], device=engine.device) - rounded_grad
+            torch.testing.assert_close(engine.module.weight, expected_weight)
+            # The reduction is an exact identity only when the dtype round-trip and every scaling
+            # step cancel out: bf16 communication always rounds, and a non-identity predivide only
+            # scales on the postscale path (prescale and sum leave the gradient unscaled).
+            expected_reductions = communication_data_type == "bf16" or (gradient_average and not prescale_gradients
+                                                                        and gradient_predivide_factor != 1.0)
+            assert len(dense_reduction_calls) == int(expected_reductions)
+        finally:
+            engine.destroy()
+
+
+class TestSequenceParallelGradientReductionGroupSize(DistributedTest):
+    world_size = 2
+
+    def test_adjusted_dp_world_size_does_not_skip_multirank_group(self, monkeypatch):
+
+        class LinearLoss(Module):
+
+            def __init__(self):
+                super().__init__()
+                self.weight = Parameter(torch.ones(1))
+
+            def forward(self, inputs):
+                return (self.weight * inputs).sum()
+
+        model = LinearLoss()
+        optimizer = torch.optim.SGD(model.parameters(), lr=1.0)
+        config_dict = {
+            "train_micro_batch_size_per_gpu": 1,
+            "zero_optimization": {
+                "stage": 0
+            },
+            "zero_allow_untested_optimizer": True,
+        }
+        engine, _, _, _ = deepspeed.initialize(model=model, optimizer=optimizer, config=config_dict)
+        engine.sequence_parallel_size = 2
+        reductions = []
+
+        def record_dense_reduction(grads, dp_group, numel_per_bucket, dp_world_size):
+            reductions.append((dp_group, dp_world_size))
+
+        monkeypatch.setattr(engine, "allreduce_no_retain", record_dense_reduction)
+        try:
+            engine._reduce_non_expert_gradients([torch.ones(1, device=engine.device)], elements_per_buffer=1)
+            assert len(reductions) == 1
+            assert dist.get_world_size(group=reductions[0][0]) == 2
+            assert reductions[0][1] == 1
+        finally:
+            engine.destroy()
+
+
+class TestSingletonDataParallelGroup(DistributedTest):
+    world_size = 2
+
+    def test_singleton_dp_group_skips_reduction_with_other_ranks(self, monkeypatch):
+
+        class LinearLoss(Module):
+
+            def __init__(self):
+                super().__init__()
+                self.weight = Parameter(torch.tensor([1.0, -2.0]))
+
+            def forward(self, inputs):
+                return (self.weight * inputs).sum()
+
+        model = LinearLoss()
+        optimizer = torch.optim.SGD(model.parameters(), lr=1.0)
+        config_dict = {
+            "train_micro_batch_size_per_gpu": 1,
+            "train_batch_size": self.world_size,
+            "gradient_clipping": 0.0,
+            "zero_optimization": {
+                "stage": 0
+            },
+            "zero_allow_untested_optimizer": True,
+        }
+        engine, _, _, _ = deepspeed.initialize(model=model, optimizer=optimizer, config=config_dict)
+        singleton_dp_groups = [dist.new_group([rank]) for rank in range(self.world_size)]
+        dp_group = singleton_dp_groups[dist.get_rank()]
+        monkeypatch.setattr("deepspeed.runtime.engine.groups._get_sequence_data_parallel_group", lambda: dp_group)
+        dense_reduction_calls = []
+        original_reduction = engine.allreduce_no_retain
+
+        def track_dense_reduction(*args, **kwargs):
+            dense_reduction_calls.append((args, kwargs))
+            return original_reduction(*args, **kwargs)
+
+        monkeypatch.setattr(engine, "allreduce_no_retain", track_dense_reduction)
+        inputs = torch.tensor([3.0, 4.0], device=engine.device)
+        try:
+            engine.backward(engine(inputs))
+            engine.step()
+            torch.testing.assert_close(engine.module.weight, torch.tensor([-2.0, -6.0], device=engine.device))
+            assert not dense_reduction_calls
+        finally:
+            engine.destroy()
+
+
+class TestPipelineParallelSingletonDataParallelGroup(DistributedTest):
+    world_size = 2
+
+    def test_singleton_dp_group_skips_reduction_with_pipeline_parallelism(self, monkeypatch):
+        # Exercises the self.pipeline_parallelism branch of _reduce_non_expert_gradients:
+        # a 2-stage pipeline with a singleton data-parallel group must skip the dense
+        # reduction (an identity allreduce) while the pipeline still trains correctly.
+        layers = [Linear(1, 1, bias=False), Linear(1, 1, bias=False)]
+        for layer in layers:
+            layer.weight.data.fill_(1.0)
+
+        model = PipelineModule(layers=layers, num_stages=2, loss_fn=MSELoss())
+        optimizer = torch.optim.SGD(model.parameters(), lr=1.0)
+        config_dict = {
+            "train_batch_size": self.world_size,
+            "train_micro_batch_size_per_gpu": 1,
+            "gradient_accumulation_steps": 1,
+            "gradient_clipping": 0.0,
+            "zero_optimization": {
+                "stage": 0
+            },
+            "zero_allow_untested_optimizer": True,
+        }
+        engine, _, _, _ = deepspeed.initialize(model=model, optimizer=optimizer, config=config_dict)
+        assert dist.get_world_size(engine.mpu.get_data_parallel_group()) == 1
+        dense_reduction_calls = []
+        original_reduction = engine.allreduce_no_retain
+
+        def track_dense_reduction(*args, **kwargs):
+            dense_reduction_calls.append((args, kwargs))
+            return original_reduction(*args, **kwargs)
+
+        monkeypatch.setattr(engine, "allreduce_no_retain", track_dense_reduction)
+        engine.set_dataiterator(RepeatingLoader([(torch.ones(1, 1), torch.zeros(1, 1))]))
+        try:
+            engine.train_batch()
+            expected_weight = torch.tensor([1.0 - 2.0], device=engine.device)
+            for weight in engine.module.parameters():
+                torch.testing.assert_close(weight, expected_weight)
+            assert not dense_reduction_calls
+        finally:
+            engine.destroy()
 
 
 @pytest.mark.parametrize("zero_stage", [1, 2, 3])
