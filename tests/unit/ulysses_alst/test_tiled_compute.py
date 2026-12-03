@@ -487,3 +487,40 @@ class TestTiledFusedLogitsLossInputLayout:
         torch_assert_close(strided.grad, contiguous.grad)
         for grad_a, grad_b in zip(*param_grads):
             torch_assert_close(grad_a, grad_b)
+
+
+@pytest.mark.parametrize("seqlen,shards", [(13, 6), (3, 8), (7, 4), (8, 2)])
+@pytest.mark.parametrize("reduction", ["mean", "sum"])
+def test_tiled_fused_logits_loss_actual_chunks(seqlen, shards, reduction):
+    torch.manual_seed(123)
+    model = torch.nn.Linear(4, 2, bias=False, dtype=torch.float64)
+    reference = torch.nn.Linear(4, 2, bias=False, dtype=torch.float64)
+    reference.load_state_dict(model.state_dict())
+    x = torch.randn(1, seqlen, 4, dtype=torch.float64, requires_grad=True)
+    reference_x = x.detach().clone().requires_grad_(True)
+    y = torch.randn(1, seqlen, 2, dtype=torch.float64)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
+    reference_optimizer = torch.optim.SGD(reference.parameters(), lr=0.01)
+
+    def objective(module, activation, target):
+        return torch.nn.functional.mse_loss(module(activation), target, reduction="mean")
+
+    for _ in range(2):
+        optimizer.zero_grad()
+        reference_optimizer.zero_grad()
+        x.grad = None
+        reference_x.grad = None
+        loss = TiledFusedLogitsLoss.apply(objective, model, x, y, None, shards, list(model.parameters()), reduction)
+        chunks_x = torch.chunk(reference_x.reshape(-1, 4), shards, dim=0)
+        chunks_y = torch.chunk(y.reshape(-1, 2), shards, dim=0)
+        values = torch.stack([objective(reference, a, b) for a, b in zip(chunks_x, chunks_y)])
+        expected = values.mean() if reduction == "mean" else values.sum()
+        loss.backward()
+        expected.backward()
+        torch.testing.assert_close(loss, expected, rtol=0, atol=1e-12)
+        torch.testing.assert_close(x.grad, reference_x.grad, rtol=0, atol=1e-12)
+        torch.testing.assert_close(model.weight.grad, reference.weight.grad, rtol=0, atol=1e-12)
+        assert model.weight.ds_grad_is_ready
+        optimizer.step()
+        reference_optimizer.step()
+        torch.testing.assert_close(model.weight, reference.weight, rtol=0, atol=1e-12)
