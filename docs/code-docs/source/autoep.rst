@@ -842,6 +842,90 @@ Requirements and limits:
   constants. Differentiating those gradients again (double backward) raises.
   ``torch.compile`` and ``torch.func`` transforms are not covered.
 
+**Attention outputs kept for the recompute (experimental):**
+
+Like RoPE, this belongs to the attention layers, so it is installed rather than
+configured under ``expert_parallel``:
+
+.. code-block:: python
+
+    from deepspeed.runtime.activation_checkpointing.attention_stash import install_attention_stash
+
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
+    stashed_layers = install_attention_stash(model, num_layers=30)
+
+With Hugging Face per-layer reentrant checkpointing, backward recomputes each
+decoder layer, including its attention forward. For the last ``num_layers``
+decoder layers, the first forward instead calls the cuDNN SDPA op that
+``F.scaled_dot_product_attention`` dispatches to, with the log-sum-exp its
+backward needs, and keeps the output until the layer's recompute. The recompute
+still recomputes the projections, norms and rotary embedding, then builds the
+attention node from the kept output; its backward is the call PyTorch's own
+derivative makes. Each stashed layer saves one attention forward per
+micro-batch and holds one attention output plus its FP32 log-sum-exp from its
+forward to its recompute: ``batch * seq * heads * (head_dim * 2 + 4)`` bytes for
+BF16, 136 MB per layer for Qwen3-30B-A3B at batch 4 and sequence 4096. Choose
+``num_layers`` to fit that memory.
+
+In the tested cuDNN configuration, the attention output and key/value
+gradients were numerically equal under ``torch.equal`` to Hugging Face's SDPA
+call; this is not a guarantee of matching signed-zero bit patterns. cuDNN accumulates the query
+gradient non-deterministically, which is why PyTorch does not select cuDNN SDPA
+under ``torch.use_deterministic_algorithms(True)``. The query gradient from a
+kept output is as accurate as a normal recompute's against an FP32 reference,
+and differs from one only as much as two normal recomputes differ from each
+other.
+
+Measured with an equivalent benchmark prototype on Qwen3-30B-A3B, 8 H100
+GPUs, ``autoep_size=8`` with DeepEP, sequence 4096, micro-batch 4, 16
+accumulation steps: 30 stashed layers took
+528 ms (2.8%) off a 18.7 s step and raised peak allocated memory by 4.1 GB;
+all 48 layers took 826 ms (4.4%) for 6.5 GB.
+
+Each kept output is keyed by its decoder layer's input. The reentrant recompute
+runs on a detached alias of that same tensor, so a backward can only use the
+output its own forward kept. The input is recorded inside the callable the
+layer's reentrant checkpoint runs, so the first forward and the recompute both
+record it whether Transformers checkpoints the layer's ``__call__`` or only its
+``forward``. The output of a forward whose graph is freed
+without a backward is released with the forward's input. Consuming an entry
+cancels that input's cleanup callback, so freeing an older
+same-storage input cannot remove a later forward's saved output.
+Transformers versions that still checkpoint under ``torch.no_grad()`` make the
+embedding output require grad, so such forwards in training mode may keep the
+first stashed layer's output briefly; it is released the same way.
+
+Requirements and limits:
+
+- A Hugging Face model with ``attn_implementation="sdpa"``, whose decoder
+  layers are ``GradientCheckpointingLayer`` modules with a ``self_attn``
+  submodule, trained with Hugging Face per-layer gradient checkpointing and
+  ``use_reentrant=True``, enabled before installing; installation raises
+  otherwise. Each stashed layer's checkpoint function becomes the same
+  reentrant ``torch.utils.checkpoint`` call that also records the layer's input.
+  Enabling or disabling checkpointing afterwards replaces it, and the next
+  training forward or recompute of a stashed layer raises, as does a training
+  forward outside such a checkpoint.
+- PyTorch must select cuDNN SDPA for the layer's inputs, which needs CUDA with
+  cuDNN and depends on the GPU; causal self-attention without an attention mask
+  (no padding), attention dropout, a KV cache, a ``position_bias`` or a
+  ``softcap``. Anything else raises when the layer runs.
+- First-order query/key/value gradients only; ``create_graph=True`` raises.
+  A saved output is consumed once, so repeated backward through a retained
+  graph is not supported. Evaluation, including under ``torch.inference_mode()``,
+  bypasses the stash.
+- The installer wraps Hugging Face's ``"sdpa"`` entry in
+  ``ALL_ATTENTION_FUNCTIONS`` for the whole process; attention modules without a
+  stash call the original function. Installing twice on one layer raises
+  before changing any other selected layer. Pending inputs are released even
+  when the decoder forward raises.
+- The registry entry must be the canonical Hugging Face SDPA function, or
+  this installer's own wrapper around it. Existing Ulysses or custom SDPA
+  wrappers are rejected before any patch is installed; bypassing their
+  communication or attention semantics would be incorrect.
+- ``torch.compile`` and DeepSpeed's own activation checkpointing are not
+  covered.
+
 **Constraints:**
 
 - ``autoep_size`` must divide ``num_experts`` for all detected MoE layers.
