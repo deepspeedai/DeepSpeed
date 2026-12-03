@@ -176,6 +176,62 @@ def test_continuous_generation_uses_local_kv_shape(local_heads, use_graph, monke
     assert model.config.num_key_value_heads == 4
 
 
+class TestAutoTPInputCheckPayload(DistributedTest):
+    """The AutoTP input-consistency check must never ship device-resident tensors."""
+    world_size = 2
+
+    def test_kwargs_payload_is_tensor_free(self):
+        from torch.utils._pytree import tree_flatten
+        from transformers import AutoModelForCausalLM, LlamaConfig
+
+        config = LlamaConfig(vocab_size=64,
+                             hidden_size=32,
+                             intermediate_size=64,
+                             num_hidden_layers=1,
+                             num_attention_heads=2,
+                             num_key_value_heads=2,
+                             max_position_embeddings=32)
+        torch.manual_seed(0)
+        model = AutoModelForCausalLM.from_config(config)
+        ds_config = {
+            "train_micro_batch_size_per_gpu": 1,
+            "tensor_parallel": {
+                "autotp_size": 2
+            },
+            "zero_optimization": {
+                "stage": 0
+            },
+        }
+        engine, _, _, _ = deepspeed.initialize(model=model, config=ds_config)
+
+        device = torch.device(get_accelerator().current_device_name())
+        input_ids = torch.randint(0, config.vocab_size, (1, 4), device=device)
+        attention_mask = torch.ones_like(input_ids)
+
+        # Capture what the check actually broadcasts, then let it run normally.
+        broadcast_payloads = []
+        real_broadcast = dist.broadcast_object_list
+
+        def spying_broadcast(object_list, *args, **kwargs):
+            if object_list:
+                broadcast_payloads.append(object_list[0])
+            return real_broadcast(object_list, *args, **kwargs)
+
+        dist.broadcast_object_list = spying_broadcast
+        try:
+            engine(input_ids=input_ids, attention_mask=attention_mask)
+        finally:
+            dist.broadcast_object_list = real_broadcast
+
+        assert broadcast_payloads, "the TP input consistency check did not run"
+        for payload in broadcast_payloads:
+            for leaf in tree_flatten(payload)[0]:
+                assert not torch.is_tensor(leaf) or leaf.device.type == "cpu", (
+                    f"device tensor shipped across ranks: {leaf.device}")
+        # The model itself keeps running on its local device tensors.
+        assert input_ids.device == device
+
+
 class TestAutoTPContinuousRollout(DistributedTest):
     world_size = 2
 

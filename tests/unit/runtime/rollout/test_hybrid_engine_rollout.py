@@ -1470,6 +1470,33 @@ def test_tp_input_check_treats_deepspeed_static_cache_as_a_cache():
     assert compare_tensors_in_structures({"past_key_values": first}, {"past_key_values": second})
 
 
+def test_tp_input_check_payload_carries_no_device_tensors():
+    from torch.utils._pytree import tree_flatten
+    from deepspeed.runtime.utils import _to_check_payload
+    from deepspeed.accelerator import get_accelerator
+
+    device = torch.device(get_accelerator().device_name()) if get_accelerator().is_available() else torch.device("cpu")
+    cache = DeepSpeedStaticCache(_cache_config(), max_cache_len=4)
+    payload = {
+        "input_ids": torch.ones(2, 4, dtype=torch.long, device=device),
+        "attention_mask": torch.ones(2, 4, dtype=torch.long, device=device),
+        "past_key_values": cache,
+        "num_beams": 3,
+    }
+
+    checked = _to_check_payload(payload)
+
+    # Nothing that would be pickled with a device index may survive: tensors are CPU copies and
+    # caches (whose contents the check never compares) collapse to their type.
+    for leaf in tree_flatten(checked)[0]:
+        assert not torch.is_tensor(leaf) or leaf.device.type == "cpu"
+    assert checked["past_key_values"] is type(cache)
+    assert checked["num_beams"] == 3
+    # The original payload the model runs on is untouched.
+    assert payload["input_ids"].device.type == device.type
+    assert payload["past_key_values"] is cache
+
+
 @pytest.mark.parametrize("tokenizer_eos, config_eos, expected", [
     (2, None, [2]),
     (2, 7, [2, 7]),
