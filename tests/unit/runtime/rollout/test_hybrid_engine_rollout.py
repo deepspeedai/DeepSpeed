@@ -816,13 +816,14 @@ def test_capture_agreement_is_taken_once_per_width(mock_get_accelerator, monkeyp
     captures = rollout.get_last_continuous_stats()["graph_captures"]
     rollout.generate(request, sampling)
 
-    # The first call agrees the state (1) and then, for each width it uses (3, then 2), the
-    # per-width decision plus the capture's own all-ranks failure check (2 x 2). The second
-    # call reuses the state and both widths, so only the state check rendezvouses; a
-    # per-replay agreement would be one per decode step instead.
-    assert first_call == 5
+    # Each call agrees the state (1) and re-checks it after its single prefill wave (1). The
+    # first call then agrees, for each width it uses (3, then 2), the per-width decision plus
+    # the capture's own all-ranks failure check (2 x 2). The second call reuses both widths,
+    # so it adds no per-width agreement; a per-replay agreement would be one per decode step
+    # instead.
+    assert first_call == 6
     assert captures == 2
-    assert len(agreements) - first_call == 1
+    assert len(agreements) - first_call == 2
     assert rollout.get_last_continuous_stats()["graph_captures"] == 0
 
 
