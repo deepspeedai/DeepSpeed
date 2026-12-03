@@ -2105,7 +2105,7 @@ class HybridEngineRollout(RolloutEngine):
         use_step_kernel = batch_size == 1 and sampling.temperature <= 0.0 and repetition_penalty == 1.0
         state = self._get_static_graph_state(module, batch_size, max_len, device, model_dtype, is_hybrid,
                                              use_step_kernel, sampling, repetition_penalty, eos_ids)
-        use_step_kernel = use_step_kernel and getattr(state.cache, "supports_fused_decode_step", True)
+        use_step_kernel = self._normalize_use_step_kernel(use_step_kernel, state.cache)
 
         def run_prefill(cache):
             prefill_mask = {"full_attention": None, "linear_attention": None} if is_hybrid else prompt_attn
@@ -2269,6 +2269,8 @@ class HybridEngineRollout(RolloutEngine):
         from deepspeed.utils.static_cache import DeepSpeedStaticCache, DSStaticGDNSlot
 
         state = self._static_graph_state
+        state_cache = state.cache if state is not None else None
+        use_step_kernel = self._normalize_use_step_kernel(use_step_kernel, state_cache)
         signature = self._static_graph_signature(module,
                                                  batch_size,
                                                  max_len,
@@ -2278,7 +2280,7 @@ class HybridEngineRollout(RolloutEngine):
                                                  sampling,
                                                  repetition_penalty,
                                                  eos_ids,
-                                                 cache=state.cache if state is not None else None)
+                                                 cache=state_cache)
         if self._group_needs_capture(state is None or state.signature != signature, module):
             # Free the stale cache and graph pool before allocating replacements.
             self._static_graph_state = None
@@ -2296,6 +2298,7 @@ class HybridEngineRollout(RolloutEngine):
             # advance one entry per sequence (a shared scalar would race)
             write_pos = torch.zeros(batch_size, dtype=torch.long, device=device)
             cache.set_write_position(write_pos)
+            use_step_kernel = self._normalize_use_step_kernel(use_step_kernel, cache)
             signature = self._static_graph_signature(module,
                                                      batch_size,
                                                      max_len,
@@ -2328,6 +2331,13 @@ class HybridEngineRollout(RolloutEngine):
             state.prefill_cache.reset()
         return state
 
+    @staticmethod
+    def _normalize_use_step_kernel(use_step_kernel, cache):
+        """Apply cache capability constraints once for the full static decode path."""
+        if cache is None:
+            return use_step_kernel
+        return use_step_kernel and getattr(cache, "supports_fused_decode_step", True)
+
     def _static_graph_signature(self,
                                 module,
                                 batch_size,
@@ -2340,8 +2350,7 @@ class HybridEngineRollout(RolloutEngine):
                                 eos_ids,
                                 cache=None):
         # Token selection is captured with the forward, so the decoding settings are part of the graph.
-        if cache is not None:
-            use_step_kernel = use_step_kernel and getattr(cache, "supports_fused_decode_step", True)
+        use_step_kernel = self._normalize_use_step_kernel(use_step_kernel, cache)
         decode_signature = (use_step_kernel, sampling.temperature, sampling.top_k, sampling.top_p, repetition_penalty,
                             None if eos_ids is None else tuple(eos_ids.tolist()))
         cache_signature = cache.graph_signature_extra() if cache is not None else ()
@@ -2367,8 +2376,9 @@ class HybridEngineRollout(RolloutEngine):
         # mask. It is built inside the graph from the boolean one.
         additive_mask = getattr(module.config, "_attn_implementation", None) == "eager"
 
+        use_step_kernel = self._normalize_use_step_kernel(use_step_kernel, ds_cache)
         step_op = None
-        if use_step_kernel and getattr(ds_cache, "supports_fused_decode_step", True):
+        if use_step_kernel:
             try:
                 from deepspeed.ops.module_inject import get_fused_glu_op
                 candidate = get_fused_glu_op()

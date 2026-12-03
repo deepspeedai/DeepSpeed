@@ -92,6 +92,56 @@ def test_static_graph_signature_includes_cache_metadata(monkeypatch):
     assert signature != changed
 
 
+def test_cache_signature_change_replaces_static_graph_state(monkeypatch):
+    module = torch.nn.Linear(2, 2)
+    module.config = PretrainedConfig()
+    rollout = HybridEngineRollout(SimpleNamespace(module=module), _make_tokenizer())
+
+    class PagedCache:
+        supports_fused_decode_step = False
+        metadata = "page-map-a"
+        instances = []
+
+        def __init__(self, *args, **kwargs):
+            del args, kwargs
+            type(self).instances.append(self)
+
+        def set_write_position(self, write_position):
+            self.write_position = write_position
+
+        def reset(self):
+            pass
+
+        def graph_signature_extra(self):
+            return ("paged", type(self).metadata)
+
+    import deepspeed.utils.static_cache as static_cache
+
+    monkeypatch.setattr(static_cache, "DeepSpeedStaticCache", PagedCache)
+
+    device = torch.device("cpu")
+    sampling = SamplingConfig(temperature=0.0)
+    eos_ids = torch.tensor([2], dtype=torch.long)
+    first = rollout._get_static_graph_state(module, 1, 8, device, torch.float32, False, True, sampling, 1.0, eos_ids)
+
+    PagedCache.metadata = "page-map-b"
+    second = rollout._get_static_graph_state(module, 1, 8, device, torch.float32, False, True, sampling, 1.0, eos_ids)
+
+    assert second is not first
+    assert len(PagedCache.instances) == 2
+
+
+def test_fused_decode_step_is_normalized_by_cache_capability():
+    rollout = HybridEngineRollout(SimpleNamespace(module=torch.nn.Linear(2, 2)), _make_tokenizer())
+
+    class PagedCache:
+        supports_fused_decode_step = False
+
+    cache = PagedCache()
+    assert rollout._normalize_use_step_kernel(True, cache) is False
+    assert rollout._normalize_use_step_kernel(False, cache) is False
+
+
 def test_prepare_decode_replay_calls_only_real_cache_hook():
     rollout = HybridEngineRollout(SimpleNamespace(module=torch.nn.Linear(2, 2)), _make_tokenizer())
 
