@@ -938,6 +938,85 @@ def _build_packed_tile_plan(cu_seqlens, device, shards, token_budget, tile_forwa
     return plan
 
 
+_PACKED_PLAN_DEFAULTS = dict(shards=None,
+                             token_budget=None,
+                             tile_forward=False,
+                             fwd_tile_size=None,
+                             fwd_shards=None,
+                             chain_tile_fn=None,
+                             chain_token_budget=None,
+                             chain_align=64,
+                             tile_kwargs_fn=None)
+
+# When set, layers only read plans that prepare_packed_tile_plans built before forward. They run no collective, so the
+# agreement costs one collective per prepared batch instead of one per mixer call. Every rank must set it the same way.
+_PRECOMPUTED_PACKED_PLANS = False
+
+
+def enable_precomputed_packed_plans(enabled=True):
+    """Make ``get_packed_tile_plan`` read only prepared plans; a missing plan raises instead of running the agreement.
+
+    A collective entered by one rank alone hangs its peers, so a layer must never run the agreement itself in this mode.
+    """
+    global _PRECOMPUTED_PACKED_PLANS
+    _PRECOMPUTED_PACKED_PLANS = bool(enabled)
+
+
+def _normalized_plan_args(options):
+    unknown = set(options) - set(_PACKED_PLAN_DEFAULTS)
+    if unknown:
+        raise TypeError(f"unknown packed-plan options: {sorted(unknown)}")
+    return {**_PACKED_PLAN_DEFAULTS, **options}
+
+
+def _plan_key(cu_seqlens, args):
+    return (id(cu_seqlens), args["shards"], args["token_budget"], bool(args["tile_forward"]), args["fwd_tile_size"],
+            args["fwd_shards"], args["chain_tile_fn"], args["chain_token_budget"], args["chain_align"],
+            args["tile_kwargs_fn"])
+
+
+def _cached_plan(key, cu_seqlens):
+    hit = _packed_plan_cache.get(key)
+    if hit is not None and hit[0] is cu_seqlens and hit[1] == cu_seqlens._version:
+        _packed_plan_cache.move_to_end(key)
+        return hit[2]
+    return None
+
+
+def _store_plan(key, cu_seqlens, plan):
+    _packed_plan_cache[key] = (cu_seqlens, cu_seqlens._version, plan)
+    _packed_plan_cache.move_to_end(key)
+    while len(_packed_plan_cache) > _PACKED_PLAN_CACHE_SIZE:
+        _packed_plan_cache.popitem(last=False)
+
+
+def _build_plan_for(cu_seqlens, device, args, agreed_tiles=None):
+    return _build_packed_tile_plan(cu_seqlens, device, args["shards"], args["token_budget"], args["tile_forward"],
+                                   args["fwd_tile_size"], args["fwd_shards"], args["chain_tile_fn"],
+                                   args["chain_token_budget"], args["chain_align"], args["tile_kwargs_fn"],
+                                   agreed_tiles=agreed_tiles)
+
+
+def prepare_packed_tile_plans(cu_seqlens, device, option_sets):
+    """Build the plans for ``cu_seqlens`` under each option set, agreeing the tile counts first.
+
+    ``option_sets`` holds dicts of the keyword arguments ``get_packed_tile_plan`` takes (minus ``cu_seqlens`` and
+    ``device``). The tile list depends only on (shards, token_budget), so each distinct pair costs one agreement
+    collective, shared by every option set that uses it. Call it once per batch on every rank, before forward, with the
+    same option sets on every rank.
+    """
+    agreed = {}
+    for options in option_sets:
+        args = _normalized_plan_args(options)
+        tile_key = (args["shards"], args["token_budget"])
+        if tile_key not in agreed:
+            local = plan_packed_tiles(host_cu_seqlens(cu_seqlens), shards=args["shards"], token_budget=args["token_budget"])
+            agreed[tile_key] = _agree_packed_tile_count(local, device)
+        key = _plan_key(cu_seqlens, args)
+        if _cached_plan(key, cu_seqlens) is None:
+            _store_plan(key, cu_seqlens, _build_plan_for(cu_seqlens, device, args, agreed[tile_key]))
+
+
 def get_packed_tile_plan(cu_seqlens,
                          device,
                          shards=None,
@@ -951,34 +1030,38 @@ def get_packed_tile_plan(cu_seqlens,
                          tile_kwargs_fn=None):
     """The ``PackedTilePlan`` for ``cu_seqlens`` under these tiling options, built on first use and then cached.
 
-    Every call runs the tile-count agreement (a MIN all_reduce, read back to the host) so that every rank enters the same
-    number of collectives whether its plan is cached or not. On a multi-rank run that is one host sync per mixer call;
-    single-rank runs skip it.
-
-    The cache is keyed by the identity and version of ``cu_seqlens`` and by the options, so every layer and pass of one
-    step shares one plan, and a new step's boundaries (a new tensor) get a new one. ``tile_kwargs_fn(tile_cu_cpu,
-    device) -> dict`` adds per-tile kwargs computed once per plan (for example kernel chunk indices).
+    Outside precomputed mode, every call runs the tile-count agreement (a MIN all_reduce, read back to the host), cached or
+    not, so every rank enters the same number of collectives. That is one host sync per mixer call on a multi-rank run.
+    In precomputed mode (``enable_precomputed_packed_plans``) the plan must already be prepared, and the call runs no
+    collective.
     """
-    key = (id(cu_seqlens), shards, token_budget, bool(tile_forward), fwd_tile_size, fwd_shards, chain_tile_fn,
-           chain_token_budget, chain_align, tile_kwargs_fn)
-    hit = _packed_plan_cache.get(key)
+    args = _normalized_plan_args(dict(shards=shards,
+                                      token_budget=token_budget,
+                                      tile_forward=tile_forward,
+                                      fwd_tile_size=fwd_tile_size,
+                                      fwd_shards=fwd_shards,
+                                      chain_tile_fn=chain_tile_fn,
+                                      chain_token_budget=chain_token_budget,
+                                      chain_align=chain_align,
+                                      tile_kwargs_fn=tile_kwargs_fn))
+    key = _plan_key(cu_seqlens, args)
+    cached = _cached_plan(key, cu_seqlens)
+    if _PRECOMPUTED_PACKED_PLANS:
+        if cached is None:
+            raise RuntimeError("packed tile plan was not prepared for this cu_seqlens; call prepare_packed_tile_plans "
+                               "for the batch before forward")
+        return cached
     agreed_tiles = None
-    if hit is not None and hit[0] is cu_seqlens and hit[1] == cu_seqlens._version:
-        cached = hit[2]
-        # Every call enters the tile-count collective, cached or not, so every rank makes the same number of
-        # all_reduces per call. A cached plan is reused only if the peers still agree on the same tiles; otherwise the
-        # plan is rebuilt from the agreed tiles without a second collective.
+    if cached is not None:
+        # Every call enters the tile-count collective, cached or not, so every rank makes the same number of all_reduces
+        # per call. A cached plan is reused only if the peers still agree on the same tiles; otherwise the plan is
+        # rebuilt from the agreed tiles without a second collective.
         agreed_tiles = _agree_packed_tile_count(cached.local_tiles, device)
         if agreed_tiles == cached.tiles:
             _packed_plan_cache.move_to_end(key)
             return cached
-    plan = _build_packed_tile_plan(cu_seqlens, device, shards, token_budget, tile_forward, fwd_tile_size, fwd_shards,
-                                   chain_tile_fn, chain_token_budget, chain_align, tile_kwargs_fn,
-                                   agreed_tiles=agreed_tiles)
-    _packed_plan_cache[key] = (cu_seqlens, cu_seqlens._version, plan)
-    _packed_plan_cache.move_to_end(key)
-    while len(_packed_plan_cache) > _PACKED_PLAN_CACHE_SIZE:
-        _packed_plan_cache.popitem(last=False)
+    plan = _build_plan_for(cu_seqlens, device, args, agreed_tiles)
+    _store_plan(key, cu_seqlens, plan)
     return plan
 
 
