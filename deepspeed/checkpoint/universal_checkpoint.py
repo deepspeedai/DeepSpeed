@@ -14,7 +14,8 @@ from .constants import (FP32_WEIGHT_KEY, PARAM, VOCAB_TENSOR, CAT_DIM, PARAM_N_S
                         EP_IS_EXPERT_PARAM, EP_NUM_EXPERTS, DS_AUTOEP_UC_META, DS_AUTOTP_UC_META,
                         AUTOEP_EXPERT_PLACEMENT, AUTOEP_PARAM_EP_RANK, AUTOEP_PARAM_LOCAL_EXPERTS,
                         AUTOEP_PARAM_LOGICAL_SHAPE, AUTOEP_PLACEMENT_EXPERTS, AUTOEP_PLACEMENT_RANK,
-                        AUTOEP_PLACEMENT_RANKS, UNIVERSAL_CHECKPOINT_VERSION_KEY)
+                        AUTOEP_PLACEMENT_RANKS, UNIVERSAL_CHECKPOINT_VERSION_KEY, OPTIMIZER_STATE_DICT,
+                        ZERO3_SUB_GROUP_PARAMS)
 from .autoep_affine import autoep_metadata_to_affine_map, extract_autoep_rank_tensor
 
 
@@ -233,6 +234,145 @@ def _resolve_autotp_partition(current_param, ckpt_dict, full_hp_param, tp_rank, 
     return slice_tensor.flatten()
 
 
+def _shape_flat_universal_state(param, tensor, ckpt_file):
+    """Give a state that ds_to_universal wrote as a bare flat tensor (a ZeRO-3 source) the parameter's shape.
+
+    Such a file records no tensor-parallel layout, so it can only fill a parameter that holds the whole tensor.
+    """
+    if tensor.numel() != param.numel():
+        raise ValueError(f"{ckpt_file} holds a flat tensor of {tensor.numel()} elements with no tensor-parallel "
+                         f"layout, but the parameter loading it has shape {tuple(param.shape)}. A universal "
+                         "checkpoint converted from ZeRO-3 can be loaded into ZeRO-1/2 only without tensor "
+                         "parallelism.")
+    return tensor.view(param.shape)
+
+
+def load_universal_optimizer_step(optim_sd, checkpoint_dir, param_names):
+    """The optimizer step each parameter was saved at, whichever ZeRO stage it came from.
+
+    The optimizer advances one counter per parameter group, and a multi-task model can train its groups for
+    different numbers of steps, so restoring one shared step to every group would move some to the wrong
+    counter. Each caller therefore takes the step for the group it owns, looked up from this mapping.
+
+    A ZeRO-1/2 source writes a step.pt next to each parameter's states, so the steps are keyed by parameter
+    name. A ZeRO-3 source keeps the step in the global optimizer state, indexed by its fp32 sub-group; the
+    converter also records which parameter names each of those sub-groups holds (ZERO3_SUB_GROUP_PARAMS), so
+    the steps are re-keyed by parameter name and a caller matches its group's parameters instead of assuming
+    the source's sub-group ids line up with its own parameter-group order. A ZeRO-3 universal checkpoint
+    converted without that record keeps the sub-group keys, which no parameter name can match; callers then
+    fall back to the source's first recorded step, the pre-mapping behavior.
+
+    Returns a mapping; an entry is absent (or None) for a group the source never stepped.
+    """
+    state = optim_sd.get(OPTIMIZER_STATE_DICT, {}).get('state')
+    if state:
+        steps = {}
+        for sub_group_id, entry in state.items():
+            step = entry.get('step')
+            if step is not None:
+                steps[sub_group_id] = step
+        sub_group_params = optim_sd.get(ZERO3_SUB_GROUP_PARAMS)
+        if sub_group_params:
+            # Key by parameter name so a caller can look up its own group's step; sub-group ids mean
+            # nothing to a target whose parameter groups are ordered differently.
+            steps = {
+                name: steps.get(sub_group_id)
+                for sub_group_id, names in sub_group_params.items()
+                for name in names
+            }
+        return steps
+    steps = {}
+    for name in param_names:
+        path = os.path.join(checkpoint_dir, name, 'step.pt')
+        if os.path.isfile(path):
+            steps[name] = torch.load(path, weights_only=False)
+    return steps
+
+
+def resolve_universal_optimizer_step(source_steps, param_names):
+    """Look up the saved optimizer step for a target group or sub-group.
+
+    When ``source_steps`` is keyed by parameter name (ZeRO-1/2 ``step.pt`` or ZeRO-3 with
+    ``ZERO3_SUB_GROUP_PARAMS``), verify that every parameter sharing this step counter agrees on the
+    saved step so parameters from differently stepped source groups are never silently collapsed onto
+    one counter. For legacy ZeRO-3 universal checkpoints without ``ZERO3_SUB_GROUP_PARAMS``,
+    ``source_steps`` is keyed by source sub-group id (ints): if all recorded steps agree, fall back to
+    that shared step even when target sub-group counts change; if they diverge, reject the load because
+    parameter membership cannot be matched.
+    """
+    if not source_steps:
+        return None
+    if any(isinstance(key, str) for key in source_steps):
+        matched = [(name, source_steps[name]) for name in param_names if source_steps.get(name) is not None]
+        if not matched:
+            return None
+        unique_steps = {int(step) for _, step in matched}
+        if len(unique_steps) > 1:
+            details = ", ".join(f"{name}={int(step)}" for name, step in matched)
+            raise ValueError("Cannot restore universal checkpoint: parameters sharing one optimizer step counter have "
+                             f"different saved steps ({details}). Keep them in separate optimizer parameter groups or "
+                             "sub-groups so each retains its own step counter.")
+        return matched[0][1]
+    unique_steps = {int(step) for step in source_steps.values()}
+    if len(unique_steps) > 1:
+        raise ValueError("Cannot restore legacy ZeRO-3 universal checkpoint without zero3_sub_group_params when saved "
+                         f"sub-groups have different optimizer steps ({sorted(unique_steps)}).")
+    return next(iter(source_steps.values()))
+
+
+def match_universal_param_groups(target_group_param_names, saved_param_groups, optim_sd, checkpoint_dir):
+    """Pair each target optimizer parameter group with its saved settings from ``optim_sd``.
+
+    When the checkpoint records which parameter names each saved sub-group holds (``ZERO3_SUB_GROUP_PARAMS``),
+    groups are matched by parameter membership rather than position so reordered groups keep their own
+    hyperparameters (lr, weight_decay, ...) alongside their step counters. Checkpoints without that record
+    fall back to positional pairing.
+    """
+    if len(saved_param_groups) != len(target_group_param_names):
+        raise ValueError(f"The universal checkpoint in {checkpoint_dir} has {len(saved_param_groups)} optimizer "
+                         f"parameter groups, but this optimizer has {len(target_group_param_names)}.")
+
+    sub_group_params = optim_sd.get(ZERO3_SUB_GROUP_PARAMS)
+    if not sub_group_params:
+        return list(saved_param_groups)
+
+    saved_group_names = []
+    for saved_group in saved_param_groups:
+        names = set()
+        for sg_id in saved_group.get('params', ()):
+            names.update(sub_group_params.get(sg_id, ()))
+        saved_group_names.append(names)
+
+    if not any(saved_group_names):
+        return list(saved_param_groups)
+
+    matched = [None] * len(target_group_param_names)
+    used_saved = set()
+    for target_idx, target_names in enumerate(target_group_param_names):
+        if not target_names:
+            continue
+        candidates = [
+            saved_idx for saved_idx, saved_names in enumerate(saved_group_names) if target_names.issubset(saved_names)
+        ]
+        if len(candidates) != 1:
+            raise ValueError(f"Target optimizer parameter group {target_idx} in {checkpoint_dir} does not match "
+                             "a single saved parameter group.")
+        saved_idx = candidates[0]
+        if saved_idx in used_saved:
+            raise ValueError(f"Multiple target optimizer parameter groups match saved parameter group {saved_idx} "
+                             f"in {checkpoint_dir}.")
+        matched[target_idx] = saved_param_groups[saved_idx]
+        used_saved.add(saved_idx)
+
+    remaining = iter(saved_group for saved_idx, saved_group in enumerate(saved_param_groups)
+                     if saved_idx not in used_saved)
+    for target_idx, group in enumerate(matched):
+        if group is None:
+            matched[target_idx] = next(remaining)
+
+    return matched
+
+
 def load_hp_checkpoint_state(self, folder, tp_rank, tp_world_size, ep_rank=0, ep_size=1, load_optimizer_states=True):
     hp_mapping = self._hp_mapping
     if load_optimizer_states:
@@ -265,6 +405,8 @@ def load_hp_checkpoint_state(self, folder, tp_rank, tp_world_size, ep_rank=0, ep
             step = ckpt_dict
             continue
 
+        if torch.is_tensor(ckpt_dict):
+            ckpt_dict = {PARAM: _shape_flat_universal_state(self, ckpt_dict, ckpt_file)}
         full_hp_param = ckpt_dict[PARAM]
 
         # EP-aware slicing for expert parameters saved in universal format.
@@ -368,6 +510,9 @@ def load_hp_checkpoint_state(self, folder, tp_rank, tp_world_size, ep_rank=0, ep
                 sub_params = full_hp_param.chunk(n_sub_params, dim=chunk_dim)
                 sub_params_tp_slice = [p.chunk(tp_world_size, dim=chunk_dim)[tp_rank] for p in sub_params]
                 tp_hp_slice = torch.cat(sub_params_tp_slice, dim=chunk_dim)
+            elif tp_world_size == 1:
+                # chunk rejects a 0-D tensor, such as a scalar parameter.
+                tp_hp_slice = full_hp_param
             else:
                 # this performs the opposite of cat when merging TP slices
                 tp_hp_slice = full_hp_param.chunk(tp_world_size, chunk_dim)[tp_rank]
