@@ -3,6 +3,8 @@
 
 # DeepSpeed Team
 
+import copy
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -13,17 +15,10 @@ import deepspeed.comm as dist
 from deepspeed.accelerator import get_accelerator
 from deepspeed.runtime.zero.linear import zero3_linear_wrap
 from deepspeed.runtime.zero.partition_parameters import ZeroParamStatus
+from deepspeed.utils import safe_get_full_grad, set_z3_leaf_module
 
 from unit.common import DistributedTest
 from unit.v1.zero.test_zero_user_backward import get_config_dict, initialize_distributed
-
-# These two frozen params are released at the recompute owner-module / engine-epilogue boundary
-# rather than at each param's true last use, so they stay gathered until then. Correct and
-# leak-free, but not prompt; prompt per-param recompute release is a follow-up.
-_RECOMPUTE_RELEASE_TIMING = pytest.mark.xfail(
-    reason="Recompute params release at the owner-module/epilogue boundary, not at each frozen "
-    "param's last use, so they stay gathered until then (follow-up).",
-    strict=False)
 
 
 class _StatusProbe:
@@ -102,13 +97,7 @@ def _synchronize():
 
 
 def _assert_checkpoint_state_clean(engine, *, require_partitioned=True):
-    """Assert no recompute params / active consumers remain and params are partitioned."""
-    for module_name, module in engine.module.named_modules():
-        recompute_parameters = getattr(module, "ds_recompute_parameters", set())
-        assert not recompute_parameters, (
-            f"module {module_name or '<root>'} kept recompute parameters after the lifecycle boundary: "
-            f"{[parameter.ds_id for parameter in recompute_parameters]}")
-
+    """Assert no active consumers remain and params are partitioned."""
     for parameter_name, parameter in engine.module.named_parameters():
         assert not parameter.ds_active_sub_modules, (
             f"parameter {parameter_name} kept active ZeRO consumers after the lifecycle boundary: "
@@ -159,11 +148,12 @@ class _ReleaseTimingModel(torch.nn.Module):
         self.trainable = torch.nn.Linear(hidden_dim, hidden_dim)
         self.head = torch.nn.Linear(hidden_dim, 1)
         self.observations = []
+        # Reading self.frozen.weight in forward would register it as an external param of this module.
+        self.probe = _StatusProbe(self.frozen.weight, self.observations)
 
     def _checkpointed(self, value):
-        probe = _StatusProbe(self.frozen.weight, self.observations)
         # Probe backward runs right after self.frozen's backward consumer.
-        value = _RecordStatusAfterConsumer.apply(value, probe)
+        value = _RecordStatusAfterConsumer.apply(value, self.probe)
         value = torch.tanh(self.frozen(value))
         return torch.tanh(self.trainable(value))
 
@@ -269,12 +259,13 @@ class _FrozenNoConsumerModel(torch.nn.Module):
         self.projection = torch.nn.Linear(hidden_dim, hidden_dim)
         self.head = torch.nn.Linear(hidden_dim, 1)
         self.observations = []
+        # Reading self.embedding.weight in forward would register it as an external param of this module.
+        self.probe = _StatusProbe(self.embedding.weight, self.observations)
 
     def _checkpointed(self, indices):
         value = self.embedding(indices) + self.grad_token
-        probe = _StatusProbe(self.embedding.weight, self.observations)
         # grad_token makes the boundary differentiable; the frozen embedding still has no backward consumer.
-        value = _RecordStatusAfterConsumer.apply(value, probe)
+        value = _RecordStatusAfterConsumer.apply(value, self.probe)
         return self.projection(value)
 
     def forward(self, indices):
@@ -309,6 +300,120 @@ class _ExternalCheckpointModel(torch.nn.Module):
         return self.head(checkpoint(self._checkpointed, value, use_reentrant=False)).sum()
 
 
+class _LoraLayer(torch.nn.Module):
+
+    def __init__(self, hidden_dim):
+        super().__init__()
+        self.base = torch.nn.Linear(hidden_dim, hidden_dim, bias=False)
+        self.base.weight.requires_grad_(False)
+        self.lora_a = torch.nn.Linear(hidden_dim, 2, bias=False)
+        self.lora_b = torch.nn.Linear(2, hidden_dim, bias=False)
+        # Like the MLP of a decoder layer: its backward ends before the one of base starts.
+        self.output = torch.nn.Linear(hidden_dim, hidden_dim, bias=False)
+        self.output.weight.requires_grad_(False)
+
+    def forward(self, value):
+        return self.output(torch.tanh(self.base(value) + self.lora_b(self.lora_a(value))))
+
+
+class _CountGatheredAfterLayer(torch.autograd.Function):
+    """Record how many frozen weights are still gathered once the backward of the next layer is done."""
+
+    @staticmethod
+    def forward(ctx, value, frozen_weights, observations):
+        ctx.frozen_weights = frozen_weights
+        ctx.observations = observations
+        return value.view_as(value)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        ctx.observations.append(sum(w.ds_status == ZeroParamStatus.AVAILABLE for w in ctx.frozen_weights))
+        return grad_output, None, None
+
+
+class _LoraModel(torch.nn.Module):
+
+    def __init__(self, hidden_dim, num_layers, use_reentrant, checkpoint_forward):
+        super().__init__()
+        self.layers = torch.nn.ModuleList(_LoraLayer(hidden_dim) for _ in range(num_layers))
+        self.use_reentrant = use_reentrant
+        self.checkpoint_forward = checkpoint_forward
+        self.frozen_weights = [w for layer in self.layers for w in (layer.base.weight, layer.output.weight)]
+        self.gathered_after_layer = []
+
+    def forward(self, value):
+        for layer in self.layers:
+            value = _CountGatheredAfterLayer.apply(value, self.frozen_weights, self.gathered_after_layer)
+            # Checkpointing layer.forward skips the hooks of the layer itself, so only its children are tracked.
+            function = layer.forward if self.checkpoint_forward else layer
+            value = checkpoint(function, value, use_reentrant=self.use_reentrant)
+        return value.square().mean()
+
+
+class TestZero3CheckpointedLora(DistributedTest):
+    """Frozen base weights of a checkpointed LoRA model are gathered once per recompute and freed layer by layer."""
+
+    world_size = [1, 2]
+
+    @pytest.mark.parametrize("leaf_layers", [False, True], ids=["submodules", "leaf_layers"])
+    @pytest.mark.parametrize("checkpoint_forward", [False, True], ids=["layer", "layer_forward"])
+    @pytest.mark.parametrize("use_reentrant", [False, True], ids=["nonreentrant", "reentrant"])
+    def test_frozen_weights_follow_the_layer_backward(self, use_reentrant, checkpoint_forward, leaf_layers):
+        if leaf_layers and checkpoint_forward:
+            pytest.skip("a leaf layer is gathered by its own hooks, which checkpointing layer.forward skips")
+        device, _, _ = initialize_distributed()
+        hidden_dim, num_layers = 8, 4
+        torch.manual_seed(0)
+        model = _LoraModel(hidden_dim, num_layers, use_reentrant, checkpoint_forward)
+        reference = copy.deepcopy(model.layers).to(device)
+        if leaf_layers:
+            for layer in model.layers:
+                set_z3_leaf_module(layer, True)
+        engine = _initialize_zero3(model)
+        assert not any(weight.ds_persist for weight in model.frozen_weights)
+
+        gathers = []
+
+        def _count_gathers(all_gather_coalesced):
+
+            def _counted(params, *args, **kwargs):
+                gathers.extend(p.ds_id for p in params if not p.requires_grad)
+                return all_gather_coalesced(params, *args, **kwargs)
+
+            return _counted
+
+        for parameter in model.parameters():
+            parameter.all_gather_coalesced = _count_gathers(parameter.all_gather_coalesced)
+
+        # No optimizer step, so that the reference stays valid. The later iterations run under a complete trace.
+        for _ in range(3):
+            gathers.clear()
+            model.gathered_after_layer.clear()
+            value = torch.randn(2, hidden_dim, device=device)
+            dist.broadcast(value, 0)
+            value.requires_grad_()
+
+            expected = value
+            for layer in reference:
+                expected = layer(expected)
+            expected_grads = torch.autograd.grad(expected.square().mean(),
+                                                 [p for p in reference.parameters() if p.requires_grad])
+
+            engine.backward(engine(value))
+            _synchronize()
+
+            grads = [safe_get_full_grad(p) for p in model.parameters() if p.requires_grad]
+            for grad, expected_grad in zip(grads, expected_grads):
+                torch.testing.assert_close(grad, expected_grad)
+            assert model.gathered_after_layer == [0] * num_layers
+            # Once for the forward and once for the recompute, which the backward then reuses.
+            assert sorted(gathers) == sorted(2 * [weight.ds_id for weight in model.frozen_weights])
+            _assert_checkpoint_state_clean(engine)
+            engine.optimizer.zero_grad()
+
+        engine.destroy()
+
+
 class TestZero3ActivationCheckpointLifecycle(DistributedTest):
     """Black-box ZeRO-3 activation-checkpoint lifecycle checks for PR #8148."""
 
@@ -331,7 +436,6 @@ class TestZero3ActivationCheckpointLifecycle(DistributedTest):
         _assert_checkpoint_state_clean(engine)
         engine.destroy()
 
-    @_RECOMPUTE_RELEASE_TIMING
     def test_recomputed_parameter_releases_at_last_activation_consumer(self):
         """Frozen param should release at its real backward consumer, not at outer cleanup."""
         device, _, _ = initialize_distributed()
@@ -454,7 +558,6 @@ class TestZero3ActivationCheckpointLifecycle(DistributedTest):
         _assert_checkpoint_state_clean(engine)
         engine.destroy()
 
-    @_RECOMPUTE_RELEASE_TIMING
     def test_frozen_parameter_without_backward_consumer_releases_at_last_use(self):
         """Frozen param with no backward consumer should release at its last use, not at epilogue."""
         device, _, _ = initialize_distributed()

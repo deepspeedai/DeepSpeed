@@ -31,15 +31,6 @@ def debug_rank0(message: str) -> None:
         logger.debug(message)
 
 
-@torch.no_grad()
-@instrument_w_nvtx
-@compiler.lazy_disable
-def update_recompute_parameters(sub_module: Module, param: Parameter) -> None:
-    sub_module.ds_recompute_parameters.add(param)
-    param.ds_active_sub_modules.add(sub_module.ds_id)
-    print_rank_0(f"update_recompute_parameters  {sub_module.ds_id=} to {param.ds_id=}", force=False)
-
-
 @instrument_w_nvtx
 def get_all_parameters(sub_module, recurse=False):
     return itertools.chain(sub_module.named_parameters(recurse=recurse), sub_module.ds_external_parameters())
@@ -160,6 +151,8 @@ class PartitionedParameterCoordinator:
         # In-progress backward submodules keyed by ds_id. A dict (not LIFO deque) lets release
         # remove a specific module, since multi-tensor z3-leaf hooks fire out of reverse order.
         self.__active_backward_submodules: Dict[int, Module] = {}
+        # Submodules recomputed by activation checkpointing whose backward is still to come, keyed by ds_id.
+        self.__recomputed_submodules: Dict[int, Module] = {}
         # Cache per instance: a class-level lru_cache keys on self and would keep every coordinator,
         # and the modules and parameters it references, alive for the life of the process.
         self.__params_to_release = functools.lru_cache(maxsize=None)(self.__params_to_release)
@@ -406,12 +399,11 @@ class PartitionedParameterCoordinator:
         self.__profiler.start_event(wait_event_name)
         fast_fetch = self.fast_sharding_for_leaf_module and is_leaf
         # wait for parameters in the immediately needed submodule to become available
-        in_checkpoint_recompute = forward and torch._C._current_graph_task_id() != -1
+        if forward and torch._C._current_graph_task_id() != -1:
+            # A forward inside a backward is a checkpoint recompute.
+            self.__recomputed_submodules[current_submodule.ds_id] = current_submodule
         for param in params_to_fetch:
             param.ds_active_sub_modules.add(current_submodule.ds_id)
-            # Only frozen params need recompute attribution; trainable ones release via their backward hook.
-            if in_checkpoint_recompute and self.__active_backward_submodules and not param.requires_grad:
-                update_recompute_parameters(next(reversed(self.__active_backward_submodules.values())), param)
 
             if logger.isEnabledFor(logging.DEBUG):
                 debug_rank0(f"-wait: {param.ds_summary()}")
@@ -509,19 +501,23 @@ class PartitionedParameterCoordinator:
 
         self.__step_id += 1
 
+    def is_recomputed(self, submodule: Module) -> bool:
+        """whether activation checkpointing recomputed the sub module and its backward is still to come"""
+        return submodule.ds_id in self.__recomputed_submodules
+
     @instrument_w_nvtx
     @torch.no_grad()
-    def release_sub_module(self, submodule: Module, forward=False) -> None:
+    def release_sub_module(self, submodule: Module, forward=False, keep_frozen=False) -> None:
         """release the parameters of a sub module, assuming they meet conditions to
-        be released."""
+        be released.
+
+        keep_frozen: for a forward release, leave the frozen parameters to the sub module's backward release.
+        """
         params_to_release = (self.__params_to_release(submodule, self.__step_id) if self.is_complete_trace() else set(
             p.ds_id for p in iter_params(submodule, recurse=z3_leaf_module(submodule))))
 
         if not forward:
             assert self.__active_backward_submodules, "active_backward_submodules is empty during backward pass"
-            # Persistent params must stay resident even when attributed to a recompute owner.
-            recompute_params = set([p.ds_id for p in submodule.ds_recompute_parameters if not p.ds_persist])
-            params_to_release = params_to_release | recompute_params
 
         current_bwd_id = next(reversed(
             self.__active_backward_submodules)) if self.__active_backward_submodules else None
@@ -536,9 +532,13 @@ class PartitionedParameterCoordinator:
 
         module_params = set(iter_params(submodule, recurse=z3_leaf_module(submodule)))
 
+        if keep_frozen:
+            # The frozen params keep this submodule as an active user until its backward.
+            module_params = set(p for p in module_params if p.requires_grad)
+        else:
+            self.__recomputed_submodules.pop(submodule.ds_id, None)
+
         if not forward:
-            module_params.update(submodule.ds_recompute_parameters)
-            submodule.ds_recompute_parameters.clear()
             # Remove this specific submodule regardless of position (hooks may fire out of reverse-forward order).
             self.__active_backward_submodules.pop(submodule.ds_id, None)
 
@@ -572,14 +572,13 @@ class PartitionedParameterCoordinator:
     @torch.no_grad()
     def release_backward_leftovers(self) -> None:
         """Release leftover submodules whose post-backward hook never fired (e.g. a no-grad
-        block input): drain the backward stack and release as the missing hook would have,
-        skipping persistent params to match __params_to_release."""
-        while self.__active_backward_submodules:
-            _, submodule = self.__active_backward_submodules.popitem()
-            params = set(iter_params(submodule, recurse=z3_leaf_module(submodule)))
-            params.update(submodule.ds_recompute_parameters)
-            submodule.ds_recompute_parameters.clear()
-            for param in params:
+        block input): drain the backward stack and the recomputed submodules, and release as the
+        missing hook would have, skipping persistent params to match __params_to_release."""
+        leftovers = {**self.__active_backward_submodules, **self.__recomputed_submodules}
+        self.__active_backward_submodules.clear()
+        self.__recomputed_submodules.clear()
+        for submodule in leftovers.values():
+            for param in set(iter_params(submodule, recurse=z3_leaf_module(submodule))):
                 param.ds_active_sub_modules.discard(submodule.ds_id)
                 if not param.ds_persist and not param.is_external_param:
                     self.__release_param(param)
