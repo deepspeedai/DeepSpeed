@@ -180,6 +180,169 @@ def test_availability_shim_is_import_safe():
     assert isinstance(deepspeed.HAS_HELION, bool)
 
 
+# ---------------------------------------------------------------------------
+# ragged per-group tiling backend (DS_HELION_RAGGED=1)
+# ---------------------------------------------------------------------------
+
+
+@requires_accelerator
+def test_ragged_tables_fused_matches_torch():
+    """The fused single-kernel table builder must agree with the reference
+    builder exactly (a rotated store in this kernel once timed fast WITH NaN
+    grads - the timing proves nothing unless the tables are checked)."""
+    from deepspeed.ops.helion_ops.kernels.grouped_gemm_ragged import _tables, _tables_torch
+
+    torch.manual_seed(0)
+    for e_n in (1, 2, 16):
+        for trial in range(3):
+            counts = torch.randint(0, 300, (e_n, ), device="cuda", dtype=torch.int32)
+            if trial == 1:
+                counts[0] = 0  # empty group
+            offs = torch.cumsum(counts, 0).to(torch.int32)
+            oe = torch.cat([offs.new_zeros(1), offs])
+            total_M = int(offs[-1])
+            fused = _tables(oe, total_M)
+            ref = _tables_torch(oe, total_M, e_n, total_M // 128 + e_n)
+            for name, f_, r_ in zip(("owner", "row0", "rowend"), fused, ref):
+                assert torch.equal(f_.int(), r_.int()), f"table {name} mismatch (E={e_n}, trial={trial})"
+
+
+def _ragged_fwb_check(a, w, offs, trans_b, tol=2.0):
+    """fwd/dx/dw vs the fp32 loop reference; returns the fwd output."""
+    from deepspeed.ops.helion_ops import grouped_gemm
+
+    e_n = offs.numel()
+    a = a.detach().clone().requires_grad_(True)
+    w = w.detach().clone().requires_grad_(True)
+    m = int(offs[-1])
+    gout = torch.randn(m, w.size(1) if trans_b else w.size(2), device="cuda", dtype=torch.bfloat16)
+    out = grouped_gemm(a, w, offs, trans_b=trans_b)
+    out.backward(gout)
+
+    starts = [0] + [int(offs[i]) for i in range(e_n)]
+    if not m:  # empty batch: shape checks only (max() over empty tensors is NaN)
+        assert out.detach().shape == (0, w.size(1) if trans_b else w.size(2))
+        assert a.grad.shape == (0, a.size(1))
+        return out.detach()
+    ref = torch.cat([
+        a.detach()[starts[i]:starts[i + 1]].float()
+        @ (w[i].detach().float().transpose(-2, -1) if trans_b else w[i].detach().float()) for i in range(e_n)
+    ])
+    (out.detach().float() - ref).abs().max().item() < tol or pytest.fail("ragged fwd error too large")
+    da_ref = torch.cat([
+        gout[starts[i]:starts[i + 1]].float()
+        @ (w[i].detach().float() if trans_b else w[i].detach().float().transpose(-2, -1)) for i in range(e_n)
+    ])
+    (a.grad.float() - da_ref).abs().max().item() < tol or pytest.fail("ragged dx error too large")
+    dw_ref = torch.stack(
+        [gout[starts[i]:starts[i + 1]].float().T @ a.detach()[starts[i]:starts[i + 1]].float() for i in range(e_n)])
+    if not trans_b:
+        dw_ref = dw_ref.transpose(1, 2)  # [E,N,K] -> [E,K,N]
+    (w.grad.float() - dw_ref).abs().max().item() < tol or pytest.fail("ragged dw error too large")
+    return out.detach()
+
+
+@requires_accelerator
+@pytest.mark.parametrize("trans_b", [True, False])
+def test_grouped_gemm_ragged_matches_reference(monkeypatch, trans_b):
+    """Public API through the ragged backend: fwd/dx/dw vs fp32 reference."""
+    from deepspeed.ops.helion_ops import grouped_gemm
+
+    monkeypatch.setenv("DS_HELION_RAGGED", "1")
+    torch.manual_seed(0)
+    e_n, dim, hidden = 16, 512, 384
+    counts = (torch.randint(0, 160, (e_n, ), device="cuda") // 8) * 8
+    counts[0] = 0  # empty group
+    counts[1] = 1  # count=1
+    offs = torch.cumsum(counts, 0).to(torch.int32)
+    m = int(offs[-1])
+    a = torch.randn(m, dim, device="cuda", dtype=torch.bfloat16)
+    w = torch.randn(e_n, hidden, dim, device="cuda", dtype=torch.bfloat16)
+    if not trans_b:
+        w = w.transpose(1, 2).contiguous()  # [E, K, N]
+
+    out = _ragged_fwb_check(a, w, offs, trans_b)
+    # and the padded backend on identical inputs must agree with ragged
+    monkeypatch.delenv("DS_HELION_RAGGED")
+    padded = grouped_gemm(a, w, offs, trans_b=trans_b)
+    torch.testing.assert_close(out.float(), padded.float(), rtol=2e-2, atol=0.35)
+
+
+@requires_accelerator
+def test_grouped_gemm_ragged_edge_cases(monkeypatch):
+    """all-empty (total_M=0), E=1, many experts (torch table-fallback path)."""
+    monkeypatch.setenv("DS_HELION_RAGGED", "1")
+    torch.manual_seed(0)
+
+    # E=1 with a fractional (non-multiple-of-8) count
+    counts = torch.tensor([77], device="cuda", dtype=torch.int32)
+    offs = torch.cumsum(counts, 0).to(torch.int32)
+    a = torch.randn(77, 128, device="cuda", dtype=torch.bfloat16)
+    w = torch.randn(1, 128, 128, device="cuda", dtype=torch.bfloat16)
+    _ragged_fwb_check(a, w, offs, True)
+
+    # all groups empty
+    counts = torch.zeros(4, device="cuda", dtype=torch.int32)
+    offs = torch.cumsum(counts, 0).to(torch.int32)
+    a = torch.randn(0, 128, device="cuda", dtype=torch.bfloat16)
+    w = torch.randn(4, 128, 128, device="cuda", dtype=torch.bfloat16)
+    out = _ragged_fwb_check(a, w, offs, True)
+    assert out.shape == (0, 128)
+
+    # E=40 > fused-builder bound: exercises the torch table fallback
+    counts = torch.randint(1, 96, (40, ), device="cuda").to(torch.int32)
+    offs = torch.cumsum(counts, 0).to(torch.int32)
+    a = torch.randn(int(offs[-1]), 128, device="cuda", dtype=torch.bfloat16)
+    w = torch.randn(40, 128, 128, device="cuda", dtype=torch.bfloat16)
+    _ragged_fwb_check(a, w, offs, True)
+
+
+@requires_accelerator
+def test_grouped_gemm_ragged_switch_semantics(monkeypatch):
+    """env off -> padded Function; env on -> ragged Function; autotune -> padded."""
+    from deepspeed.ops.helion_ops import _configs
+    from deepspeed.ops.helion_ops.kernels import grouped_gemm as gg
+    from deepspeed.ops.helion_ops.kernels import grouped_gemm_ragged as ragged
+
+    monkeypatch.delenv("DS_HELION_RAGGED", raising=False)
+    assert not gg._ragged_requested()
+    monkeypatch.setenv("DS_HELION_RAGGED", "1")
+    assert gg._ragged_requested()
+
+    seen = []
+
+    class _Spy:
+
+        @staticmethod
+        def apply(*args):
+            seen.append("ragged")
+            return gg.GroupedGemmFunction.apply(*args)
+
+    monkeypatch.setattr(ragged, "RaggedGroupedGemmFunction", _Spy)
+    torch.manual_seed(0)
+    counts = torch.tensor([16, 8, 0, 24], device="cuda", dtype=torch.int32)
+    offs = torch.cumsum(counts, 0).to(torch.int32)
+    a = torch.randn(int(offs[-1]), 128, device="cuda", dtype=torch.bfloat16)
+    w = torch.randn(4, 128, 128, device="cuda", dtype=torch.bfloat16)
+    gg.grouped_gemm(a, w, offs, trans_b=True)
+    assert seen == ["ragged"]
+
+    # pinned-config-only: under online autotune the ragged route must not run
+    seen.clear()
+    monkeypatch.setattr(_configs, "_AUTOTUNE", True)
+    gg.grouped_gemm(a, w, offs, trans_b=True)
+    assert seen == []
+
+    # the shape-class config guard must reject table/BLOCK_M inconsistency
+    monkeypatch.setattr(_configs, "_AUTOTUNE", False)
+    monkeypatch.setattr(_configs, "_resolve_cache", {})
+    monkeypatch.setattr(_configs, "arch", lambda: "gfx950")
+    monkeypatch.setattr(_configs, "_RAGGED_PINNED",
+                        {("gfx950", True, 130, 130): dict(block_sizes=[2, 64, 64, 64], num_warps=8, num_stages=1)})
+    with pytest.raises(ValueError, match="ragged grouped_gemm config"):
+        ragged._ragged_kernel(True, 130, 130)
+
+
 @requires_accelerator
 def test_grouped_experts_helion_matches_for_loop():
     """GroupedExperts auto-selects Helion on validated ROCm and matches the for-loop path."""

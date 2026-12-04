@@ -84,6 +84,20 @@ _PINNED: dict[tuple[str, str], dict] = {
     dict(block_sizes=[128, 256, 64], num_warps=8, num_stages=1, indexing=["pointer"] * 6),
 }
 
+# Ragged per-group tiling (kernels/grouped_gemm_ragged.py) fwd/dx configs,
+# keyed (arch, trans_b, K, N) on the GEMM's activation-column / output-column
+# counts. Swept on a quiet MI350X with CUDA-graph timing
+# (harness/c_ragged_sweep2.log, c_ragged_sweep3.log): per-shape winners,
+# BM=128 dominant. block_sizes layout: [tile_t, BLOCK_N, BLOCK_M, BLOCK_K];
+# index 0 MUST stay 1 (one table slot per program) and index 2 MUST equal the
+# table builder's tile size - both enforced in the kernel module.
+_RAGGED_PINNED: dict[tuple[str, bool, int, int], dict] = {
+    ("gfx950", True, 768, 2048): dict(block_sizes=[1, 128, 128, 64], num_warps=8, num_stages=2),
+    ("gfx950", True, 2048, 768): dict(block_sizes=[1, 64, 128, 128], num_warps=8, num_stages=3),
+    ("gfx950", False, 2048, 768): dict(block_sizes=[1, 64, 128, 128], num_warps=8, num_stages=2),
+    ("gfx950", False, 768, 2048): dict(block_sizes=[1, 64, 128, 64], num_warps=8, num_stages=2),
+}
+
 # Effort-free fallbacks: conservative (single-stage, medium blocks). Correct
 # everywhere we tested, just not fast; better than silently tuning at
 # training-start or guessing an untuned config.
@@ -95,6 +109,7 @@ _DEFAULTS: dict[str, dict] = {
     "grouped_gemm_fwd": dict(block_sizes=[64, 128, 64], num_warps=8, num_stages=1, indexing=["pointer"] * 6),
     "grouped_gemm_dx": dict(block_sizes=[64, 128, 64], num_warps=8, num_stages=1, indexing=["pointer"] * 6),
     "grouped_gemm_dw": dict(block_sizes=[128, 256, 64], num_warps=8, num_stages=1, indexing=["pointer"] * 6),
+    "grouped_gemm_ragged": dict(block_sizes=[1, 64, 128, 64], num_warps=8, num_stages=3),
 }
 
 _config_cache: dict = {}
@@ -159,3 +174,28 @@ def _base_kernel(kernel: str) -> str:
 
 def autotune_requested() -> bool:
     return _AUTOTUNE
+
+
+def get_ragged_config(trans_b: bool, K: int, N: int):
+    """Pinned ragged fwd/dx ``Config`` for one GEMM shape class.
+
+    Falls back to the conservative ``grouped_gemm_ragged`` default when the
+    (arch, trans_b, K, N) class was never tuned. Returns ``None`` under
+    DS_HELION_AUTOTUNE=1: the ragged kernels are pinned-config-only (the
+    tile-table builder is built for exactly BLOCK_M=_RAGGED_BM, which online
+    autotune could invalidate), and callers must fall back to the padded
+    formulation in that mode.
+    """
+    if _AUTOTUNE:
+        return None
+    ck = ("ragged", bool(trans_b), int(K), int(N))
+    hit = _resolve_cache.get(ck)
+    if hit is not None:
+        return hit
+    kwargs = _RAGGED_PINNED.get((arch(), bool(trans_b), int(K), int(N))) or _DEFAULTS["grouped_gemm_ragged"]
+    fk = ("grouped_gemm_ragged", _freeze(kwargs))
+    if fk not in _config_cache:
+        _config_cache[fk] = helion.Config(**kwargs)
+    cfg = _config_cache[fk]
+    _resolve_cache[ck] = cfg
+    return cfg

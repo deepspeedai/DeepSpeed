@@ -65,3 +65,25 @@ is filed upstream (ISSUE_HELION_GROUPED_GEMM.md). `group_gemm_triton`
 itself runs bit-exact and fast on gfx950; it is gated off on ROCm
 upstream only because it is "not verified on AMD", and this harness
 verifies it.
+
+## Ragged per-group tiling (DS_HELION_RAGGED=1, pinned-config-only)
+
+Opt-in fwd/dx formulation (`kernels/grouped_gemm_ragged.py`): a device-side
+tile table maps each real m-tile to (owner expert, row window), so the grid
+scales with REAL tokens instead of E*cap padding. MI350X, CUDA-graph replay
+(harness `c_module_graph.py`, paired trials): module fwd+bwd x1.17 vs the
+padded kernels above (6/6) and a win vs `group_gemm_triton` on skewed /
+empty-expert counts; on UNIFORM load Triton's per-group tiling stays ~15%
+ahead per GEMM, and in eager mode the table prep costs ~0.1 ms extra CPU
+per call - hence opt-in, not default. Removes the padded formulation's
+BLOCK_M | cap precondition for fwd/dx; dw is unchanged (still shares the
+cap/BLOCK_N guards). Per-shape-class pinned configs below come from the
+CUDA-graph sweeps in harness `c_ragged_sweep2/3.log`:
+
+| shape class (trans_b, K, N) | block_sizes | warps | stages |
+|---|---|---|---|
+| fwd gate/up (True, 768, 2048) | [1, 128, 128, 64] | 8 | 2 |
+| fwd down (True, 2048, 768) | [1, 64, 128, 128] | 8 | 3 |
+| dx gate/up (False, 2048, 768) | [1, 64, 128, 128] | 8 | 2 |
+| dx down (False, 768, 2048) | [1, 64, 128, 64] | 8 | 2 |
+| anything else (default) | [1, 64, 128, 64] | 8 | 3 |

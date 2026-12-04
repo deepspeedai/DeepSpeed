@@ -47,6 +47,16 @@ from .._configs import autotune_requested, get_config
 _VALIDATE = os.environ.get("DS_HELION_VALIDATE", "1") != "0"
 
 
+def _ragged_requested() -> bool:
+    """Opt-in ragged per-group tiling backend (DS_HELION_RAGGED=1).
+
+    Read per call so deployments can flip it without re-import; see
+    ``grouped_gemm_ragged.py`` for the measured trade-offs (GPU win under
+    CUDA graphs / skewed loads, ~0.1 ms extra eager CPU per call).
+    """
+    return os.environ.get("DS_HELION_RAGGED", "0") == "1"
+
+
 def _offs_ext(offs: torch.Tensor) -> torch.Tensor:
     return torch.cat([offs.new_zeros(1), offs.to(torch.int32)])
 
@@ -56,7 +66,7 @@ def _max_count(offs: torch.Tensor) -> int:
 
     NOTE: counts need the zero-prefixed cumsum - ``offs[1:] - offs[:-1]``
     silently misses group 0 (count = offs[0]) and under E=1 returns an
-    empty reduction.
+    empty reduction (found via the ragged E=1 edge test).
     """
     oe = _offs_ext(offs)
     return int((oe[1:] - oe[:-1]).max())
@@ -245,4 +255,8 @@ def grouped_gemm(mat_a: torch.Tensor,
     fwd_cfg = get_config("grouped_gemm_fwd") or {"block_sizes": [64, 128, 64]}
     dw_cfg = get_config("grouped_gemm_dw") or {"block_sizes": [128, 256, 64]}
     safe_cap = _resolve_cap(offs, cap, fwd_cfg, dw_block_n=dw_cfg["block_sizes"][0], N=N, validate=validate)
+    if _ragged_requested():
+        if not autotune_requested():  # ragged is pinned-config-only -> padded under autotune
+            from .grouped_gemm_ragged import RaggedGroupedGemmFunction
+            return RaggedGroupedGemmFunction.apply(mat_a, mat_b, offs, trans_b, safe_cap)
     return GroupedGemmFunction.apply(mat_a, mat_b, offs, trans_b, safe_cap)
