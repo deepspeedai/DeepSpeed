@@ -4742,26 +4742,19 @@ class DeepSpeedEngine(Module):
                            "they keep their initial values")
 
         # Restore frozen (non-trainable) parameters
-        frozen_params_to_gather = []
-        frozen_params_to_restore = []
         for name, param in self.module.named_parameters():
             if not param.requires_grad and name in saved:
-                frozen_params_to_restore.append((name, param))
-                if hasattr(param, 'ds_id'):
-                    frozen_params_to_gather.append(param)
-
-        with deepspeed.zero.GatheredParameters(frozen_params_to_gather,
-                                               modifier_rank=0,
-                                               enabled=len(frozen_params_to_gather) > 0):
-            for name, param in frozen_params_to_restore:
-                saved_param = saved[name]
-                if saved_param.shape != param.shape:
-                    logger.warning(
-                        f"Universal checkpoint frozen parameter {name!r} has shape {tuple(saved_param.shape)}, but "
-                        f"the model's parameter has shape {tuple(param.shape)}; skipping restoration")
-                    continue
-                with torch.no_grad():
-                    param.copy_(saved_param.to(device=param.device, dtype=param.dtype))
+                with deepspeed.zero.GatheredParameters([param],
+                                                       modifier_rank=0,
+                                                       enabled=hasattr(param, 'ds_id')):
+                    saved_param = saved[name]
+                    if saved_param.shape != param.shape:
+                        logger.warning(
+                            f"Universal checkpoint frozen parameter {name!r} has shape {tuple(saved_param.shape)}, but "
+                            f"the model's parameter has shape {tuple(param.shape)}; skipping restoration")
+                        continue
+                    with torch.no_grad():
+                        param.copy_(saved_param.to(device=param.device, dtype=param.dtype))
 
     @staticmethod
     def _uses_autoep_zero3_partitioned_experts(autoep_layers):
