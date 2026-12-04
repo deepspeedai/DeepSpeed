@@ -4,8 +4,7 @@
 |--- | ---- | --- |
 | Olatunji Ruwase | [tjruwase](https://github.com/tjruwase)     | SnowFlake |
 | Logan Adams     | [loadams](https://github.com/loadams)      | Microsoft |
-| Masahiro Tanaka | [tohtana](https://github.com/tohtana)      | Anyscale |
-| Jeff Rasley     | [jeffra](https://github.com/jeffra)       | SnowFlake  |
+| Masahiro Tanaka | [tohtana](https://github.com/tohtana)      | Yui AI Labs |
 | Minjia Zhang    | [minjiazhang](https://github.com/minjiazhang)  | UIUC  |
 | Ashwin Aji      | [ashwinma](https://github.com/ashwinma)        | AMD   |
 | Sam Foreman     | [saforem2](https://github.com/saforem2)        | Argonne National Laboratory |
