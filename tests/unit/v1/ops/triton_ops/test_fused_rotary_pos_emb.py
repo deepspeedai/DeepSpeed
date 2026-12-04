@@ -2,6 +2,9 @@
 # DeepSpeed Team
 """Compare fused RoPE with the Hugging Face eager split-half expression."""
 
+import functools
+import io
+
 import pytest
 import torch
 
@@ -297,9 +300,8 @@ class TestFusedRotaryInstaller(_FusedRotaryTest):
         assert torch.equal(repeat_logits, eager_logits) and all(
             torch.equal(repeat_grads[name], grad)
             for name, grad in eager_grads.items()), "eager model is not deterministic"
-        original = modeling.apply_rotary_pos_emb
         assert fused_rope.replace_rotary_pos_emb(model) == 1
-        assert modeling.apply_rotary_pos_emb is not original
+        assert fused_rope._installed(modeling.apply_rotary_pos_emb) is not None
         calls = []
         run_kernels = fused_rope._run_kernels
         fused_rope._run_kernels = lambda *args: calls.append(1) or run_kernels(*args)
@@ -315,12 +317,37 @@ class TestFusedRotaryInstaller(_FusedRotaryTest):
     def test_installer_is_idempotent_and_restorable(self):
         _, modeling, model = _tiny_qwen3()
         original = modeling.apply_rotary_pos_emb
+        original_state = dict(getattr(original, "__dict__", {}))
         assert fused_rope.replace_rotary_pos_emb(model) == 1
-        patched = modeling.apply_rotary_pos_emb
+        patched = fused_rope._installed(modeling.apply_rotary_pos_emb)
+        assert patched is not None
         assert fused_rope.replace_rotary_pos_emb(model) == 0
-        assert modeling.apply_rotary_pos_emb is patched
+        assert fused_rope._installed(modeling.apply_rotary_pos_emb) is patched
         assert fused_rope.restore_rotary_pos_emb() == 1
         assert modeling.apply_rotary_pos_emb is original
+        assert fused_rope._installed(original) is None
+        assert dict(getattr(original, "__dict__", {})) == original_state
+
+    def test_patched_model_survives_a_pickle_round_trip(self):
+        # With `kernels`, each attention module holds a private copy of the hub wrapper, rebuilt on unpickling from
+        # the type bound at the modeling module's apply_rotary_pos_emb.
+        _, modeling, model = _tiny_qwen3()
+        tokens = torch.randint(0, 97, (2, 40), device=_device())
+        assert fused_rope.replace_rotary_pos_emb(model) == 1
+        expected = model(tokens).logits
+        buffer = io.BytesIO()
+        torch.save(model, buffer)
+        buffer.seek(0)
+        loaded = torch.load(buffer, weights_only=False)
+        calls = []
+        run_kernels = fused_rope._run_kernels
+        fused_rope._run_kernels = lambda *args: calls.append(1) or run_kernels(*args)
+        try:
+            actual = loaded(tokens).logits
+        finally:
+            fused_rope._run_kernels = run_kernels
+        assert len(calls) == 2, "the loaded model must run the kernel"
+        _assert_equal(actual, expected, "logits after the round trip")
 
     def test_installer_skips_models_it_does_not_list(self):
         model = torch.nn.Sequential(torch.nn.Linear(4, 4))
@@ -355,7 +382,30 @@ class TestFusedRotaryInstaller(_FusedRotaryTest):
         monkeypatch.setattr(modeling, "apply_rotary_pos_emb", _apply_documented_differently)
         monkeypatch.setattr(modeling, "rotate_half", _rotate_half_documented_differently)
         assert fused_rope.replace_rotary_pos_emb(model) == 1
-        assert modeling.apply_rotary_pos_emb is not _apply_documented_differently
+        assert fused_rope._installed(modeling.apply_rotary_pos_emb) is not None
+
+    # Modules that only look like the `kernels` hub wrapper: a forward that is not a Python function, and a forward
+    # that calls a split-half `func` from its closure but changes the result.
+    @pytest.mark.parametrize("wrapper", ["partial-forward", "closure-over-func"])
+    def test_installer_leaves_other_module_wrappers_alone(self, monkeypatch, wrapper):
+        _, modeling, model = _tiny_qwen3()
+        func = _apply_documented_differently
+        if wrapper == "partial-forward":
+
+            class Wrapper(torch.nn.Module):
+                forward = functools.partial(func)
+        else:
+
+            class Wrapper(torch.nn.Module):
+
+                def forward(self, *args):
+                    q_embed, k_embed = func(*args)
+                    return 2 * q_embed, 2 * k_embed
+
+        monkeypatch.setattr(modeling, "apply_rotary_pos_emb", Wrapper())
+        original = modeling.apply_rotary_pos_emb
+        assert fused_rope.replace_rotary_pos_emb(model) == 0
+        assert modeling.apply_rotary_pos_emb is original and "forward" not in original.__dict__
 
     def test_installed_function_runs_eager_for_unsupported_inputs(self):
         _, modeling, model = _tiny_qwen3()
