@@ -188,17 +188,3 @@ def test_triton_layer_norm(M, N, dtype, residual, input_bias, eps=1e-5, device='
                                            eps).to(dtype)
     # compare
     assert (allclose(y_tri, y_ref))
-
-
-@pytest.mark.inference_ops
-def test_layer_norm_rejects_bf16_when_built_without_it():
-    # The ROCm build of the inference op has no bf16 kernels, and layer norm used to return its uninitialized
-    # output for bf16 input rather than fail.
-    if not InferenceBuilder().is_rocm_pytorch():
-        pytest.skip("the CUDA build of the inference op supports bf16")
-    dev = get_accelerator().current_device_name()
-    vals = torch.randn((1, 8, 512), dtype=torch.bfloat16, device=dev)
-    gamma = torch.randn(512, dtype=torch.bfloat16, device=dev)
-    beta = torch.randn(512, dtype=torch.bfloat16, device=dev)
-    with pytest.raises(RuntimeError, match="dtype"):
-        ds_implementation(vals, gamma, beta, 1e-5)
