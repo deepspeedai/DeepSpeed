@@ -443,7 +443,7 @@ class TestUniversalCheckpointFrozenParamsAndBuffers(DistributedTest):
             model_parameters=[p for p in model.parameters() if p.requires_grad],
         )
         for s in range(2):
-            x = torch.randn(4, 16, generator=torch.Generator().manual_seed(s)) + 3
+            x = (torch.randn(4, 16, generator=torch.Generator().manual_seed(s)) + 3).to(engine.device)
             loss = engine(x).pow(2).mean()
             engine.backward(loss)
             engine.step()

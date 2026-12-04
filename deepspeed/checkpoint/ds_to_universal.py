@@ -1368,23 +1368,32 @@ def main(args):
         if not args.keep_temp_folder:
             shutil.rmtree(temp_dir, ignore_errors=True)
 
-        # Reconstruct frozen parameters from fragments for ZeRO-3
-        frozen_sd = {}
-        first_ms = torch.load(model_files[0], map_location=torch.device('cpu'), weights_only=False)
-        frozen_shapes = first_ms.get('frozen_param_shapes') or {}
-        if frozen_shapes:
-            all_model_states = [torch.load(mf, map_location=torch.device('cpu'), weights_only=False) for mf in model_files]
-            for name, shape in frozen_shapes.items():
-                unpartitioned_numel = shape.numel()
-                param_frags = tuple(ms['frozen_param_fragments'][name] for ms in all_model_states if 'frozen_param_fragments' in ms and name in ms['frozen_param_fragments'])
-                if len(param_frags) == len(model_files):
-                    frozen_sd[name] = torch.cat(param_frags, 0).narrow(0, 0, unpartitioned_numel).view(shape)
+        # Reconstruct frozen parameters from fragments per TP rank for ZeRO-3
+        frozen_sd_by_tp = {}
+        for tp_rank, tp_files in enumerate(model_files_grid):
+            first_ms = torch.load(tp_files[0], map_location=torch.device('cpu'), weights_only=False)
+            frozen_shapes = first_ms.get('frozen_param_shapes') or {}
+            if frozen_shapes:
+                tp_states = [torch.load(mf, map_location=torch.device('cpu'), weights_only=False) for mf in tp_files]
+                tp_frozen_sd = {}
+                for name, shape in frozen_shapes.items():
+                    unpartitioned_numel = shape.numel()
+                    param_frags = tuple(ms['frozen_param_fragments'][name] for ms in tp_states if 'frozen_param_fragments' in ms and name in ms['frozen_param_fragments'])
+                    if len(param_frags) == len(tp_files):
+                        tp_frozen_sd[name] = torch.cat(param_frags, 0).narrow(0, 0, unpartitioned_numel).view(shape)
+                if tp_frozen_sd:
+                    frozen_sd_by_tp[tp_rank] = tp_frozen_sd
 
         # Copy *model_states files into output folder, filtering out expert files
         for f in glob.glob(os.path.join(args.input_folder, '*model_states.pt')):
             if _is_expert_model_state_file(f):
                 continue
-            if has_zero3_partitioned_autoep or frozen_sd:
+            base_f = os.path.basename(f)
+            dp_zero = ('zero_pp_rank_0_' in base_f) or ('zero_pp_rank_' not in base_f)
+            tp_match = re.search(r'mp_rank_(\d+)', base_f)
+            tp_rank = int(tp_match.group(1)) if tp_match else 0
+            tp_frozen_sd = frozen_sd_by_tp.get(tp_rank) if dp_zero else None
+            if has_zero3_partitioned_autoep or tp_frozen_sd:
                 # Not memory-mapped, for the same reason as the ZeRO-1/2 rewrite above.
                 model_state = torch.load(f, map_location=torch.device('cpu'), weights_only=False)
                 if has_zero3_partitioned_autoep:
@@ -1393,11 +1402,11 @@ def main(args):
                         model_state[UNIVERSAL_CHECKPOINT_INFO] = {}
                     model_state[UNIVERSAL_CHECKPOINT_INFO][EXPERT_PARAMETER_PATTERNS] = [r'.*\.experts\.w[123]$']
                     model_state[UNIVERSAL_CHECKPOINT_INFO][AUTOEP_LAYERS_KEY] = autoep_metadata
-                if frozen_sd:
+                if tp_frozen_sd:
                     if 'module' not in model_state:
                         model_state['module'] = {}
-                    model_state['module'].update(frozen_sd)
-                torch.save(model_state, os.path.join(args.output_folder, os.path.basename(f)))
+                    model_state['module'].update(tp_frozen_sd)
+                torch.save(model_state, os.path.join(args.output_folder, base_f))
             else:
                 copy_file(f, args.output_folder)
 
