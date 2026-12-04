@@ -153,6 +153,8 @@ class PartitionedParameterCoordinator:
         self.__active_backward_submodules: Dict[int, Module] = {}
         # Submodules recomputed by activation checkpointing whose backward is still to come, keyed by ds_id.
         self.__recomputed_submodules: Dict[int, Module] = {}
+        # ds_ids of the recomputed submodules whose frozen params stay gathered until that backward.
+        self.__frozen_params_kept_for: Set[int] = set()
         # Cache per instance: a class-level lru_cache keys on self and would keep every coordinator,
         # and the modules and parameters it references, alive for the life of the process.
         self.__params_to_release = functools.lru_cache(maxsize=None)(self.__params_to_release)
@@ -533,10 +535,15 @@ class PartitionedParameterCoordinator:
         module_params = set(iter_params(submodule, recurse=z3_leaf_module(submodule)))
 
         if keep_frozen:
-            # The frozen params keep this submodule as an active user until its backward.
+            self.__frozen_params_kept_for.add(submodule.ds_id)
+
+        if forward and submodule.ds_id in self.__frozen_params_kept_for:
+            # The frozen params keep this submodule as an active user until its backward. That also holds if this
+            # call doesn't need them but an earlier one in the same recompute does, e.g. a no-grad reuse.
             module_params = set(p for p in module_params if p.requires_grad)
         else:
             self.__recomputed_submodules.pop(submodule.ds_id, None)
+            self.__frozen_params_kept_for.discard(submodule.ds_id)
 
         if not forward:
             # Remove this specific submodule regardless of position (hooks may fire out of reverse-forward order).
@@ -577,6 +584,7 @@ class PartitionedParameterCoordinator:
         leftovers = {**self.__active_backward_submodules, **self.__recomputed_submodules}
         self.__active_backward_submodules.clear()
         self.__recomputed_submodules.clear()
+        self.__frozen_params_kept_for.clear()
         for submodule in leftovers.values():
             for param in set(iter_params(submodule, recurse=z3_leaf_module(submodule))):
                 param.ds_active_sub_modules.discard(submodule.ds_id)

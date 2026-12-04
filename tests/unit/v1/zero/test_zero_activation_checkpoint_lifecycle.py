@@ -161,6 +161,26 @@ class _ReleaseTimingModel(torch.nn.Module):
         return self.head(checkpoint(self._checkpointed, value, use_reentrant=False))
 
 
+class _NoGradReuseModel(torch.nn.Module):
+    """Call one frozen module with and then without grad in the same checkpoint."""
+
+    def __init__(self, hidden_dim):
+        super().__init__()
+        self.frozen = torch.nn.Linear(hidden_dim, hidden_dim)
+        self.frozen.weight.requires_grad_(False)
+        self.frozen.bias.requires_grad_(False)
+        self.trainable = torch.nn.Linear(hidden_dim, hidden_dim)
+
+    def _checkpointed(self, value):
+        output = self.frozen(value)
+        with torch.no_grad():
+            target = self.frozen(value)
+        return self.trainable(torch.tanh(output - 0.5 * target))
+
+    def forward(self, value):
+        return checkpoint(self._checkpointed, value, use_reentrant=False)
+
+
 class _NoGradInputModel(torch.nn.Module):
 
     def __init__(self, hidden_dim):
@@ -452,6 +472,26 @@ class TestZero3ActivationCheckpointLifecycle(DistributedTest):
                 "frozen parameter stayed gathered after its last activation consumer: "
                 f"status={observation['status']}, active={sorted(observation['active_sub_modules'])}")
         _assert_checkpoint_state_clean(engine)
+        engine.destroy()
+
+    def test_no_grad_reuse_keeps_frozen_parameter_for_backward(self):
+        """A no-grad call must not release the weights an earlier call of the same module saved for backward."""
+        device, _, _ = initialize_distributed()
+        model = _NoGradReuseModel(hidden_dim=8)
+        reference = copy.deepcopy(model).to(device)
+        engine = _initialize_zero3(model)
+
+        # The later iterations run under a complete trace.
+        for _ in range(3):
+            value = torch.randn(2, 8, device=device, dtype=torch.float32, requires_grad=True)
+            expected_grad, = torch.autograd.grad(reference(value).sum(), value)
+
+            engine.backward(engine(value).sum())
+            _synchronize()
+
+            torch.testing.assert_close(value.grad, expected_grad)
+            _assert_checkpoint_state_clean(engine)
+
         engine.destroy()
 
     def test_no_grad_checkpoint_input_direct_backward_releases(self):
