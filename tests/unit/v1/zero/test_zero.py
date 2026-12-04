@@ -689,20 +689,26 @@ class TestZero3RankChecksParameterOrder(DistributedTest):
     def test_bucket_check(self):
         # The sanity check on each gradient bucket refuses in the first backward.
         engine, batches = self._engine_and_batches(enable_sanity_checks=True)
-        x, y = next(batches)
-        loss = engine(x, y)
-        with pytest.raises(RuntimeError, match="disagreement on list contents"):
-            engine.backward(loss)
+        try:
+            x, y = next(batches)
+            loss = engine(x, y)
+            with pytest.raises(RuntimeError, match="disagreement on list contents"):
+                engine.backward(loss)
+        finally:
+            engine.destroy()
 
     def test_trace_check(self):
         # Without the sanity checks, the trace check refuses when the second forward starts.
         engine, batches = self._engine_and_batches(enable_sanity_checks=False)
-        x, y = next(batches)
-        engine.backward(engine(x, y))
-        engine.step()
-        x, y = next(batches)
-        with pytest.raises(RuntimeError, match="disagreement on list contents"):
-            engine(x, y)
+        try:
+            x, y = next(batches)
+            engine.backward(engine(x, y))
+            engine.step()
+            x, y = next(batches)
+            with pytest.raises(RuntimeError, match="disagreement on list contents"):
+                engine(x, y)
+        finally:
+            engine.destroy()
 
 
 # testing the fix https://github.com/deepspeedai/DeepSpeed/pull/1227
