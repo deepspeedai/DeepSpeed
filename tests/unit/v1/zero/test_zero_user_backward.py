@@ -2412,3 +2412,59 @@ class TestUnmanagedGradientAccumulationPipelineValidation(DistributedTest):
         config = build_managed_gas_config(0, gradient_accumulation_steps=1, managed_gradient_accumulation=False)
         with pytest.raises(AssertionError, match="not supported with pipeline parallelism"):
             deepspeed.initialize(config=config, model=model, model_parameters=model.parameters())
+
+
+@pytest.mark.parametrize("zero_stage", [0, 1, 2, 3])
+class TestUnmanagedGradientAccumulationStepException(DistributedTest):
+    """If step() raises in unmanaged mode, is_gradient_accumulation_boundary() must reset to False."""
+    world_size = 1
+
+    def test_step_exception_resets_accumulation_boundary(self, zero_stage):
+
+        class FailOnceAdam(torch.optim.Adam):
+
+            def __init__(self, params, lr=1e-3):
+                super().__init__(params, lr=lr)
+                self.fail_next = True
+
+            def step(self, closure=None):
+                if self.fail_next:
+                    self.fail_next = False
+                    raise RuntimeError("simulated optimizer step failure")
+                return super().step(closure=closure)
+
+        hidden_dim = 4
+        device, _, _ = initialize_distributed()
+        torch.manual_seed(42)
+        model = SimpleModel(hidden_dim=hidden_dim, nlayers=2)
+        optimizer = FailOnceAdam(model.parameters(), lr=1e-3)
+        config = build_managed_gas_config(zero_stage,
+                                          gradient_accumulation_steps=2,
+                                          managed_gradient_accumulation=False)
+        config.pop("optimizer", None)
+        config["zero_allow_untested_optimizer"] = True
+        engine, _, _, _ = deepspeed.initialize(config=config, model=model, optimizer=optimizer)
+        batches = list(
+            random_dataloader(model=engine, total_samples=3, hidden_dim=hidden_dim, device=device,
+                              dtype=torch.float32))
+
+        assert not engine.is_gradient_accumulation_boundary()
+        loss = engine(batches[0][0], batches[0][1])
+        engine.backward(loss)
+        assert not engine.is_gradient_accumulation_boundary()
+
+        with pytest.raises(RuntimeError, match="simulated optimizer step failure"):
+            engine.step()
+
+        assert not engine.is_gradient_accumulation_boundary()
+
+        # Subsequent accumulation window must still treat backward() as non-boundary and complete step().
+        steps_before = engine.global_steps
+        for batch in batches[1:]:
+            loss = engine(batch[0], batch[1])
+            engine.backward(loss)
+            assert not engine.is_gradient_accumulation_boundary()
+        engine.step()
+        assert not engine.is_gradient_accumulation_boundary()
+        assert engine.global_steps == steps_before + 1
+        engine.destroy()
