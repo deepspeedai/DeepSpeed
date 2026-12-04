@@ -3798,98 +3798,98 @@ class DeepSpeedEngine(Module):
 
         # Unmanaged mode: step() is the accumulation boundary.
         self._running_engine_step = True
+        try:
+            # Unmanaged boundary: stage 2/3 already reduced/partitioned per backward so only finalize (incl. offload); stage 0/1/DDP reduce here.
+            if not self.managed_gradient_accumulation():
+                if self.zero_optimization_partition_gradients():
+                    self.optimizer.finalize_gradient_accumulation_boundary()
+                elif self.enable_backward_allreduce and not self.inside_no_sync_ctxt:
+                    self.allreduce_gradients()
 
-        # Unmanaged boundary: stage 2/3 already reduced/partitioned per backward so only finalize (incl. offload); stage 0/1/DDP reduce here.
-        if not self.managed_gradient_accumulation():
-            if self.zero_optimization_partition_gradients():
-                self.optimizer.finalize_gradient_accumulation_boundary()
-            elif self.enable_backward_allreduce and not self.inside_no_sync_ctxt:
-                self.allreduce_gradients()
+            if self.zenflow:
+                self.optimizer._sync_selective_optimizer_lr()
+                if self.auto_update:
+                    self.update_interval += 1
 
-        if self.zenflow:
-            self.optimizer._sync_selective_optimizer_lr()
-            if self.auto_update:
-                self.update_interval += 1
-
-        # Update the model when we reach gradient accumulation boundaries
-        if self.is_gradient_accumulation_boundary():
-            if self.checkpoint_engine.is_decoupled():
-                self._commit_decoupled_checkpoint()
-
-            if any(dw_staging.has_staged_rows for dw_staging in getattr(self, "_autoep_dw_stagings", ())):
-                raise RuntimeError("Expert weight gradients are still staged at an optimizer step, which would "
-                                   "apply them one step late. deferred_dw_flush_period needs the backward that "
-                                   "closes each gradient accumulation window to run through the engine.")
-
-            # Written before _take_model_step() resets self.losses and advances global_samples
-            if self.monitor.enabled and self.global_rank == 0 and self.losses is not None:
-                self.monitor.write_events([("Train/Samples/train_loss", self.losses.item(), self.global_samples)])
-
-            self._take_model_step(lr_kwargs)
-
-            report_progress = self.global_rank == 0 if self.global_rank else True
-
-        if self.zenflow:
-            self._zenflow_step(lr_kwargs)
-
-        self.tput_timer.stop(global_step=self.is_gradient_accumulation_boundary(), report_speed=report_progress)
-
-        self._stop_timers(self.engine_timers.step_timers)
-
-        # Log learning rate
-        if self.monitor.enabled:
+            # Update the model when we reach gradient accumulation boundaries
             if self.is_gradient_accumulation_boundary():
-                if self.global_rank == 0:
-                    self.summary_events = [("Train/Samples/lr", self.get_lr()[0], self.global_samples)]
+                if self.checkpoint_engine.is_decoupled():
+                    self._commit_decoupled_checkpoint()
 
-                    loss_scale = self._get_optimizer_loss_scale() if self.fp16_enabled() else None
-                    if loss_scale is not None:
-                        self.summary_events.append((
-                            "Train/Samples/loss_scale",
-                            loss_scale,
-                            self.global_samples,
-                        ))
+                if any(dw_staging.has_staged_rows for dw_staging in getattr(self, "_autoep_dw_stagings", ())):
+                    raise RuntimeError("Expert weight gradients are still staged at an optimizer step, which would "
+                                       "apply them one step late. deferred_dw_flush_period needs the backward that "
+                                       "closes each gradient accumulation window to run through the engine.")
 
-                    self.monitor.write_events(self.summary_events)
+                # Written before _take_model_step() resets self.losses and advances global_samples
+                if self.monitor.enabled and self.global_rank == 0 and self.losses is not None:
+                    self.monitor.write_events([("Train/Samples/train_loss", self.losses.item(), self.global_samples)])
 
-        # Check flops profiling
-        if flops_profiler_active:
-            if self.autotuning_enabled():
-                self.flops = self.flops_profiler.get_total_flops() * 3
-                self.fwd_duration = self.flops_profiler.get_total_duration()
-            else:
-                self.flops_profiler.print_model_profile(
-                    profile_step=self.global_steps,
-                    module_depth=self.flops_profiler_module_depth(),
-                    top_modules=self.flops_profiler_top_modules(),
-                    detailed=self.flops_profiler_detailed(),
-                    output_file=self.flops_profiler_output_file(),
-                )
-            self.flops_profiler.end_profile()
+                self._take_model_step(lr_kwargs)
 
-        if self.autotuning_enabled() and self.global_steps == (self.autotuning_end_profile_step() + 1):
-            self._autotuning_exit()
+                report_progress = self.global_rank == 0 if self.global_rank else True
 
-        if self.wall_clock_breakdown():
-            # Update client accessible wall clock timers cache
-            self._update_wall_clock_timers()
+            if self.zenflow:
+                self._zenflow_step(lr_kwargs)
 
-            # Log micro timing and reset
-            self.timers.log(names=self.engine_timers.micro_timers, memory_breakdown=self.memory_breakdown())
+            self.tput_timer.stop(global_step=self.is_gradient_accumulation_boundary(), report_speed=report_progress)
 
-        if self.wall_clock_breakdown() or self.flops_profiler_enabled():
-            # Log global timing and reset
-            if self.is_gradient_accumulation_boundary():
-                if self.monitor.enabled:
-                    self._write_monitor()
+            self._stop_timers(self.engine_timers.step_timers)
 
-                if self.has_moe_layers:
-                    fwd_time = self.timers(FORWARD_GLOBAL_TIMER).elapsed(reset=False)
-                    self.print_forward_breakdown(fwd_time=fwd_time)
+            # Log learning rate
+            if self.monitor.enabled:
+                if self.is_gradient_accumulation_boundary():
+                    if self.global_rank == 0:
+                        self.summary_events = [("Train/Samples/lr", self.get_lr()[0], self.global_samples)]
 
-                self.timers.log(self.engine_timers.global_timers)
+                        loss_scale = self._get_optimizer_loss_scale() if self.fp16_enabled() else None
+                        if loss_scale is not None:
+                            self.summary_events.append((
+                                "Train/Samples/loss_scale",
+                                loss_scale,
+                                self.global_samples,
+                            ))
 
-        self._running_engine_step = False
+                        self.monitor.write_events(self.summary_events)
+
+            # Check flops profiling
+            if flops_profiler_active:
+                if self.autotuning_enabled():
+                    self.flops = self.flops_profiler.get_total_flops() * 3
+                    self.fwd_duration = self.flops_profiler.get_total_duration()
+                else:
+                    self.flops_profiler.print_model_profile(
+                        profile_step=self.global_steps,
+                        module_depth=self.flops_profiler_module_depth(),
+                        top_modules=self.flops_profiler_top_modules(),
+                        detailed=self.flops_profiler_detailed(),
+                        output_file=self.flops_profiler_output_file(),
+                    )
+                self.flops_profiler.end_profile()
+
+            if self.autotuning_enabled() and self.global_steps == (self.autotuning_end_profile_step() + 1):
+                self._autotuning_exit()
+
+            if self.wall_clock_breakdown():
+                # Update client accessible wall clock timers cache
+                self._update_wall_clock_timers()
+
+                # Log micro timing and reset
+                self.timers.log(names=self.engine_timers.micro_timers, memory_breakdown=self.memory_breakdown())
+
+            if self.wall_clock_breakdown() or self.flops_profiler_enabled():
+                # Log global timing and reset
+                if self.is_gradient_accumulation_boundary():
+                    if self.monitor.enabled:
+                        self._write_monitor()
+
+                    if self.has_moe_layers:
+                        fwd_time = self.timers(FORWARD_GLOBAL_TIMER).elapsed(reset=False)
+                        self.print_forward_breakdown(fwd_time=fwd_time)
+
+                    self.timers.log(self.engine_timers.global_timers)
+        finally:
+            self._running_engine_step = False
         self.micro_steps += 1
         see_memory_usage("Engine after step", force=self.memory_breakdown())
 
