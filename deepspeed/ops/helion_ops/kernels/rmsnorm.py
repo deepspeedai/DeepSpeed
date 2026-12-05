@@ -59,21 +59,20 @@ def _rms_bwd(g: torch.Tensor, x: torch.Tensor, w: torch.Tensor, rstd: torch.Tens
 
 
 @helion.kernel(static_shapes=True, autotune_effort="none")
-def _rms_dw(g: torch.Tensor, x: torch.Tensor, rstd: torch.Tensor) -> torch.Tensor:
+def _rms_dw_products(g: torch.Tensor, x: torch.Tensor, rstd: torch.Tensor) -> torch.Tensor:
     m, n = x.shape
-    dw = torch.zeros([n], dtype=torch.float32, device=x.device)
+    prod = torch.empty([m, n], dtype=torch.float32, device=x.device)
     for tile_m, tile_n in hl.tile([m, n]):
         g32 = g[tile_m, tile_n].to(torch.float32)
         x32 = x[tile_m, tile_n].to(torch.float32)
-        r = rstd[tile_m]
+        rs = rstd[tile_m]
         # Mirror the eager/Triton rounding points (DS's _rms_norm_dweight_partial):
         # the normalized value is the ROUNDED one forward actually fed to gamma,
         # and eager computes the gamma-gradient product in the input dtype
         # before the fp32 reduction.
-        xn = (x32 * r[:, None]).to(x.dtype).to(torch.float32)
-        product = (g32 * xn).to(x.dtype).to(torch.float32)
-        hl.atomic_add(dw, [tile_n], product.sum(dim=0))
-    return dw
+        xn = (x32 * rs[:, None]).to(x.dtype).to(torch.float32)
+        prod[tile_m, tile_n] = (g32 * xn).to(x.dtype).to(torch.float32)
+    return prod
 
 
 _kernels: dict = {}
@@ -108,7 +107,12 @@ class RMSNormFunction(torch.autograd.Function):
         x2, w, rstd = ctx.saved_tensors
         g2 = grad_output.reshape(-1, grad_output.shape[-1])
         dx = _kernel(_rms_bwd, "rmsnorm_bwd")(g2, x2, w, rstd)
-        dw = _kernel(_rms_dw, "rmsnorm_dw")(g2, x2, rstd).to(w.dtype)
+        # Determinism: the fp32 products are materialized by the map kernel and
+        # reduced with torch.sum, whose reduction order is fixed per layout.
+        # (An earlier single-kernel variant accumulated across m-tiles with
+        # hl.atomic_add and produced dW that was NOT bit-identical between two
+        # identical runs - the contract DS's Triton path tests for explicitly.)
+        dw = _kernel(_rms_dw_products, "rmsnorm_dw")(g2, x2, rstd).sum(dim=0).to(w.dtype)
         return dx.view_as(grad_output), dw, None
 
 
