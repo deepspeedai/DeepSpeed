@@ -6,6 +6,7 @@
 import gc
 import weakref
 
+import pytest
 import torch
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
@@ -182,7 +183,9 @@ class TestZero3CoordinatorCacheLifecycle(DistributedTest):
         finally:
             engine.destroy()
 
-    def test_backward_recompute_release_does_not_mutate_cached_forward_release(self):
+    @pytest.mark.parametrize("reuse_distance_in_weights, expected_status", [(0, ZeroParamStatus.NOT_AVAILABLE),
+                                                                            (4, ZeroParamStatus.AVAILABLE)])
+    def test_recomputed_param_release_honors_reuse_distance(self, reuse_distance_in_weights, expected_status):
         hidden = 8
         numel = hidden * hidden
         model = _CheckpointRecomputeModel(hidden)
@@ -190,15 +193,15 @@ class TestZero3CoordinatorCacheLifecycle(DistributedTest):
         engine, *_ = deepspeed.initialize(
             model=model,
             optimizer=optimizer,
-            config=_zero3_config(max_reuse_distance=4 * numel),
+            config=_zero3_config(max_reuse_distance=reuse_distance_in_weights * numel),
         )
         coordinator = engine.optimizer.parameter_offload.get_param_coordinator()
         model.shared_holder.append(engine.module.outer.shared_weight)
 
         try:
             # Step 0 records the trace and Step 1 runs under COMPLETE trace while `shared_weight` is frozen.
-            # During `outer` backward, checkpoint recompute of `inner` attributes `shared_weight` to
-            # `outer.ds_recompute_parameters`, so `outer` releases `shared_weight` at the backward boundary.
+            # `early` uses `shared_weight` next in backward, so after the backward of `outer` it stays gathered
+            # only if that use is within `stage3_max_reuse_distance`.
             for _ in range(2):
                 x = torch.randn(2, hidden, device=engine.device, requires_grad=True)
                 engine.backward(engine(x).sum())
@@ -206,12 +209,9 @@ class TestZero3CoordinatorCacheLifecycle(DistributedTest):
                 engine.step()
 
             assert coordinator.is_complete_trace()
-            assert model.status_after_outer_bwd[-1] == ZeroParamStatus.NOT_AVAILABLE
+            assert model.status_after_outer_bwd[-1] == expected_status
 
-            # Unfreeze `shared_weight` so checkpoint recompute in Step 2 no longer populates
-            # `outer.ds_recompute_parameters`, while keeping the same submodule trace. Because `early`
-            # uses `shared_weight` next in backward within `stage3_max_reuse_distance`, `shared_weight`
-            # must remain AVAILABLE after `outer` backward instead of inheriting a mutated cached release set.
+            # A trainable `shared_weight` is released at the same point under the same trace.
             model.shared_holder[0].requires_grad_(True)
             x = torch.randn(2, hidden, device=engine.device, requires_grad=True)
             engine.backward(engine(x).sum())
@@ -219,7 +219,7 @@ class TestZero3CoordinatorCacheLifecycle(DistributedTest):
             engine.step()
 
             assert coordinator.is_complete_trace()
-            assert model.status_after_outer_bwd[-1] == ZeroParamStatus.AVAILABLE
+            assert model.status_after_outer_bwd[-1] == expected_status
         finally:
             engine.destroy()
 
