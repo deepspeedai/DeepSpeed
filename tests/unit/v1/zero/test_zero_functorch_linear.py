@@ -15,13 +15,18 @@ raises on strict functorch builds::
     transforms ... it must override the setup_context staticmethod.
 """
 
+import gc
+import weakref
+
 import pytest
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 import deepspeed
 from deepspeed.accelerator import get_accelerator
 from deepspeed.runtime.zero.linear import zero3_linear_wrap
+from deepspeed.utils import safe_get_full_grad
 
 from unit.common import DistributedTest
 
@@ -252,3 +257,163 @@ class TestLinearFunctionVmap(DistributedTest):
         y = torch.func.vmap(lambda xi: LinearFunctionForZeroStage3.apply(xi, weight, bias).sum())(xs)
         ref = torch.func.vmap(lambda xi: (xi @ weight.t() + bias).sum())(xs)
         assert torch.allclose(y, ref, atol=1e-5)
+
+
+class TestZeroLinearFrozenInputRelease(DistributedTest):
+    """Frozen ZeRO-3 linear layers must not retain input activations for backward."""
+
+    world_size = 1
+
+    def test_frozen_weight_does_not_retain_input_activation(self):
+        device = get_accelerator().device_name()
+        torch.manual_seed(0)
+
+        for shape in ((4, 16), (2, 3, 16)):
+            for bias_mode in ("none", "frozen", "trainable"):
+                x = torch.randn(*shape, device=device, requires_grad=True)
+                weight = torch.randn(8, 16, device=device, requires_grad=False)
+                bias = (None if bias_mode == "none" else torch.randn(
+                    8, device=device, requires_grad=(bias_mode == "trainable")))
+
+                x_ref = x.detach().clone().requires_grad_(True)
+                weight_ref = weight.detach().clone()
+                bias_ref = None if bias is None else bias.detach().clone().requires_grad_(bias.requires_grad)
+
+                act = F.gelu(x)
+                act_ref = weakref.ref(act)
+                out = zero3_linear_wrap(act, weight, bias)
+                del act
+                gc.collect()
+                assert act_ref() is None, f"Frozen linear retained input for shape={shape}, bias_mode={bias_mode}"
+
+                ref_out = F.linear(F.gelu(x_ref), weight_ref, bias_ref)
+                grad_out = torch.randn_like(out)
+                out.backward(grad_out)
+                ref_out.backward(grad_out)
+
+                torch.testing.assert_close(out, ref_out)
+                torch.testing.assert_close(x.grad, x_ref.grad)
+                assert weight.grad is None
+                if bias_mode == "trainable":
+                    torch.testing.assert_close(bias.grad, bias_ref.grad)
+                elif bias_mode == "frozen":
+                    assert bias.grad is None
+
+        # Verify trainable weights still retain input and produce exact weight gradients.
+        x = torch.randn(4, 16, device=device, requires_grad=True)
+        weight = torch.randn(8, 16, device=device, requires_grad=True)
+        x_ref = x.detach().clone().requires_grad_(True)
+        weight_ref = weight.detach().clone().requires_grad_(True)
+
+        act = F.gelu(x)
+        act_ref = weakref.ref(act)
+        out = zero3_linear_wrap(act, weight, None)
+        del act
+        gc.collect()
+        assert act_ref() is not None
+
+        ref_out = F.linear(F.gelu(x_ref), weight_ref, None)
+        grad_out = torch.randn_like(out)
+        out.backward(grad_out)
+        ref_out.backward(grad_out)
+
+        torch.testing.assert_close(x.grad, x_ref.grad)
+        torch.testing.assert_close(weight.grad, weight_ref.grad)
+
+    def test_frozen_and_trainable_weight_functorch_transforms(self):
+        if not hasattr(torch, "func"):
+            pytest.skip("torch.func not available")
+
+        device = get_accelerator().device_name()
+        torch.manual_seed(1)
+        x = torch.randn(3, 8, device=device)
+        weight = torch.randn(5, 8, device=device)
+        bias = torch.randn(5, device=device)
+        xs = torch.randn(4, 3, 8, device=device)
+
+        for argnums in (0, 1, (0, 1), (0, 1, 2)):
+            got = torch.func.grad(lambda x_, w_, b_: zero3_linear_wrap(x_, w_, b_).sum(), argnums=argnums)(x, weight,
+                                                                                                           bias)
+            want = torch.func.grad(lambda x_, w_, b_: F.linear(x_, w_, b_).sum(), argnums=argnums)(x, weight, bias)
+            if isinstance(got, tuple):
+                for g, w in zip(got, want):
+                    torch.testing.assert_close(g, w)
+            else:
+                torch.testing.assert_close(got, want)
+
+        for argnums in (0, 1):
+            got = torch.func.vmap(torch.func.grad(lambda xi, w_: zero3_linear_wrap(xi, w_, bias).sum(),
+                                                  argnums=argnums),
+                                  in_dims=(0, None))(xs, weight)
+            want = torch.func.vmap(torch.func.grad(lambda xi, w_: F.linear(xi, w_, bias).sum(), argnums=argnums),
+                                   in_dims=(0, None))(xs, weight)
+            torch.testing.assert_close(got, want)
+
+    def test_zero3_frozen_linear_releases_intermediate_activation(self):
+        torch.manual_seed(2)
+        original_linear = F.linear
+
+        class TrainableThenFrozenMLP(nn.Module):
+
+            def __init__(self):
+                super().__init__()
+                self.fc1 = nn.Linear(8, 16)
+                self.fc2 = nn.Linear(16, 4)
+                for p in self.fc2.parameters():
+                    p.requires_grad = False
+                self.last_gelu_ref = None
+
+            def forward(self, x):
+                act = F.gelu(self.fc1(x))
+                self.last_gelu_ref = weakref.ref(act)
+                out = self.fc2(act)
+                del act
+                return out
+
+        ref_model = TrainableThenFrozenMLP()
+        ds_model = TrainableThenFrozenMLP()
+        ds_model.load_state_dict(ref_model.state_dict())
+
+        config = {
+            "train_micro_batch_size_per_gpu": 2,
+            "gradient_accumulation_steps": 1,
+            "steps_per_print": 2147483647,
+            "zero_optimization": {
+                "stage": 3,
+                "memory_efficient_linear": True,
+                "stage3_param_persistence_threshold": 0,
+            },
+            "optimizer": {
+                "type": "Adam",
+                "params": {
+                    "lr": 1e-3,
+                },
+            },
+        }
+        trainable_params = [p for p in ds_model.parameters() if p.requires_grad]
+        engine, _, _, _ = deepspeed.initialize(
+            model=ds_model,
+            config=config,
+            model_parameters=trainable_params,
+        )
+        assert F.linear is zero3_linear_wrap
+
+        device = engine.device
+        ref_model = ref_model.to(device)
+        x = torch.randn(2, 8, device=device)
+
+        # Reference forward + backward using standard PyTorch F.linear.
+        ref_act = F.gelu(original_linear(x, ref_model.fc1.weight, ref_model.fc1.bias))
+        ref_out = original_linear(ref_act, ref_model.fc2.weight, ref_model.fc2.bias)
+        ref_out.sum().backward()
+
+        out = engine(x)
+        gc.collect()
+        assert engine.module.last_gelu_ref() is None, (
+            "ZeRO-3 frozen linear layer retained the intermediate activation after forward")
+
+        engine.backward(out.sum())
+        torch.testing.assert_close(out, ref_out)
+        torch.testing.assert_close(safe_get_full_grad(engine.module.fc1.weight), ref_model.fc1.weight.grad)
+        torch.testing.assert_close(safe_get_full_grad(engine.module.fc1.bias), ref_model.fc1.bias.grad)
+        engine.step()
