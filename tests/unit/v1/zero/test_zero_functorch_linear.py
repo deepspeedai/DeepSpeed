@@ -15,6 +15,8 @@ raises on strict functorch builds::
     transforms ... it must override the setup_context staticmethod.
 """
 
+import weakref
+
 import pytest
 import torch
 import torch.nn as nn
@@ -82,6 +84,24 @@ class TestZeroFunctorchLinearRegression(DistributedTest):
         assert torch.isfinite(value)
         assert grads[0] is not None and torch.isfinite(grads[0]).all()
         assert grads[1] is not None and torch.isfinite(grads[1]).all()
+
+
+def test_frozen_weight_does_not_keep_input():
+    """Like torch's linear, a frozen weight must not keep the input alive until backward."""
+    device = get_accelerator().device_name()
+    weight = torch.randn(4, 8, device=device)
+    leaf = torch.randn(2, 8, device=device, requires_grad=True)
+    reference_leaf = leaf.detach().clone().requires_grad_()
+
+    inp = leaf * 2
+    inp_ref = weakref.ref(inp)
+    out = zero3_linear_wrap(inp, weight, None)
+    del inp
+    assert inp_ref() is None
+
+    out.sum().backward()
+    (reference_leaf * 2).matmul(weight.t()).sum().backward()
+    torch.testing.assert_close(leaf.grad, reference_leaf.grad)
 
 
 class TestZeroLinearAutocast(DistributedTest):
