@@ -288,6 +288,18 @@ class CUDA_Accelerator(DeepSpeedAccelerator):
             return False
         return major < 9
 
+    def prefer_helion(self, op: str) -> bool:
+        # Helion grouped-GEMM (deepspeed.ops.helion_ops) is preferred on AMD:
+        # torch._grouped_mm compiles to a slow fallback there (MI350X: ~4x off
+        # a fused kernel on MoE shapes) and DeepSpeed's Triton grouped-GEMM
+        # was never validated on ROCm. Opt in only for (op, arch) pairs with
+        # pinned configs and end-to-end validation; everything else keeps the
+        # native path.
+        if op not in ("grouped_gemm", "rmsnorm") or torch.version.hip is None:
+            return False
+        from deepspeed.ops.helion_ops._configs import arch
+        return arch() == "gfx950"
+
     def supported_subchannel_quantization_formats(self):
         # The Triton kernels need FP8 tensor cores (sm89+) for FP8 and integer tensor cores (sm80+) for INT8.
         from deepspeed.ops.triton_ops import is_triton_available
