@@ -66,7 +66,13 @@ def _rms_dw(g: torch.Tensor, x: torch.Tensor, rstd: torch.Tensor) -> torch.Tenso
         g32 = g[tile_m, tile_n].to(torch.float32)
         x32 = x[tile_m, tile_n].to(torch.float32)
         r = rstd[tile_m]
-        hl.atomic_add(dw, [tile_n], (g32 * x32 * r[:, None]).sum(dim=0))
+        # Mirror the eager/Triton rounding points (DS's _rms_norm_dweight_partial):
+        # the normalized value is the ROUNDED one forward actually fed to gamma,
+        # and eager computes the gamma-gradient product in the input dtype
+        # before the fp32 reduction.
+        xn = (x32 * r[:, None]).to(x.dtype).to(torch.float32)
+        product = (g32 * xn).to(x.dtype).to(torch.float32)
+        hl.atomic_add(dw, [tile_n], product.sum(dim=0))
     return dw
 
 

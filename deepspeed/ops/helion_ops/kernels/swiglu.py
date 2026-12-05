@@ -77,6 +77,12 @@ class SwiGLUFunction(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x1, x2):
+        # Match the triton_ops.swiglu contract (gate/up .contiguous()): the
+        # kernels flatten with .view(-1), which raises on non-contiguous
+        # inputs such as transposed projection views. contiguous() is a
+        # no-op for tensors that are already contiguous.
+        x1 = x1.contiguous()
+        x2 = x2.contiguous()
         ctx.save_for_backward(x1, x2)
         return _kernel(_swiglu_fwd, "swiglu")(x1, x2)
 
