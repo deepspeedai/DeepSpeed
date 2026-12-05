@@ -634,13 +634,12 @@ class CUDAOpBuilder(OpBuilder):
         ROCM_VERSION_DEV_RAW = ""
         if OpBuilder.is_rocm_pytorch():
             from torch.utils.cpp_extension import ROCM_HOME
-            # Without a ROCm toolkit there is no version file, but the torch version still names the ROCm release.
             rocm_ver_file = Path(ROCM_HOME).joinpath(".info/version") if ROCM_HOME is not None else None
             if rocm_ver_file is not None and rocm_ver_file.is_file():
                 with open(rocm_ver_file, 'r') as file:
                     ROCM_VERSION_DEV_RAW = file.read()
-            elif "rocm" in torch.__version__:
-                ROCM_VERSION_DEV_RAW = torch.__version__.split("rocm")[1]
+            else:
+                ROCM_VERSION_DEV_RAW = torch.version.hip
             if ROCM_VERSION_DEV_RAW != "":
                 ROCM_MAJOR = ROCM_VERSION_DEV_RAW.split('.')[0]
                 ROCM_MINOR = ROCM_VERSION_DEV_RAW.split('.')[1]
