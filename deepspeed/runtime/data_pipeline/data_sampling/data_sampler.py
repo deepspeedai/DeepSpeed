@@ -22,6 +22,7 @@ Part of this code was adopted from https://github.com/NVIDIA/Megatron-LM/blob/ma
 
 import torch
 import os
+import shutil
 import numpy as np
 
 import deepspeed.comm as dist
@@ -60,6 +61,11 @@ class DeepSpeedDataSampler(object):
         self.global_batch_size = self.micro_batch_times_data_parallel_size * \
             self.gradient_accumulation_steps
         self.global_rank = global_rank
+        self.is_data_parallel_group_root = (self.data_parallel_rank == 0)
+        if dist.is_initialized():
+            self.data_parallel_group_root = dist.get_global_rank(self.data_parallel_group, 0)
+        else:
+            self.data_parallel_group_root = self.global_rank
         self.drop_last = drop_last
         self.np_rng = np.random.default_rng(self.data_efficiency_config[DATA_EFFICIENCY_SEED])
         self.state = {}
@@ -76,13 +82,13 @@ class DeepSpeedDataSampler(object):
             self.difficulty_type = {}
             self.clustering_type = {}
             self.data_1epoch_size = None
-            if self.global_rank == 0:
+            base_cluster_path = self.data_efficiency_config[DATA_SAMPLING][CURRICULUM_LEARNING][
+                CURRICULUM_LEARNING_CLUSTER_PATH]
+            self.cluster_root_path = os.path.join(base_cluster_path, f"dp_group_src_{self.data_parallel_group_root}")
+            if self.is_data_parallel_group_root:
                 self.data_clusters = []
                 self.data_cluster_sizes = []
-                cluster_path = self.data_efficiency_config[DATA_SAMPLING][CURRICULUM_LEARNING][
-                    CURRICULUM_LEARNING_CLUSTER_PATH]
-                if not os.path.exists(cluster_path):
-                    os.makedirs(cluster_path)
+                os.makedirs(self.cluster_root_path, exist_ok=True)
             for metric in self.data_efficiency_config[DATA_SAMPLING][CURRICULUM_LEARNING][CURRICULUM_LEARNING_METRICS]:
                 self.curriculum_schedulers[metric] = CurriculumScheduler(
                     data_efficiency_config[DATA_SAMPLING][CURRICULUM_LEARNING][CURRICULUM_LEARNING_METRICS][metric])
@@ -90,7 +96,7 @@ class DeepSpeedDataSampler(object):
                     CURRICULUM_LEARNING_METRICS][metric][CURRICULUM_LEARNING_DIFFICULTY_TYPE]
                 self.clustering_type[metric] = data_efficiency_config[DATA_SAMPLING][CURRICULUM_LEARNING][
                     CURRICULUM_LEARNING_METRICS][metric][CURRICULUM_LEARNING_CLUSTERING_TYPE]
-                if self.global_rank == 0:
+                if self.is_data_parallel_group_root:
                     if self.clustering_type[metric] != CURRICULUM_LEARNING_SINGLE_CLUSTER:
                         self.curriculum_index_to_sample[metric] = MMapIndexedDataset(
                             data_efficiency_config[DATA_SAMPLING][CURRICULUM_LEARNING][CURRICULUM_LEARNING_METRICS]
@@ -172,10 +178,8 @@ class DeepSpeedDataSampler(object):
         cluster_fname = CURRICULUM_LEARNING_CLUSTER_PREFIX
         for metric in self.curriculum_schedulers:
             cluster_fname = f"{cluster_fname}_{metric}{self.current_difficulties[metric]}"
-        cluster_path = self.data_efficiency_config[DATA_SAMPLING][CURRICULUM_LEARNING][
-            CURRICULUM_LEARNING_CLUSTER_PATH]
-        cluster_path = f"{cluster_path}/{cluster_fname}"
-        if self.global_rank == 0:
+        cluster_path = os.path.join(self.cluster_root_path, cluster_fname)
+        if self.is_data_parallel_group_root:
             new_cluster = None
             need_clustering = 0
             for metric in self.clustering_type:
@@ -239,9 +243,7 @@ class DeepSpeedDataSampler(object):
 
     def reshuffle_clusters(self, cidx):
         cluster_fname = self.data_cluster_paths[cidx]
-        cluster_path = self.data_efficiency_config[DATA_SAMPLING][CURRICULUM_LEARNING][
-            CURRICULUM_LEARNING_CLUSTER_PATH]
-        cluster_path = f"{cluster_path}/{cluster_fname}"
+        cluster_path = os.path.join(self.cluster_root_path, cluster_fname)
         cluster = np.copy(self.data_clusters[cidx][0])
         self.np_rng.shuffle(cluster)
         cluster_builder = create_mmap_dataset_builder(cluster_path, self.index_dtype)
@@ -281,7 +283,7 @@ class DeepSpeedDataSampler(object):
                 self.current_difficulties[metric] = next_difficulty
             if new_cluster:
                 self.get_new_cluster(previous_difficulties)
-            if self.global_rank == 0:
+            if self.is_data_parallel_group_root:
                 samples_per_cluster = self.sample_from_clusters()
                 batch = []
                 for cidx in range(len(samples_per_cluster)):
@@ -296,7 +298,7 @@ class DeepSpeedDataSampler(object):
                 batch = torch.empty(self.global_batch_size,
                                     device=get_accelerator().current_device_name(),
                                     dtype=torch.long)
-            dist.broadcast(batch, 0, group=self.data_parallel_group)
+            dist.broadcast(batch, self.data_parallel_group_root, group=self.data_parallel_group)
             batch = batch[batch != -1]  # remove trailing -1s used to fill incomplete batch tensor
             self.batch = batch.tolist()
 
@@ -351,8 +353,14 @@ class DeepSpeedDataSampler(object):
         for idx in range(len(self.data_cluster_paths)):
             if '/' in self.data_cluster_paths[idx]:
                 self.data_cluster_paths[idx] = self.data_cluster_paths[idx].split('/')[-1]
-        if self.global_rank == 0:
+        if self.is_data_parallel_group_root:
+            os.makedirs(self.cluster_root_path, exist_ok=True)
             for cluster_fname in self.data_cluster_paths:
-                cluster_path = f"{cluster_root_path}/{cluster_fname}"
+                cluster_path = os.path.join(self.cluster_root_path, cluster_fname)
+                if not (os.path.isfile(f"{cluster_path}.bin") and os.path.isfile(f"{cluster_path}.idx")):
+                    for ext in (".bin", ".idx"):
+                        src_file = os.path.join(cluster_root_path, f"{cluster_fname}{ext}")
+                        if os.path.isfile(src_file):
+                            shutil.copy2(src_file, f"{cluster_path}{ext}")
                 self.data_clusters.append(MMapIndexedDataset(cluster_path, skip_warmup=True))
                 self.data_cluster_sizes.append(len(self.data_clusters[-1][0]))
