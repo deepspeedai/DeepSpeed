@@ -30,7 +30,7 @@ class TestTensorParallelBackwardReduce(DistributedTest):
     def test_row_parallel_forward(self, kind, contiguous):
         group = _tp_group(kind)
         rank = dist.get_rank()
-        x = torch.full((3, 2), rank + 1.0, device=get_accelerator().device_name())
+        x = torch.full((3, 2), rank + 1.0, device=get_accelerator().device_name(), requires_grad=True)
         if not contiguous:
             # Reducing a temporary from x.contiguous() would silently drop the result.
             x = x.t()
