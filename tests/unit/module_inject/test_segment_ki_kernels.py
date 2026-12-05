@@ -278,23 +278,25 @@ class TestKernelReferenceConsistency:
             torch.testing.assert_close(h_kernel.float(), (h.float() + r.float()), atol=5e-2, rtol=5e-2)
 
     def test_decode_attn(self):
-        """Batched decode attention vs reference: uniform b=1, b=4 with a
+        """Batched decode attention vs reference at GQA ratios 4 (8 q / 2 kv
+        heads, head 64) and 6 (24 / 4, head 256): uniform b=1, b=4 with a
         shared position, and b=4 with per-row positions."""
         torch.manual_seed(0)
-        nq, nkv, hd, maxlen = 8, 2, 64, 33
-        for b, per_row in [(1, False), (4, False), (4, True)]:
-            q = torch.randn(b, nq, hd, dtype=torch.float32, device=DEV).bfloat16()
-            K = torch.randn(b, nkv, maxlen, hd, dtype=torch.float32, device=DEV).bfloat16()
-            V = torch.randn(b, nkv, maxlen, hd, dtype=torch.float32, device=DEV).bfloat16()
-            if per_row:
-                pos = torch.randint(0, maxlen - 1, (b, ), dtype=torch.long, device=DEV)
-            else:
-                pos = torch.tensor([17], dtype=torch.long, device=DEV)
-            out = torch.empty(b, nq, hd, dtype=torch.bfloat16, device=DEV)
-            _op().decode_attn(q, K, V, pos, out, nq, nkv, hd, maxlen)
-            ref_pos = pos if per_row else int(pos[0])
-            expected = ref_decode_attn(q.float(), K.float(), V.float(), ref_pos)
-            torch.testing.assert_close(out.float(), expected, atol=5e-2, rtol=5e-2)
+        maxlen = 33
+        for nq, nkv, hd in [(8, 2, 64), (24, 4, 256)]:
+            for b, per_row in [(1, False), (4, False), (4, True)]:
+                q = torch.randn(b, nq, hd, dtype=torch.float32, device=DEV).bfloat16()
+                K = torch.randn(b, nkv, maxlen, hd, dtype=torch.float32, device=DEV).bfloat16()
+                V = torch.randn(b, nkv, maxlen, hd, dtype=torch.float32, device=DEV).bfloat16()
+                if per_row:
+                    pos = torch.randint(0, maxlen - 1, (b, ), dtype=torch.long, device=DEV)
+                else:
+                    pos = torch.tensor([17], dtype=torch.long, device=DEV)
+                out = torch.empty(b, nq, hd, dtype=torch.bfloat16, device=DEV)
+                _op().decode_attn(q, K, V, pos, out, nq, nkv, hd, maxlen)
+                ref_pos = pos if per_row else int(pos[0])
+                expected = ref_decode_attn(q.float(), K.float(), V.float(), ref_pos)
+                torch.testing.assert_close(out.float(), expected, atol=5e-2, rtol=5e-2)
 
 
 # ---------------------------------------------------------------------------
@@ -399,14 +401,15 @@ class TestInjectionInvariants:
 
         class DummyAttentionLayer(Qwen3_5Attention):
 
-            def __init__(self, num_heads, head_dim, is_gated=False):
+            def __init__(self, num_heads, head_dim, is_gated=False, num_kv_heads=None):
                 torch.nn.Module.__init__(self)
                 self.head_dim = head_dim
                 self.layer_idx = 0
+                num_kv_heads = num_heads if num_kv_heads is None else num_kv_heads
                 q_mult = 2 if is_gated else 1
                 self.q_proj = torch.nn.Linear(num_heads * head_dim, q_mult * num_heads * head_dim, bias=False)
-                self.k_proj = torch.nn.Linear(num_heads * head_dim, num_heads * head_dim, bias=False)
-                self.v_proj = torch.nn.Linear(num_heads * head_dim, num_heads * head_dim, bias=False)
+                self.k_proj = torch.nn.Linear(num_heads * head_dim, num_kv_heads * head_dim, bias=False)
+                self.v_proj = torch.nn.Linear(num_heads * head_dim, num_kv_heads * head_dim, bias=False)
                 self.o_proj = torch.nn.Linear(num_heads * head_dim, num_heads * head_dim, bias=False)
                 self.q_norm = torch.nn.LayerNorm(head_dim)
                 self.k_norm = torch.nn.LayerNorm(head_dim)
@@ -446,6 +449,15 @@ class TestInjectionInvariants:
             gated_model = torch.nn.Sequential(DummyAttentionLayer(16, 128, is_gated=True))
             res_gated = install_decode_attention(gated_model, write_pos, DummyKernelOp())
             assert res_gated == 1
+
+            # 4. Gated shapes with GQA ratio 6 (24 q / 4 kv heads, Qwen3.5-27B): the
+            #    kernel maps warps to KV chunks, so the ratio needs no divisibility.
+            ratio6_model = torch.nn.Sequential(DummyAttentionLayer(24, 256, is_gated=True, num_kv_heads=4))
+            assert install_decode_attention(ratio6_model, write_pos, DummyKernelOp()) == 1
+
+            # 5. Non-integer GQA ratio: still rejected (kernel maps q_head / q_per_kv).
+            bad_ratio_model = torch.nn.Sequential(DummyAttentionLayer(24, 256, is_gated=True, num_kv_heads=7))
+            assert install_decode_attention(bad_ratio_model, write_pos, DummyKernelOp()) == 0
         finally:
             SUPPORTED_ATTENTION.clear()
             SUPPORTED_ATTENTION.update(orig_supported)
