@@ -384,9 +384,9 @@ class TestFusedRotaryInstaller(_FusedRotaryTest):
         assert fused_rope.replace_rotary_pos_emb(model) == 1
         assert fused_rope._installed(modeling.apply_rotary_pos_emb) is not None
 
-    # Modules that only look like the `kernels` hub wrapper: a forward that is not a Python function, and a forward
-    # that calls a split-half `func` from its closure but changes the result.
-    @pytest.mark.parametrize("wrapper", ["partial-forward", "closure-over-func"])
+    # Modules that only look like the `kernels` hub wrapper: a forward that is not a Python function, a forward that
+    # calls a split-half `func` from its closure but changes the result, and a forward with no module name.
+    @pytest.mark.parametrize("wrapper", ["partial-forward", "closure-over-func", "forward-without-module"])
     def test_installer_leaves_other_module_wrappers_alone(self, monkeypatch, wrapper):
         _, modeling, model = _tiny_qwen3()
         func = _apply_documented_differently
@@ -394,6 +394,14 @@ class TestFusedRotaryInstaller(_FusedRotaryTest):
 
             class Wrapper(torch.nn.Module):
                 forward = functools.partial(func)
+        elif wrapper == "forward-without-module":
+            namespace = {"func": func}
+            # A function made by exec in a namespace without __name__ has __module__ None.
+            exec("def forward(self, *args): return func(*args)", namespace)
+            assert namespace["forward"].__module__ is None
+
+            class Wrapper(torch.nn.Module):
+                forward = namespace["forward"]
         else:
 
             class Wrapper(torch.nn.Module):
@@ -407,12 +415,28 @@ class TestFusedRotaryInstaller(_FusedRotaryTest):
         assert fused_rope.replace_rotary_pos_emb(model) == 0
         assert modeling.apply_rotary_pos_emb is original and "forward" not in original.__dict__
 
+    def test_installer_leaves_a_hub_wrapper_with_a_replaced_forward_alone(self):
+        _, modeling, model = _tiny_qwen3()
+        wrapper = modeling.apply_rotary_pos_emb
+        if not isinstance(wrapper, torch.nn.Module):
+            pytest.skip("apply_rotary_pos_emb is not a kernels hub wrapper; kernels is not installed")
+
+        def other_installer(*args):
+            return type(wrapper).forward(wrapper, *args)
+
+        wrapper.forward = other_installer
+        try:
+            assert fused_rope.replace_rotary_pos_emb(model) == 0
+            assert wrapper.__dict__["forward"] is other_installer
+        finally:
+            del wrapper.forward
+
     def test_installed_function_runs_eager_for_unsupported_inputs(self):
         _, modeling, model = _tiny_qwen3()
-        original = modeling.apply_rotary_pos_emb
-        fused_rope.replace_rotary_pos_emb(model)
         q, k, cos, sin, _ = _unsupported_cases()["float32"]
+        # Computed before installing, since with `kernels` the installer changes the bound wrapper in place.
+        expected = modeling.apply_rotary_pos_emb(q, k, cos, sin)
+        assert fused_rope.replace_rotary_pos_emb(model) == 1
         actual = modeling.apply_rotary_pos_emb(q, k, cos, sin)
-        expected = original(q, k, cos, sin)
         for a, e in zip(actual, expected):
             _assert_equal(a, e, "float32 fallback")

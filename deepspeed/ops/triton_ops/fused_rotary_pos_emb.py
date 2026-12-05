@@ -285,9 +285,16 @@ def _hub_function(wrapper):
     # With `kernels` installed (a dependency of transformers after 5.24), `@use_kernel_forward_from_hub` replaces a
     # function by an instance of an `nn.Module` subclass whose `forward`, defined by `kernels`, calls the function, so
     # the code to compare is reached through that closure. Any other module, or a `forward` that is not a Python
-    # function, gives None and is left alone.
+    # function, gives None and is left alone, as does a wrapper whose instance `forward` was already replaced, since
+    # that, not the class's `forward`, is what runs.
+    if "forward" in vars(wrapper):
+        return None
     forward = getattr(type(wrapper), "forward", None)
-    if not (inspect.isfunction(forward) and forward.__module__.startswith("kernels.")):
+    if not inspect.isfunction(forward):
+        return None
+    # A function made by exec in a namespace without __name__ has no module name.
+    module = forward.__module__ or ""
+    if not module.startswith("kernels."):
         return None
     function = inspect.getclosurevars(forward).nonlocals.get("func")
     return function if inspect.isfunction(function) else None
@@ -358,7 +365,7 @@ def replace_rotary_pos_emb(model: torch.nn.Module) -> int:
         if wrapped:
             # Unsupported inputs go through the wrapper's own forward, which keeps `kernels`' dispatch. A function set
             # on the instance is stored in its __dict__, where nn.Module.__call__ finds it.
-            original.forward = _make_fused(original.forward, function, original.__dict__.get("forward"))
+            original.forward = _make_fused(original.forward, function, None)
         else:
             modeling.apply_rotary_pos_emb = _make_fused(original, function, original)
         count += 1
@@ -380,9 +387,7 @@ def restore_rotary_pos_emb() -> int:
         original = getattr(fused, _ORIGINAL_ATTRIBUTE)
         if not isinstance(binding, torch.nn.Module):
             modeling.apply_rotary_pos_emb = original
-        elif original is None:
-            del binding.forward
         else:
-            binding.forward = original
+            del binding.forward
         count += 1
     return count
