@@ -175,7 +175,7 @@ class HybridEngineRolloutConfig:
     the step on the wider graph. Defaults to the powers of two up to
     ``max_batch_size`` plus ``max_batch_size`` itself. Capture is lazy: a bucket
     is captured the first time the loop needs it, and the decision is agreed
-    over the model-parallel groups once per width, not per replay, because the
+    over the model-parallel groups before each capture, not per replay, as the
     capture runs forwards that hold their collectives. A bucket whose capture
     fails runs that forward eagerly instead only when no such group shares it;
     under tensor parallelism the rollout fails rather than desynchronizing the
@@ -1088,6 +1088,25 @@ class HybridEngineRollout(RolloutEngine):
                     generation_config=generation_config,
                 )
                 next_tokens.update(admitted_tokens)
+                # The eager prefill can re-allocate a parameter or buffer that the captured
+                # buckets still read, so a changed signature drops their graphs on every rank.
+                post_prefill_signature = self._graph_signature(module,
+                                                               max_batch_size,
+                                                               max_cache_len,
+                                                               device,
+                                                               model_dtype,
+                                                               extra=(state.ladder, ))
+                if self._group_needs_capture(state.signature != post_prefill_signature, module, device):
+                    if any(bucket.graph is not None for bucket in state.decode.values()):
+                        # A replay of the old graphs may still be in flight.
+                        get_accelerator().synchronize()
+                    state.signature = post_prefill_signature
+                    # Each width is agreed and captured again on its next use; the cache keeps
+                    # the KV this prefill wrote.
+                    for bucket in state.decode.values():
+                        bucket.graph = None
+                        bucket.logits = None
+                    state.capture_agreed.clear()
 
             decode_ids = tuple(request_id for request_id in update.active_ids if request_id not in admitted_ids)
             static_input.zero_()
@@ -1296,14 +1315,15 @@ class HybridEngineRollout(RolloutEngine):
         return bucket
 
     def _capture_bucket_if_needed(self, module, cache, bucket, cache_position, write_position, profile=None):
-        """Capture a bucket the first time the group needs its width, at most once per state.
+        """Capture a bucket the first time the group needs its width, or after a prefill drops its graph.
 
         The decision is agreed over the capture groups because the capture's forwards hold
         their collectives. Both the set of widths already decided and the width the loop is
         using are the same on every rank, so no rank enters the rendezvous alone, and every
         rank applies the same answer -- including a rank that already holds the bucket's
         graph, whose redundant capture keeps the collective counts equal. Replays of an
-        agreed width never rendezvous.
+        agreed width never rendezvous; the agreement is taken again only after a prefill
+        re-allocates a tensor the graphs read and drops them.
         """
         capture_agreed = self._continuous_graph_state.capture_agreed
         if bucket.width in capture_agreed:
