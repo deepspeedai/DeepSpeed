@@ -286,13 +286,15 @@ class PipelineEngine(DeepSpeedEngine):
 
     def _exec_reduce_grads(self):
         self._force_grad_boundary = True
-        if self.pipeline_enable_backward_allreduce:
-            if self.using_bf16_optimizer:
-                # PP+BF16 work for ZeRO Stage 1
-                self._bf16_reduce_grads()
-            else:
-                self.allreduce_gradients(bucket_size=MEMORY_OPT_ALLREDUCE_SIZE)
-        self._force_grad_boundary = False
+        try:
+            if self.pipeline_enable_backward_allreduce:
+                if self.using_bf16_optimizer:
+                    # PP+BF16 work for ZeRO Stage 1
+                    self._bf16_reduce_grads()
+                else:
+                    self.allreduce_gradients(bucket_size=MEMORY_OPT_ALLREDUCE_SIZE)
+        finally:
+            self._force_grad_boundary = False
 
     def _bf16_reduce_grads(self):
         self.buffered_allreduce_fallback(grads=None, elements_per_buffer=MEMORY_OPT_ALLREDUCE_SIZE)
@@ -1215,8 +1217,10 @@ class PipelineEngine(DeepSpeedEngine):
             self.timers(STEP_GLOBAL_TIMER).start()
 
         self._force_grad_boundary = True
-        self._take_model_step(lr_kwargs)
-        self._force_grad_boundary = False
+        try:
+            self._take_model_step(lr_kwargs)
+        finally:
+            self._force_grad_boundary = False
 
         if self.global_rank == 0 and self.monitor.enabled:
             self.summary_events = [('Train/Samples/lr', self.get_lr()[0], self.global_samples)]
