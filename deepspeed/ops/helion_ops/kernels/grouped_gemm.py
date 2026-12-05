@@ -40,8 +40,6 @@ from .._dispatch import bound_call
 import helion
 import helion.language as hl
 
-from deepspeed.accelerator import get_accelerator
-
 from .._configs import autotune_requested, get_config
 
 _VALIDATE = os.environ.get("DS_HELION_VALIDATE", "1") != "0"
