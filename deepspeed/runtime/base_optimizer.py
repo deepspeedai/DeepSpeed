@@ -10,7 +10,7 @@ from typing import Any
 from deepspeed.utils import logger
 from deepspeed.utils.tensor_fragment import map_to_flat_opt_states
 from deepspeed.runtime.utils import bwc_tensor_model_parallel_rank, see_memory_usage
-from deepspeed.runtime.torch_autocast import get_comm_dtype, is_autocast_initialized
+from deepspeed.runtime.torch_autocast import get_comm_dtype
 from deepspeed.runtime.utils import maybe_loss_for_backward
 
 
@@ -266,6 +266,9 @@ class ZeROOptimizer(DeepSpeedOptimizer):
 
     def __init__(self):
         self._backward_hook_state = BackwardHookStateManager()
+        # Whether this engine has torch_autocast enabled; kept per-engine because engines in the
+        # same process may each have independent torch_autocast settings.
+        self.torch_autocast_enabled = False
         # Mirrored copy of the engine GAS boundary for managed reduce/offload paths.
         # Engine owns the source of truth (micro-step / step() / set_*); ZeRO reads this
         # during backward. Prefer get/set methods over touching the private field.
@@ -422,7 +425,7 @@ class ZeROOptimizer(DeepSpeedOptimizer):
             )
 
     def get_param_comm_dtype(self, param):
-        if is_autocast_initialized():
+        if self.torch_autocast_enabled:
             return get_comm_dtype(param)
         else:
             return self.communication_data_type
