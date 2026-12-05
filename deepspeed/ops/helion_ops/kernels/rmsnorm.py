@@ -93,8 +93,7 @@ class RMSNormFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, w, eps):
         x2 = x.reshape(-1, x.shape[-1])
-        out, rstd = _kernel(_rms_fwd, "rmsnorm_fwd", hidden=x.shape[-1],
-                            tokens=x2.shape[0])(x2, w, eps)
+        out, rstd = _kernel(_rms_fwd, "rmsnorm_fwd", hidden=x.shape[-1], tokens=x2.shape[0])(x2, w, eps)
         ctx.save_for_backward(x2, w, rstd)
         return out.view_as(x)
 

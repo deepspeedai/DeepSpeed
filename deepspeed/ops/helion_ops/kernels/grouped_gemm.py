@@ -37,6 +37,8 @@ import torch
 import helion
 import helion.language as hl
 
+from deepspeed.accelerator import get_accelerator
+
 from .._configs import autotune_requested, get_config
 
 _VALIDATE = os.environ.get("DS_HELION_VALIDATE", "1") != "0"
@@ -140,11 +142,9 @@ def _resolve_cap(offs: torch.Tensor, cap, fwd_cfg, *, dw_block_n=None, N=None, v
         if check:  # one sync; skipped when the caller just derived cap from offs
             max_count = int((offs[1:] - offs[:-1]).max())
             if max_count > cap:
-                raise ValueError(
-                    f"grouped_gemm: a group has more tokens ({max_count}) than cap ({cap}); "
-                    "the flat padded formulation would silently drop rows. "
-                    "Raise cap or pass cap=None to derive it."
-                )
+                raise ValueError(f"grouped_gemm: a group has more tokens ({max_count}) than cap ({cap}); "
+                                 "the flat padded formulation would silently drop rows. "
+                                 "Raise cap or pass cap=None to derive it.")
     # group = tile.begin // cap requires cap aligned to BLOCK_M; rounding UP is
     # always safe (only adds masked-out padding rows).
     cap = ((cap + bm - 1) // bm) * bm or bm
@@ -155,6 +155,7 @@ def _resolve_cap(offs: torch.Tensor, cap, fwd_cfg, *, dw_block_n=None, N=None, v
 
 
 class GroupedGemmFunction(torch.autograd.Function):
+
     @staticmethod
     def forward(ctx, a, w, offs, trans_b, cap):
         ctx.save_for_backward(a, w, offs)
@@ -194,8 +195,12 @@ def derive_cap(offs: torch.Tensor, counts: torch.Tensor | None = None) -> int:
     return _DerivedCap(int(src.max()))
 
 
-def grouped_gemm(mat_a: torch.Tensor, mat_b: torch.Tensor, offs: torch.Tensor,
-                 trans_b: bool = True, cap=None, validate: bool | None = None) -> torch.Tensor:
+def grouped_gemm(mat_a: torch.Tensor,
+                 mat_b: torch.Tensor,
+                 offs: torch.Tensor,
+                 trans_b: bool = True,
+                 cap=None,
+                 validate: bool | None = None) -> torch.Tensor:
     """Per-group matmul with autograd.
 
     Args:
@@ -214,16 +219,14 @@ def grouped_gemm(mat_a: torch.Tensor, mat_b: torch.Tensor, offs: torch.Tensor,
             deployment-level opt-out.
     """
     if validate is False and cap is not None and not isinstance(cap, _DerivedCap):
-        raise TypeError(
-            "grouped_gemm: validate=False requires a cap from derive_cap() (or cap=None). "
-            "An unchecked plain-int cap can silently drop rows whose outputs would be "
-            "uninitialized memory.")
+        raise TypeError("grouped_gemm: validate=False requires a cap from derive_cap() (or cap=None). "
+                        "An unchecked plain-int cap can silently drop rows whose outputs would be "
+                        "uninitialized memory.")
     N = mat_b.size(1) if trans_b else mat_b.size(2)
-    if not mat_a.is_cuda or offs.device != mat_a.device:
-        raise ValueError("grouped_gemm: mat_a and offs must be CUDA tensors on the same device "
-                         f"(got mat_a.device={mat_a.device}, offs.device={offs.device})")
+    if not get_accelerator().on_accelerator(mat_a) or offs.device != mat_a.device:
+        raise ValueError("grouped_gemm: mat_a and offs must be accelerator (CUDA/ROCm) tensors "
+                         f"on the same device (got mat_a.device={mat_a.device}, offs.device={offs.device})")
     fwd_cfg = get_config("grouped_gemm_fwd") or {"block_sizes": [64, 128, 64]}
     dw_cfg = get_config("grouped_gemm_dw") or {"block_sizes": [128, 256, 64]}
-    safe_cap = _resolve_cap(offs, cap, fwd_cfg, dw_block_n=dw_cfg["block_sizes"][0], N=N,
-                            validate=validate)
+    safe_cap = _resolve_cap(offs, cap, fwd_cfg, dw_block_n=dw_cfg["block_sizes"][0], N=N, validate=validate)
     return GroupedGemmFunction.apply(mat_a, mat_b, offs, trans_b, safe_cap)

@@ -48,10 +48,10 @@ def _swiglu_bwd(gout: torch.Tensor, x1: torch.Tensor, x2: torch.Tensor) -> tuple
     for tile in hl.tile(x1.numel()):
         x1v = x1_flat[tile].to(torch.float32)
         gv = gout_flat[tile].to(torch.float32)
-        sig = torch.sigmoid(x1v)                       # stable for all x1
+        sig = torch.sigmoid(x1v)  # stable for all x1
         dx2_flat[tile] = (x1v * sig * gv).to(dx2.dtype)
         x2v = x2_flat[tile].to(torch.float32)
-        d_silu = sig * (1.0 + x1v * (1.0 - sig))       # stable d/dx[x*sigmoid(x)]
+        d_silu = sig * (1.0 + x1v * (1.0 - sig))  # stable d/dx[x*sigmoid(x)]
         dx1_flat[tile] = (gv * x2v * d_silu).to(dx1.dtype)
     return dx1, dx2
 
@@ -74,6 +74,7 @@ def _kernel(base, name: str):
 
 
 class SwiGLUFunction(torch.autograd.Function):
+
     @staticmethod
     def forward(ctx, x1, x2):
         ctx.save_for_backward(x1, x2)
