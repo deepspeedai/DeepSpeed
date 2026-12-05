@@ -48,6 +48,17 @@ def _offs_ext(offs: torch.Tensor) -> torch.Tensor:
     return torch.cat([offs.new_zeros(1), offs.to(torch.int32)])
 
 
+def _max_count(offs: torch.Tensor) -> int:
+    """Largest per-group token count from exclusive-end offs (one sync).
+
+    NOTE: counts need the zero-prefixed cumsum - ``offs[1:] - offs[:-1]``
+    silently misses group 0 (count = offs[0]) and under E=1 returns an
+    empty reduction.
+    """
+    oe = _offs_ext(offs)
+    return int((oe[1:] - oe[:-1]).max())
+
+
 @helion.kernel(static_shapes=False, autotune_effort="none")
 def _gg_fwd(A: torch.Tensor, B: torch.Tensor, offs_ext: torch.Tensor, cap: int, trans_b: bool) -> torch.Tensor:
     total_M, K = A.shape
@@ -136,11 +147,11 @@ def _resolve_cap(offs: torch.Tensor, cap, fwd_cfg, *, dw_block_n=None, N=None, v
     check = _VALIDATE if validate is None else bool(validate)
     if cap is None:
         # derive from data: one device sync, but count>cap becomes impossible
-        cap = int((offs[1:] - offs[:-1]).max())
+        cap = _max_count(offs)
     else:
         cap = int(cap)
         if check:  # one sync; skipped when the caller just derived cap from offs
-            max_count = int((offs[1:] - offs[:-1]).max())
+            max_count = _max_count(offs)
             if max_count > cap:
                 raise ValueError(f"grouped_gemm: a group has more tokens ({max_count}) than cap ({cap}); "
                                  "the flat padded formulation would silently drop rows. "
@@ -191,8 +202,10 @@ def derive_cap(offs: torch.Tensor, counts: torch.Tensor | None = None) -> int:
     ``grouped_gemm(..., cap=c, validate=False)``; a raw int there is rejected,
     so the unchecked path cannot be fed a lying cap.
     """
-    src = (offs[1:] - offs[:-1]) if counts is None else counts
-    return _DerivedCap(int(src.max()))
+    if counts is None:
+        oe = _offs_ext(offs)
+        counts = oe[1:] - oe[:-1]
+    return _DerivedCap(int(counts.max()))
 
 
 def grouped_gemm(mat_a: torch.Tensor,
