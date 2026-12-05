@@ -21,7 +21,7 @@ manager work handles (PR #9196 review).
 import contextlib
 
 import torch
-import torch.distributed as dist
+import deepspeed.comm as dist
 
 from deepspeed.comm.torch import _CoalescedWork, TorchBackend
 from unit.v1.moe.autoep_test_utils import run_cpu_gloo_test
@@ -69,7 +69,8 @@ def _bare_backend():
     # __init__ the same way test_pipe_grad_boundary.py does for
     # PipelineEngine.
     backend = TorchBackend.__new__(TorchBackend)
-    backend.all_gather_function = torch.distributed.all_gather_into_tensor
+    # Same function TorchBackend.__init__ picks via get_all_gather_function().
+    backend.all_gather_function = TorchBackend.get_all_gather_function()
     return backend
 
 
@@ -143,9 +144,9 @@ def _check_all_gather_coalesced_world(rank, world_size, _shared_tmpdir):
 
 
 class _IllegalWorkFake:
-    """Mimics torch.distributed.distributed_c10d._IllegalWork (torch >= 2.1):
-    gathers issued inside a _coalescing_manager return this placeholder,
-    and any wait() on it raises ValueError."""
+    """Mimics the _IllegalWork placeholder from torch's distributed_c10d
+    module (torch >= 2.1): gathers issued inside a _coalescing_manager
+    return this placeholder, and any wait() on it raises ValueError."""
 
     def __init__(self, issued):
         self.wait_called = False
@@ -215,6 +216,10 @@ def _patch_coalescing_path(monkeypatch, manager_factory):
     torch_comm = sys.modules["deepspeed.comm.torch"]
     monkeypatch.setattr(torch_comm, "_coalescing_supported", lambda group: True)
     monkeypatch.setattr(torch_comm, "get_coalescing_manager", manager_factory)
+    # Backend-specific access by design: the coalesced path calls the c10d
+    # gather directly, so the fake must replace that attribute. This file is
+    # exempted from check-torchdist for this line (see .pre-commit-config.yaml);
+    # public ops above go through deepspeed.comm instead.
     monkeypatch.setattr("torch.distributed.distributed_c10d.all_gather_into_tensor", fake_all_gather_into_tensor)
     return issued
 
