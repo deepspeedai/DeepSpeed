@@ -921,11 +921,14 @@ class GroupedExperts(nn.Module):
         num_experts: int,
         use_grouped_mm: bool = True,
         disable_triton_grouped_mm: bool = False,
-        disable_helion_grouped_mm: bool = False,
         activation: str = "swiglu",
         activation_alpha: float = 1.702,
         activation_limit: float = 7.0,
         gate_up_impl: str = "separate",
+        # Appended LAST on purpose: positional call sites (GroupedExperts(
+        # dim, hidden, E, use_grouped_mm, disable_triton, activation, ...))
+        # must keep mapping to the same parameters as upstream.
+        disable_helion_grouped_mm: bool = False,
     ):
         super().__init__()
         # An unknown name is refused here, at construction, rather than at the first forward step.
