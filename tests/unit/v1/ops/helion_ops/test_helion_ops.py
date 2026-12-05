@@ -8,12 +8,12 @@ import pytest
 import torch
 
 import deepspeed
+from deepspeed.accelerator import get_accelerator
 from deepspeed.ops.helion_ops import is_helion_available
 
 pytestmark = pytest.mark.skipif(not is_helion_available(), reason="helion not installed")
 
-requires_accelerator = pytest.mark.skipif(
-    not torch.cuda.is_available(), reason="requires GPU")
+requires_accelerator = pytest.mark.skipif(not get_accelerator().is_available(), reason="requires GPU")
 
 
 def _eager_rmsnorm(x, w, eps=1e-6):
@@ -76,7 +76,7 @@ def test_swiglu_bwd_stable_for_large_inputs():
     """Naive exp() backward NaNs for x1 > ~88; stable sigmoid must not (found in Phase-0 review)."""
     from deepspeed.ops.helion_ops import swiglu
 
-    x1 = torch.full((1024,), 200.0, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    x1 = torch.full((1024, ), 200.0, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     x2 = torch.ones_like(x1).requires_grad_(True)
     out = swiglu(x1, x2)
     out.backward(torch.ones_like(out))
@@ -102,7 +102,7 @@ def test_grouped_gemm_fwd_bwd(e_n, avg):
 
     torch.manual_seed(0)
     dim, hidden = 512, 384
-    counts = (torch.randint(int(avg * 0.2), int(avg * 1.9) + 1, (e_n,), device="cuda") // 8) * 8
+    counts = (torch.randint(int(avg * 0.2), int(avg * 1.9) + 1, (e_n, ), device="cuda") // 8) * 8
     counts[0] = 0  # empty group must work
     offs = torch.cumsum(counts, 0).to(torch.int32)
     m = int(offs[-1])
@@ -120,11 +120,12 @@ def test_grouped_gemm_fwd_bwd(e_n, avg):
     (out.float() - ref).abs().max().item() < 2.0 or pytest.fail("fwd error too large")
 
     # grads vs fp32 loop reference
-    da_ref = torch.cat([gout[int(offs[i - 1] if i else 0):int(offs[i])].float()
-                        @ w[i].detach().float() for i in range(e_n)])
-    dw_ref = torch.stack([gout[int(offs[i - 1] if i else 0):int(offs[i])].float().T
-                          @ a.detach().float()[int(offs[i - 1] if i else 0):int(offs[i])]
-                          for i in range(e_n)])
+    da_ref = torch.cat(
+        [gout[int(offs[i - 1] if i else 0):int(offs[i])].float() @ w[i].detach().float() for i in range(e_n)])
+    dw_ref = torch.stack([
+        gout[int(offs[i - 1] if i else 0):int(offs[i])].float().T
+        @ a.detach().float()[int(offs[i - 1] if i else 0):int(offs[i])] for i in range(e_n)
+    ])
     (a.grad.float() - da_ref).abs().max().item() < 2.0 or pytest.fail("dx error too large")
     (w.grad.float() - dw_ref).abs().max().item() < 2.0 or pytest.fail("dw error too large")
 
