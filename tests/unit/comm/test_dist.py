@@ -399,6 +399,46 @@ class TestDistIsendIrecv(DistributedTest):
         dist.barrier()
 
 
+class TestSingleRankCollectivesRunLocally(DistributedTest):
+    world_size = 1
+
+    def test(self):
+        import deepspeed.comm.comm as comm_module
+
+        def reaches_backend(*args, **kwargs):
+            raise AssertionError("a collective on a one-rank group reached the backend")
+
+        names = ["broadcast", "all_reduce", "barrier", "all_gather_into_tensor", "reduce_scatter_tensor"]
+        saved = {name: getattr(comm_module.cdb, name) for name in names}
+        for name in names:
+            setattr(comm_module.cdb, name, reaches_backend)
+        try:
+            device = get_accelerator().device_name()
+            expected = torch.arange(6, dtype=torch.float32, device=device)
+            x = expected.clone()
+            dist.broadcast(x, src=0)
+            dist.all_reduce(x)
+            dist.all_reduce(x, op=dist.ReduceOp.MAX)
+            dist.all_reduce(x, op=torch.distributed.ReduceOp.AVG, async_op=True).wait()
+            dist.barrier()
+            assert torch.equal(x, expected)
+
+            gathered = torch.zeros(1, 6, device=device)
+            handle = dist.all_gather_into_tensor(gathered, x, async_op=True)
+            handle.wait()
+            assert handle.get_future().done()
+            get_accelerator().synchronize()
+            assert handle.is_completed()
+            assert torch.equal(gathered.view(-1), expected)
+
+            scattered = torch.zeros(6, device=device)
+            assert dist.reduce_scatter_tensor(scattered, x) is None
+            assert torch.equal(scattered, expected)
+        finally:
+            for name, fn in saved.items():
+                setattr(comm_module.cdb, name, fn)
+
+
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("num_elements", [128, 3])
 class TestDistInferenceAllReduce(DistributedTest):
