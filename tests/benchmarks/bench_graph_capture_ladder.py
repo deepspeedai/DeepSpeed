@@ -161,7 +161,8 @@ def build_rollout(args, model, ladder, graph_capture):
     """The rollout under test; the warmup and the measured trials share one instance."""
     cfg = HybridEngineRolloutConfig(use_graph_capture=graph_capture,
                                     graph_capture_batch_sizes=ladder,
-                                    continuous_cache_capacity=cache_capacity(args))
+                                    continuous_cache_capacity=cache_capacity(args),
+                                    continuous_batch_size=args.max_batch_size)
     return HybridEngineRollout(SimpleNamespace(module=model),
                                SimpleNamespace(pad_token_id=0, eos_token_id=None),
                                cfg=cfg)
@@ -169,9 +170,7 @@ def build_rollout(args, model, ladder, graph_capture):
 
 def run_once(rollout, args, conversations, device):
     """One multi-turn rollout: generate a turn, append it, drop the conversations that ended."""
-    sampling = SamplingConfig(max_new_tokens=args.max_new_tokens,
-                              temperature=0,
-                              continuous_batch_size=args.max_batch_size)
+    sampling = SamplingConfig(max_new_tokens=args.max_new_tokens, temperature=0)
     live = [dict(conversation) for conversation in conversations]
     turns = []
     stream = []

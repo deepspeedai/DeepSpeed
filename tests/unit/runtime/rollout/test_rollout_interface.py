@@ -64,7 +64,6 @@ def test_sampling_config_defaults():
     assert cfg.top_p == 1.0
     assert cfg.top_k == -1
     assert cfg.n_samples_per_prompt == 1
-    assert cfg.continuous_batch_size is None
 
 
 def test_continuous_batching_details_are_not_public_exports():
@@ -236,8 +235,37 @@ def test_engine_factory_unknown_raises():
         build_rollout(RolloutConfig(engine="totally_made_up"))
 
 
-def test_engine_factory_hybrid_requires_student_engine():
+def test_engine_factory_hybrid_requires_generation_engine():
     from deepspeed.runtime.rollout.base import RolloutConfig
 
     with pytest.raises(ValueError, match="needs both"):
         build_rollout(RolloutConfig(engine="hybrid_engine"))
+
+
+def test_engine_factory_builds_from_a_hybrid_engine_rollout_config():
+    from types import SimpleNamespace
+    from deepspeed.runtime.rollout import HybridEngineRollout, HybridEngineRolloutConfig
+
+    engine = SimpleNamespace(module=torch.nn.Linear(1, 1))
+    rollout = build_rollout(HybridEngineRolloutConfig(continuous_batch_size=2),
+                            generation_engine=engine,
+                            tokenizer=SimpleNamespace(pad_token_id=0, eos_token_id=None))
+    assert isinstance(rollout, HybridEngineRollout)
+    assert rollout.engine is engine
+    assert rollout.continuous_batch_size == 2
+
+
+def test_engine_factory_accepts_the_deprecated_student_engine_keyword():
+    from types import SimpleNamespace
+    from deepspeed.runtime.rollout import HybridEngineRolloutConfig
+
+    engine = SimpleNamespace(module=torch.nn.Linear(1, 1))
+    tokenizer = SimpleNamespace(pad_token_id=0, eos_token_id=None)
+    with pytest.warns(DeprecationWarning, match="student_engine"):
+        rollout = build_rollout(HybridEngineRolloutConfig(), student_engine=engine, tokenizer=tokenizer)
+    assert rollout.engine is engine
+    with pytest.raises(TypeError, match="both generation_engine"):
+        build_rollout(HybridEngineRolloutConfig(),
+                      generation_engine=engine,
+                      student_engine=engine,
+                      tokenizer=tokenizer)

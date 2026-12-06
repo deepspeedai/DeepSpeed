@@ -11,7 +11,7 @@ Two generation paths:
      decode forward pass into a graph, and replays it for each decode
      step.  Eliminates kernel launch overhead.
   3. **continuous batching (experimental)**: an opt-in bounded path
-     selected through ``SamplingConfig.continuous_batch_size``; greedy or
+     selected through ``HybridEngineRolloutConfig.continuous_batch_size``; greedy or
      sampled like the graph path, with or without graph capture. The captured
      path dispatches each step to the smallest captured width covering its
      highest occupied row. Bucket views start at row 0, so a row retired below
@@ -23,16 +23,16 @@ import math
 import time
 from contextlib import contextmanager
 from copy import copy
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from functools import lru_cache
 from inspect import signature
-from typing import Dict, Optional, Set, Tuple
+from typing import ClassVar, Dict, Optional, Set, Tuple
 
 import torch
 
 import deepspeed.comm as dist
 from deepspeed.accelerator import get_accelerator
-from deepspeed.runtime.rollout.base import RolloutBatch, RolloutEngine, RolloutRequest, SamplingConfig
+from deepspeed.runtime.rollout.base import RolloutBatch, RolloutConfig, RolloutEngine, RolloutRequest, SamplingConfig
 from deepspeed.runtime.rollout.continuous_batching import (ContinuousBatchRequest, ContinuousBatchScheduler,
                                                            plan_prefill_buckets)
 from deepspeed.runtime.zero.linear import _get_autocast_dtype, _is_autocast_enabled
@@ -154,8 +154,13 @@ class _GlobalEosStoppingCriteria:
 
 
 @dataclass
-class HybridEngineRolloutConfig:
+class HybridEngineRolloutConfig(RolloutConfig):
     """Configuration for HybridEngineRollout.
+
+    ``continuous_batch_size`` selects continuous batching with that many decode
+    rows; ``None`` (the default) decodes each ``generate()`` call as one static
+    batch. It sizes the cache and the captured graphs, so it is set per rollout,
+    not per call.
 
     ``align_decode_fronts`` is opt-in. When false, continuous batching keeps
     the existing equal-width padded layout. Requests may still have different
@@ -181,6 +186,7 @@ class HybridEngineRolloutConfig:
     under tensor parallelism the rollout fails rather than desynchronizing the
     groups.
     """
+    engine: ClassVar[str] = "hybrid_engine"
     use_graph_capture: bool = False
     enable_profiling: bool = False
     use_shared_prefill: bool = False
@@ -201,6 +207,7 @@ class HybridEngineRolloutConfig:
     # positional constructor contract (#8786's test) keeps holding
     use_segki: bool = False
     graph_capture_batch_sizes: Optional[Tuple[int, ...]] = None
+    continuous_batch_size: Optional[int] = None
 
 
 @dataclass
@@ -293,6 +300,11 @@ class HybridEngineRollout(RolloutEngine):
                 raise ValueError("prefill_max_tokens must be a positive integer or None")
         self.enable_cache_trimming = getattr(cfg, 'enable_cache_trimming', False) if cfg else False
         self.continuous_cache_capacity = getattr(cfg, 'continuous_cache_capacity', None) if cfg else None
+        self.continuous_batch_size = getattr(cfg, 'continuous_batch_size', None) if cfg else None
+        if self.continuous_batch_size is not None and (isinstance(self.continuous_batch_size, bool)
+                                                       or not isinstance(self.continuous_batch_size, int)
+                                                       or self.continuous_batch_size <= 0):
+            raise ValueError("continuous_batch_size must be a positive integer or None")
         self._last_profile = None
         self._continuous_graph_state = None
         self._static_graph_state = None
@@ -363,8 +375,8 @@ class HybridEngineRollout(RolloutEngine):
         # Once per call is enough: the ranks then run the same forwards and draw the same samples.
         self._sync_rng_across_tp()
         with _full_vocabulary_logits(self.engine.module):
-            if sampling.continuous_batch_size is not None:
-                return self._generate_continuous(request, sampling, sampling.continuous_batch_size)
+            if self.continuous_batch_size is not None:
+                return self._generate_continuous(request, sampling, self.continuous_batch_size)
             return self._generate_batched(request, sampling)
 
     def _tensor_parallel_size(self):
@@ -731,7 +743,7 @@ class HybridEngineRollout(RolloutEngine):
                     use_batched = batched_cost <= bucket_cost + decode_cost
         if use_batched:
             # A bounded rollout with no pending rows can use the existing batch path.
-            output = self._generate_batched(request, replace(sampling, continuous_batch_size=None), mask_padding=False)
+            output = self._generate_batched(request, sampling, mask_padding=False)
             self._last_continuous_stats = None
             if self.enable_profiling:
                 total_ms = (self._profile_start(profile) - profile["start"]) * 1000
@@ -982,7 +994,7 @@ class HybridEngineRollout(RolloutEngine):
         """
         module = self.engine.module
         prompt_len = requests[0].prompt_ids.shape[1]
-        self._validate_continuous_graph_options(prompt_len, sampling)
+        self._validate_continuous_graph_options(prompt_len, sampling, max_batch_size)
         if getattr(module, "_supports_cache_class", None) is False:
             raise ValueError("continuous batching requires a model with cache-class support; use the default "
                              "generate() path or upgrade transformers")
@@ -1204,7 +1216,7 @@ class HybridEngineRollout(RolloutEngine):
                 self._last_profile["generation_strategy"] = "bucketed_graph"
         return output
 
-    def _validate_continuous_graph_options(self, prompt_len, sampling):
+    def _validate_continuous_graph_options(self, prompt_len, sampling, max_batch_size):
         if self.align_decode_fronts and not self.adaptive_prefill:
             raise ValueError("continuous graph capture does not support aligned decode fronts")
         if self.enable_cache_trimming:
@@ -1212,7 +1224,7 @@ class HybridEngineRollout(RolloutEngine):
         if (self.continuous_cache_capacity is not None
                 and self.continuous_cache_capacity < prompt_len + sampling.max_new_tokens):
             raise ValueError("continuous_cache_capacity must fit the prompt and all generated tokens")
-        self._graph_capture_ladder(sampling.continuous_batch_size, self.graph_capture_batch_sizes)
+        self._graph_capture_ladder(max_batch_size, self.graph_capture_batch_sizes)
 
     @staticmethod
     def _graph_capture_ladder(max_batch_size, configured=None):

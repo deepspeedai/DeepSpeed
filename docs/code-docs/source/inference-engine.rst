@@ -14,6 +14,27 @@ Forward Propagation
 -------------------
 .. autofunction:: deepspeed.InferenceEngine.forward
 
+HybridEngine Rollout Configuration
+----------------------------------
+
+``HybridEngineRolloutConfig`` is the hybrid engine's subclass of
+``RolloutConfig``, so it can be passed to ``build_rollout``, which constructs
+the rollout from its ``engine``::
+
+    from deepspeed.runtime.rollout import HybridEngineRolloutConfig, build_rollout
+
+    rollout = build_rollout(HybridEngineRolloutConfig(use_graph_capture=True),
+                            generation_engine=engine,
+                            tokenizer=tokenizer)
+
+``generation_engine`` is the DeepSpeed engine wrapping the model that
+generates. Its earlier name, ``student_engine``, still works and emits a
+``DeprecationWarning``.
+
+``RolloutConfig`` itself carries only ``engine``. Backend settings such as
+``use_graph_capture``, which ``RolloutConfig`` used to hold, are set on the
+backend's config.
+
 HybridEngine Rollout Profiling
 ------------------------------
 
@@ -105,7 +126,7 @@ Shared prefill currently requires HybridEngine kernel injection, ZeRO stage 0,
 inference tensor-parallel size 1, an internal KV cache, and a prompt longer than
 one token. It cannot be combined with CUDA graph capture,
 ``release_inference_cache``, or continuous batching
-(``SamplingConfig.continuous_batch_size``). Sampling still happens independently
+(``HybridEngineRolloutConfig.continuous_batch_size``). Sampling still happens independently
 for every response branch after the shared prompt forward.
 
 Segment-Based Kernel Injection (experimental)
@@ -152,12 +173,17 @@ never applied to layers carrying tensor-parallel collectives.
 Continuous batching (experimental)
 -----------------------------------
 
-Continuous batching is enabled through ``SamplingConfig.continuous_batch_size``
-on the regular ``HybridEngineRollout.generate(request, sampling)`` entry point.
-When unset, generation keeps its existing behavior. When set to a positive
-value, at most that many prompt rows are active at once; completed rows retire
+Continuous batching is enabled through
+``HybridEngineRolloutConfig(continuous_batch_size=...)`` and runs on the regular
+``HybridEngineRollout.generate(request, sampling)`` entry point. When unset,
+generation keeps its existing behavior. When set to a positive integer, at
+most that many prompt rows are active at once; completed rows retire
 and pending rows are prefetched into the released slots. The returned
 ``RolloutBatch`` remains in the original ``RolloutRequest`` row order.
+The batch size sizes the decode cache and the captured graphs, so it is part of
+the rollout's configuration rather than of each call's ``SamplingConfig``;
+earlier releases read it from ``SamplingConfig.continuous_batch_size``, which
+no longer exists.
 When ``HybridEngineRolloutConfig(enable_cache_trimming=True)`` is enabled, the
 experimental path periodically trims unused cache columns from the left to
 keep long-running staggered-EOS workloads within the allocated cache span.

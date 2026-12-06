@@ -10,18 +10,18 @@ ABC. This keeps engine-specific concerns out of the trainer loop.
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Optional
 
 import torch
 
 
 @dataclass
 class RolloutConfig:
-    """Configuration for the rollout engine."""
-    engine: str = "hybrid_engine"
+    """Configuration for the rollout engine.
 
-    # Use CUDA graph capture for decode acceleration.
-    use_graph_capture: bool = False
+    Each backend's config subclasses this with its own settings, as
+    :class:`~deepspeed.runtime.rollout.hybrid_engine_rollout.HybridEngineRolloutConfig` does.
+    """
+    engine: str = "hybrid_engine"
 
 
 @dataclass
@@ -36,7 +36,6 @@ class SamplingConfig:
     top_p: float = 1.0
     top_k: int = -1
     n_samples_per_prompt: int = 1
-    continuous_batch_size: Optional[int] = None
 
 
 @dataclass
