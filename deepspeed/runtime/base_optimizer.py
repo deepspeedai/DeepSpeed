@@ -378,40 +378,22 @@ class ZeROOptimizer(DeepSpeedOptimizer):
             optim_state_path), f'{optim_state_path} containing optimizer global state is missing! Cannot proceed.'
         optim_sd = torch.load(optim_state_path, weights_only=False)
 
-        from deepspeed.checkpoint.constants import OPTIMIZER_STATE_DICT
+        from deepspeed.checkpoint.constants import DS_VERSION, OPTIMIZER_STATE_DICT
         from deepspeed.checkpoint.universal_checkpoint import (load_universal_optimizer_step,
                                                                match_universal_param_groups,
-                                                               resolve_universal_optimizer_step)
-        target_group_param_names = [{self.param_names[lp] for lp in lp_group} for lp_group in lp_groups]
-        matched_param_groups = match_universal_param_groups(target_group_param_names, optim_sd['param_groups'],
-                                                            optim_sd, checkpoint_dir)
+                                                               resolve_universal_optimizer_step,
+                                                               universal_groups_without_moments)
+        target_group_param_names = [[self.param_names[lp] for lp in lp_group] for lp_group in lp_groups]
+        matched_param_groups = match_universal_param_groups([set(names) for names in target_group_param_names],
+                                                            optim_sd['param_groups'], optim_sd, checkpoint_dir)
         # Preload only in-memory ZeRO-3 steps here; ZeRO-1/2 sources store step.pt per parameter and
         # read owned steps during fragment loading below, so avoid scanning every step.pt on every rank.
-        global_steps = load_universal_optimizer_step(optim_sd, checkpoint_dir, ()) if optim_sd.get(
-            OPTIMIZER_STATE_DICT, {}).get('state') else {}
-
-        # Check every parameter, not only the ones whose fragment this rank holds, so all ranks fail together.
-        for lp_group in lp_groups:
-            for lp in lp_group:
-                param_name = self.param_names[lp]
-                param_dir = os.path.join(checkpoint_dir, param_name)
-                has_exp_avg = os.path.isfile(os.path.join(param_dir, "exp_avg.pt"))
-                has_exp_avg_sq = os.path.isfile(os.path.join(param_dir, "exp_avg_sq.pt"))
-                if has_exp_avg != has_exp_avg_sq:
-                    # Adam would fail on its next step, or start one moment from zero while keeping the other.
-                    from deepspeed.runtime.zero.utils import ZeRORuntimeException
-                    raise ZeRORuntimeException(
-                        f"{param_dir} has only one of the Adam moments exp_avg.pt and exp_avg_sq.pt")
-                if not has_exp_avg:
-                    if global_steps:
-                        saved_step = resolve_universal_optimizer_step(global_steps, [param_name])
-                    else:
-                        step_path = os.path.join(param_dir, "step.pt")
-                        saved_step = torch.load(step_path, weights_only=False) if os.path.isfile(step_path) else None
-                    if saved_step is not None and int(saved_step) > 0:
-                        from deepspeed.runtime.zero.utils import ZeRORuntimeException
-                        raise ZeRORuntimeException(f"{param_dir} records optimizer step {int(saved_step)}, "
-                                                   "but its Adam moments exp_avg.pt and exp_avg_sq.pt are missing.")
+        is_zero3_source = bool(optim_sd.get(OPTIMIZER_STATE_DICT, {}).get('state'))
+        global_steps = load_universal_optimizer_step(optim_sd, checkpoint_dir, ()) if is_zero3_source else {}
+        if is_zero3_source and not optim_sd.get(DS_VERSION):
+            raise ValueError(f"{optim_state_path} was converted from ZeRO-3 by a ds_to_universal that did not record "
+                             f"{DS_VERSION}; convert the source checkpoint again to load it into ZeRO-1/2.")
+        universal_groups_without_moments(checkpoint_dir, target_group_param_names, global_steps)
 
         self._load_global_state(optim_sd)
 
@@ -439,8 +421,8 @@ class ZeROOptimizer(DeepSpeedOptimizer):
 
             # Validate ZeRO-3 source steps for the whole group on every rank so parameters with differing
             # saved steps cannot silently collapse onto one flat group counter.
-            group_step = resolve_universal_optimizer_step(
-                global_steps, [self.param_names[lp] for lp in lp_groups[i]]) if global_steps else None
+            group_step = resolve_universal_optimizer_step(global_steps,
+                                                          target_group_param_names[i]) if global_steps else None
 
             if saved_steps:
                 step_to_restore = saved_steps[0]

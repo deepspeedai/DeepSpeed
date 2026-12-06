@@ -320,6 +320,41 @@ def resolve_universal_optimizer_step(source_steps, param_names):
     return next(iter(source_steps.values()))
 
 
+def universal_groups_without_moments(checkpoint_dir, group_param_names, source_steps):
+    """The indices of the groups in ``group_param_names`` whose parameters have no saved Adam moments.
+
+    ZeRO creates Adam state on the first step, so ds_to_universal writes only fp32.pt for a checkpoint saved
+    before it. A group with moments for some parameters but not others, a parameter with only one of the two
+    moments, or a group with no moments even though the checkpoint records prior optimizer steps for it,
+    cannot be restored. Every rank checks every group, so all ranks reject a damaged checkpoint together.
+    """
+    from deepspeed.runtime.zero.utils import ZeRORuntimeException
+    missing = set()
+    for group_id, param_names in enumerate(group_param_names):
+        saved = []
+        for param_name in param_names:
+            param_dir = os.path.join(checkpoint_dir, param_name)
+            has_exp_avg = os.path.isfile(os.path.join(param_dir, "exp_avg.pt"))
+            has_exp_avg_sq = os.path.isfile(os.path.join(param_dir, "exp_avg_sq.pt"))
+            if has_exp_avg != has_exp_avg_sq:
+                raise ZeRORuntimeException(
+                    f"{param_dir} has only one of the Adam moments exp_avg.pt and exp_avg_sq.pt")
+            saved.append(has_exp_avg)
+        if saved and not any(saved):
+            # A ZeRO-1/2 source keeps its steps in per-parameter step.pt files, read only for these groups.
+            steps = source_steps or load_universal_optimizer_step({}, checkpoint_dir, param_names)
+            saved_step = resolve_universal_optimizer_step(steps, param_names)
+            if saved_step is not None and int(saved_step) > 0:
+                raise ZeRORuntimeException(
+                    f"The universal checkpoint in {checkpoint_dir} records optimizer step {int(saved_step)} for "
+                    f"{param_names}, but their Adam moments exp_avg.pt and exp_avg_sq.pt are missing.")
+            missing.add(group_id)
+        elif not all(saved):
+            raise ZeRORuntimeException(f"The universal checkpoint in {checkpoint_dir} has Adam moments for only "
+                                       f"some parameters of the optimizer group holding {param_names}.")
+    return missing
+
+
 def match_universal_param_groups(target_group_param_names, saved_param_groups, optim_sd, checkpoint_dir):
     """Pair each target optimizer parameter group with its saved settings from ``optim_sd``.
 
@@ -342,9 +377,6 @@ def match_universal_param_groups(target_group_param_names, saved_param_groups, o
         for sg_id in saved_group.get('params', ()):
             names.update(sub_group_params.get(sg_id, ()))
         saved_group_names.append(names)
-
-    if not any(saved_group_names):
-        return list(saved_param_groups)
 
     matched = [None] * len(target_group_param_names)
     used_saved = set()

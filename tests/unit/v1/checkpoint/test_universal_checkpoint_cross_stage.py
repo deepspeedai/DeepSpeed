@@ -254,18 +254,19 @@ class TestUniversalCheckpointDivergentGroupStepsZeRO3Source(DistributedTest):
                 cfg["checkpoint"] = {"load_universal": True}
             return cfg
 
-        def state_steps(engine):
-            """(scalar step, trunk steps) read off the restored fp32 state buffers, identified by numel."""
-            scalar = None
-            trunk = []
-            for buffer, state in engine.optimizer.optimizer.state.items():
-                if "step" not in state:
-                    continue
-                if buffer.numel() == 1:
-                    scalar = int(state["step"])
-                else:
-                    trunk.append(int(state["step"]))
-            return scalar, trunk
+        def group_steps(engine, group_id):
+            """The steps restored on this rank for one target optimizer group. ZeRO-1/2 pads the scalar's
+            group and partitions it over the DP ranks, so a rank holding only padding has no state for it."""
+            inner = engine.optimizer.optimizer
+            return [
+                int(inner.state[param]["step"]) for param in inner.param_groups[group_id]["params"]
+                if "step" in inner.state.get(param, {})
+            ]
+
+        def steps_on_all_ranks(engine, group_id):
+            gathered = [None] * dist.get_world_size()
+            dist.all_gather_object(gathered, group_steps(engine, group_id))
+            return [step for steps in gathered for step in steps]
 
         def build(stage, load_universal, reverse_groups=False):
             torch.manual_seed(0)
@@ -318,9 +319,10 @@ class TestUniversalCheckpointDivergentGroupStepsZeRO3Source(DistributedTest):
         target = build(target_stage, load_universal=True, reverse_groups=True)
         target.load_checkpoint(tmpdir, tag=universal_tag)
 
-        scalar_step, trunk_steps = state_steps(target)
-        assert scalar_step is not None, "scalar group's state was not restored"
-        assert scalar_step == steps - 1, f"scalar group restored step {scalar_step}, expected {steps - 1}"
+        # Target group 0 holds the scalar head, group 1 the trunk.
+        head_steps = steps_on_all_ranks(target, 0)
+        trunk_steps = steps_on_all_ranks(target, 1)
+        assert head_steps and set(head_steps) == {steps - 1}, f"scalar group steps {head_steps}"
         assert trunk_steps and set(trunk_steps) == {steps}, f"trunk group steps {trunk_steps}"
         # Group settings must follow parameter membership too: target group 0 holds head, group 1 holds trunk.
         assert target.optimizer.param_groups[0]["lr"] == 0.05
@@ -727,20 +729,34 @@ class TestUniversalCheckpointAcrossZeROStagesRejects(DistributedTest):
         with pytest.raises(ZeRORuntimeException, match="moments exp_avg.pt and exp_avg_sq.pt are missing"):
             target.load_checkpoint(tmpdir, tag=universal_tag)
 
-    def test_tp_sharded_target_rejects_bare_source(self, source_stage, target_stage):
-        """A ds_to_universal conversion from ZeRO-3 writes one bare flat tensor per parameter, without a
-        tensor-parallel layout. A tensor-parallel target shard is smaller than it, so the load must
-        reject the mismatch rather than slice a full tensor into a shard. Only the (3, 2) direction
-        can reach the guard, since a ZeRO-1/2 source already records per-rank shards."""
-        if source_stage != 3:
-            return
-        full = torch.arange(8)
-        shard = torch.nn.Parameter(torch.zeros(4))
-        with pytest.raises(ValueError, match=re.escape("only without tensor parallelism")):
-            _shape_flat_universal_state(shard, full, "moment.pt")
-        # A non-parallel target takes the whole tensor.
-        whole = torch.nn.Parameter(torch.zeros(8))
-        assert torch.equal(_shape_flat_universal_state(whole, full, "moment.pt"), full)
+    def test_adam_moments_missing_for_part_of_a_group(self, tmpdir, source_stage, target_stage):
+        """One group cannot both start fresh and keep its history, so every rank must reject the load."""
+        hidden_dim = 10
+        source = self._build(source_stage, hidden_dim, one_group=True)
+        _train(source, hidden_dim, 2)
+        universal_tag = _save_as_universal(source, tmpdir)
+        if dist.get_rank() == 0:
+            param_dir = os.path.join(tmpdir, universal_tag, "zero", "linears.0.bias")
+            for moment in ("exp_avg.pt", "exp_avg_sq.pt"):
+                os.remove(os.path.join(param_dir, moment))
+        dist.barrier()
+
+        target = self._build(target_stage, hidden_dim, one_group=True, load_universal=True)
+        with pytest.raises(ZeRORuntimeException, match="Adam moments for only some parameters"):
+            target.load_checkpoint(tmpdir, tag=universal_tag)
+
+
+def test_tp_sharded_target_rejects_bare_source():
+    """A ds_to_universal conversion from ZeRO-3 writes one bare flat tensor per parameter, without a
+    tensor-parallel layout. A tensor-parallel target shard is smaller than it, so the load must
+    reject the mismatch rather than slice a full tensor into a shard."""
+    full = torch.arange(8)
+    shard = torch.nn.Parameter(torch.zeros(4))
+    with pytest.raises(ValueError, match=re.escape("only without tensor parallelism")):
+        _shape_flat_universal_state(shard, full, "moment.pt")
+    # A non-parallel target takes the whole tensor.
+    whole = torch.nn.Parameter(torch.zeros(8))
+    assert torch.equal(_shape_flat_universal_state(whole, full, "moment.pt"), full)
 
 
 @pytest.mark.parametrize("source_stage,target_stage", [(3, 1), (3, 2), (1, 3), (2, 3)])
