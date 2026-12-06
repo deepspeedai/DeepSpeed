@@ -18,6 +18,7 @@ disabled engines — and asserts the disabled engines' optimizers stay clean.
 import torch
 
 import deepspeed
+from deepspeed.accelerator import get_accelerator
 from unit.common import DistributedTest
 
 
@@ -46,34 +47,54 @@ def _autoconfig(**extra):
     return config
 
 
-def _make_engine(extra):
+def _autocast_config():
+    return {
+        "zero_optimization": {
+            "stage": 1
+        },
+        "torch_autocast": {
+            "enabled": True,
+            "dtype": "float16"
+        },
+    }
+
+
+def _make_engine(config):
     model = Tiny()
     engine, _, _, _ = deepspeed.initialize(model=model,
                                            model_parameters=model.parameters(),
-                                           config=_autoconfig(**extra))
+                                           config=_autoconfig(**config))
     return engine
 
 
-_DISABLED_ENGINES_EXTRA = [
-    {
-        "zero_optimization": {
-            "stage": 1
-        }
-    },
-    {
-        "zero_optimization": {
-            "stage": 3
-        }
-    },
-    {
-        "zero_optimization": {
-            "stage": 1
+def _disabled_engine_configs():
+    configs = [
+        {
+            "zero_optimization": {
+                "stage": 1
+            },
+            # fp16 comm on fp32 params: the two branches of get_param_comm_dtype then
+            # differ, so a leaked autocast global flipping to the param dtype fails the
+            # dtype assertion (without it, both branches report fp32).
+            "communication_data_type": "fp16"
         },
-        "bf16": {
-            "enabled": True
+        {
+            "zero_optimization": {
+                "stage": 3
+            }
         },
-    },
-]
+    ]
+    # bf16 engine init raises on accelerators without bf16 support (pre-Ampere CUDA)
+    if get_accelerator().is_bf16_supported():
+        configs.append({
+            "zero_optimization": {
+                "stage": 1
+            },
+            "bf16": {
+                "enabled": True
+            },
+        })
+    return configs
 
 
 class TestTorchAutocastEngineIsolation(DistributedTest):
@@ -91,21 +112,16 @@ class TestTorchAutocastEngineIsolation(DistributedTest):
                 assert eng.optimizer.get_param_comm_dtype(p) == eng.optimizer.communication_data_type
             # The reported silent-leak symptom: disabled engines' losses must pass through
             # unscaled, not be amplified by 65536 by a leaked GradScaler (issue #9219).
-            loss = torch.ones(())
+            # Derive the loss from a param so it carries autograd history — scale_if_loss only
+            # consults the scaler for real losses (maybe_loss_for_backward requires grad_fn).
+            p = next(eng.module.parameters())
+            loss = p.sum()
             scaled = eng.optimizer.scale_if_loss(loss)
-            assert scaled is loss or (scaled is not None and torch.equal(scaled, loss))
+            assert torch.equal(scaled, loss)
 
     def test_disabled_engines_after_autocast_engine(self):
-        enabled = _make_engine({
-            "zero_optimization": {
-                "stage": 1
-            },
-            "torch_autocast": {
-                "enabled": True,
-                "dtype": "float16"
-            },
-        })
-        disabled = [_make_engine(extra) for extra in _DISABLED_ENGINES_EXTRA]
+        enabled = _make_engine(_autocast_config())
+        disabled = [_make_engine(config) for config in _disabled_engine_configs()]
         engines = [enabled] + disabled
         try:
             assert enabled.torch_autocast_enabled()
@@ -116,16 +132,8 @@ class TestTorchAutocastEngineIsolation(DistributedTest):
                 eng.destroy()
 
     def test_disabled_engines_before_autocast_engine(self):
-        disabled = [_make_engine(extra) for extra in _DISABLED_ENGINES_EXTRA]
-        enabled = _make_engine({
-            "zero_optimization": {
-                "stage": 1
-            },
-            "torch_autocast": {
-                "enabled": True,
-                "dtype": "float16"
-            },
-        })
+        disabled = [_make_engine(config) for config in _disabled_engine_configs()]
+        enabled = _make_engine(_autocast_config())
         engines = disabled + [enabled]
         try:
             assert enabled.torch_autocast_enabled()
