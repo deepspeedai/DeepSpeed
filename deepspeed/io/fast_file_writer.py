@@ -6,16 +6,30 @@
 import os
 import torch
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 from .constants import *
 from .base_file_writer import BaseFileWriter
 from .single_io_buffer import Single_IO_Buffer
 from .double_io_buffer import Double_IO_Buffer
-from deepspeed.ops.op_builder import UtilsBuilder
-from deepspeed.accelerator import get_accelerator
 
-from .utils import (tensor_to_bytes, bytes_to_tensor, obj_serialization_details)
+from .utils import (tensor_to_bytes, bytes_to_tensor)
+from .zip_plan import PIECE_BYTES, Plan, plan_selfcheck
+
+_selfcheck = None
+
+
+def _zip_plan_works():
+    global _selfcheck
+    if _selfcheck is None:
+        _selfcheck = plan_selfcheck()
+    return _selfcheck
+
+
+def _round_up(n, unit):
+    return -(-n // unit) * unit
+
 
 FASTIO_STAT_KEYS = [
     AIO_WRITE_SEC_KEY,
@@ -43,15 +57,15 @@ class FastFileWriterConfig:
 
 class FastFileWriter(BaseFileWriter):
 
-    def __init__(self, file_path, config):
+    def __init__(self, file_path, config, num_threads=None):
         super(FastFileWriter, self).__init__(file_path)
         self._aio_fd = os.open(self._file_path, flags=os.O_DIRECT | os.O_CREAT | os.O_WRONLY)
         self._dnvme_handle = config.dnvme_handle
         self._file_offset = 0
         io_buffer_type = Double_IO_Buffer if config.double_buffer else Single_IO_Buffer
         self._io_buffer = io_buffer_type(config.pinned_tensor, self._dnvme_handle)
-        self._cast_to_byte_tensor = UtilsBuilder().load().cast_to_byte_tensor
-        self._get_serialization_details = obj_serialization_details()
+        self._pinned_tensor = config.pinned_tensor
+        self._num_threads = num_threads if num_threads is not None else min(8, os.cpu_count() or 1)
         self._num_parallel_writers = config.num_parallel_writers
         self._writer_rank = config.writer_rank
         self._global_rank = config.global_rank
@@ -66,30 +80,106 @@ class FastFileWriter(BaseFileWriter):
         assert buffer_num_bytes == num_written_bytes
         return buffer_num_bytes
 
-    def split_index_list(self, storage_obj_list, num_splits):
-        assert num_splits > 0
-        split_list = [-1] * num_splits
-        # t[0] is data, t[1] is data_type
-        tensor_bytes_list = [len(t[0]) for t in storage_obj_list]
-        print(tensor_bytes_list)
-        total_bytes = sum(tensor_bytes_list)
-        bytes_per_group = total_bytes / num_splits
-        split_counter = 0
-        tmp_size = 0
-        for i in range(len(tensor_bytes_list)):
-            tmp_size += tensor_bytes_list[i]
-            if tmp_size > bytes_per_group:
-                split_list[split_counter] = i
-                tmp_size = 0
-                split_counter += 1
-        if split_list[num_splits - 1] == -1:
-            split_list[num_splits - 1] = len(tensor_bytes_list)
-        return split_list
+    def save(self, obj, use_zipfile=True):
+        """Write ``torch.save(obj, stream)``'s bytes as this writer's whole file, completely written (not yet synced;
+        ``close`` does that) when it returns."""
+        if not use_zipfile:
+            return super(FastFileWriter, self).save(obj, use_zipfile)
+        if self._pinned_tensor.device.type != 'cpu':
+            raise ValueError('FastFileWriter.save needs a pinned host buffer; GDS (a device buffer) is not supported')
+        if self._stats[WRITE_BYTES_KEY] != 0:
+            raise RuntimeError(
+                f'FastFileWriter.save needs an empty file; {self._stats[WRITE_BYTES_KEY]} bytes already written')
+        plan = None
+        if _zip_plan_works():
+            try:
+                plan = Plan(obj, piece=self._piece_bytes())
+            except ValueError as e:
+                print(f'[FastFileWriter] {self._file_path} is saved through the stream path: {e}', flush=True)
+        else:
+            print(
+                f'[FastFileWriter] zip self-check failed for torch {torch.__version__}; saving through the stream path',
+                flush=True)
+        if plan is None:
+            return super(FastFileWriter, self).save(obj, use_zipfile)
+        self._save_plan(plan)
 
-    def save_torch_storage_object_list(self, storage_obj_list, save_size):
-        assert self._file_offset % self._dnvme_handle.get_alignment() == 0
-        num_bytes_written = self._save_storage_list(storage_obj_list, save_size)
-        return num_bytes_written
+    def _window_bytes(self):
+        """``(alignment, window)``: the pinned buffer is two windows, one filled while the other is written."""
+        align = self._dnvme_handle.get_alignment()
+        return align, self._pinned_tensor.numel() // 2 // align * align
+
+    def _piece_bytes(self):
+        """Pieces small enough that the threads share a window out, whatever the buffer size."""
+        _, window = self._window_bytes()
+        return max(1 << 20, min(PIECE_BYTES, window // max(1, self._num_threads)))
+
+    def _save_plan(self, plan):
+        st = time.time()
+        align, half = self._window_bytes()
+        if half == 0:
+            raise ValueError(
+                f'pinned buffer of {self._pinned_tensor.numel()} bytes is too small for alignment {align}')
+        window = min(half, _round_up(plan.n, align))
+        bufs = [self._pinned_tensor.narrow(0, i * half, half) for i in range(2)]
+        arrays = [b.numpy() for b in bufs]
+        windows = [(lo, min(plan.n, lo + window)) for lo in range(0, plan.n, window)]
+        memory = {}
+        pending = False
+        pool = ThreadPoolExecutor(self._num_threads) if self._num_threads > 1 else None
+        tail_fd = os.open(self._file_path, os.O_WRONLY)  # the O_DIRECT fd cannot write an unaligned tail
+        try:
+            os.ftruncate(self._aio_fd, plan.n)  # drops what an earlier, longer file left and sizes the file up front
+            for i, (lo, hi) in enumerate(windows):
+                slot = i % 2
+                sources = []
+                for r, a, b in plan.pieces(lo, hi):
+                    mem = memory.get(id(r))
+                    if mem is None:
+                        mem = memory[id(r)] = r.memory()
+                    sources.append(mem[a:b])
+                t = time.time()
+                plan.fill(lo, hi, arrays[slot][:hi - lo], sources, pool)  # overlaps the write of the previous window
+                self._incr_stats(AIO_FILL_BUFFER_SEC_KEY, time.time() - t)
+                self._incr_stats(AIO_FILL_BUFFER_COUNT_KEY)
+                t = time.time()
+                if pending:
+                    self._wait_for_write()
+                    pending = False
+                body = (hi - lo) // align * align
+                if hi - lo > body:
+                    t1 = time.time()
+                    os.pwrite(tail_fd, arrays[slot][body:hi - lo].tobytes(), lo + body)
+                    self._incr_stats(SLOW_WRITE_SEC_KEY, time.time() - t1)
+                    self._incr_stats(SLOW_WRITE_BYTES_KEY, hi - lo - body)
+                if body:
+                    assert 0 == self._dnvme_handle.async_pwrite(bufs[slot].narrow(0, 0, body), self._aio_fd, lo)
+                    pending = True
+                    self._incr_stats(AIO_WRITE_BYTES_KEY, body)
+                self._incr_stats(AIO_WRITE_SEC_KEY, time.time() - t)
+            if pending:
+                t = time.time()
+                self._wait_for_write()
+                pending = False
+                self._incr_stats(AIO_WRITE_SEC_KEY, time.time() - t)
+        finally:
+            if pending:
+                try:
+                    self._wait_for_write()
+                except Exception:  # noqa: BLE001 - the error that got us here matters more
+                    pass
+            os.close(tail_fd)
+            if pool is not None:
+                pool.shutdown()
+        self._file_offset = plan.n
+        sizes = [r.size for r in plan.records]
+        self._incr_stats(SAVE_STORAGE_KEY, len(sizes))
+        self._incr_stats(SAVE_STORAGE_BYTES_KEY, sum(sizes))
+        self._update_write_stats(plan.n, time.time() - st)
+
+    def _wait_for_write(self):
+        if self._dnvme_handle.wait() != 1:
+            raise RuntimeError(f'DeepNVMe write to {self._file_path} did not complete')
 
     def close(self):
         self._fini()
@@ -197,77 +287,3 @@ class FastFileWriter(BaseFileWriter):
         self._update_write_stats(buffer_offset, time.time() - st)
 
         return buffer_offset
-
-    def _save_storage_list(self, obj_list, save_size):
-        byte_tensor_list, byte_tensor_nbytes = self._convert_to_byte_tensors(obj_list, save_size)
-        if self._num_parallel_writers > 1:
-            my_byte_tensor_list = self._partition_byte_tensors(byte_tensor_list, byte_tensor_nbytes,
-                                                               self._num_parallel_writers, self._writer_rank)
-        else:
-            my_byte_tensor_list = byte_tensor_list
-
-        num_object_bytes_written = 0
-        for byte_tensor in my_byte_tensor_list:
-            num_object_bytes_written += self._write_from_tensor(byte_tensor)
-
-        self._incr_stats(SAVE_STORAGE_KEY, len(obj_list))
-        self._incr_stats(SAVE_STORAGE_BYTES_KEY, num_object_bytes_written)
-        return num_object_bytes_written
-
-    # Convert list of storage objects into list of byte tensors of object and size bytes
-    def _convert_to_byte_tensors(self, obj_list, save_size):
-        tensor_list = []
-        num_bytes = 0
-        for storage_obj in obj_list:
-            details = self._get_serialization_details(storage_obj)
-            if save_size:
-                tensor_list.append(
-                    torch.tensor(
-                        details.size,
-                        dtype=torch.int64,
-                    ).to(get_accelerator().device_name()))
-            tensor_list.append(torch.empty(0, dtype=details.dtype, device=details.obj.device).set_(details.obj))
-            num_bytes += details.nbytes
-        if save_size:
-            num_bytes += STORAGE_OBJ_SIZE * len(obj_list)
-
-        return self._cast_to_byte_tensor(tensor_list), num_bytes
-
-    def _partition_byte_tensors(self, byte_tensor_list, byte_tensor_nbytes, num_ranks, my_rank):
-        assert my_rank >= 0, f'Invalid for rank number to be negative: {my_rank}'
-        assert num_ranks > my_rank, f'Number of ranks {num_ranks} must be greater than rank {my_rank}'
-
-        partition_size = int(byte_tensor_nbytes // num_ranks)
-        num_remainder_bytes = byte_tensor_nbytes % num_ranks
-        if num_remainder_bytes == 0:
-            partition_start = partition_size * my_rank
-        else:
-            # Spread extra bytes evenly among early ranks
-            if num_remainder_bytes > my_rank:
-                partition_size += 1
-                partition_start = partition_size * my_rank
-            else:
-                # Account for allocation of extra bytes to earlier ranks
-                partition_start = (partition_size * my_rank) + num_remainder_bytes
-
-        partition_end = min(partition_start + partition_size, byte_tensor_nbytes)
-        partition_tensor_list = []
-        current_offset = 0
-        for byte_tensor in byte_tensor_list:
-            byte_tensor_end = current_offset + byte_tensor.numel()
-            if current_offset < partition_end and byte_tensor_end > partition_start:
-                fragment_start = max(current_offset, partition_start)
-                fragment_end = min(byte_tensor_end, partition_end)
-                assert fragment_start < fragment_end, \
-                    f'fragment start {fragment_start} should be < fragment_end {fragment_end}'
-
-                fragment_numel = fragment_end - fragment_start
-                partition_tensor_list.append(byte_tensor.narrow(0, fragment_start - current_offset, fragment_numel))
-
-            current_offset += byte_tensor.numel()
-
-        actual_partition_nbytes = sum([t.numel() for t in partition_tensor_list])
-        assert actual_partition_nbytes == partition_size, \
-        f'Incorrect partition bytes for rank {my_rank}, expected = {partition_size} actual = {actual_partition_nbytes}'
-
-        return partition_tensor_list

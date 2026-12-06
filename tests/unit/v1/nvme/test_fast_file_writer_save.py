@@ -1,0 +1,255 @@
+# Copyright (c) Microsoft Corporation.
+# SPDX-License-Identifier: Apache-2.0
+
+# DeepSpeed Team
+"""``FastFileWriter.save`` must write exactly the bytes of ``torch.save`` to a stream, whatever the window size."""
+import io
+import os
+import sys
+import zlib
+
+import numpy as np
+import pytest
+import torch
+
+import deepspeed
+from deepspeed.accelerator import get_accelerator
+from deepspeed.io import FastFileWriter, FastFileWriterConfig
+from deepspeed.io.zip_plan import Plan, crc32_combine, plan_selfcheck
+from deepspeed.ops.op_builder import AsyncIOBuilder
+
+if not deepspeed.ops.__compatible_ops__[AsyncIOBuilder.NAME]:
+    pytest.skip("async_io op is not compatible on this system", allow_module_level=True)
+
+if not sys.platform.startswith("linux"):
+    pytest.skip("O_DIRECT and /proc/self/fd are Linux-only", allow_module_level=True)
+
+BLOCK_SIZE = 1024 * 1024
+QUEUE_DEPTH = 8
+
+
+def _handle(parallelism=1):
+    return AsyncIOBuilder().load(verbose=False).aio_handle(block_size=BLOCK_SIZE,
+                                                           queue_depth=QUEUE_DEPTH,
+                                                           single_submit=False,
+                                                           overlap_events=False,
+                                                           intra_op_parallelism=parallelism)
+
+
+def _writer(path, aio, pinned_bytes, num_threads=4, **config):
+    pinned = aio.new_cpu_locked_tensor(pinned_bytes, torch.empty(0, dtype=torch.uint8))
+    cfg = FastFileWriterConfig(dnvme_handle=aio, pinned_tensor=pinned, **config)
+    return FastFileWriter(file_path=str(path), config=cfg, num_threads=num_threads), pinned
+
+
+def _reference(obj, zip_serialization=True):
+    stream = io.BytesIO()
+    torch.save(obj, stream, _use_new_zipfile_serialization=zip_serialization)
+    return stream.getvalue()
+
+
+def _objects():
+    base = torch.arange(300001, dtype=torch.float32)
+    return {
+        "one_tensor": torch.arange(1000, dtype=torch.float32),
+        "dict": {
+            "a": base[100:40000],
+            "b": base,
+            "c": torch.arange(777, dtype=torch.bfloat16),
+            "d": torch.empty(0, dtype=torch.int64),
+            "e": [1, "x", {
+                "f": torch.ones(3, 5, dtype=torch.float16)
+            }],
+        },
+        "many_small": {
+            f"t{i}": torch.full((i + 1, ), float(i))
+            for i in range(200)
+        },
+        "no_tensor": {
+            "step": 3,
+            "name": "x"
+        },
+    }
+
+
+def _check_plan_in_windows(obj, window, piece):
+    plan = Plan(obj, piece=piece)
+    out = np.full(plan.n, 0xCD, np.uint8)
+    for lo in range(0, plan.n, window):
+        hi = min(plan.n, lo + window)
+        sources = [r.memory()[a:b] for r, a, b in plan.pieces(lo, hi)]
+        plan.fill(lo, hi, out[lo:hi], sources)
+    assert bytes(out) == _reference(obj)
+
+
+def test_selfcheck():
+    assert plan_selfcheck()
+
+
+@pytest.mark.parametrize("a_len,b_len", [(0, 5), (7, 0), (1, 1), (4096, 12345), (1 << 20, 3)])
+def test_crc32_combine(a_len, b_len):
+    rng = np.random.default_rng(0)
+    a = rng.integers(0, 256, a_len, dtype=np.uint8).tobytes()
+    b = rng.integers(0, 256, b_len, dtype=np.uint8).tobytes()
+    assert crc32_combine(zlib.crc32(a), zlib.crc32(b), len(b)) == zlib.crc32(a + b)
+
+
+@pytest.mark.parametrize("piece", [1 << 26, 1000])
+@pytest.mark.parametrize("window", [97, 4096, 12345, 1 << 30])
+@pytest.mark.parametrize("name", list(_objects()))
+def test_plan_matches_torch_save(name, window, piece):
+    _check_plan_in_windows(_objects()[name], window, piece)
+
+
+@pytest.mark.sequential
+@pytest.mark.parametrize("parallelism", [1, 2])
+@pytest.mark.parametrize("pinned_units", [2, 6, 64])
+@pytest.mark.parametrize("name", list(_objects()))
+def test_save_is_byte_identical(tmp_path, name, pinned_units, parallelism):
+    obj = _objects()[name]
+    aio = _handle(parallelism)
+    unit = aio.get_alignment()
+    writer, pinned = _writer(tmp_path / "ckpt.pt", aio, 2 * pinned_units * unit)
+    writer.save(obj)
+    writer.close()
+    with open(tmp_path / "ckpt.pt", "rb") as f:
+        assert f.read() == _reference(obj)
+    loaded = torch.load(tmp_path / "ckpt.pt", weights_only=False)
+    assert set(loaded) == set(obj) if isinstance(obj, dict) else True
+    del pinned
+
+
+@pytest.mark.sequential
+def test_save_truncates_a_longer_file(tmp_path):
+    path = tmp_path / "ckpt.pt"
+    path.write_bytes(b"x" * (1 << 20))
+    obj = {"t": torch.arange(100)}
+    aio = _handle()
+    writer, _ = _writer(path, aio, 4 * aio.get_alignment())
+    writer.save(obj)
+    writer.close()
+    assert path.read_bytes() == _reference(obj)
+
+
+@pytest.mark.sequential
+def test_stream_path_still_works(tmp_path):
+    obj = {"t": torch.arange(10000, dtype=torch.float32)}
+    aio = _handle()
+    writer, _ = _writer(tmp_path / "ckpt.pt", aio, 8 * aio.get_alignment())
+    torch.save(obj=obj, f=writer)
+    writer.close()
+    assert (tmp_path / "ckpt.pt").read_bytes() == _reference(obj)
+
+
+@pytest.mark.sequential
+def test_save_after_stream_writes_raises(tmp_path):
+    aio = _handle()
+    writer, _ = _writer(tmp_path / "ckpt.pt", aio, 8 * aio.get_alignment())
+    writer.write(b"x" * aio.get_alignment())
+    with pytest.raises(RuntimeError):
+        writer.save({"t": torch.arange(10)})
+    writer.close()
+
+
+@pytest.mark.sequential
+def test_no_fd_leak(tmp_path):
+    aio = _handle()
+    before = len(os.listdir("/proc/self/fd"))
+    for i in range(5):
+        writer, _ = _writer(tmp_path / f"ckpt{i}.pt", aio, 8 * aio.get_alignment())
+        writer.save({"t": torch.arange(100000)})
+        writer.close()
+    assert len(os.listdir("/proc/self/fd")) <= before + 2  # the pinned buffers' own handles, if any
+
+
+@pytest.mark.sequential
+def test_save_rejects_device_buffer(tmp_path):
+    aio = _handle()
+    cfg = FastFileWriterConfig(dnvme_handle=aio, pinned_tensor=torch.empty(1 << 20, dtype=torch.uint8, device="meta"))
+    writer = FastFileWriter(file_path=str(tmp_path / "gds.pt"), config=cfg)
+    with pytest.raises(ValueError, match="GDS"):
+        writer.save({"t": torch.arange(10)})
+    writer.close()
+
+
+@pytest.mark.sequential
+def test_each_parallel_writer_writes_a_complete_zip(tmp_path):
+    obj = {"t": torch.arange(50000, dtype=torch.float32)}
+    aio = _handle()
+    for rank in range(2):
+        writer, _ = _writer(tmp_path / f"ckpt.pt-{rank}.2",
+                            aio,
+                            8 * aio.get_alignment(),
+                            num_parallel_writers=2,
+                            writer_rank=rank)
+        writer.save(obj)
+        writer.close()
+        assert (tmp_path / f"ckpt.pt-{rank}.2").read_bytes() == _reference(obj)
+
+
+@pytest.mark.sequential
+@pytest.mark.skipif(get_accelerator().device_name() != "cuda", reason="needs a GPU")
+def test_save_from_device_memory(tmp_path):
+    base = torch.arange(300001, dtype=torch.float32, device="cuda")
+    obj = {
+        "a": base[10:5000],
+        "b": base,
+        "c": torch.ones(33, dtype=torch.bfloat16, device="cuda"),
+        "d": torch.arange(5)
+    }
+    aio = _handle()
+    writer, _ = _writer(tmp_path / "ckpt.pt", aio, 16 * aio.get_alignment())
+    writer.save(obj)
+    writer.close()
+    assert (tmp_path / "ckpt.pt").read_bytes() == _reference(obj)
+
+
+class _DataParallel:
+    rank, world_size, global_rank = 0, 1, 0
+
+
+def _factory(monkeypatch, aio, pinned_bytes, writer_type="FAST"):
+    from deepspeed.runtime.model_checkpointing import CheckpointWriterFactory
+
+    def setup(self, aio_config):
+        self._io_buffer = aio.new_cpu_locked_tensor(pinned_bytes, torch.empty(0, dtype=torch.uint8))
+        self._dnvme_handle = aio
+
+    monkeypatch.setattr(CheckpointWriterFactory, "_setup_for_aio", setup)
+    writer_config = {
+        "type": writer_type,
+        "io_buffer_size": pinned_bytes,
+        "io_buffer_double": True,
+        "io_multiplier": 1,
+        "show_statistics": False
+    }
+    return CheckpointWriterFactory(writer_config=writer_config,
+                                   aio_config={"use_gds": False},
+                                   dp_writer_config=_DataParallel())
+
+
+@pytest.mark.sequential
+@pytest.mark.parametrize("writer_type,zip_serialization", [("FAST", True), ("FAST", False), ("PYTHON", True),
+                                                           ("MOCK", True)])
+def test_factory_writers_save(tmp_path, monkeypatch, writer_type, zip_serialization):
+    aio = _handle()
+    factory = _factory(monkeypatch, aio, 8 * aio.get_alignment(), writer_type)
+    obj = {"t": torch.arange(50000, dtype=torch.float32)}
+    path = tmp_path / "ckpt.pt"
+    writer = factory.create_writer(str(path), optimize_dp_state=False)
+    assert isinstance(writer, FastFileWriter) == (writer_type == "FAST")
+    writer.save(obj, use_zipfile=zip_serialization)
+    factory.release_writer()
+    if writer_type != "MOCK":
+        assert torch.equal(torch.load(path)["t"], obj["t"])
+    if writer_type == "FAST":
+        assert path.read_bytes() == _reference(obj, zip_serialization)
+
+
+@pytest.mark.sequential
+@pytest.mark.parametrize("pinned_mib,threads,expected_mib", [(64, 8, 4), (1024, 16, 32), (2048, 8, 64), (4, 8, 1)])
+def test_pieces_let_every_thread_work_on_a_window(tmp_path, pinned_mib, threads, expected_mib):
+    aio = _handle()
+    writer, _ = _writer(tmp_path / "ckpt.pt", aio, pinned_mib << 20, num_threads=threads)
+    assert writer._piece_bytes() == expected_mib << 20
+    writer.close()
