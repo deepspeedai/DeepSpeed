@@ -34,9 +34,8 @@ class FastCheckpointEngine(CheckpointEngine):
         if self._writer is None:
             return
 
-        torch.save(obj=state_dict,
-                   f=self._writer.create_writer(path, self.optimize_dp_state),
-                   _use_new_zipfile_serialization=self.serialization_enabled)
+        self._writer.create_writer(path, self.optimize_dp_state).save(state_dict,
+                                                                      use_zipfile=self.serialization_enabled)
         self._writer.release_writer()
 
     def load(self, path: str, map_location=None):
