@@ -195,8 +195,6 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
         gradient_accumulation_dtype=torch.float32,
         model_dtype=None,
         communication_data_type=torch.float16,
-        torch_autocast_enabled=False,
-        torch_autocast_dtype=None,
         fp16_master_weights_and_gradients=False,
         bf16_master_weights_and_gradients=False,
         bf16_optimizer_states=False,
@@ -214,6 +212,8 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
         enable_sanity_checks=False,
         cpuadam_cores_perc=0.8,
         save_muon_momentum_buffer_in_memory=False,
+        torch_autocast_enabled=False,
+        torch_autocast_dtype=None,
     ):
         see_memory_usage("Stage 3 initialize beginning", force=False)
 

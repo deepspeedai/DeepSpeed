@@ -191,8 +191,6 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
                  clip_grad=0.0,
                  gradient_accumulation_dtype=torch.float32,
                  communication_data_type=torch.float16,
-                 torch_autocast_enabled=False,
-                 torch_autocast_dtype=None,
                  postscale_gradients=True,
                  gradient_predivide_factor=1.0,
                  gradient_average=True,
@@ -208,7 +206,9 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
                  elastic_checkpoint=False,
                  check_grad_overflow=True,
                  compute_grad_norm=True,
-                 retain_gpu_grad_partition_until_step=False):
+                 retain_gpu_grad_partition_until_step=False,
+                 torch_autocast_enabled=False,
+                 torch_autocast_dtype=None):
 
         super().__init__()
 
