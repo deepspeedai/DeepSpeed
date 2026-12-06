@@ -365,6 +365,14 @@ class BF16_Optimizer(ZeROOptimizer):
                                                     self.optimizer.state)
             self._hp_optimizer_states_linked = True
 
+    def _relink_hp_params_optimizer_state(self):
+        """Link the optimizer state into the params' fragments again: loading a checkpoint replaces the state's
+        tensors, and _link_all_hp_params() rebuilds the fragments without it. Before the first step the state is
+        empty, and step() links it."""
+        self._hp_optimizer_states_linked = False
+        if any(self.optimizer.state.values()):
+            self._lazy_init_hp_params_optimizer_state()
+
     def _split_flat_tensor(self, flat_tensor, num_elem_list):
         assert sum(num_elem_list) <= flat_tensor.numel()
         tensor_list = []
@@ -692,6 +700,7 @@ class BF16_Optimizer(ZeROOptimizer):
 
         if load_optimizer_states:
             self._link_all_hp_params()
+            self._relink_hp_params_optimizer_state()
 
     def _load_universal_checkpoint(self, checkpoint_folder, load_optimizer_states, load_from_fp32_weights):
         self.load_hp_checkpoint_state_from_checkpoint_dir("bf16_groups",
