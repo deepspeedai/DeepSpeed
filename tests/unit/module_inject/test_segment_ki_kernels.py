@@ -1344,6 +1344,138 @@ class TestArenaWeightViews:
 
         assert torch.equal(out_after, out_fresh), "arena in-place write + refresh diverged from fresh injection"
 
+    def test_qk_norm_inplace_update_refresh_matches_fresh_injection(self):
+        """Native decode_attn + CUDA graph replay must reflect in-place Q/K RMSNorm
+        weight updates after segki_refresh(model), matching a fresh injection bitwise."""
+        pytest.importorskip("transformers.models.qwen3_5.modeling_qwen3_5")
+        accelerator = get_accelerator()
+        builder = accelerator.create_op_builder("FusedGLUBuilder")
+        builder_name = type(builder).__name__ if builder is not None else "None"
+        if accelerator.device_name() == "cpu" or builder is None or builder_name == "NotImplementedBuilder":
+            pytest.skip("requires accelerator with FusedGLUBuilder for native decode_attn")
+
+        from types import SimpleNamespace
+        from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
+        from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5ForCausalLM
+        from deepspeed.module_inject.segment_ki import segki_refresh
+        from deepspeed.runtime.rollout.base import RolloutRequest, SamplingConfig
+        from deepspeed.runtime.rollout.hybrid_engine_rollout import (
+            HybridEngineRollout,
+            HybridEngineRolloutConfig,
+        )
+
+        device = accelerator.device_name()
+        torch.manual_seed(0)
+        cfg = Qwen3_5TextConfig(
+            vocab_size=128,
+            hidden_size=128,
+            intermediate_size=256,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=64,
+            layer_types=["full_attention"],
+            num_hidden_layers=1,
+        )
+
+        model = Qwen3_5ForCausalLM(cfg).to(device=device, dtype=torch.bfloat16).eval()
+        tok = SimpleNamespace(pad_token_id=0, eos_token_id=None)
+        rollout = HybridEngineRollout(
+            SimpleNamespace(module=model),
+            tok,
+            HybridEngineRolloutConfig(use_graph_capture=True, use_segki=True),
+        )
+
+        prompt_ids = torch.randint(5, 100, (2, 8), device=device)
+        req = RolloutRequest(
+            prompt_ids=prompt_ids,
+            prompt_attention_mask=torch.ones_like(prompt_ids),
+        )
+        sampling = SamplingConfig(max_new_tokens=4, temperature=0.0)
+        _ = rollout.generate(req, sampling)
+
+        attn = model.model.layers[0].self_attn
+        assert getattr(attn, "_ki_attn_op", None) is not None, "expected native decode_attn op"
+        assert attn._ki_q_norm_w is not None and attn._ki_k_norm_w is not None
+
+        with torch.no_grad():
+            attn.q_norm.weight.add_(5.0)
+            attn.k_norm.weight.add_(5.0)
+        segki_refresh(model)
+
+        assert torch.equal(attn._ki_q_norm_w, (1.0 + attn.q_norm.weight.detach().float()).contiguous())
+        assert torch.equal(attn._ki_k_norm_w, (1.0 + attn.k_norm.weight.detach().float()).contiguous())
+
+        state = rollout._static_graph_state
+        saved_keys = state.cache._layers[0].keys.clone()
+        saved_values = state.cache._layers[0].values.clone()
+        tok_next = torch.tensor([[17], [23]], device=device)
+
+        ref_model = Qwen3_5ForCausalLM(cfg).to(device=device, dtype=torch.bfloat16).eval()
+        ref_model.load_state_dict(model.state_dict())
+        ref_rollout = HybridEngineRollout(
+            SimpleNamespace(module=ref_model),
+            tok,
+            HybridEngineRolloutConfig(use_graph_capture=True, use_segki=True),
+        )
+        _ = ref_rollout.generate(req, sampling)
+        ref_state = ref_rollout._static_graph_state
+        ref_state.write_position.copy_(state.write_position)
+        ref_state.static_attention.copy_(state.static_attention)
+        ref_state.cache._layers[0].keys.copy_(saved_keys)
+        ref_state.cache._layers[0].values.copy_(saved_values)
+
+        with torch.no_grad():
+            logits_refreshed = model(
+                tok_next,
+                attention_mask=state.static_attention,
+                past_key_values=state.cache,
+                use_cache=True,
+                cache_position=state.write_position[:1],
+                position_ids=state.write_position.unsqueeze(1),
+            ).logits.clone()
+            logits_fresh = ref_model(
+                tok_next,
+                attention_mask=ref_state.static_attention,
+                past_key_values=ref_state.cache,
+                use_cache=True,
+                cache_position=ref_state.write_position[:1],
+                position_ids=ref_state.write_position.unsqueeze(1),
+            ).logits.clone()
+
+        assert torch.equal(
+            logits_refreshed,
+            logits_fresh), (f"native decode_attn after segki_refresh diverged from fresh injection: "
+                            f"max abs diff={(logits_refreshed.float() - logits_fresh.float()).abs().max().item()}")
+
+        # Also validate CUDA graph capture & replay over the refreshed Q/K norm scales.
+        graph = accelerator.create_graph()
+        if graph is not None:
+            state.cache._layers[0].keys.copy_(saved_keys)
+            state.cache._layers[0].values.copy_(saved_values)
+            accelerator.synchronize()
+            with torch.no_grad():
+                with accelerator.capture_to_graph(graph):
+                    graph_logits = model(
+                        tok_next,
+                        attention_mask=state.static_attention,
+                        past_key_values=state.cache,
+                        use_cache=True,
+                        cache_position=state.write_position[:1],
+                        position_ids=state.write_position.unsqueeze(1),
+                    ).logits
+            state.cache._layers[0].keys.copy_(saved_keys)
+            state.cache._layers[0].values.copy_(saved_values)
+            graph_logits.zero_()
+            graph.replay()
+            accelerator.synchronize()
+            assert torch.equal(
+                graph_logits,
+                logits_fresh), (f"CUDA-graph decode_attn after segki_refresh diverged from fresh injection: "
+                                f"max abs diff={(graph_logits.float() - logits_fresh.float()).abs().max().item()}")
+
+        rollout.shutdown()
+        ref_rollout.shutdown()
+
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="native kernels are CUDA-only")  #ignore-cuda
 class TestAmpereGlueReferences:
