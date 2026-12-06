@@ -1282,6 +1282,25 @@ def is_transformers_cache(obj):
     return isinstance(obj, Cache)
 
 
+def _to_check_payload(obj):
+    """Tensor-free copy of an AutoTP input-check payload.
+
+    Tensors are replaced by CPU copies (a pickled device tensor is restored on the
+    sender's device by every receiver), and caches by their type: `is_transformers_cache`
+    compares caches by type only, so their contents never need to travel.
+    """
+    from torch.utils._pytree import tree_map
+
+    def leaf(x):
+        if isinstance(x, torch.Tensor):
+            return x.detach().cpu()
+        if is_transformers_cache(x):
+            return type(x)
+        return x
+
+    return tree_map(leaf, obj)
+
+
 def compare_tensors_in_structures(inputs1: Union[List, Dict], inputs2: Union[List, Dict]) -> bool:
     """
     Compare two lists or dictionaries for equality, including any tensors they may contain.
@@ -1305,8 +1324,10 @@ def compare_tensors_in_structures(inputs1: Union[List, Dict], inputs2: Union[Lis
                     return False
                 continue
             if isinstance(val1, torch.Tensor) and isinstance(val2, torch.Tensor):
-                val1 = val1.to(torch.device(get_accelerator().current_device_name()))
-                val2 = val2.to(torch.device(get_accelerator().current_device_name()))
+                # torch.equal rejects tensors on different devices, so only move the remote
+                # side, and only when it differs from where the local side lives.
+                if val1.device != val2.device:
+                    val2 = val2.to(val1.device)
                 if not torch.equal(val1, val2):
                     return False
             elif val1 != val2:
@@ -1323,8 +1344,10 @@ def compare_tensors_in_structures(inputs1: Union[List, Dict], inputs2: Union[Lis
                     return False
                 continue
             if isinstance(val1, torch.Tensor) and isinstance(val2, torch.Tensor):
-                val1 = val1.to(torch.device(get_accelerator().current_device_name()))
-                val2 = val2.to(torch.device(get_accelerator().current_device_name()))
+                # torch.equal rejects tensors on different devices, so only move the remote
+                # side, and only when it differs from where the local side lives.
+                if val1.device != val2.device:
+                    val2 = val2.to(val1.device)
                 if not torch.equal(val1, val2):
                     return False
             elif val1 != val2:
