@@ -706,6 +706,171 @@ class TestInjectionInvariants:
         assert op.calls == 1, "decode_attn must be invoked for cached decode through MoE decoder"
         torch.testing.assert_close(out_patched.logits.float(), out_native.logits.float(), atol=2e-2, rtol=2e-2)
 
+    def test_segki_refresh_updates_qk_norm_caches(self):
+        """segki_refresh must refresh cached fp32 (1 + weight) Q/K RMSNorm scales
+        after in-place weight updates so fused decode matches a fresh injection."""
+        pytest.importorskip("transformers.models.qwen3_5.modeling_qwen3_5")
+        from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
+        from transformers.models.qwen3_5.modeling_qwen3_5 import (
+            Qwen3_5Attention,
+            Qwen3_5TextRotaryEmbedding,
+        )
+        from deepspeed.module_inject.kernel_reference import decode_attn as ref_decode_attn
+        from deepspeed.module_inject.segment_ki import install_decode_attention, segki_refresh
+
+        cfg = Qwen3_5TextConfig(
+            hidden_size=128,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=64,
+            layer_types=["full_attention"],
+            num_hidden_layers=1,
+        )
+        torch.manual_seed(0)
+        attn = Qwen3_5Attention(cfg, layer_idx=0).bfloat16()
+        rotary = Qwen3_5TextRotaryEmbedding(config=cfg)
+        pos_all = torch.arange(16)[None, None, :].expand(3, 1, -1)
+        cos_all, sin_all = rotary(torch.zeros(1, 16, 128), position_ids=pos_all)
+        cos_table, sin_table = cos_all[0], sin_all[0]
+
+        class FusedQKDecodeOp:
+
+            def __init__(self):
+                self.calls = 0
+
+            def decode_attn(self,
+                            q,
+                            k,
+                            v,
+                            pos,
+                            out,
+                            nq,
+                            nkv,
+                            hd,
+                            maxlen,
+                            q_norm_w=None,
+                            cos_t=None,
+                            sin_t=None,
+                            gate=None,
+                            k_raw=None,
+                            v_raw=None,
+                            k_norm_w=None,
+                            eps=1e-6,
+                            rope_dim=None,
+                            **kwargs):
+                self.calls += 1
+                ref_pos = int(pos[0])
+                q_cur = q.float()
+                q_cur = q_cur * torch.rsqrt(q_cur.pow(2).mean(-1, keepdim=True) + eps) * q_norm_w
+                k_cur = k_raw.float()
+                k_cur = k_cur * torch.rsqrt(k_cur.pow(2).mean(-1, keepdim=True) + eps) * k_norm_w
+                k[:, :, ref_pos, :] = k_cur.to(k.dtype)
+                v[:, :, ref_pos, :] = v_raw.to(v.dtype)
+                attn_out = ref_decode_attn(q_cur, k.float(), v.float(), ref_pos)
+                if gate is not None:
+                    attn_out = attn_out * torch.sigmoid(gate.float())
+                out.copy_(attn_out.to(out.dtype))
+
+        class StaticLayerSlot:
+
+            def __init__(self, k0, v0):
+                self.keys = k0.clone()
+                self.values = v0.clone()
+
+        class StaticCacheStub:
+
+            def __init__(self, write_pos, k0, v0):
+                self._write_position = write_pos
+                self._layers = [StaticLayerSlot(k0, v0)]
+
+        write_pos = torch.tensor([2], dtype=torch.int32)
+        op = FusedQKDecodeOp()
+        assert install_decode_attention(attn, write_pos, op, cos_table=cos_table, sin_table=sin_table) == 1
+
+        # In-place weight update (same storage, new values) followed by segki_refresh
+        with torch.no_grad():
+            attn.q_norm.weight.add_(5.0)
+            attn.k_norm.weight.add_(3.0)
+        segki_refresh(attn)
+
+        expected_q = (1.0 + attn.q_norm.weight.detach().float()).contiguous()
+        expected_k = (1.0 + attn.k_norm.weight.detach().float()).contiguous()
+        assert torch.equal(attn._ki_q_norm_w, expected_q)
+        assert torch.equal(attn._ki_k_norm_w, expected_k)
+        assert attn._ki_q_norm_w.dtype == torch.float32 and attn._ki_q_norm_w.is_contiguous()
+        assert attn._ki_k_norm_w.dtype == torch.float32 and attn._ki_k_norm_w.is_contiguous()
+        assert not attn._ki_q_norm_w.requires_grad and not attn._ki_k_norm_w.requires_grad
+
+        fresh_attn = Qwen3_5Attention(cfg, layer_idx=0).bfloat16()
+        fresh_attn.load_state_dict(attn.state_dict())
+        fresh_op = FusedQKDecodeOp()
+        assert install_decode_attention(fresh_attn, write_pos, fresh_op, cos_table=cos_table, sin_table=sin_table) == 1
+
+        k0 = torch.randn(1, 2, 16, 64, dtype=torch.bfloat16)
+        v0 = torch.randn(1, 2, 16, 64, dtype=torch.bfloat16)
+        x = torch.randn(1, 1, 128, dtype=torch.bfloat16)
+        pos_step = torch.full((3, 1, 1), 2, dtype=torch.long)
+        pe = rotary(x, position_ids=pos_step)
+
+        cache_refreshed = StaticCacheStub(write_pos, k0, v0)
+        cache_fresh = StaticCacheStub(write_pos, k0, v0)
+        with torch.no_grad():
+            out_refreshed, _ = attn(x, position_embeddings=pe, cache=cache_refreshed)
+            out_fresh, _ = fresh_attn(x, position_embeddings=pe, cache=cache_fresh)
+
+        assert op.calls == 1 and fresh_op.calls == 1
+        assert torch.equal(out_refreshed, out_fresh)
+        assert torch.equal(cache_refreshed._layers[0].keys, cache_fresh._layers[0].keys)
+
+    def test_segki_refresh_preserves_disabled_qk_norm_fusion(self):
+        """segki_refresh must not enable fused Q/K norm caches that were left None."""
+        pytest.importorskip("transformers.models.qwen3_5.modeling_qwen3_5")
+        from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
+        from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5Attention
+        from deepspeed.module_inject.segment_ki import install_decode_attention, segki_refresh
+
+        cfg = Qwen3_5TextConfig(
+            hidden_size=128,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=64,
+            layer_types=["full_attention"],
+            num_hidden_layers=1,
+        )
+
+        class DummyOp:
+
+            def decode_attn(self, *args, **kwargs):
+                pass
+
+        write_pos = torch.zeros(1, dtype=torch.int32)
+
+        # Case 1: cos_table=None disables both Q and K fused norm caches
+        attn_no_tables = Qwen3_5Attention(cfg, layer_idx=0).bfloat16()
+        assert install_decode_attention(attn_no_tables, write_pos, DummyOp(), cos_table=None, sin_table=None) == 1
+        assert attn_no_tables._ki_q_norm_w is None
+        assert attn_no_tables._ki_k_norm_w is None
+        with torch.no_grad():
+            attn_no_tables.q_norm.weight.add_(2.0)
+            attn_no_tables.k_norm.weight.add_(2.0)
+        segki_refresh(attn_no_tables)
+        assert attn_no_tables._ki_q_norm_w is None
+        assert attn_no_tables._ki_k_norm_w is None
+
+        # Case 2: K fusion explicitly disabled while Q fusion remains active
+        attn_q_only = Qwen3_5Attention(cfg, layer_idx=0).bfloat16()
+        cos_table = torch.ones(16, 16)
+        sin_table = torch.zeros(16, 16)
+        assert install_decode_attention(attn_q_only, write_pos, DummyOp(), cos_table=cos_table,
+                                        sin_table=sin_table) == 1
+        attn_q_only._ki_k_norm_w = None
+        with torch.no_grad():
+            attn_q_only.q_norm.weight.add_(4.0)
+            attn_q_only.k_norm.weight.add_(4.0)
+        segki_refresh(attn_q_only)
+        assert torch.equal(attn_q_only._ki_q_norm_w, (1.0 + attn_q_only.q_norm.weight.detach().float()).contiguous())
+        assert attn_q_only._ki_k_norm_w is None
+
 
 class TestLmHeadSplitsOverTheTensorParallelGroup(DistributedTest):
     """The vocab-parallel lm_head splits over the ranks that share hidden states."""

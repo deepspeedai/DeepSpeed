@@ -774,15 +774,15 @@ def segki_injected(model: torch.nn.Module) -> bool:
 
 
 def segki_refresh(model: torch.nn.Module) -> None:
-    """Drop every derived-weight cache after an in-place weight write.
+    """Drop or recompute every derived-weight cache after an in-place weight write.
 
     The injected forwards cache tensors derived from the weights (concat
-    groups, sliced conv weights, fp32 gate constants) keyed by weight
-    identity/pointer. An arena or reshard sync that updates weights in
-    place keeps those keys valid while the VALUES change, so the caches
-    would serve stale copies mixed with fresh direct reads. Call this
-    after every in-place weight update; a fresh injection rebuilds the
-    same state automatically.
+    groups, sliced conv weights, fp32 gate constants, fp32 Q/K RMSNorm
+    scales) keyed by weight identity/pointer. An arena or reshard sync that
+    updates weights in place keeps those keys valid while the VALUES change,
+    so the caches would serve stale copies mixed with fresh direct reads.
+    Call this after every in-place weight update; a fresh injection rebuilds
+    the same state automatically.
 
     NOTE: this explicit-call contract is PROVISIONAL — the final
     weight-sync handshake (automatic detection vs explicit call vs a
@@ -797,6 +797,12 @@ def segki_refresh(model: torch.nn.Module) -> None:
             if hasattr(module, attr):
                 delattr(module, attr)
                 op = op if op is not None else getattr(module, "_ki_gdn_op", None)
+        for cache_attr, norm_attr in (("_ki_q_norm_w", "q_norm"), ("_ki_k_norm_w", "k_norm")):
+            if module.__dict__.get(cache_attr) is not None:
+                norm = getattr(module, norm_attr, None)
+                norm_weight = getattr(norm, "weight", None)
+                if isinstance(norm_weight, torch.Tensor):
+                    setattr(module, cache_attr, (1.0 + norm_weight.detach().float()).contiguous())
     # the GLU concat cache is process-wide in the backend; any injected
     # backend handle reaches it. GLU-only models carry theirs on the MLP
     # modules as _ki_dual_op (no GDN layers exist to hold _ki_gdn_op).
