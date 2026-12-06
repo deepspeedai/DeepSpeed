@@ -35,6 +35,26 @@ generates. Its earlier name, ``student_engine``, still works and emits a
 ``use_graph_capture``, which ``RolloutConfig`` used to hold, are set on the
 backend's config.
 
+HybridEngine Rollout Log-Probabilities
+--------------------------------------
+
+``HybridEngineRolloutConfig(return_log_probs=True)`` records the
+log-probability of every generated token in
+``RolloutBatch.rollout_log_probs``, a ``[rows, response_length]`` float tensor
+aligned with ``input_ids[:, response_start_idx:]``. Positions that hold padding
+are 0. An RL trainer can use these values in its importance ratio without
+running a second forward over the rollout.
+
+The values are taken after the repetition penalty and the temperature, as
+``generate()`` samples from them; greedy decoding scores tokens at temperature
+1. Every generation path records them: ``generate()`` through a logits
+processor, and the graph and continuous paths from the logits they already
+select tokens from. Sampling with log-probabilities requires ``top_p=1`` and
+``top_k<=0``, since a training forward cannot reproduce a truncated
+distribution, and a repetition penalty logs a warning for the same reason. The
+batch-of-one graph step kernel, which picks greedy tokens inside the graph, is
+not used while log-probabilities are recorded.
+
 HybridEngine Rollout Profiling
 ------------------------------
 

@@ -68,6 +68,124 @@ def _disable_autocast_weight_cache():
             cache_setter(previous)
 
 
+class _SampledLogProbRecorder:
+    """A logits processor that records the log-prob of each token ``generate()`` samples.
+
+    ``generate()`` runs custom processors after its repetition penalty and before its temperature, top-k and top-p
+    warpers. Each call keeps the log-softmax of the scores after ``temperature`` and, on the next call, reads it at
+    the token sampled from them; ``finish`` reads the final step at the tokens it produced.
+    """
+
+    def __init__(self, temperature=1.0):
+        self.temperature = temperature
+        self.steps = []
+        self.previous = None
+
+    def __call__(self, input_ids, scores):
+        if self.previous is not None:
+            self.steps.append(self.previous.gather(1, input_ids[:, -1:]))
+        self.previous = torch.log_softmax(scores.float() / self.temperature, dim=-1)
+        return scores
+
+    def finish(self, last_tokens):
+        """Return the log-probs ``[batch, steps]``, given the tokens ``[batch, 1]`` of the final step."""
+        self.steps.append(self.previous.gather(1, last_tokens))
+        self.previous = None
+        return torch.cat(self.steps, dim=1)
+
+
+class _TokenSelector:
+    """Picks next tokens from last-position logits the way ``generate()`` does.
+
+    It applies the repetition penalty, then temperature and top-k or top-p, and returns each token with its log-prob
+    after temperature, or ``None`` when log-probs are not wanted. Greedy decoding reads the log-probs at temperature 1.
+
+    With a repetition penalty it keeps a mask of the tokens each row has seen: a caller starts a row's history from
+    its prompt, and the selector adds every token it picks. Rows are cache rows; ``rows=None`` means the leading
+    ``logits.shape[0]`` rows.
+    """
+
+    def __init__(self, sampling, repetition_penalty=1.0, num_rows=None, return_log_probs=False):
+        self.temperature = sampling.temperature
+        self.repetition_penalty = repetition_penalty
+        self.num_rows = num_rows
+        self.return_log_probs = return_log_probs
+        self.seen = None
+        self.warpers = []
+        if self.temperature > 0.0 and (sampling.top_k > 0 or sampling.top_p < 1.0):
+            from transformers.generation.logits_process import TopKLogitsWarper, TopPLogitsWarper
+            if sampling.top_k > 0:
+                self.warpers.append(TopKLogitsWarper(top_k=sampling.top_k))
+            if sampling.top_p < 1.0:
+                self.warpers.append(TopPLogitsWarper(top_p=sampling.top_p))
+
+    def start(self, prompt_ids, prompt_mask=None, rows=None, vocab_size=None):
+        """Reset the history of ``rows`` to ``prompt_ids``.
+
+        Positions where ``prompt_mask`` is 0 are left out when the installed Transformers' ``generate()`` leaves
+        padding out of the penalty too.
+        """
+        if self.repetition_penalty == 1.0:
+            return
+        if prompt_mask is not None and not HybridEngineRollout._repetition_penalty_ignores_padding():
+            prompt_mask = None
+        if self.seen is None:
+            self.seen = torch.zeros(self.num_rows or prompt_ids.shape[0],
+                                    vocab_size,
+                                    dtype=torch.bool,
+                                    device=prompt_ids.device)
+        vocab_size = self.seen.shape[1]
+        # Masked positions write to a spare column that is then dropped.
+        if prompt_mask is not None:
+            prompt_ids = prompt_ids.masked_fill(prompt_mask == 0, vocab_size)
+        seen = torch.zeros(prompt_ids.shape[0], vocab_size + 1, dtype=torch.bool, device=prompt_ids.device)
+        seen = seen.scatter_(1, prompt_ids, True)[:, :vocab_size]
+        if rows is None:
+            self.seen[:prompt_ids.shape[0]] = seen
+        else:
+            self.seen[rows] = seen
+
+    def first(self, logits, prompt_ids, prompt_mask=None, rows=None):
+        """Start the history of ``rows`` from their prompts, then pick their first tokens."""
+        self.start(prompt_ids, prompt_mask, rows, vocab_size=logits.shape[-1])
+        return self(logits, rows)
+
+    def record(self, tokens, rows=None):
+        """Add tokens picked elsewhere to the history of ``rows``."""
+        if self.seen is None:
+            return
+        if rows is None:
+            self.seen[:tokens.shape[0]].scatter_(1, tokens, True)
+        else:
+            self.seen[rows] = self.seen[rows].scatter(1, tokens, True)
+
+    def keep(self, keep_rows):
+        """Move the histories of ``keep_rows`` to the leading rows, as a batch compaction does."""
+        if self.seen is not None and keep_rows.numel():
+            self.seen[:keep_rows.numel()] = self.seen[keep_rows]
+
+    def __call__(self, logits, rows=None):
+        if self.seen is not None:
+            seen = self.seen[:logits.shape[0]] if rows is None else self.seen[rows]
+            # generate() penalizes in float32, before any warper.
+            logits = logits.float()
+            penalty = self.repetition_penalty
+            logits = torch.where(seen, torch.where(logits < 0, logits * penalty, logits / penalty), logits)
+        if self.temperature <= 0.0:
+            scores = logits
+            tokens = scores.argmax(dim=-1, keepdim=True)
+        else:
+            # generate() also warps and samples in float32.
+            scores = logits.float() / self.temperature
+            for warper in self.warpers:
+                # The warpers read only the scores, not the generated ids.
+                scores = warper(None, scores)
+            tokens = torch.multinomial(torch.softmax(scores, dim=-1), num_samples=1)
+        log_probs = torch.log_softmax(scores.float(), dim=-1).gather(1, tokens) if self.return_log_probs else None
+        self.record(tokens, rows)
+        return tokens, log_probs
+
+
 class _GraphCaptureFailed(Exception):
     """Wraps an error raised while a decode forward is recorded into a graph."""
 
@@ -162,6 +280,13 @@ class HybridEngineRolloutConfig(RolloutConfig):
     batch. It sizes the cache and the captured graphs, so it is set per rollout,
     not per call.
 
+    ``return_log_probs`` records the log-probability of every generated token,
+    after temperature, in ``RolloutBatch.rollout_log_probs``. It selects the
+    decode graph (the batch-of-one step kernel picks tokens inside the graph and
+    returns no logits), so it is also set per rollout. Sampling with it requires
+    ``top_p=1`` and ``top_k<=0``, since a training forward cannot reproduce the
+    truncated distribution.
+
     ``align_decode_fronts`` is opt-in. When false, continuous batching keeps
     the existing equal-width padded layout. Requests may still have different
     effective lengths in their attention masks, but their physical decode
@@ -208,6 +333,7 @@ class HybridEngineRolloutConfig(RolloutConfig):
     use_segki: bool = False
     graph_capture_batch_sizes: Optional[Tuple[int, ...]] = None
     continuous_batch_size: Optional[int] = None
+    return_log_probs: bool = False
 
 
 @dataclass
@@ -305,6 +431,7 @@ class HybridEngineRollout(RolloutEngine):
                                                        or not isinstance(self.continuous_batch_size, int)
                                                        or self.continuous_batch_size <= 0):
             raise ValueError("continuous_batch_size must be a positive integer or None")
+        self.return_log_probs = bool(getattr(cfg, 'return_log_probs', False)) if cfg else False
         self._last_profile = None
         self._continuous_graph_state = None
         self._static_graph_state = None
@@ -372,12 +499,24 @@ class HybridEngineRollout(RolloutEngine):
 
     @torch.no_grad()
     def generate(self, request: RolloutRequest, sampling: SamplingConfig) -> RolloutBatch:
+        self._check_log_prob_sampling(sampling)
         # Once per call is enough: the ranks then run the same forwards and draw the same samples.
         self._sync_rng_across_tp()
         with _full_vocabulary_logits(self.engine.module):
             if self.continuous_batch_size is not None:
                 return self._generate_continuous(request, sampling, self.continuous_batch_size)
             return self._generate_batched(request, sampling)
+
+    def _check_log_prob_sampling(self, sampling):
+        """Reject sampling settings whose log-probs a training forward cannot reproduce."""
+        if not self.return_log_probs:
+            return
+        if sampling.temperature > 0.0 and (sampling.top_p < 1.0 or sampling.top_k > 0):
+            raise ValueError("return_log_probs requires top_p=1 and top_k<=0 when sampling")
+        repetition_penalty = self._repetition_penalty(self.engine.module)
+        if repetition_penalty != 1.0:
+            logger.warning_once(f"HybridEngineRollout: return_log_probs with repetition_penalty={repetition_penalty}: "
+                                "a training forward cannot reproduce the recorded log-probs")
 
     def _tensor_parallel_size(self):
         """Return the AutoTP size from the engine, or from DeepSpeed's tensor-parallel group for wrapped engines."""
@@ -512,13 +651,23 @@ class HybridEngineRollout(RolloutEngine):
             _cfg = getattr(module, "config", None)
             layer_types = getattr(getattr(_cfg, "text_config", _cfg), "layer_types", None) or []
             needs_pad_fallback = module._ki_prompt_padded and ("linear_attention" in layer_types or self.use_segki)
+            log_probs = None
             if use_graph_capture and not needs_pad_fallback:
-                output_ids = self._generate_graph(prompt_ids, prompt_attn, max_new_tokens, pad_token_id, module,
-                                                  device, sampling)
+                output_ids, log_probs = self._generate_graph(prompt_ids, prompt_attn, max_new_tokens, pad_token_id,
+                                                             module, device, sampling)
             else:
                 generate_kwargs = self._generation_kwargs(sampling, prompt_attn, pad_token_id,
                                                           module if self.adaptive_prefill else None)
+                recorder = None
+                if self.return_log_probs:
+                    # output_scores would keep a [batch, vocab] tensor per step until generate() returns; the
+                    # recorder keeps only each sampled token's log-prob.
+                    from transformers import LogitsProcessorList
+                    recorder = _SampledLogProbRecorder(generate_kwargs["temperature"])
+                    generate_kwargs["logits_processor"] = LogitsProcessorList([recorder])
                 output_ids = module.generate(prompt_ids, **generate_kwargs)
+                if recorder is not None:
+                    log_probs = recorder.finish(output_ids[:, -1:])
         finally:
             for handle in shared_prefill_handles:
                 handle.remove()
@@ -550,10 +699,15 @@ class HybridEngineRollout(RolloutEngine):
             prompt_valid = request.prompt_attention_mask[i // n if B > 1 else 0]
             attention_mask[i, :prompt_len] = prompt_valid
 
+        rollout_log_probs = None
+        if self.return_log_probs:
+            # Positions after a row's first EOS hold padding, not generated tokens.
+            rollout_log_probs = log_probs.float() * response_attn.to(log_probs.device)
         rollout_batch = RolloutBatch(
             input_ids=output_ids,
             attention_mask=attention_mask,
             response_start_idx=torch.full((total, ), response_start, dtype=torch.long, device=device),
+            rollout_log_probs=rollout_log_probs,
         )
 
         if self.enable_profiling:
@@ -604,7 +758,6 @@ class HybridEngineRollout(RolloutEngine):
         greedy decoding. Completed rows retire immediately and pending prompts
         prefill into the released rows before the next decode step.
         """
-        select_next_tokens = self._token_selector(sampling)
         profile = self._start_continuous_profile() if self.enable_profiling else None
         original_request = request
         batch_size = request.prompt_ids.shape[0]
@@ -774,13 +927,15 @@ class HybridEngineRollout(RolloutEngine):
             for index in range(batch_size))
         device = requests[0].prompt_ids.device
         model_dtype = next(module.parameters()).dtype
-        select_next_tokens = self._token_selector(sampling)
-        repetition_penalty = self._repetition_penalty(module)
+        selector = _TokenSelector(sampling, self._repetition_penalty(module, prepared_generation_config),
+                                  max_batch_size, self.return_log_probs)
 
         scheduler_start = self._profile_start(profile)
         scheduler = ContinuousBatchScheduler(max_batch_size, sampling.max_new_tokens)
         request_by_id = {}
         responses = {}
+        # With return_log_probs, the log-prob of every token in responses, as [1, 1] tensors.
+        response_log_probs = {}
         request_order = (sorted(range(len(requests)), key=lambda request_id: -prompt_lengths[request_id])
                          if align_decode_fronts else range(len(requests)))
         for request_id in request_order:
@@ -788,6 +943,7 @@ class HybridEngineRollout(RolloutEngine):
             scheduler.submit(ContinuousBatchRequest(request_id))
             request_by_id[request_id] = request
             responses[request_id] = []
+            response_log_probs[request_id] = []
         self._profile_end(profile, "scheduler_overhead_ms", scheduler_start)
 
         cache_start = self._profile_start(profile)
@@ -805,6 +961,7 @@ class HybridEngineRollout(RolloutEngine):
             "decode_steps": 0,
         }
         next_tokens = {}
+        next_log_probs = {}
         logical_positions = dict(prompt_lengths)
         cache_position = prompt_len
         span_starts = [0] * max_batch_size
@@ -823,6 +980,7 @@ class HybridEngineRollout(RolloutEngine):
             if survivor_count:
                 if update.retired:
                     cache.compact(keep_slots)
+                    selector.keep(keep_slots)
                     identity = torch.arange(survivor_count, dtype=torch.long, device=device)
                     if not torch.equal(keep_slots, identity):
                         survivor_attention = attention_mask.index_select(0, keep_slots).clone()
@@ -883,7 +1041,7 @@ class HybridEngineRollout(RolloutEngine):
             self._profile_end(profile, "cache_management_overhead_ms", cache_start)
             if survivor_count and cache_position >= max_cache_len:
                 raise self._continuous_cache_exhaustion_error(max_cache_len)
-            admitted_tokens = self._continuous_prefill(
+            admitted_tokens, admitted_log_probs = self._continuous_prefill(
                 module,
                 StaticCache,
                 cache,
@@ -898,13 +1056,14 @@ class HybridEngineRollout(RolloutEngine):
                 sampling,
                 align_decode_fronts,
                 profile,
-                generation_config=prepared_generation_config,
+                selector=selector,
             )
             if align_decode_fronts:
                 for admitted, target_row in zip(update.admitted, update.admitted_slots):
                     span_starts[target_row] = cache_position - prompt_lengths[admitted.request_id]
 
             decoded_tokens = {}
+            decoded_log_probs = {}
             if survivor_count:
                 survivor_ids = update.active_ids[:survivor_count]
                 decode_input = torch.cat([next_tokens[request_id] for request_id in survivor_ids], dim=0)
@@ -929,25 +1088,22 @@ class HybridEngineRollout(RolloutEngine):
                     position_ids=position_ids,
                 )
                 self._profile_end(profile, "decode_forward_ms", decode_start, count="num_decode_forwards")
-                decoded = self._continuous_next_tokens(
-                    output.logits[:, -1, :],
-                    survivor_ids,
-                    request_by_id,
-                    responses,
-                    module,
-                    select_next_tokens,
-                    generation_config=prepared_generation_config,
-                )
+                decoded, log_probs = selector(output.logits[:, -1, :])
                 stats["decode_steps"] += 1
                 decoded_tokens = dict(zip(survivor_ids, decoded.split(1, dim=0)))
+                if log_probs is not None:
+                    decoded_log_probs = dict(zip(survivor_ids, log_probs.split(1, dim=0)))
                 for request_id in survivor_ids:
                     logical_positions[request_id] += 1
 
             next_tokens = decoded_tokens | admitted_tokens
+            next_log_probs = decoded_log_probs | admitted_log_probs
             finished_ids = []
             for request_id in update.active_ids:
                 token = next_tokens[request_id]
                 responses[request_id].append(token)
+                if self.return_log_probs:
+                    response_log_probs[request_id].append(next_log_probs[request_id])
                 if self._is_eos(token):
                     finished_ids.append(request_id)
 
@@ -961,7 +1117,7 @@ class HybridEngineRollout(RolloutEngine):
         stats["cache_memory_bytes"] = self._continuous_cache_memory_bytes(cache, attention_mask, write_positions)
         generation_end = self._profile_start(profile)
         post_processing_start = generation_end
-        output = self._build_continuous_batch(original_request, responses)
+        output = self._build_continuous_batch(original_request, responses, response_log_probs)
         post_processing_end = self._profile_end(profile, None, post_processing_start)
         if profile_accelerator is not None:
             profile_accelerator.synchronize()
@@ -1018,15 +1174,18 @@ class HybridEngineRollout(RolloutEngine):
         if max_positions is not None and max_cache_len > max_positions:
             raise ValueError("continuous batching cache exceeds the model maximum position embeddings")
         model_dtype = next(module.parameters()).dtype
-        select_next_tokens = self._token_selector(sampling)
-        repetition_penalty = self._repetition_penalty(module)
+        selector = _TokenSelector(sampling, self._repetition_penalty(module, generation_config), max_batch_size,
+                                  self.return_log_probs)
         scheduler = ContinuousBatchScheduler(max_batch_size, sampling.max_new_tokens)
         request_by_id = {}
         responses = {}
+        # With return_log_probs, the log-prob of every token in responses, as [1, 1] tensors.
+        response_log_probs = {}
         for request_id, request in enumerate(requests):
             scheduler.submit(ContinuousBatchRequest(request_id))
             request_by_id[request_id] = request
             responses[request_id] = []
+            response_log_probs[request_id] = []
 
         state = self._get_continuous_graph_state(module, max_batch_size, max_cache_len, device, model_dtype,
                                                  DeepSpeedStaticCache)
@@ -1056,6 +1215,7 @@ class HybridEngineRollout(RolloutEngine):
         slot_by_request = {}
         write_positions = {}
         next_tokens = {}
+        next_log_probs = {}
         update = scheduler.schedule()
         while update.active:
             if profile is not None:
@@ -1081,7 +1241,7 @@ class HybridEngineRollout(RolloutEngine):
                 bucket_prefill = self.adaptive_prefill and (
                     any(prompt_lengths[i] != prompt_len for i in admitted_ids) or
                     (self.prefill_max_tokens is not None and len(admitted_ids) * prompt_len > self.prefill_max_tokens))
-                admitted_tokens = self._continuous_prefill(
+                admitted_tokens, admitted_log_probs = self._continuous_prefill(
                     module,
                     StaticCache,
                     cache,
@@ -1097,9 +1257,10 @@ class HybridEngineRollout(RolloutEngine):
                     profile=profile,
                     align_decode_fronts=bucket_prefill,
                     target_slots=tuple(admitted_slots),
-                    generation_config=generation_config,
+                    selector=selector,
                 )
                 next_tokens.update(admitted_tokens)
+                next_log_probs.update(admitted_log_probs)
                 # The eager prefill can re-allocate a parameter or buffer that the captured
                 # buckets still read, so a changed signature drops their graphs on every rank.
                 post_prefill_signature = self._graph_signature(module,
@@ -1152,18 +1313,15 @@ class HybridEngineRollout(RolloutEngine):
                 decode_logits = torch.cat(
                     [decode_logits_all[slot_by_request[request_id], -1, :].unsqueeze(0) for request_id in decode_ids],
                     dim=0)
-                decoded = self._continuous_next_tokens(
-                    decode_logits,
-                    decode_ids,
-                    request_by_id,
-                    responses,
-                    module,
-                    select_next_tokens,
-                    generation_config=generation_config,
-                )
+                decode_slots = torch.tensor([slot_by_request[request_id] for request_id in decode_ids],
+                                            dtype=torch.long,
+                                            device=device)
+                decoded, log_probs = selector(decode_logits, decode_slots)
                 for request_id, token in zip(decode_ids, decoded.split(1, dim=0)):
                     decoded_tokens[request_id] = token
                     write_positions[request_id] += 1
+                if log_probs is not None:
+                    next_log_probs.update(zip(decode_ids, log_probs.split(1, dim=0)))
                 live_rows = len(decode_ids)
                 stats["decode_steps"] += 1
                 stats["decode_bucket_steps"] += 1
@@ -1178,6 +1336,8 @@ class HybridEngineRollout(RolloutEngine):
             for request_id in update.active_ids:
                 token = next_tokens[request_id]
                 responses[request_id].append(token)
+                if self.return_log_probs:
+                    response_log_probs[request_id].append(next_log_probs[request_id])
                 if self._is_eos(token):
                     finished_ids.append(request_id)
 
@@ -1191,7 +1351,7 @@ class HybridEngineRollout(RolloutEngine):
         stats["cache_memory_bytes"] = self._continuous_cache_memory_bytes(cache, static_attention,
                                                                           static_write_positions)
         generation_end = self._profile_start(profile)
-        output = self._build_continuous_batch(original_request, responses)
+        output = self._build_continuous_batch(original_request, responses, response_log_probs)
         post_processing_end = self._profile_end(profile, None, generation_end)
         if profile_accelerator is not None:
             profile_accelerator.synchronize()
@@ -1660,9 +1820,13 @@ class HybridEngineRollout(RolloutEngine):
                             align_decode_fronts=False,
                             profile=None,
                             target_slots=None,
-                            generation_config=None):
+                            selector=None):
+        """Prefill the admitted requests into ``target_slots`` and pick their first tokens with ``selector``.
+
+        Returns the first tokens and, with log-probs, their log-probs, keyed by request id.
+        """
         if not update.admitted:
-            return {}
+            return {}, {}
 
         if target_slots is None:
             target_slots = update.admitted_slots
@@ -1675,7 +1839,7 @@ class HybridEngineRollout(RolloutEngine):
                 [request_by_id[request_id].prompt_attention_mask for request_id in admitted_ids], dim=0)
             prompt_len = prompt_ids.shape[1]
             prefill_start = self._profile_start(profile)
-            prefill_tokens, prefill_cache = self._continuous_prefill_cache(
+            prefill_tokens, prefill_log_probs, prefill_cache = self._continuous_prefill_cache(
                 module,
                 static_cache_type,
                 prompt_ids,
@@ -1683,7 +1847,8 @@ class HybridEngineRollout(RolloutEngine):
                 model_dtype,
                 device,
                 sampling,
-                generation_config=generation_config,
+                selector,
+                torch.tensor(target_slots, dtype=torch.long, device=device),
             )
             self._profile_end(profile, "prefill_forward_ms", prefill_start, count="num_prefill_forwards")
             cache_copy_start = self._profile_start(profile)
@@ -1701,9 +1866,12 @@ class HybridEngineRollout(RolloutEngine):
                 attention_mask[target_row, cache_start:cache_position].copy_(prompt_attention[source_row])
                 write_positions[target_row] = cache_position
             self._profile_end(profile, "cache_management_overhead_ms", cache_copy_start)
-            return dict(zip(admitted_ids, prefill_tokens.split(1, dim=0)))
+            admitted_log_probs = ({} if prefill_log_probs is None else dict(
+                zip(admitted_ids, prefill_log_probs.split(1, dim=0))))
+            return dict(zip(admitted_ids, prefill_tokens.split(1, dim=0))), admitted_log_probs
 
         admitted_tokens = {}
+        admitted_log_probs = {}
         admitted = list(zip(update.admitted, target_slots))
         if self.adaptive_prefill:
             lengths = [prompt_lengths[item.request_id] for item, _ in admitted]
@@ -1717,24 +1885,28 @@ class HybridEngineRollout(RolloutEngine):
             width = max(prompt_lengths[admitted[row][0].request_id] for row in bucket)
             prompt_ids = torch.full((len(bucket), width), pad_token_id, dtype=torch.long, device=device)
             prompt_attention = torch.zeros_like(prompt_ids)
-            prompt_requests = {}
+            history = []
             for source_row, row in enumerate(bucket):
                 item, _ = admitted[row]
                 request = request_by_id[item.request_id]
                 length = prompt_lengths[item.request_id]
                 prompt_ids[source_row, -length:] = request.prompt_ids[0, request.prompt_attention_mask[0].bool()]
                 prompt_attention[source_row, -length:] = 1
-                prompt_requests[source_row] = request
+                history.append(request)
             prefill_start = self._profile_start(profile)
-            prefill_tokens, prefill_cache = self._continuous_prefill_cache(module,
-                                                                           static_cache_type,
-                                                                           prompt_ids,
-                                                                           prompt_attention,
-                                                                           model_dtype,
-                                                                           device,
-                                                                           sampling,
-                                                                           prompt_requests=prompt_requests,
-                                                                           generation_config=generation_config)
+            prefill_tokens, prefill_log_probs, prefill_cache = self._continuous_prefill_cache(
+                module,
+                static_cache_type,
+                prompt_ids,
+                prompt_attention,
+                model_dtype,
+                device,
+                sampling,
+                selector,
+                torch.tensor([admitted[row][1] for row in bucket], dtype=torch.long, device=device),
+                # Trimming the model input must not trim the repetition-penalty history.
+                history_ids=torch.cat([request.prompt_ids for request in history], dim=0),
+                history_mask=torch.cat([request.prompt_attention_mask for request in history], dim=0))
             self._profile_end(profile, "prefill_forward_ms", prefill_start, count="num_prefill_forwards")
             cache_copy_start = self._profile_start(profile)
             for source_row, row in enumerate(bucket):
@@ -1744,6 +1916,8 @@ class HybridEngineRollout(RolloutEngine):
                 if cache_start < 0:
                     raise ValueError("continuous batching prompt does not fit behind the decode front")
                 admitted_tokens[item.request_id] = prefill_tokens[source_row:source_row + 1]
+                if prefill_log_probs is not None:
+                    admitted_log_probs[item.request_id] = prefill_log_probs[source_row:source_row + 1]
                 for layer_idx in range(self._cache_layer_count(prefill_cache)):
                     keys, values = self._cache_layer_tensors(prefill_cache, layer_idx)
                     target_layer = self._continuous_cache_layer(cache, layer_idx, keys, values,
@@ -1754,7 +1928,7 @@ class HybridEngineRollout(RolloutEngine):
                 attention_mask[target_row, cache_start:cache_position].fill_(1)
                 write_positions[target_row] = cache_position
             self._profile_end(profile, "cache_management_overhead_ms", cache_copy_start)
-        return admitted_tokens
+        return admitted_tokens, admitted_log_probs
 
     @staticmethod
     def _continuous_cache_memory_bytes(cache, attention_mask, write_positions):
@@ -1865,10 +2039,17 @@ class HybridEngineRollout(RolloutEngine):
                                   model_dtype,
                                   device,
                                   sampling,
-                                  prompt_requests=None,
-                                  generation_config=None):
+                                  selector,
+                                  rows,
+                                  history_ids=None,
+                                  history_mask=None):
+        """Prefill ``prompt_ids`` and pick the first tokens of cache ``rows``, starting their penalty history from
+        ``history_ids`` (the prompts by default). Returns the tokens, their log-probs or ``None``, and the cache."""
+        if history_ids is None:
+            history_ids, history_mask = prompt_ids, prompt_attention
         position_ids = self._prefill_position_ids(prompt_attention)
         if getattr(module, "_supports_cache_class", None) is None:
+            select_from_logits = self.adaptive_prefill or self.return_log_probs or selector.repetition_penalty != 1.0
             pad_token_id = self.tokenizer.pad_token_id
             if pad_token_id is None:
                 pad_token_id = self.tokenizer.eos_token_id
@@ -1881,13 +2062,14 @@ class HybridEngineRollout(RolloutEngine):
                 pad_token_id=pad_token_id,
                 return_dict_in_generate=True,
                 **self._hf_sampling_kwargs(sampling),
+                # The selector picks the token itself when it keeps a penalty history or records log-probs.
                 **({
                     "output_logits": True
-                } if self.adaptive_prefill else {}),
+                } if select_from_logits else {}),
             )
             prefill_cache = prefill_output.past_key_values
-            if not self.adaptive_prefill:
-                return prefill_output.sequences[:, -1:], prefill_cache
+            if not select_from_logits:
+                return prefill_output.sequences[:, -1:], None, prefill_cache
             logits = prefill_output.logits[-1]
         else:
             prompt_len = prompt_ids.shape[1]
@@ -1904,21 +2086,8 @@ class HybridEngineRollout(RolloutEngine):
                 **self._last_logits_kwargs(module),
             )
             logits = prefill_output.logits[:, -1, :]
-        request_ids = range(prompt_ids.shape[0])
-        if prompt_requests is None:
-            prompt_requests = {
-                row: RolloutRequest(prompt_ids[row:row + 1], prompt_attention[row:row + 1])
-                for row in request_ids
-            }
-        # Trimming model input must not trim HF's repetition-penalty history.
-        next_tokens = self._continuous_next_tokens(logits,
-                                                   request_ids,
-                                                   prompt_requests,
-                                                   dict.fromkeys(request_ids, ()),
-                                                   module,
-                                                   self._token_selector(sampling),
-                                                   generation_config=generation_config)
-        return next_tokens, prefill_cache
+        next_tokens, log_probs = selector.first(logits, history_ids, history_mask, rows)
+        return next_tokens, log_probs, prefill_cache
 
     @staticmethod
     def _repetition_penalty(module, generation_config=None):
@@ -1938,47 +2107,6 @@ class HybridEngineRollout(RolloutEngine):
         except (TypeError, ValueError):
             return False
         return True
-
-    @classmethod
-    def _apply_repetition_penalty(cls, logits, input_ids, repetition_penalty, prompt_attention_mask=None):
-        """Penalize the tokens of ``input_ids`` in last-position ``logits``, without changing ``logits``.
-
-        generate() applies the penalty in float32, before the sampling warpers, so it shapes the sampled distribution.
-        """
-        if repetition_penalty == 1.0:
-            return logits
-        logits = logits.float()
-        if prompt_attention_mask is not None and cls._repetition_penalty_ignores_padding():
-            from transformers import RepetitionPenaltyLogitsProcessor
-
-            padding_lengths = prompt_attention_mask.ne(0).int().argmax(dim=1)
-            return RepetitionPenaltyLogitsProcessor(repetition_penalty,
-                                                    prompt_ignore_length=padding_lengths)(input_ids, logits)
-        scores = logits.gather(1, input_ids)
-        scores = torch.where(scores < 0, scores * repetition_penalty, scores / repetition_penalty)
-        return logits.scatter(1, input_ids, scores)
-
-    @classmethod
-    def _continuous_next_tokens(cls,
-                                logits,
-                                request_ids,
-                                request_by_id,
-                                responses,
-                                module,
-                                select_next_tokens,
-                                generation_config=None):
-        repetition_penalty = cls._repetition_penalty(module, generation_config)
-        if repetition_penalty != 1.0:
-            logits = torch.cat([
-                cls._apply_repetition_penalty(
-                    logits[row:row + 1],
-                    torch.cat((request_by_id[request_id].prompt_ids, *responses[request_id]), dim=1),
-                    repetition_penalty,
-                    request_by_id[request_id].prompt_attention_mask,
-                ) for row, request_id in enumerate(request_ids)
-            ],
-                               dim=0)
-        return select_next_tokens(logits)
 
     @staticmethod
     def _prefill_position_ids(attention_mask):
@@ -2080,7 +2208,7 @@ class HybridEngineRollout(RolloutEngine):
             return layer.keys, layer.values
         return cache.key_cache[layer_idx], cache.value_cache[layer_idx]
 
-    def _build_continuous_batch(self, request, responses):
+    def _build_continuous_batch(self, request, responses, response_log_probs=None):
         response_ids = [torch.cat(responses[index], dim=1) for index in range(request.prompt_ids.shape[0])]
         max_response_len = max(response.shape[1] for response in response_ids)
         pad_token_id = self.tokenizer.pad_token_id
@@ -2113,6 +2241,13 @@ class HybridEngineRollout(RolloutEngine):
         input_ids = torch.cat(input_rows, dim=0)
         attention_mask = torch.cat(attention_rows, dim=0)
         response_start = request.prompt_ids.shape[1]
+        rollout_log_probs = None
+        if self.return_log_probs:
+            rollout_log_probs = torch.zeros((len(response_ids), max_response_len), device=input_ids.device)
+            for index in range(len(response_ids)):
+                if response_log_probs[index]:
+                    row = torch.cat(response_log_probs[index], dim=1)
+                    rollout_log_probs[index, :row.shape[1]] = row[0].float()
         return RolloutBatch(
             input_ids=input_ids,
             attention_mask=attention_mask,
@@ -2120,6 +2255,7 @@ class HybridEngineRollout(RolloutEngine):
                                           response_start,
                                           dtype=torch.long,
                                           device=input_ids.device),
+            rollout_log_probs=rollout_log_probs,
         )
 
     def _zero3_work_remaining(self):
@@ -2210,39 +2346,6 @@ class HybridEngineRollout(RolloutEngine):
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _token_selector(sampling):
-        """Return a function that picks the next tokens ``[B, 1]`` from last-position logits ``[B, V]``.
-
-        Tokens are picked after each forward or graph replay, outside any
-        captured graph. Sampling applies Hugging Face's temperature, top-k and
-        top-p warpers in the order ``generate()`` applies them, so every path
-        draws from the same distribution as ``generate()``.
-        """
-        if sampling.temperature <= 0.0:
-            return lambda logits: logits.argmax(dim=-1, keepdim=True)
-
-        from transformers.generation.logits_process import (TemperatureLogitsWarper, TopKLogitsWarper,
-                                                            TopPLogitsWarper)
-
-        warpers = []
-        if sampling.temperature != 1.0:
-            warpers.append(TemperatureLogitsWarper(sampling.temperature))
-        if sampling.top_k > 0:
-            warpers.append(TopKLogitsWarper(top_k=sampling.top_k))
-        if sampling.top_p < 1.0:
-            warpers.append(TopPLogitsWarper(top_p=sampling.top_p))
-
-        def sample(logits):
-            # generate() also warps and samples in float32.
-            scores = logits.float()
-            for warper in warpers:
-                # The warpers read only the scores, not the generated ids.
-                scores = warper(None, scores)
-            return torch.multinomial(torch.softmax(scores, dim=-1), num_samples=1)
-
-        return sample
-
-    @staticmethod
     def _hf_sampling_kwargs(sampling):
         """Hugging Face ``generate()`` arguments for ``sampling``; ``temperature <= 0`` is greedy."""
         if sampling.temperature <= 0.0:
@@ -2255,7 +2358,10 @@ class HybridEngineRollout(RolloutEngine):
         }
 
     def _generate_graph(self, prompt_ids, prompt_attn, max_new_tokens, pad_token_id, module, device, sampling):
-        """Decode with DeepSpeedStaticCache + graph capture, greedy or sampled per ``sampling``."""
+        """Decode with DeepSpeedStaticCache + graph capture, greedy or sampled per ``sampling``.
+
+        Returns the prompt and response ids, and with ``return_log_probs`` the log-prob of each response token.
+        """
         from transformers import StaticCache
         from deepspeed.utils.static_cache import DSStaticGDNSlot
 
@@ -2268,25 +2374,33 @@ class HybridEngineRollout(RolloutEngine):
         eos_token_ids = self._eos_token_ids()
         eos_ids = torch.tensor(eos_token_ids, dtype=torch.long, device=device) if eos_token_ids else None
         model_dtype = next(module.parameters()).dtype
-        select_next_tokens = self._token_selector(sampling)
-        repetition_penalty = self._repetition_penalty(module)
+        selector = _TokenSelector(sampling, self._repetition_penalty(module), batch_size, self.return_log_probs)
         output_ids = [prompt_ids]
+        log_probs = []
 
-        # The repetition penalty reads the tokens emitted so far from output_ids,
-        # so append each token only after next_tokens() has selected it.
+        def keep_log_probs(tokens, token_log_probs):
+            if token_log_probs is not None:
+                log_probs.append(token_log_probs)
+            return tokens
+
         def next_tokens(logits):
-            if repetition_penalty != 1.0:
-                logits = self._apply_repetition_penalty(logits, torch.cat(output_ids, dim=1), repetition_penalty,
-                                                        prompt_attn)
-            return select_next_tokens(logits)
+            return keep_log_probs(*selector(logits))
+
+        def pad_log_probs(width):
+            if self.return_log_probs:
+                log_probs.append(torch.zeros((batch_size, width), device=device))
+
+        def graph_output():
+            return torch.cat(output_ids, dim=1), torch.cat(log_probs, dim=1) if self.return_log_probs else None
 
         # Hybrid models take a per-type mask dict (GDN must see None; a 2D
         # mask corrupts its conv-state init); standard models take a tensor.
         is_hybrid = "linear_attention" in (getattr(getattr(module.config, "text_config", module.config), "layer_types",
                                                    None) or [])
         # The b=1 step kernel picks the greedy token inside the graph, where no
-        # repetition penalty is applied.
-        use_step_kernel = batch_size == 1 and sampling.temperature <= 0.0 and repetition_penalty == 1.0
+        # repetition penalty is applied and no logits are left to record log-probs from.
+        use_step_kernel = (batch_size == 1 and sampling.temperature <= 0.0 and selector.repetition_penalty == 1.0
+                           and not self.return_log_probs)
         state = self._get_static_graph_state(module, batch_size, max_len, device, model_dtype, is_hybrid,
                                              use_step_kernel)
 
@@ -2331,7 +2445,7 @@ class HybridEngineRollout(RolloutEngine):
                 prefill_cache = self._create_prefill_cache(StaticCache, module.config, batch_size, max_len, device,
                                                            model_dtype)
             prefill_out = run_prefill(prefill_cache)
-        next_token = next_tokens(prefill_out.logits[:, -1, :])
+        next_token = keep_log_probs(*selector.first(prefill_out.logits[:, -1, :], prompt_ids, prompt_attn))
         output_ids.append(next_token)
 
         # --- Copy prefill KV into the decode cache ---
@@ -2422,8 +2536,9 @@ class HybridEngineRollout(RolloutEngine):
                     if remaining > 0:
                         output_ids.append(
                             torch.full((batch_size, remaining), pad_token_id, dtype=torch.long, device=device))
+                        pad_log_probs(remaining)
                     break
-            return torch.cat(output_ids, dim=1)
+            return graph_output()
 
         # Full-step graph requires the step kernel to actually be in the
         # graph: mounting is conditional (b=1, CUDA bf16 logits), and a
@@ -2445,12 +2560,13 @@ class HybridEngineRollout(RolloutEngine):
                 for r in (first_eos < resp.shape[1]).nonzero(as_tuple=True)[0].tolist():
                     full_token_buf[r, prompt_len + first_eos[r].item() + 1:] = pad_token_id
             gen_ids = full_token_buf[:, prompt_len:prompt_len + max_new_tokens]
-            return torch.cat([prompt_ids, gen_ids], dim=1)
+            return torch.cat([prompt_ids, gen_ids], dim=1), None
 
         eos_mask = torch.zeros(batch_size, dtype=torch.bool, device=device)
         for step in range(max_new_tokens - 1):
             if eos_mask.all():
                 output_ids.append(torch.full((batch_size, 1), pad_token_id, dtype=torch.long, device=device))
+                pad_log_probs(1)
                 continue
             static_token.copy_(next_token)
             pos = prompt_len + step
@@ -2461,7 +2577,7 @@ class HybridEngineRollout(RolloutEngine):
             output_ids.append(next_token)
             if eos_ids is not None:
                 eos_mask |= torch.isin(next_token.view(1), eos_ids)
-        return torch.cat(output_ids, dim=1)
+        return graph_output()
 
     def _get_static_graph_state(self, module, batch_size, max_len, device, model_dtype, is_hybrid, use_step_kernel):
         """Return the fixed-batch decode state for this shape, reset for a new prompt.

@@ -8,6 +8,7 @@ the transformer inference extension are available.
 """
 
 import gc
+import math
 import weakref
 from types import MethodType, SimpleNamespace
 from contextlib import contextmanager, nullcontext
@@ -29,6 +30,7 @@ from deepspeed.runtime.rollout.hybrid_engine_rollout import (
     HybridEngineRollout,
     HybridEngineRolloutConfig,
     _GlobalEosStoppingCriteria,
+    _TokenSelector,
     _full_vocabulary_logits,
     _disable_autocast_weight_cache,
 )
@@ -1445,85 +1447,61 @@ def test_continuous_generation_refills_padded_prompts_after_trim():
     assert rollout.get_last_continuous_stats()["trim_count"] > 0
 
 
-def _argmax(logits):
-    return logits.argmax(dim=-1, keepdim=True)
+_GREEDY = SamplingConfig(max_new_tokens=1, temperature=0)
 
 
-def test_continuous_generation_applies_repetition_penalty():
-    request = RolloutRequest(torch.tensor([[0]]), torch.ones((1, 1), dtype=torch.long))
-    responses = {0: [torch.tensor([[0]])]}
-    module = SimpleNamespace(generation_config=SimpleNamespace(repetition_penalty=1.5))
-
+def test_token_selector_applies_repetition_penalty():
     # Pin the real-model regression: a bare argmax would select the repeated
     # token 0, while Transformers' repetition processor must select token 1.
-    next_tokens = HybridEngineRollout._continuous_next_tokens(
-        torch.tensor([[6.0, 5.0]]),
-        (0, ),
-        {0: request},
-        responses,
-        module,
-        _argmax,
-    )
+    tokens, _ = _TokenSelector(_GREEDY, repetition_penalty=1.5).first(torch.tensor([[6.0, 5.0]]), torch.tensor([[0]]))
 
-    assert next_tokens.tolist() == [[1]]
+    assert tokens.tolist() == [[1]]
 
 
-def test_continuous_generation_treats_none_repetition_penalty_as_one():
-    request = RolloutRequest(torch.tensor([[0]]), torch.ones((1, 1), dtype=torch.long))
-    responses = {0: [torch.tensor([[0]])]}
+def test_repetition_penalty_treats_none_as_one():
     module = SimpleNamespace(generation_config=SimpleNamespace(repetition_penalty=None))
 
-    next_tokens = HybridEngineRollout._continuous_next_tokens(
-        torch.tensor([[6.0, 5.0]]),
-        (0, ),
-        {0: request},
-        responses,
-        module,
-        _argmax,
-    )
-
-    assert next_tokens.tolist() == [[0]]
+    assert HybridEngineRollout._repetition_penalty(module) == 1.0
 
 
-def test_continuous_sampling_applies_repetition_penalty_before_warpers():
-    request = RolloutRequest(torch.tensor([[0]]), torch.ones((1, 1), dtype=torch.long))
-    responses = {0: [torch.tensor([[0]])]}
-    module = SimpleNamespace(generation_config=SimpleNamespace(repetition_penalty=1.5))
-    select = HybridEngineRollout._token_selector(SamplingConfig(max_new_tokens=1, temperature=1.0, top_k=1))
+def test_token_selector_applies_repetition_penalty_before_warpers():
+    selector = _TokenSelector(SamplingConfig(max_new_tokens=1, temperature=1.0, top_k=1), repetition_penalty=1.5)
 
     # generate() penalizes first: token 0 drops from 6 to 4, so top-k 1 keeps only token 1. Warping first would
     # keep only token 0.
-    next_tokens = HybridEngineRollout._continuous_next_tokens(
-        torch.tensor([[6.0, 5.0]]),
-        (0, ),
-        {0: request},
-        responses,
-        module,
-        select,
-    )
+    tokens, _ = selector.first(torch.tensor([[6.0, 5.0]]), torch.tensor([[0]]))
 
-    assert next_tokens.tolist() == [[1]]
+    assert tokens.tolist() == [[1]]
 
 
-def test_continuous_generation_applies_repetition_penalty_in_float32():
-    request = RolloutRequest(torch.tensor([[0]]), torch.ones((1, 1), dtype=torch.long))
-    responses = {0: [torch.tensor([[0]])]}
-    module = SimpleNamespace(generation_config=SimpleNamespace(repetition_penalty=1.5))
+def test_token_selector_applies_repetition_penalty_in_float32():
     logits = torch.tensor([[6.03125, 4.03125]], dtype=torch.bfloat16)
 
     # generate() penalizes in float32: token 0 drops to 4.0208, below token 1. In bf16 it would round up to 4.03125,
     # tying with token 1, and argmax would keep token 0.
-    next_tokens = HybridEngineRollout._continuous_next_tokens(
-        logits,
-        (0, ),
-        {0: request},
-        responses,
-        module,
-        _argmax,
-    )
+    tokens, _ = _TokenSelector(_GREEDY, repetition_penalty=1.5).first(logits, torch.tensor([[0]]))
 
-    assert next_tokens.tolist() == [[1]]
+    assert tokens.tolist() == [[1]]
     assert logits.tolist() == [[6.03125, 4.03125]]
+
+
+def test_token_selector_keeps_each_rows_history():
+    # Two cache rows of four; row 2's prompt holds token 0 and row 3's holds token 2.
+    selector = _TokenSelector(_GREEDY, repetition_penalty=1.5, num_rows=4)
+    logits = torch.tensor([[6.0, 5.0, 0.0], [6.0, 5.0, 0.0]])
+    rows = torch.tensor([2, 3])
+
+    tokens, _ = selector.first(logits, torch.tensor([[0], [2]]), rows=rows)
+    assert tokens.tolist() == [[1], [0]]
+    # Each pick joins its row's history: row 2 now penalizes 0 and 1 (4.0 beats 3.3), row 3 penalizes 0 (5.0 wins).
+    tokens, _ = selector(logits, rows)
+    assert tokens.tolist() == [[0], [1]]
+
+    # A compaction moves rows 2 and 3 to the front, histories included: the old row 2 has not seen token 2 and
+    # picks it (3.0 beats 2.7), the old row 3 has seen every token and keeps token 0 (2.7 beats 2.0).
+    selector.keep(rows)
+    tokens, _ = selector(torch.tensor([[4.0, 0.0, 3.0], [4.0, 0.0, 3.0]]))
+    assert tokens.tolist() == [[2], [0]]
 
 
 def test_continuous_prefill_applies_repetition_penalty():
@@ -1543,9 +1521,11 @@ def test_continuous_prefill_applies_repetition_penalty():
                                   cfg=HybridEngineRolloutConfig())
     prompt_ids = torch.tensor([[0, 0]])
 
-    tokens, _ = rollout._continuous_prefill_cache(rollout.engine.module, lambda *args, **kwargs: None, prompt_ids,
-                                                  torch.ones_like(prompt_ids), torch.float32, torch.device("cpu"),
-                                                  SamplingConfig(max_new_tokens=1, temperature=0))
+    sampling = SamplingConfig(max_new_tokens=1, temperature=0)
+    selector = _TokenSelector(sampling, rollout._repetition_penalty(rollout.engine.module))
+    tokens, _, _ = rollout._continuous_prefill_cache(rollout.engine.module, lambda *args, **kwargs: None, prompt_ids,
+                                                     torch.ones_like(prompt_ids), torch.float32, torch.device("cpu"),
+                                                     sampling, selector, None)
 
     assert tokens.tolist() == [[1]]
 
@@ -1572,12 +1552,11 @@ def _reference_probs(logits, temperature, top_k, top_p):
 def test_token_selector_samples_the_configured_distribution(temperature, top_k, top_p):
     logits = torch.tensor([2.0, 1.5, 1.0, 0.5, 0.0, -0.5, -1.0, -2.0])
     expected = _reference_probs(logits, temperature, top_k, top_p)
-    select = HybridEngineRollout._token_selector(
-        SamplingConfig(max_new_tokens=1, temperature=temperature, top_k=top_k, top_p=top_p))
+    select = _TokenSelector(SamplingConfig(max_new_tokens=1, temperature=temperature, top_k=top_k, top_p=top_p))
     draws = 20000
 
     torch.manual_seed(0)
-    tokens = select(logits.expand(draws, -1)).squeeze(1)
+    tokens = select(logits.expand(draws, -1))[0].squeeze(1)
 
     observed = torch.bincount(tokens, minlength=logits.numel()).float() / draws
     assert (observed[expected == 0] == 0).all(), "sampled a token outside the top-k / top-p support"
@@ -1587,9 +1566,90 @@ def test_token_selector_samples_the_configured_distribution(temperature, top_k, 
 
 def test_token_selector_is_argmax_without_temperature():
     logits = torch.tensor([[0.1, 3.0, 2.0], [5.0, -1.0, 4.9]])
-    select = HybridEngineRollout._token_selector(SamplingConfig(max_new_tokens=1, temperature=0))
+    select = _TokenSelector(SamplingConfig(max_new_tokens=1, temperature=0))
 
-    assert select(logits).tolist() == [[1], [0]]
+    assert select(logits)[0].tolist() == [[1], [0]]
+
+
+@pytest.mark.parametrize("temperature", [0.0, 0.5])
+def test_token_selector_returns_log_probs_after_temperature(temperature):
+    logits = torch.tensor([[0.1, 3.0, 2.0], [5.0, -1.0, 4.9]])
+    select = _TokenSelector(SamplingConfig(max_new_tokens=1, temperature=temperature), return_log_probs=True)
+
+    torch.manual_seed(0)
+    tokens, log_probs = select(logits)
+
+    # Greedy decoding reads the log-probs at temperature 1, as generate() scores it.
+    scale = temperature if temperature > 0 else 1.0
+    assert torch.allclose(log_probs, torch.log_softmax(logits / scale, dim=-1).gather(1, tokens))
+    assert _TokenSelector(SamplingConfig(max_new_tokens=1, temperature=temperature))(logits)[1] is None
+
+
+@pytest.mark.parametrize("top_k, top_p", [(4, 1.0), (-1, 0.9)])
+def test_log_probs_reject_truncated_sampling(top_k, top_p):
+    rollout = HybridEngineRollout(_make_engine(), _make_tokenizer(), HybridEngineRolloutConfig(return_log_probs=True))
+    request = RolloutRequest(torch.tensor([[1, 2]]), torch.ones((1, 2), dtype=torch.long))
+
+    with pytest.raises(ValueError, match="return_log_probs requires top_p=1 and top_k<=0"):
+        rollout.generate(request, SamplingConfig(max_new_tokens=2, temperature=1.0, top_k=top_k, top_p=top_p))
+
+
+@pytest.mark.parametrize("temperature", [0.0, 0.7])
+@pytest.mark.parametrize("continuous_batch_size, adaptive_prefill", [(None, False), (1, False), (2, True)])
+def test_log_probs_match_a_forward_pass(continuous_batch_size, adaptive_prefill, temperature):
+    if adaptive_prefill and temperature > 0:
+        pytest.skip("adaptive prefill supports greedy decoding only")
+    model = _make_small_qwen()
+    device = next(model.parameters()).device
+    pad = 31
+    prompt = torch.tensor([[1, 4, 5, 6], [pad, pad, 4, 5]], device=device)
+    mask = prompt.ne(pad).long()
+    rollout = HybridEngineRollout(
+        SimpleNamespace(module=model), SimpleNamespace(pad_token_id=pad, eos_token_id=None),
+        HybridEngineRolloutConfig(return_log_probs=True,
+                                  continuous_batch_size=continuous_batch_size,
+                                  adaptive_prefill=adaptive_prefill))
+
+    torch.manual_seed(0)
+    result = rollout.generate(RolloutRequest(prompt, mask), SamplingConfig(max_new_tokens=4, temperature=temperature))
+
+    prompt_len = prompt.shape[1]
+    response = result.input_ids[:, prompt_len:]
+    assert result.rollout_log_probs.shape == response.shape
+    # Score every generated token in the context it was sampled in.
+    attention_mask = torch.cat((mask, torch.ones_like(response)), dim=1)
+    with torch.no_grad():
+        position_ids = (attention_mask.cumsum(dim=1) - 1).clamp(min=0)
+        logits = model(result.input_ids, attention_mask=attention_mask, position_ids=position_ids).logits
+    scale = temperature if temperature > 0 else 1.0
+    log_probs = torch.log_softmax(logits[:, prompt_len - 1:-1].float() / scale, dim=-1)
+    expected = log_probs.gather(2, response.unsqueeze(-1)).squeeze(-1)
+    generated = result.attention_mask[:, prompt_len:].bool()
+    assert generated.any()
+    assert torch.allclose(result.rollout_log_probs[generated], expected[generated], atol=1e-4)
+    assert (result.rollout_log_probs[~generated] == 0).all()
+
+
+def test_log_probs_are_zero_after_eos():
+    engine = _make_engine()
+    rollout = HybridEngineRollout(engine, _make_tokenizer(), HybridEngineRolloutConfig(return_log_probs=True))
+    vocab = 16
+
+    def generate(prompt_ids, logits_processor, **kwargs):
+        # Emit tokens 5, EOS (2), 7 and run the recorder over uniform scores, as generate() would.
+        tokens = torch.tensor([[5, 2, 7]])
+        sequence = prompt_ids
+        for step in range(tokens.shape[1]):
+            logits_processor[0](sequence, torch.zeros((1, vocab)))
+            sequence = torch.cat((sequence, tokens[:, step:step + 1]), dim=1)
+        return sequence
+
+    engine.module.generate.side_effect = generate
+    result = rollout.generate(RolloutRequest(torch.tensor([[10, 11]]), torch.ones((1, 2), dtype=torch.long)),
+                              SamplingConfig(max_new_tokens=3, temperature=0))
+
+    uniform = -math.log(vocab)
+    assert result.rollout_log_probs[0].tolist() == pytest.approx([uniform, uniform, 0.0])
 
 
 def test_continuous_generation_samples_when_temperature_is_set():
@@ -2231,11 +2291,10 @@ def test_continuous_repetition_penalty_matches_hf_in_bfloat16():
 
     logits = torch.tensor([[1.0, 0.333984375]], dtype=torch.bfloat16)
     prompt = torch.tensor([[0]])
-    request = RolloutRequest(prompt, torch.ones_like(prompt))
-    model = SimpleNamespace(generation_config=SimpleNamespace(repetition_penalty=3.0))
     expected = RepetitionPenaltyLogitsProcessor(3.0)(prompt, logits.float()).argmax(dim=-1, keepdim=True)
     # Pin the BF16 rounding bug: dividing in BF16 ties the scores and incorrectly selects token 0.
-    actual = HybridEngineRollout._continuous_next_tokens(logits, (0, ), {0: request}, {0: ()}, model, _argmax)
+    actual, _ = _TokenSelector(SamplingConfig(max_new_tokens=1, temperature=0),
+                               repetition_penalty=3.0).first(logits, prompt)
     assert expected.tolist() == [[1]]
     assert torch.equal(actual, expected)
 
@@ -2639,7 +2698,7 @@ def test_generate_calls_graph_capture_when_enabled(mock_get_accelerator, mock_pe
     tok = _make_tokenizer()
     cfg = HybridEngineRolloutConfig(use_graph_capture=True, enable_profiling=True)
     rollout = HybridEngineRollout(engine, tok, cfg=cfg)
-    rollout._generate_graph = MagicMock(return_value=torch.zeros(1, 5, dtype=torch.long))
+    rollout._generate_graph = MagicMock(return_value=(torch.zeros(1, 5, dtype=torch.long), None))
     mock_perf_counter.side_effect = [1.0, 1.001, 1.011, 1.013]
 
     req = MagicMock()

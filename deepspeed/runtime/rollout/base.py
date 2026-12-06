@@ -10,6 +10,7 @@ ABC. This keeps engine-specific concerns out of the trainer loop.
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from typing import Optional
 
 import torch
 
@@ -63,11 +64,15 @@ class RolloutBatch:
 
     ``input_ids`` holds the *concatenation* of (left-padded) prompt and
     response, right-padded to the longest sequence in the batch.
+    ``rollout_log_probs``, filled when the engine records log-probs, holds the
+    log-probability of each response token, aligned with
+    ``input_ids[:, T_p:]`` and 0 at padding.
     """
 
     input_ids: torch.Tensor  # [B', T_p + T_r]; B' = B * n_samples_per_prompt
     attention_mask: torch.Tensor  # [B', T_p + T_r]
     response_start_idx: torch.Tensor  # [B'] int
+    rollout_log_probs: Optional[torch.Tensor] = None  # [B', T_r] float
 
     def __post_init__(self) -> None:
         if self.input_ids.dim() != 2:
@@ -79,6 +84,10 @@ class RolloutBatch:
         if self.response_start_idx.shape != (B, ):
             raise ValueError(f"response_start_idx must be 1-D of length {B}; got "
                              f"{tuple(self.response_start_idx.shape)}")
+        if self.rollout_log_probs is not None and (self.rollout_log_probs.dim() != 2
+                                                   or self.rollout_log_probs.shape[0] != B):
+            raise ValueError(f"rollout_log_probs must be 2-D with {B} rows; got "
+                             f"{tuple(self.rollout_log_probs.shape)}")
 
     @property
     def batch_size(self) -> int:
