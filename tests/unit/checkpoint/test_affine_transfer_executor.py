@@ -7,7 +7,9 @@
 import gc
 import math
 import os
+import time
 from dataclasses import replace
+from unittest import mock
 
 import pytest
 import torch
@@ -17,9 +19,10 @@ from deepspeed.checkpoint.affine import (ParamAffineMap, contiguous_split_map, n
                                          union_affine_maps)
 from deepspeed.checkpoint.affine_transfer import PlanBudget, plan_transfer
 from deepspeed.checkpoint.affine_transfer_executor import (AffineTransferExecutionError, StagingBudget,
-                                                           TransferEndpoints, TransferRequest, _is_packed,
-                                                           prepare_transfers, execute_transfer, execute_transfers,
-                                                           schedule_transfers)
+                                                           TransferEndpoints, TransferRequest, TransferWindow,
+                                                           _is_packed, _registered_locations, execute_transfer,
+                                                           execute_transfers, prepare_transfers, schedule_transfers)
+from deepspeed.checkpoint.affine_transfer_copy import fused_copies, sequential_copies
 from deepspeed.checkpoint.zero_affine import zero_storage_affine_map
 from unit.common import DistributedTest
 
@@ -272,6 +275,39 @@ class TestB2Schedule(DistributedTest):
         # Otherwise this batch would not exercise both the in-place and the staged path.
         assert any(r.direct for r in every) and any(not r.direct for r in every)
 
+    def test_schedule_stages_a_round_that_starts_in_a_registered_window(self):
+        """A buffer in a window the transfer was not told about is registered NCCL memory.
+
+        NCCL then leaves a message that ends in it undefined, so the executor stages it through the
+        arena. The schedule must report that arena, or a caller sizing its memory from it is wrong.
+        Without the ``window_registered`` input this batch reported the round in place, with no arena.
+        """
+        source = contiguous_split_map((8, 8), [4, 4], 0)
+        target = contiguous_split_map((8, 8), [4, 4], 0)
+        plan = plan_transfer(target, source)
+        endpoints = TransferEndpoints(source={0: 0, 1: 1}, target={0: 1, 1: 0})
+        # A budget wide enough for one round per peer; this test is about the in-place call, not packing.
+        budget = StagingBudget(bytes_per_peer=1 << 20)
+        staged = schedule_transfers([plan], endpoints, budget, 4)
+        # Every region is packed in place on both sides, so without the input every round is direct
+        # and no arena is allocated: the batch this test would be checking.
+        for process in staged.values():
+            assert process.send_arena_elements == {} and process.receive_arena_elements == {}
+            assert all(r.direct for r in process.sends.values() for r in r)
+            assert all(r.direct for r in process.receives.values() for r in r)
+        # Rank 0's source is in a window the transfer was not told about, so rank 0 stages its send
+        # through its arena; no other side of the batch knows or cares, so every other round stays in
+        # place and no other arena is allocated.
+        registered = schedule_transfers([plan], endpoints, budget, 4, window_registered={0: {(0, True, 0)}})
+        send, receive = registered[0].sends, registered[0].receives
+        assert not send[1][0].direct and send == {1: send[1]}
+        assert receive[1][0].direct
+        assert registered[0].send_arena_elements == {1: send[1][0].elements}
+        assert registered[0].receive_arena_elements == {}
+        for side in (registered[1].sends, registered[1].receives):
+            assert all(r.direct for r in side.values() for r in r)
+        assert registered[1].send_arena_elements == {} and registered[1].receive_arena_elements == {}
+
 
 def _refill(requests, offset):
     """Shift every source by ``offset`` in place, keeping its storage."""
@@ -304,7 +340,94 @@ class TestB2Prepared(DistributedTest):
             assert torch.equal(storage[5 + size:], torch.full((12 - 5, ), -17.0, device=storage.device))
 
     @pytest.mark.parametrize('world_size', [2, 4])
-    def test_a_buffer_moved_on_one_process_stops_every_process(self, world_size):
+    @pytest.mark.parametrize('fused', [False, True])
+    def test_a_copier_runs_every_copy_list(self, world_size, fused):
+        _join_transfer_group()
+        rank = dist.get_rank()
+        endpoints, requests, checks, guards = _mixed_batch(world_size, rank)
+        budget = StagingBudget(64)
+        lists = []
+
+        def copier(pairs):
+            pairs = list(pairs)
+            lists.append(pairs)
+            return (fused_copies if fused else sequential_copies)(pairs)
+
+        prepared = prepare_transfers(requests, endpoints, torch.float32, budget, copier=copier)
+        once = execute_transfers(requests, endpoints, torch.float32, budget)
+        # A pack list and an unpack list per round, then the local copies.
+        assert len(lists) == 2 * once.rounds + 1
+        for run in range(3):
+            if run:
+                _refill(requests, 1000.0)
+            assert prepared.run() == once
+            for targets, target_map, full in checks:
+                _assert_matches(targets, target_map, full + 1000.0 * run)
+        for storage, size in guards:
+            assert torch.equal(storage[:5], torch.full((5, ), -17.0, device=storage.device))
+            assert torch.equal(storage[5 + size:], torch.full((12 - 5, ), -17.0, device=storage.device))
+
+    @pytest.mark.parametrize('world_size', [2, 4])
+    def test_a_released_handle_stages_again_on_its_next_run(self, world_size):
+        _join_transfer_group()
+        endpoints, requests, checks, guards = _mixed_batch(world_size, dist.get_rank())
+        budget = StagingBudget(64)
+        prepared = prepare_transfers(requests, endpoints, torch.float32, budget, copier=fused_copies)
+        once = execute_transfers(requests, endpoints, torch.float32, budget)
+        for run in range(4):
+            if run:
+                _refill(requests, 1000.0)
+            prepared.release_staging()
+            assert prepared.run(check=run % 2 == 0) == once
+            for targets, target_map, full in checks:
+                _assert_matches(targets, target_map, full + 1000.0 * run)
+        for storage, size in guards:
+            assert torch.equal(storage[:5], torch.full((5, ), -17.0, device=storage.device))
+            assert torch.equal(storage[5 + size:], torch.full((12 - 5, ), -17.0, device=storage.device))
+
+    def test_one_process_may_release_on_its_own(self):
+        _join_transfer_group()
+        endpoints, requests, checks, _ = _mixed_batch(self.world_size, dist.get_rank())
+        budget = StagingBudget(64)
+        prepared = prepare_transfers(requests, endpoints, torch.float32, budget)
+        once = execute_transfers(requests, endpoints, torch.float32, budget)
+        for run in range(3):
+            if run:
+                _refill(requests, 1000.0)
+            if dist.get_rank() == run % self.world_size:
+                prepared.release_staging()
+            assert prepared.run(check=run != 1) == once
+            for targets, target_map, full in checks:
+                _assert_matches(targets, target_map, full + 1000.0 * run)
+
+    def test_a_process_that_cannot_stage_again_stops_every_process(self):
+        _join_transfer_group()
+        rank = dist.get_rank()
+        endpoints, requests, checks, _ = _mixed_batch(self.world_size, rank)
+        prepared = prepare_transfers(requests, endpoints, torch.float32, StagingBudget(64))
+        prepared.run()
+        _refill(requests, 1000.0)
+        prepared.release_staging()
+        if rank == self.world_size - 1:
+
+            def out_of_memory():
+                raise RuntimeError('out of memory for the staging')
+
+            prepared._restage = out_of_memory
+        with pytest.raises(AffineTransferExecutionError, match='could not rebuild the released staging'):
+            prepared.run()
+        for targets, target_map, full in checks:
+            _assert_matches(targets, target_map, full)
+        # Still released, so the next run stages again and moves the current contents.
+        if rank == self.world_size - 1:
+            del prepared._restage
+        prepared.run()
+        for targets, target_map, full in checks:
+            _assert_matches(targets, target_map, full + 1000.0)
+
+    @pytest.mark.parametrize('released', [False, True])
+    @pytest.mark.parametrize('world_size', [2, 4])
+    def test_a_buffer_moved_on_one_process_stops_every_process(self, world_size, released):
         _join_transfer_group()
         rank = dist.get_rank()
         source, target = _row_to_column(world_size)
@@ -323,12 +446,15 @@ class TestB2Prepared(DistributedTest):
         prepared.run()
         _assert_matches(targets, target, full)
 
-        # The last process re-points one target in place, as a reload into new storage would.
+        # The last process re-points one target in place, as a reload into new storage would. After a release
+        # it also changes the dtype, so the views the run would stage again cannot even be built.
         moved = None
         if rank == world_size - 1:
+            if released:
+                prepared.release_staging()
             location = next(iter(targets))
             old = targets[location].data
-            targets[location].data = torch.full_like(old, -3.0)
+            targets[location].data = torch.full_like(old, -3.0, dtype=torch.float16 if released else old.dtype)
             moved = (location, old)
         before = {location: buffer.clone() for location, buffer in targets.items()}
         for buffer in sources.values():
@@ -370,6 +496,25 @@ class TestB2Prepared(DistributedTest):
             prepared.run(requests[:-1] if rank == 0 else requests)
         prepared.run(requests)
 
+    def test_staging_is_rebuilt_over_the_buffers_that_were_checked(self):
+        _join_transfer_group()
+        rank = dist.get_rank()
+        endpoints, requests, checks, _ = _mixed_batch(self.world_size, rank)
+        prepared = prepare_transfers(requests, endpoints, torch.float32, StagingBudget(64))
+        prepared.release_staging()
+        live = [
+            replace(request, source_buffers=dict(request.source_buffers), target_buffers=dict(request.target_buffers))
+            for request in requests
+        ]
+        real_targets = [dict(request.target_buffers) for request in requests]
+        # The caller reuses the dicts the handle was prepared with for other storage.
+        for request in requests:
+            for location, buffer in request.target_buffers.items():
+                request.target_buffers[location] = torch.full_like(buffer, -3.0)
+        prepared.run(live)
+        for targets, (_, target_map, full) in zip(real_targets, checks):
+            _assert_matches(targets, target_map, full)
+
     def test_processes_running_different_handles_are_refused(self):
         _join_transfer_group()
         rank = dist.get_rank()
@@ -402,6 +547,286 @@ class TestB2Prepared(DistributedTest):
             _assert_matches(targets, target_map, full)
         for targets, target_map, full in other_checks:
             _assert_matches(targets, target_map, full + 1000.0)
+
+    @pytest.mark.parametrize('failure', [AssertionError('no'), OSError('io')])
+    def test_a_copier_that_fails_on_one_process_refuses_everywhere(self, failure):
+        """A copier is caller code, and its errors are not the executor's to sort by kind.
+
+        A refusal keyed on which kind the caller raises would let one kind escape a lone process
+        while its peers wait, so every kind must reach the same collective refusal: this asserts
+        that all ranks see the collective outcome, and that rank 0's error kind never leaks.
+        """
+        _join_transfer_group()
+        rank = dist.get_rank()
+        source, target = _row_to_column(self.world_size)
+        full = _full(16, 16, torch.float32)
+        endpoints = TransferEndpoints(source={loc: loc
+                                              for loc in source.shard_shapes},
+                                      target={loc: loc
+                                              for loc in target.shard_shapes})
+        plan = plan_transfer(target, source)
+        requests = [
+            TransferRequest(
+                str(index), plan, {
+                    location: source.extract(full, location).contiguous()
+                    for location, process in endpoints.source.items() if process == rank
+                }, _targets(target, endpoints, torch.float32)) for index in range(4)
+        ]
+
+        def copier(pairs):
+            if rank == 0:
+                raise failure
+            return sequential_copies(list(pairs))
+
+        with pytest.raises(AffineTransferExecutionError, match='rejected the transfer batch'):
+            prepare_transfers(requests, endpoints, torch.float32, StagingBudget(1 << 20), copier=copier)
+        for request in requests:
+            for buffer in request.target_buffers.values():
+                assert torch.isnan(buffer).all().item()
+
+        fail_restage = False
+
+        def restage_copier(pairs):
+            if fail_restage and rank == 0:
+                raise failure
+            return sequential_copies(list(pairs))
+
+        prepared = prepare_transfers(requests, endpoints, torch.float32, StagingBudget(64), copier=restage_copier)
+        prepared.release_staging()
+        fail_restage = True
+        with pytest.raises(AffineTransferExecutionError, match='could not rebuild the released staging'):
+            prepared.run()
+        for request in requests:
+            for buffer in request.target_buffers.values():
+                assert torch.isnan(buffer).all().item()
+
+
+def _window_batch(window, placement, dtype):
+    """A row-to-column batch whose sources, targets, both or neither are carved from ``window``."""
+    world_size, rank = dist.get_world_size(), dist.get_rank()
+    source, target = _row_to_column(world_size)
+    endpoints = TransferEndpoints(source={loc: loc
+                                          for loc in source.shard_shapes},
+                                  target={loc: loc
+                                          for loc in target.shard_shapes})
+    in_source = placement in ('source', 'both_pull', 'both_push')
+    in_target = placement in ('target', 'both_pull', 'both_push')
+    sources, targets = {}, {}
+    for map_, bindings, buffers, windowed in ((source, endpoints.source, sources, in_source),
+                                              (target, endpoints.target, targets, in_target)):
+        for location, shape in map_.shard_shapes.items():
+            if bindings[location] == rank:
+                buffer = window.tensor(shape, dtype) if windowed else torch.empty(shape, dtype=dtype, device=_device())
+                buffers[location] = buffer.fill_(UNWRITTEN)
+    request = TransferRequest('weight', plan_transfer(target, source, PlanBudget()), sources, targets)
+    windowed = (set(source.shard_shapes) if in_source else set(), set(target.shard_shapes) if in_target else set())
+    return endpoints, request, source, target, windowed
+
+
+class TestWindowTransfer(DistributedTest):
+    # With four processes the copiers have several peers each, which exercises the staggered copy order.
+    world_size = [2, 4]
+
+    @pytest.mark.parametrize('copier', [sequential_copies, fused_copies])
+    @pytest.mark.parametrize('placement', ['source', 'target', 'both_pull', 'both_push', 'neither'])
+    def test_window_shards_are_copied_in_place_on_every_run(self, placement, copier):
+        if get_accelerator().device_name() not in ('cuda', 'xpu'):
+            pytest.skip('symmetric memory needs a CUDA or XPU device')
+        _join_transfer_group()
+        dtype = torch.bfloat16
+        world_size, rank = dist.get_world_size(), dist.get_rank()
+        # Shard sizes differ between processes, so each one asks for its own window size.
+        window = TransferWindow((1 << 20) + rank * 4096, direction='push' if placement == 'both_push' else 'pull')
+        endpoints, request, source, target, windowed = _window_batch(window, placement, dtype)
+        budget = StagingBudget()
+        prepared = prepare_transfers([request], endpoints, dtype, budget, copier=copier, window=window)
+        schedule = schedule_transfers([request.plan], endpoints, budget, 2, rank, [windowed])[rank]
+
+        full = _full(16, 16, dtype)
+        # Each run must see the sources as rewritten in place since prepare or the previous run, unchecked runs
+        # included, the first one too; process 0 writes late, so a copier that does not wait reads stale shards.
+        for run, values in enumerate((full, full.flip(0), full.flip(1))):
+            if rank == 0 and run != 1:
+                time.sleep(0.3)
+            for location, buffer in request.source_buffers.items():
+                buffer.copy_(source.extract(values, location))
+            stats = prepared.run(check=run == 1)
+            _assert_matches(request.target_buffers, target, values)
+        for buffer in request.target_buffers.values():
+            buffer.fill_(UNWRITTEN)
+        assert execute_transfers([request], endpoints, dtype, budget, window=window) == stats
+        _assert_matches(request.target_buffers, target, values)
+
+        assert schedule.rounds == stats.rounds
+        assert sum(r.elements for rounds in schedule.sends.values() for r in rounds) * 2 == stats.sent_bytes
+        # Processes 0 and 1 hold the source rows; a target block is local only where its process holds them,
+        # which is 1/world_size of the matrix in total.
+        remote = full.numel() * (world_size - 1) // world_size * full.element_size()
+        moved = torch.tensor([stats.mapped_bytes, stats.sent_bytes, stats.received_bytes], device=_device())
+        dist.all_reduce(moved)
+        if placement == 'neither':
+            assert moved.tolist() == [0, remote, remote]
+        else:
+            assert moved.tolist() == [remote, 0, 0], 'window shards must bypass staged messages'
+
+    def test_ranks_disagreeing_about_the_window_refuse_everywhere(self):
+        if get_accelerator().device_name() not in ('cuda', 'xpu'):
+            pytest.skip('symmetric memory needs a CUDA or XPU device')
+        _join_transfer_group()
+        dtype = torch.bfloat16
+        # Each rank would make itself the copier, so both would write every target.
+        window = TransferWindow(1 << 20, direction='pull' if dist.get_rank() == 0 else 'push')
+        endpoints, request, _, _, _ = _window_batch(window, 'both_pull', dtype)
+        with pytest.raises(AffineTransferExecutionError, match='disagree'):
+            prepare_transfers([request], endpoints, dtype, window=window)
+        for buffer in request.target_buffers.values():
+            assert buffer.isnan().all(), 'a refused batch must not write'
+
+    def test_different_windows_on_different_ranks_are_refused(self):
+        if get_accelerator().device_name() not in ('cuda', 'xpu'):
+            pytest.skip('symmetric memory needs a CUDA or XPU device')
+        _join_transfer_group()
+        dtype, rank = torch.bfloat16, dist.get_rank()
+        # Two windows of one size with shards at the same offsets: only their identity tells them apart.
+        first, second = TransferWindow(1 << 20), TransferWindow(1 << 20)
+        window = first if rank == 0 else second
+        endpoints, request, _, _, _ = _window_batch(window, 'both_pull', dtype)
+        with pytest.raises(AffineTransferExecutionError, match='disagree'):
+            prepare_transfers([request], endpoints, dtype, window=window)
+        for buffer in request.target_buffers.values():
+            assert buffer.isnan().all(), 'a refused batch must not write'
+
+    def test_a_window_passed_on_some_processes_only_is_refused_everywhere(self):
+        if get_accelerator().device_name() not in ('cuda', 'xpu'):
+            pytest.skip('symmetric memory needs a CUDA or XPU device')
+        _join_transfer_group()
+        dtype, rank = torch.bfloat16, dist.get_rank()
+        window = TransferWindow(1 << 20)
+        endpoints, request, _, _, _ = _window_batch(window, 'both_pull', dtype)
+        with pytest.raises(AffineTransferExecutionError, match='rejected the transfer batch') as refused:
+            prepare_transfers([request], endpoints, dtype, window=window if rank == 0 else None)
+        assert 'some processes only' in str(refused.value.__cause__ or refused.value)
+        for buffer in request.target_buffers.values():
+            assert buffer.isnan().all(), 'a refused batch must not write'
+
+    def test_a_process_that_cannot_allocate_the_window_stops_every_process(self):
+        if get_accelerator().device_name() not in ('cuda', 'xpu'):
+            pytest.skip('symmetric memory needs a CUDA or XPU device')
+        _join_transfer_group()
+        rank = dist.get_rank()
+
+        def out_of_memory(numel, dtype):
+            raise RuntimeError('out of memory for the window')
+
+        with mock.patch.object(dist, 'symm_mem_empty', new=out_of_memory if rank == 0 else dist.symm_mem_empty):
+            with pytest.raises(AffineTransferExecutionError, match='could not allocate the window'):
+                TransferWindow(1 << 20)
+
+    def test_a_shard_is_window_memory_after_its_window_is_dropped(self):
+        if get_accelerator().device_name() not in ('cuda', 'xpu'):
+            pytest.skip('symmetric memory needs a CUDA or XPU device')
+        _join_transfer_group()
+        window = TransferWindow(1 << 20)
+        shard = window.tensor((8, 8), torch.float32)
+        del window
+        request = TransferRequest('shard', None, {0: shard}, {})
+        # Pins the guard that keeps a message from starting or ending in registered memory.
+        assert _registered_locations([request]) == {(0, True, 0)}
+
+    def test_a_negative_shard_dimension_is_refused(self):
+        if get_accelerator().device_name() not in ('cuda', 'xpu'):
+            pytest.skip('symmetric memory needs a CUDA or XPU device')
+        _join_transfer_group()
+        window = TransferWindow(1 << 20)
+        with pytest.raises(AffineTransferExecutionError, match='negative'):
+            window.tensor((-1, ), torch.uint8)
+
+    def test_window_memory_is_never_a_message_buffer(self):
+        if get_accelerator().device_name() not in ('cuda', 'xpu'):
+            pytest.skip('symmetric memory needs a CUDA or XPU device')
+        _join_transfer_group()
+        dtype, rank, world_size = torch.float32, dist.get_rank(), dist.get_world_size()
+        rows, cols = 4 * world_size, 8
+        band = rows // world_size
+        split = contiguous_split_map((rows, cols), [band] * world_size, 0)
+        # Each band goes whole to the next process, so both sides could be sent and received in place. The
+        # source sits in a window that is not passed, so the band is a message, and the peer receives it
+        # into plain memory, which NCCL must not pair with registered memory: the source side is staged.
+        endpoints = TransferEndpoints(source={location: location
+                                              for location in range(world_size)},
+                                      target={location: (location + 1) % world_size
+                                              for location in range(world_size)})
+        window = TransferWindow(1 << 20)
+        shard = window.tensor((band, cols), dtype)
+        shard.copy_(_full(rows, cols, dtype)[rank * band:(rank + 1) * band])
+        target = torch.full((band, cols), UNWRITTEN, dtype=dtype, device=_device())
+        held = (rank - 1) % world_size
+        request = TransferRequest('weight', plan_transfer(split, split), {rank: shard}, {held: target})
+        prepared = prepare_transfers([request], endpoints, dtype)
+        assert prepared.run().mapped_bytes == 0
+        assert torch.equal(target, _full(rows, cols, dtype)[held * band:(held + 1) * band])
+        assert not any(any(direct) for direct in prepared._lane.send_direct.values()), 'window memory was sent'
+        assert all(all(direct) for direct in prepared._lane.recv_direct.values()), 'plain memory was staged'
+
+    @pytest.mark.parametrize('direction', ['pull', 'push'])
+    @pytest.mark.parametrize('prepared', [False, True])
+    def test_a_window_region_written_here_while_a_peer_reads_it_is_refused(self, direction, prepared):
+        if get_accelerator().device_name() not in ('cuda', 'xpu'):
+            pytest.skip('symmetric memory needs a CUDA or XPU device')
+        _join_transfer_group()
+        dtype, rank = torch.float32, dist.get_rank()
+        world_size = dist.get_world_size()
+        rows, cols = 4 * world_size, 8
+        band = rows // world_size
+        split = contiguous_split_map((rows, cols), [band] * world_size, 0)
+        # Each process sends its band to the next and receives the previous one's, into the same memory:
+        # every operation crosses processes, so every copy goes through the window and none is in a round.
+        endpoints = TransferEndpoints(source={location: location
+                                              for location in range(world_size)},
+                                      target={location: (location + 1) % world_size
+                                              for location in range(world_size)})
+        window = TransferWindow(1 << 20, direction=direction)
+        shard = window.tensor((band, cols), dtype)
+        shard.copy_(_full(rows, cols, dtype)[rank * band:(rank + 1) * band])
+        before = shard.clone()
+        held = (rank - 1) % world_size
+        request = TransferRequest('weight', plan_transfer(split, split), {rank: shard}, {held: shard})
+        call = prepare_transfers if prepared else execute_transfers
+        with pytest.raises(AffineTransferExecutionError, match='rejected the transfer batch') as refused:
+            call([request], endpoints, dtype, window=window)
+        assert 'a source and a target overlap' in str(refused.value.__cause__)
+        assert torch.equal(shard, before), 'a refused batch must not write'
+
+    @pytest.mark.parametrize('failure', [AssertionError('no'), RuntimeError('peer map failed')])
+    def test_a_one_shot_refuses_whole_before_data_moves_when_a_map_fails_on_one_rank(self, failure):
+        """A one-shot's map into a peer's window can fail on one process after the agreement.
+
+        That must refuse every process before a message or write begins, as the prepare path does
+        for the same failure; a map built lazily in the move would let the other ranks write, and an
+        error kind not caught by name would escape one process while its peers wait.
+        """
+        if get_accelerator().device_name() not in ('cuda', 'xpu'):
+            pytest.skip('symmetric memory needs a CUDA or XPU device')
+        _join_transfer_group()
+        rank = dist.get_rank()
+        dtype = torch.bfloat16
+        window = TransferWindow(1 << 20)
+        endpoints, request, _, _, _ = _window_batch(window, 'both_pull', dtype)
+        # Both sides lie in the window, so the move makes no messages at all: with maps built lazily in
+        # the move, one process failing alone would leave its peers at the final barrier while it
+        # raised, and a map failure not in the refusal whitelist would escape it for the same reason.
+        real_peer = TransferWindow.peer
+
+        def peer(self, process, dtype):
+            if rank == 0:
+                raise failure
+            return real_peer(self, process, dtype)
+
+        with mock.patch.object(TransferWindow, 'peer', new=peer):
+            with pytest.raises(AffineTransferExecutionError, match='rejected the transfer batch'):
+                execute_transfers([request], endpoints, dtype, StagingBudget(), window=window)
+        for buffer in request.target_buffers.values():
+            assert buffer.isnan().all(), 'a refused batch must not write'
 
 
 class TestB2DisjointEndpoints(DistributedTest):
@@ -665,6 +1090,24 @@ class TestB2TransferCPU:
                 schedule_transfers([], endpoints, budget, 4)
         with pytest.raises(AffineTransferExecutionError, match='not named'):
             schedule_transfers([plan], endpoints, StagingBudget(8), 4, process=1)
+
+    def test_schedule_leaves_window_copies_out_of_the_rounds(self):
+        source = contiguous_split_map((6, 4), [3, 3], 0)
+        target = contiguous_split_map((6, 4), [2, 2], 1)
+        plan = plan_transfer(target, source)
+        endpoints = TransferEndpoints({0: 0, 1: 1}, {0: 0, 1: 1})
+        staged = schedule_transfers([plan, plan], endpoints, StagingBudget(8), 4)
+        assert staged[0].sends and staged[0].receives
+        # Only the first parameter's sources lie in a window, so only its cross-process chunks leave the rounds.
+        locations = [({0, 1}, set()), (set(), set())]
+        windowed = schedule_transfers([plan, plan], endpoints, StagingBudget(8), 4, window_locations=locations)
+        single = schedule_transfers([plan], endpoints, StagingBudget(8), 4)
+        for process in (0, 1):
+            assert windowed[process].sends == single[process].sends
+            assert windowed[process].receives == single[process].receives
+            assert windowed[process].local_copy_elements == staged[process].local_copy_elements
+        with pytest.raises(AffineTransferExecutionError, match='window_locations'):
+            schedule_transfers([plan, plan], endpoints, StagingBudget(8), 4, window_locations=locations[:1])
 
     def test_shared_plan_uses_each_buffer_and_rechecks_each_call(self):
         map_ = replicated_map((3, 4), 1)
@@ -969,3 +1412,37 @@ class TestB2TransferCPU:
             execute_transfer(plan, {0: source}, {0: target}, endpoints, torch.float32, StagingBudget(4))
         assert torch.equal(target_storage, torch.tensor([-9.0, 3.0, -9.0]))
         assert torch.equal(source_storage, torch.tensor([-7.0, 3.0, -7.0]))
+
+
+def test_fused_copies_convert_between_dtypes_like_copy():
+    device = torch.device(get_accelerator().current_device_name())
+    source = torch.arange(300 * 64, device=device, dtype=torch.float32).reshape(300, 64)
+    target = torch.zeros(300, 64, device=device, dtype=torch.int32)
+    fused_copies([(target, source)])()
+    get_accelerator().synchronize()
+    assert torch.equal(target, source.to(torch.int32))
+
+
+@pytest.mark.parametrize('dtype',
+                         [torch.int8, torch.bfloat16, torch.float32, torch.float64, torch.complex64, torch.complex128])
+def test_fused_copies_match_copy_for_every_region_shape(dtype):
+    device = torch.device(get_accelerator().current_device_name())
+    values = torch.arange(300 * 520, device=device).reshape(300, 520)
+    # Distinct imaginary parts, so a copy of only some of a complex element's bytes shows.
+    source = torch.complex(values.double(), -values.double()).to(dtype) if dtype.is_complex else values.to(dtype)
+    target = torch.zeros(520, 300, device=device, dtype=dtype)
+    arena = torch.zeros(1 << 17, device=device, dtype=dtype)
+    pairs = [
+        (arena[:300 * 64].view(300, 64), source[:, 128:192]),  # aligned strided rows into an arena
+        (target[7:9, :100], source[3, 5:205].view(2, 100)),  # contiguous into strided rows
+        (arena[300 * 64 + 3:300 * 64 + 80], source[11, 13:90]),  # unaligned run
+        (target[100:400, 17:297], source[:300, 1:281]),  # unaligned strided rows on both sides
+        (target[500:510, 0:10].t(), source[0:10, 0:10]),  # transposed: not tileable
+        (target[3:6, 0:0], source[3:6, 0:0]),  # empty
+        (arena[-1], source[299, 519]),  # a single element
+    ]
+    expected = [destination.clone().copy_(region) for destination, region in pairs]
+    fused_copies(pairs)()
+    get_accelerator().synchronize()
+    for (destination, _), want in zip(pairs, expected):
+        assert torch.equal(destination, want)

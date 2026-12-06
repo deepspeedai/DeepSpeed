@@ -76,6 +76,46 @@ The handle also keeps every buffer it holds allocated: drop it before
 batch again after ``reload_states``. ``run(check=False)`` skips the all-gather,
 so every process must pass the same ``check``.
 
+Each round packs and unpacks many small strided regions, one ``copy_`` per
+region by default. ``prepare_transfers(..., copier=fused_copies)`` from
+``deepspeed.checkpoint.affine_transfer_copy`` instead builds, at prepare time, a
+table of every region a copy list touches and moves the whole list with one
+Triton launch per alignment class. It applies to CUDA and XPU tensors whose
+elements are 1, 2, 4 or 8 bytes when Triton is available and otherwise falls
+back to ``copy_``; the copies are
+bitwise, so the result matches the default copier exactly. Building the table
+compiles the kernel once, which makes prepare slower, so it pays off only for
+handles that run many times.
+
+Symmetric-memory windows
+------------------------
+
+Processes whose devices can address each other's memory (one node over PCIe,
+NVLink or Xe Link) can skip staging altogether. A ``TransferWindow`` is a
+symmetric-memory pool, created collectively once; shards carved from it with
+``window.tensor(shape, dtype)`` are published to the group by
+``prepare_transfers``. An operation between two processes whose source or
+target lies in a window is then copied in place by one of them -- the target
+pulls, or the source pushes; ``direction`` decides when both lie in a window --
+with no message, arena or budget. Everything else runs as before::
+
+    from deepspeed.checkpoint.affine_transfer_executor import TransferWindow
+
+    window = TransferWindow(nbytes, group=group, direction='pull')
+    prepared = prepare_transfers(requests, endpoints, dtype, budget, group, window=window)
+
+Every process must pass the same window. Windows that disagree, a window passed
+on some processes and not on others, and a process that cannot allocate its
+window memory are refused on every process. A failure inside the symmetric-memory
+rendezvous itself is not, and leaves the others waiting. The
+handle keeps a view of each
+region it copies, peer memory included. A run with window copies anywhere in
+the group ends with a group barrier, so no peer touches a window shard while
+another copies it, and ``TransferStats.mapped_bytes`` reports what this process
+copied. ``schedule_transfers`` cannot see buffers, so pass the window's
+locations per plan as ``window_locations`` to leave those operations out of the
+rounds it reports.
+
 Planning a sync with replica policies
 -------------------------------------
 
