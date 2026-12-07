@@ -256,15 +256,22 @@ def _chunks(segment: TransferSegment, max_elements: int):
                               shape=shape)
 
 
-def build_operations(plan: TransferPlan, endpoints: TransferEndpoints, budget: StagingBudget,
-                     element_size: int) -> List[_Operation]:
-    """The complete schedule, as a list every rank derives identically."""
+def build_operations(plan: TransferPlan,
+                     endpoints: TransferEndpoints,
+                     budget: StagingBudget,
+                     element_size: int,
+                     whole: Optional[Callable[[TransferSegment], bool]] = None) -> List[_Operation]:
+    """The complete schedule, as a list every rank derives identically.
+
+    A segment for which ``whole`` returns True is one operation, not tiled to the staging budget.
+    """
     if element_size <= 0 or budget.bytes_per_peer < element_size:
         raise AffineTransferExecutionError('the staging budget must hold at least one element')
     operations: List[_Operation] = []
     for segment in plan.segments:
         _validate_segment(segment, len(plan.logical_shape))
-        for index, chunk in enumerate(_chunks(segment, budget.bytes_per_peer // element_size)):
+        max_elements = segment.numel if whole is not None and whole(segment) else budget.bytes_per_peer // element_size
+        for index, chunk in enumerate(_chunks(segment, max_elements)):
             operation = _Operation(segment=segment,
                                    chunk=index,
                                    chunk_shape=chunk.shape,
@@ -503,18 +510,29 @@ def _direct_payload(entries, requests, dtype, source):
     return _region(flat, offset, operation.chunk_shape, strides).view(-1)
 
 
-def _indexed_operations(plans: Sequence[TransferPlan], endpoints: TransferEndpoints, budget: StagingBudget,
-                        element_size: int) -> List[Tuple[int, _Operation]]:
+def _indexed_operations(plans: Sequence[TransferPlan],
+                        endpoints: TransferEndpoints,
+                        budget: StagingBudget,
+                        element_size: int,
+                        window_locations: Optional['_WindowLocations'] = None) -> List[Tuple[int, _Operation]]:
     """Every chunk of a batch in execution order, tagged with the index of its plan.
 
-    Many parameters share one plan object; its geometry is built once per call.
+    Many parameters share one plan object; its geometry is built once per call. A segment copied in
+    place through a window uses no staging, so it is not tiled to the budget.
     """
-    built: Dict[int, List[_Operation]] = {}
+    built: Dict[Tuple, List[_Operation]] = {}
     indexed: List[Tuple[int, _Operation]] = []
     for item, plan in enumerate(plans):
-        if id(plan) not in built:
-            built[id(plan)] = build_operations(plan, endpoints, budget, element_size)
-        indexed.extend((item, operation) for operation in built[id(plan)])
+        sources, targets = (frozenset(), frozenset()) if window_locations is None else window_locations[item]
+
+        def in_window(segment, sources=sources, targets=targets):
+            crosses = endpoints.source[segment.source_rank] != endpoints.target[segment.target_rank]
+            return crosses and (segment.source_rank in sources or segment.target_rank in targets)
+
+        key = (id(plan), frozenset(sources), frozenset(targets))
+        if key not in built:
+            built[key] = build_operations(plan, endpoints, budget, element_size, in_window)
+        indexed.extend((item, operation) for operation in built[key])
     return indexed
 
 
@@ -755,7 +773,7 @@ def schedule_transfers(plans: Sequence[TransferPlan],
                 raise AffineTransferExecutionError(f'{segment!r} names a location with no endpoint binding')
     if window_locations is not None and len(window_locations) != len(plans):
         raise AffineTransferExecutionError('window_locations must name one pair of location sets per plan')
-    indexed = _indexed_operations(plans, endpoints, budget, element_size)
+    indexed = _indexed_operations(plans, endpoints, budget, element_size, window_locations)
     named = set(endpoints.source.values()) | set(endpoints.target.values())
     if process is not None and process not in named:
         raise AffineTransferExecutionError(f'process {process} is not named by the endpoints')
@@ -953,7 +971,8 @@ def _agree(requests: Sequence[TransferRequest],
         # Many parameters share the same plan. Reuse only geometry within this call;
         # every request still validates its own buffers and participates in the digest.
         plans = [request.plan for request in requests]
-        indexed = _indexed_operations(plans, endpoints, budget, element_size)
+        window_locations = None if window is None else _window_locations(requests, offsets)
+        indexed = _indexed_operations(plans, endpoints, budget, element_size, window_locations)
         digests = {}
         for plan in plans:
             if id(plan) not in digests:
@@ -969,7 +988,6 @@ def _agree(requests: Sequence[TransferRequest],
                        tuple(sorted(endpoints.target.items())),
                        tuple((request.key, digests[id(request.plan)]) for request in requests), mapping)
         digest = zlib.crc32(repr(fingerprint).encode())
-        window_locations = None if window is None else _window_locations(requests, offsets)
         # The same computation as schedule_transfers, so what it reports is what runs here.
         paused = _collector_paused() if keep else contextlib.nullcontext()
         with paused:

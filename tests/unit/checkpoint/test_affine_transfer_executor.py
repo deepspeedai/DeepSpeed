@@ -669,6 +669,23 @@ class TestWindowTransfer(DistributedTest):
         else:
             assert moved.tolist() == [remote, 0, 0], 'window shards must bypass staged messages'
 
+    def test_window_shards_ignore_a_tiny_staging_budget(self):
+        if get_accelerator().device_name() not in ('cuda', 'xpu'):
+            pytest.skip('symmetric memory needs a CUDA or XPU device')
+        _join_transfer_group()
+        dtype = torch.bfloat16
+        window = TransferWindow(1 << 20)
+        endpoints, request, source, target, windowed = _window_batch(window, 'both_pull', dtype)
+        for location, buffer in request.source_buffers.items():
+            buffer.copy_(source.extract(_full(16, 16, dtype), location))
+        # One element per message would split every shard into single-element copies if the window shards were tiled.
+        budget = StagingBudget(2)
+        stats = prepare_transfers([request], endpoints, dtype, budget, window=window).run()
+        _assert_matches(request.target_buffers, target, _full(16, 16, dtype))
+        schedule = schedule_transfers([request.plan], endpoints, budget, 2, dist.get_rank(), [windowed])
+        assert stats.rounds == 0 and stats.sent_bytes == 0
+        assert not schedule[dist.get_rank()].sends
+
     def test_ranks_disagreeing_about_the_window_refuse_everywhere(self):
         if get_accelerator().device_name() not in ('cuda', 'xpu'):
             pytest.skip('symmetric memory needs a CUDA or XPU device')
