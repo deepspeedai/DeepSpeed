@@ -4318,6 +4318,9 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
                                                      dist.get_rank(tp_group), dist.get_world_size(tp_group))
                 if tp_shard is not None:
                     loaded_checkpoint_state = tp_shard
+            if loaded_checkpoint_state.numel() != param.ds_numel:
+                raise ZeRORuntimeException(f"{ckpt_path} holds {loaded_checkpoint_state.numel()} elements, but the "
+                                           f"parameter loading it has {param.ds_numel}.")
 
         # Partition the loaded data according to the local rank
         world_size = dist.get_world_size(group=partition_group)

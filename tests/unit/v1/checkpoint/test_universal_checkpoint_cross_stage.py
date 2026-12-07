@@ -112,7 +112,7 @@ class _DenseStack(torch.nn.Module):
     def forward(self, x, y):
         for i, layer in enumerate(self.children()):
             x = layer(x)
-            if i % 2 == 0:
+            if i % 2 == 0 and isinstance(layer, torch.nn.Linear):
                 x = torch.nn.functional.gelu(x)
         return torch.nn.functional.mse_loss(x, y)
 
@@ -124,7 +124,8 @@ class TestUniversalCheckpointDivergentGroupSteps(DistributedTest):
     trunk trained for more steps than a per-task head. Resuming must keep each group's own step. A loader
     that seeds every sub-group with one shared step instead moves the lagging group to the wrong counter. The
     checkpoint's per-group steps are made to diverge directly (the scalar group's step is lowered by one),
-    which isolates the exact contract under test: read each group's own step, not the first group's.
+    which isolates the exact contract under test: read each group's own step, not the first group's. The target
+    lists its groups in the other order, so each must also find its own settings by parameter name.
     """
     world_size = 2
 
@@ -157,11 +158,24 @@ class TestUniversalCheckpointDivergentGroupSteps(DistributedTest):
 
         steps = 3
 
-        def build():
+        def build(load_universal=False):
             torch.manual_seed(0)
             model = _TrunkScalar(hidden)
-            # Trunk in one group, scalar in its own: two groups with independent step counters.
-            return model, [{"params": [model.trunk]}, {"params": [model.head]}]
+            # Trunk in one group, scalar in its own: two groups with independent step counters and their own
+            # settings. The target starts from other settings, in the other order, so a positional pairing would
+            # give each group the other's settings.
+            param_groups = [{
+                "params": [model.trunk],
+                "lr": 1.0 if load_universal else 0.01,
+                "weight_decay": 0.5 if load_universal else 0.02,
+            }, {
+                "params": [model.head],
+                "lr": 1.0 if load_universal else 0.05,
+                "weight_decay": 0.5 if load_universal else 0.0,
+            }]
+            if load_universal:
+                param_groups.reverse()
+            return model, param_groups
 
         def state_steps(engine):
             """(scalar step, trunk steps) read off the restored fp32 state buffers, identified by numel:
@@ -182,7 +196,7 @@ class TestUniversalCheckpointDivergentGroupSteps(DistributedTest):
 
         model, param_groups = build()
         engine, _, _, _ = deepspeed.initialize(model=model,
-                                               optimizer=torch.optim.AdamW(param_groups, lr=0.01),
+                                               optimizer=torch.optim.AdamW(param_groups),
                                                config_params=_config(source_stage))
         data = [t.to(engine.device) for t in data]
         for batch in data:
@@ -199,9 +213,9 @@ class TestUniversalCheckpointDivergentGroupSteps(DistributedTest):
             torch.save(torch.tensor(float(steps - 1), dtype=torch.float32), head_step)
         dist.barrier()
 
-        model, param_groups = build()
+        model, param_groups = build(load_universal=True)
         engine, _, _, _ = deepspeed.initialize(model=model,
-                                               optimizer=torch.optim.AdamW(param_groups, lr=0.01),
+                                               optimizer=torch.optim.AdamW(param_groups),
                                                config_params=_config(target_stage, load_universal=True))
         engine.load_checkpoint(tmpdir, tag=universal_tag)
 
@@ -211,6 +225,11 @@ class TestUniversalCheckpointDivergentGroupSteps(DistributedTest):
         assert scalar_step is not None, "scalar group's state was not restored"
         assert scalar_step == steps - 1, f"scalar group restored step {scalar_step}, expected {steps - 1}"
         assert trunk_steps and set(trunk_steps) == {steps}, f"trunk group steps {trunk_steps}"
+        # Group settings follow parameter membership too: target group 0 holds head, group 1 holds trunk.
+        assert engine.optimizer.param_groups[0]["lr"] == 0.05
+        assert engine.optimizer.param_groups[0]["weight_decay"] == 0.0
+        assert engine.optimizer.param_groups[1]["lr"] == 0.01
+        assert engine.optimizer.param_groups[1]["weight_decay"] == 0.02
         engine.destroy()
 
 
@@ -333,7 +352,11 @@ class TestUniversalCheckpointDivergentGroupStepsZeRO3Source(DistributedTest):
 
 
 class TestUniversalCheckpointPipelineToZeRO3(DistributedTest):
-    """A TP2 x PP2 run under ZeRO-1, the most a pipeline engine allows, resumed as ZeRO-3 over 4 data-parallel ranks."""
+    """A TP2 x PP2 run under ZeRO-1, the most a pipeline engine allows, resumed as ZeRO-3 over 4 data-parallel ranks.
+
+    Each stage's optimizer has its own learning rate, and the last stage ends in a BatchNorm, whose running
+    statistics live only in the pipeline's layer files.
+    """
     world_size = 4
 
     # The source describes its TP shards either with the Megatron name patterns or with affine maps, as AutoTP does.
@@ -343,27 +366,33 @@ class TestUniversalCheckpointPipelineToZeRO3(DistributedTest):
         dims = [(hidden, 2 * hidden), (2 * hidden, hidden)] * 2
         row_weight, row_bias = r"^[13]\.weight$", r"^[13]\.bias$"
 
+        stage_lrs = [0.01, 0.02]
+
         def full_layers():
             torch.manual_seed(0)
-            return [torch.nn.Linear(i, o) for i, o in dims]
+            return [torch.nn.Linear(i, o) for i, o in dims] + [torch.nn.BatchNorm1d(hidden, affine=False)]
 
-        # Two micro-batches per step: the source accumulates both, the target's 4 ranks see each twice.
+        # Two micro-batches per step: the source accumulates both, the target's 4 ranks see each twice. A
+        # micro-batch holds two samples, for BatchNorm's batch statistics.
         generator = torch.Generator().manual_seed(1)
-        batches = [(torch.randn(1, hidden, generator=generator), torch.randn(1, hidden, generator=generator))
-                   for _ in range(2 * (steps_before_save + steps_after_load))]
+        batches = [(torch.randn(2, hidden, generator=generator), torch.randn(2, hidden, generator=generator))
+                   for _ in range(2 * (steps_before_save + steps_after_load) + 1)]
+        eval_batch = batches.pop()
 
         topology = PipeModelDataParallelTopology(num_pp=2, num_mp=tp, num_dp=1)
-        tp_rank = topology.get_coord(dist.get_rank()).model
+        coord = topology.get_coord(dist.get_rank())
+        tp_rank = coord.model
         layers = [(_ColumnParallelLinear if i % 2 == 0 else _RowParallelLinear)(full, tp_rank, tp)
-                  for i, full in enumerate(full_layers())]
+                  for i, full in enumerate(full_layers()[:len(dims)])]
+        layers.append(full_layers()[-1])
         model = PipelineModule(layers=layers,
                                topology=topology,
                                loss_fn=torch.nn.MSELoss(),
                                partition_method="uniform")
-        for layer in layers:
+        for layer in layers[:len(dims)]:
             layer.group = model._grid.get_slice_parallel_group()
         config = {
-            "train_micro_batch_size_per_gpu": 1,
+            "train_micro_batch_size_per_gpu": 2,
             "gradient_accumulation_steps": 2,
             "gradient_clipping": 0.0,
             "zero_optimization": {
@@ -375,7 +404,8 @@ class TestUniversalCheckpointPipelineToZeRO3(DistributedTest):
         }
         source, _, _, _ = deepspeed.initialize(config=config,
                                                model=model,
-                                               optimizer=torch.optim.Adam(model.parameters(), lr=0.01))
+                                               optimizer=torch.optim.Adam(model.parameters(),
+                                                                          lr=stage_lrs[coord.pipe]))
         device = source.device
         loader = iter([(x.to(device), y.to(device)) for x, y in batches])
         for _ in range(steps_before_save):
@@ -425,6 +455,18 @@ class TestUniversalCheckpointPipelineToZeRO3(DistributedTest):
             uc_info = {AFFINE_MAP: {AFFINE_MAP_VERSION: AFFINE_MAP_FORMAT_VERSION, AFFINE_MAP_PARAMS: params}}
         source.save_checkpoint(tmpdir, tag=CP_TAG, client_state={UNIVERSAL_CHECKPOINT_INFO: uc_info})
 
+        # Which parameters each stage trains, and the BatchNorm statistics as saved.
+        local_names = [name for name, _ in source.module.named_parameters()]
+        local_buffers = {name: buf.cpu() for name, buf in source.module.named_buffers()}
+        everyone = [None] * self.world_size
+        dist.all_gather_object(everyone, (coord.pipe, local_names, local_buffers))
+        stage_params = [set(), set()]
+        saved_buffers = {}
+        for stage, names, buffers in everyone:
+            stage_params[stage].update(names)
+            saved_buffers.update(buffers)
+        assert saved_buffers
+
         # The run that never stopped, for the target to follow after the load.
         uninterrupted = []
         for _ in range(steps_after_load):
@@ -454,8 +496,14 @@ class TestUniversalCheckpointPipelineToZeRO3(DistributedTest):
         assert error[0] is None, f"ds_to_universal failed on rank 0:\n{error[0]}"
 
         dense = _DenseStack(full_layers())
+        # One group per source stage, in the other order and with other settings, so the load must match them by
+        # parameter name to give each group its own stage's learning rate.
+        target_groups = [{
+            "params": [param for name, param in dense.named_parameters() if name in stage_params[stage]],
+            "lr": 1.0
+        } for stage in (1, 0)]
         target, _, _, _ = deepspeed.initialize(config={
-            "train_batch_size": self.world_size,
+            "train_batch_size": 2 * self.world_size,
             "gradient_clipping": 0.0,
             "zero_optimization": {
                 "stage": 3
@@ -465,8 +513,22 @@ class TestUniversalCheckpointPipelineToZeRO3(DistributedTest):
             },
         },
                                                model=dense,
-                                               optimizer=torch.optim.Adam(dense.parameters(), lr=1.0))
+                                               optimizer=torch.optim.Adam(target_groups))
         target.load_checkpoint(tmpdir, tag=f"{CP_TAG}_universal")
+
+        # Evaluation uses BatchNorm's running statistics, so it matches the source only if they were restored.
+        reference = _DenseStack(full_layers())
+        with torch.no_grad():
+            for name, param in reference.named_parameters():
+                param.copy_(expected[name][0])
+            for name, buf in reference.named_buffers():
+                buf.copy_(saved_buffers[name])
+        reference.eval()
+        target.eval()
+        with torch.no_grad():
+            eval_loss = target(eval_batch[0].to(target.device), eval_batch[1].to(target.device))
+            torch.testing.assert_close(eval_loss.item(), reference(*eval_batch).item(), rtol=1e-5, atol=1e-6)
+        target.train()
 
         loaded = _full_optimizer_states(target)
         assert loaded.keys() == expected.keys()
@@ -474,7 +536,7 @@ class TestUniversalCheckpointPipelineToZeRO3(DistributedTest):
             assert len(loaded[name]) == len(states) == 3, name
             for expected_state, loaded_state in zip(states, loaded[name]):
                 assert torch.equal(expected_state, loaded_state), name
-        assert target.optimizer.param_groups[0]["lr"] == 0.01
+        assert [group["lr"] for group in target.optimizer.param_groups] == [stage_lrs[1], stage_lrs[0]]
         for state in target.optimizer.optimizer.state.values():
             assert int(state["step"]) == steps_before_save
 
@@ -532,9 +594,9 @@ class _ScalarFirstModel(_ScaledModel):
     ``ds_to_universal.extract_zero_shards`` (indexed by ``range(len(state_groups))``)."""
 
 
-def _save_and_convert(engine, tmpdir, tag):
+def _save_and_convert(engine, tmpdir, tag, uc_info=None):
     """Save ``engine`` under ``tag`` and convert the checkpoint, returning the universal checkpoint's tag."""
-    engine.save_checkpoint(tmpdir, tag=tag, client_state={UNIVERSAL_CHECKPOINT_INFO: {}})
+    engine.save_checkpoint(tmpdir, tag=tag, client_state={UNIVERSAL_CHECKPOINT_INFO: uc_info or {}})
     engine.destroy()
 
     cp_dir = os.path.join(tmpdir, tag)
@@ -660,6 +722,60 @@ class TestUniversalCheckpointBeforeFirstStepToZeRO3(DistributedTest):
         assert optimizer_states
         for state in optimizer_states:
             assert int(state["step"]) == 1
+        target.destroy()
+
+
+class TestUniversalCheckpointTensorParallelBeforeFirstStepToZeRO3(DistributedTest):
+    """A TP2 ZeRO-1 checkpoint saved before the first step: every TP rank's weight shard must reach ZeRO-3."""
+    world_size = 2
+
+    def test_load(self, tmpdir):
+        hidden, tp = 8, 2
+
+        def full_layers(seed):
+            torch.manual_seed(seed)
+            return [torch.nn.Linear(hidden, 2 * hidden), torch.nn.Linear(2 * hidden, hidden)]
+
+        full = full_layers(seed=0)
+        topology = PipeModelDataParallelTopology(num_pp=1, num_mp=tp, num_dp=1)
+        tp_rank = topology.get_coord(dist.get_rank()).model
+        layers = [_ColumnParallelLinear(full[0], tp_rank, tp), _RowParallelLinear(full[1], tp_rank, tp)]
+        model = PipelineModule(layers=layers, topology=topology, loss_fn=torch.nn.MSELoss())
+        for layer in layers:
+            layer.group = model._grid.get_slice_parallel_group()
+        source, _, _, _ = deepspeed.initialize(config={
+            "train_micro_batch_size_per_gpu": 1,
+            "zero_optimization": {
+                "stage": 1
+            },
+        },
+                                               model=model,
+                                               optimizer=torch.optim.Adam(model.parameters(), lr=0.01))
+        uc_info = {
+            PARAMETER_WITH_ROW_PARALLELISM_PATTERNS: [r"^1\.weight$"],
+            TP_REPLICATED_PARAMETER_PATTERNS: [r"^1\.bias$"],
+        }
+        universal_tag = _save_and_convert(source, tmpdir, CP_TAG, uc_info=uc_info)
+        groups.mpu = None
+
+        # The target starts from other weights, so matching the source's shows what the load restored.
+        dense = _DenseStack(full_layers(seed=1))
+        target, _, _, _ = deepspeed.initialize(config={
+            "train_batch_size": self.world_size,
+            "zero_optimization": {
+                "stage": 3
+            },
+            "checkpoint": {
+                "load_universal": True
+            },
+        },
+                                               model=dense,
+                                               optimizer=torch.optim.Adam(dense.parameters(), lr=0.01))
+        target.load_checkpoint(tmpdir, tag=universal_tag)
+        for name, param in target.module.named_parameters():
+            layer, attr = name.split(".")
+            assert torch.equal(safe_get_full_fp32_param(param).cpu(), getattr(full[int(layer)], attr)), name
+        assert not any(target.optimizer.optimizer.state.values())
         target.destroy()
 
 

@@ -15,7 +15,7 @@ from .constants import (FP32_WEIGHT_KEY, PARAM, VOCAB_TENSOR, CAT_DIM, PARAM_N_S
                         AUTOEP_EXPERT_PLACEMENT, AUTOEP_PARAM_EP_RANK, AUTOEP_PARAM_LOCAL_EXPERTS,
                         AUTOEP_PARAM_LOGICAL_SHAPE, AUTOEP_PLACEMENT_EXPERTS, AUTOEP_PLACEMENT_RANK,
                         AUTOEP_PLACEMENT_RANKS, UNIVERSAL_CHECKPOINT_VERSION_KEY, OPTIMIZER_STATE_DICT,
-                        ZERO3_SUB_GROUP_PARAMS)
+                        ZERO3_SUB_GROUP_PARAMS, PARAM_GROUP_PARAM_NAMES)
 from .autoep_affine import autoep_metadata_to_affine_map, extract_autoep_rank_tensor
 
 
@@ -355,46 +355,67 @@ def universal_groups_without_moments(checkpoint_dir, group_param_names, source_s
     return missing
 
 
+def _same_group_settings(group, other):
+    keys = set(group) - {'params'}
+    if keys != set(other) - {'params'}:
+        return False
+    for key in keys:
+        value, other_value = group[key], other[key]
+        if torch.is_tensor(value) or torch.is_tensor(other_value):
+            if not (torch.is_tensor(value) and torch.is_tensor(other_value) and torch.equal(value, other_value)):
+                return False
+        elif value != other_value:
+            return False
+    return True
+
+
 def match_universal_param_groups(target_group_param_names, saved_param_groups, optim_sd, checkpoint_dir):
     """Pair each target optimizer parameter group with its saved settings from ``optim_sd``.
 
-    When the checkpoint records which parameter names each saved sub-group holds (``ZERO3_SUB_GROUP_PARAMS``),
-    groups are matched by parameter membership rather than position so reordered groups keep their own
-    hyperparameters (lr, weight_decay, ...) alongside their step counters. Checkpoints without that record
-    fall back to positional pairing.
+    When the checkpoint records which parameter names each saved group holds (``PARAM_GROUP_PARAM_NAMES`` from a
+    ZeRO-1/2 source, ``ZERO3_SUB_GROUP_PARAMS`` from a ZeRO-3 source), groups are matched by parameter membership
+    rather than position so reordered groups keep their own hyperparameters (lr, weight_decay, ...) alongside their
+    step counters. A ZeRO-1/2 pipeline source saves the groups of every stage, so a target group may take its
+    parameters from several saved groups, which must then agree on their settings. Checkpoints without such a
+    record fall back to positional pairing.
     """
-    if len(saved_param_groups) != len(target_group_param_names):
-        raise ValueError(f"The universal checkpoint in {checkpoint_dir} has {len(saved_param_groups)} optimizer "
-                         f"parameter groups, but this optimizer has {len(target_group_param_names)}.")
-
+    saved_group_names = optim_sd.get(PARAM_GROUP_PARAM_NAMES)
     sub_group_params = optim_sd.get(ZERO3_SUB_GROUP_PARAMS)
-    if not sub_group_params:
+    if saved_group_names is None and sub_group_params:
+        saved_group_names = []
+        for saved_group in saved_param_groups:
+            names = []
+            for sg_id in saved_group.get('params', ()):
+                names.extend(sub_group_params.get(sg_id, ()))
+            saved_group_names.append(names)
+    if saved_group_names is None:
+        if len(saved_param_groups) != len(target_group_param_names):
+            raise ValueError(f"The universal checkpoint in {checkpoint_dir} has {len(saved_param_groups)} optimizer "
+                             f"parameter groups, but this optimizer has {len(target_group_param_names)}.")
         return list(saved_param_groups)
 
-    saved_group_names = []
-    for saved_group in saved_param_groups:
-        names = set()
-        for sg_id in saved_group.get('params', ()):
-            names.update(sub_group_params.get(sg_id, ()))
-        saved_group_names.append(names)
-
+    saved_group_names = [set(names) for names in saved_group_names]
     matched = [None] * len(target_group_param_names)
     used_saved = set()
     for target_idx, target_names in enumerate(target_group_param_names):
         if not target_names:
             continue
         candidates = [
-            saved_idx for saved_idx, saved_names in enumerate(saved_group_names) if target_names.issubset(saved_names)
+            saved_idx for saved_idx, saved_names in enumerate(saved_group_names) if target_names & saved_names
         ]
-        if len(candidates) != 1:
-            raise ValueError(f"Target optimizer parameter group {target_idx} in {checkpoint_dir} does not match "
-                             "a single saved parameter group.")
-        saved_idx = candidates[0]
-        if saved_idx in used_saved:
-            raise ValueError(f"Multiple target optimizer parameter groups match saved parameter group {saved_idx} "
-                             f"in {checkpoint_dir}.")
-        matched[target_idx] = saved_param_groups[saved_idx]
-        used_saved.add(saved_idx)
+        covered = set().union(*(saved_group_names[saved_idx] for saved_idx in candidates))
+        if not target_names <= covered:
+            raise ValueError(f"Target optimizer parameter group {target_idx} in {checkpoint_dir} holds parameters "
+                             f"{sorted(target_names - covered)} that no saved optimizer parameter group holds.")
+        if any(saved_idx in used_saved for saved_idx in candidates):
+            raise ValueError(f"Several target optimizer parameter groups in {checkpoint_dir} match one saved "
+                             "parameter group.")
+        first_group = saved_param_groups[candidates[0]]
+        if not all(_same_group_settings(first_group, saved_param_groups[saved_idx]) for saved_idx in candidates[1:]):
+            raise ValueError(f"Target optimizer parameter group {target_idx} in {checkpoint_dir} holds parameters "
+                             "of saved optimizer parameter groups with different settings.")
+        matched[target_idx] = saved_param_groups[candidates[0]]
+        used_saved.update(candidates)
 
     remaining = iter(saved_group for saved_idx, saved_group in enumerate(saved_param_groups)
                      if saved_idx not in used_saved)
