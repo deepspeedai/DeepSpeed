@@ -16,6 +16,7 @@ from deepspeed import comm as dist
 from deepspeed.checkpoint.autoep_universal import _zero12_fragment_path, consolidate_autoep_zero12_expert_states
 from deepspeed.checkpoint.ds_to_universal import main as convert_to_universal
 from deepspeed.runtime.config import DeepSpeedConfig
+from deepspeed.runtime.zero.utils import ZeRORuntimeException
 from unit.common import DistributedFixture, DistributedTest
 from unit.v1.moe.autoep_test_utils import (
     MockMoETransformer,
@@ -937,6 +938,8 @@ class TestAutoEPZero3UniversalTopologyChange(DistributedTest):
         config = make_autoep_integration_config(zero_stage=3, ep_size=2)
         config["checkpoint"] = {"load_universal": True}
         engine, _, _, _ = deepspeed.initialize(model=MockMoETransformer(num_experts=8), config=config)
-        with pytest.raises(ValueError, match="target_local_experts=4, checkpoint_local_experts=2"):
+        # The router's shape follows the expert count too, so the load is rejected at the router, the first
+        # parameter it reaches.
+        with pytest.raises(ZeRORuntimeException, match="holds 256 elements, but the parameter loading it has 512"):
             engine.load_checkpoint(save_dir, tag=f"{TOPOLOGY_TAG}_universal")
         engine.destroy()
