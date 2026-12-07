@@ -13,9 +13,10 @@ manager work handles (PR #9196 review).
   non-member (new_group returns the NON_GROUP_MEMBER int there).
 - The coalescing-manager tests fake the torch >= 2.1 manager, whose
   per-op handles are _IllegalWork placeholders, to prove the coalesced
-  path never waits on or returns them. The torch 2.0 fallback (the
-  manager yields nothing and appends the end-coalescing work to `reqs`)
-  is covered the same way.
+  path never waits on or returns them. The torch <= 2.0 manager is
+  faked the other way round: its per-op handles are real works that
+  the caller must append to `reqs`, and its exit enforces one request
+  per collective, as ProcessGroupNCCL::endCoalescing does.
 """
 
 import contextlib
@@ -179,7 +180,7 @@ class _FakeCoalescingManager:
 
 
 @contextlib.contextmanager
-def _fake_coalescing_manager_21(group, device, reqs, async_op):
+def _fake_coalescing_manager_21(group, device, reqs, async_op, issued):
     manager = _FakeCoalescingManager()
     yield manager
     real = _FakeWork(True)
@@ -189,24 +190,40 @@ def _fake_coalescing_manager_21(group, device, reqs, async_op):
         real.wait()
 
 
-_end_coalescing_works = []
+def _fake_real_work(issued):
+    work = _FakeWork(True)
+    issued.append(work)
+    return work
+
+
+def _fake_required_torch_version_20(min_version=None, max_version=None):
+    # Pretend the installed torch is 2.0.x, so the coalescing path takes
+    # the pre-2.1 branch (per-op handles kept in `reqs`).
+    if min_version is not None and min_version >= 2.1:
+        return False
+    if max_version is not None and max_version < 2.0:
+        return False
+    return True
 
 
 @contextlib.contextmanager
-def _fake_coalescing_manager_20(group, device, reqs, async_op):
-    # torch 2.0 yields nothing; _end_coalescing appends the real handle
-    # to the request list instead.
+def _fake_coalescing_manager_20(group, device, reqs, async_op, issued):
+    # torch <= 2.0 yields nothing; on exit _end_coalescing(device, reqs)
+    # requires one request per collective issued inside the context
+    # (ProcessGroupNCCL::endCoalescing raises "Number of requests do not
+    # match number of collectives" otherwise). Nothing is appended on
+    # exit: the caller must append each per-op handle to `reqs` itself.
     yield None
-    real = _FakeWork(True)
-    _end_coalescing_works.append(real)
-    reqs.append(real)
+    assert len(reqs) == len(issued), \
+        f"Number of requests do not match number of collectives: {len(reqs)} != {len(issued)}"
 
 
-def _patch_coalescing_path(monkeypatch, manager_factory):
+def _patch_coalescing_path(monkeypatch, manager_factory, gather_fake=None):
     issued = []
 
     def fake_all_gather_into_tensor(output_tensor, input_tensor, group=None, async_op=True):
-        return _IllegalWorkFake(issued)
+        fake = gather_fake or _IllegalWorkFake
+        return fake(issued)
 
     # NB: patch by module object, not by dotted string: the
     # `deepspeed.comm` package binds the name `torch` to the top-level
@@ -215,12 +232,23 @@ def _patch_coalescing_path(monkeypatch, manager_factory):
     import sys
     torch_comm = sys.modules["deepspeed.comm.torch"]
     monkeypatch.setattr(torch_comm, "_coalescing_supported", lambda group: True)
-    monkeypatch.setattr(torch_comm, "get_coalescing_manager", manager_factory)
+    monkeypatch.setattr(torch_comm, "get_coalescing_manager",
+                        lambda group, device, reqs, async_op: manager_factory(group, device, reqs, async_op, issued))
     # Backend-specific access by design: the coalesced path calls the c10d
     # gather directly, so the fake must replace that attribute. This file is
     # exempted from check-torchdist for this line (see .pre-commit-config.yaml);
     # public ops above go through deepspeed.comm instead.
     monkeypatch.setattr("torch.distributed.distributed_c10d.all_gather_into_tensor", fake_all_gather_into_tensor)
+    return issued
+
+
+def _patch_coalescing_path_20(monkeypatch, gather_fake=None):
+    issued = _patch_coalescing_path(monkeypatch,
+                                    _fake_coalescing_manager_20,
+                                    gather_fake=gather_fake or _fake_real_work)
+    import sys
+    torch_comm = sys.modules["deepspeed.comm.torch"]
+    monkeypatch.setattr(torch_comm, "required_torch_version", _fake_required_torch_version_20)
     return issued
 
 
@@ -243,23 +271,49 @@ def test_coalesced_async_returns_manager_handle_not_illegal_work(monkeypatch):
     assert issued and all(not work.wait_called for work in issued)
 
 
-def test_coalesced_torch20_async_returns_end_coalescing_work(monkeypatch):
-    _end_coalescing_works.clear()
+def test_coalesced_torch20_async_returns_coalesced_work(monkeypatch):
     backend = _bare_backend()
-    issued = _patch_coalescing_path(monkeypatch, _fake_coalescing_manager_20)
-    out = torch.zeros(4)
-    handle = backend.all_gather_coalesced([out], [torch.zeros(2)], async_op=True)
-    assert handle is _end_coalescing_works[-1]
+    issued = _patch_coalescing_path_20(monkeypatch)
+    out_a = torch.zeros(4)
+    out_b = torch.zeros(6)
+    handle = backend.all_gather_coalesced([out_a, out_b], [torch.zeros(2), torch.zeros(3)], async_op=True)
+    assert handle is not None
+    assert all(handle is not work for work in issued)
     assert handle.wait() is True
-    assert handle.wait_calls == 1
-    assert all(not work.wait_called for work in issued)
+    assert len(issued) == 2
+    assert all(work.wait_calls == 1 for work in issued)
 
 
-def test_coalesced_torch20_sync_waits_on_end_coalescing_work(monkeypatch):
-    _end_coalescing_works.clear()
+def test_coalesced_torch20_sync_waits_on_all_per_op_handles(monkeypatch):
     backend = _bare_backend()
-    issued = _patch_coalescing_path(monkeypatch, _fake_coalescing_manager_20)
-    out = torch.zeros(4)
-    assert backend.all_gather_coalesced([out], [torch.zeros(2)]) is None
-    assert _end_coalescing_works[-1].wait_calls == 1
-    assert all(not work.wait_called for work in issued)
+    issued = _patch_coalescing_path_20(monkeypatch)
+    out_a = torch.zeros(4)
+    out_b = torch.zeros(6)
+    assert backend.all_gather_coalesced([out_a, out_b], [torch.zeros(2), torch.zeros(3)]) is None
+    assert len(issued) == 2
+    assert all(work.wait_calls == 1 for work in issued)
+
+
+def test_coalesced_torch20_end_coalescing_requires_one_request_per_collective(monkeypatch):
+    # Regression guard for the Dec 5 model of torch 2.0 (the manager
+    # appending a single end-coalescing handle): the real _end_coalescing
+    # requires one request per collective, so a per-op handle that never
+    # lands in `reqs` trips the count check instead of silently passing.
+    # Drive it through the production path with a gather fake that
+    # returns no handle for the second collective.
+    backend = _bare_backend()
+    calls = {"n": 0}
+
+    def flaky_gather(issued):
+        work = _fake_real_work(issued)
+        calls["n"] += 1
+        return work if calls["n"] == 1 else None
+
+    issued = _patch_coalescing_path_20(monkeypatch, gather_fake=flaky_gather)
+    try:
+        backend.all_gather_coalesced([torch.zeros(4), torch.zeros(6)], [torch.zeros(2), torch.zeros(3)])
+    except AssertionError as e:
+        assert "Number of requests do not match" in str(e)
+    else:
+        raise AssertionError("expected the request-count check to trip")
+    assert len(issued) == 2

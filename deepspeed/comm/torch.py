@@ -546,34 +546,40 @@ class TorchBackend(Backend):
                                                                                  group=group,
                                                                                  async_op=async_op)
         elif _coalescing_supported(group):
-            # Inside the coalescing context each gather returns an
-            # _IllegalWork placeholder on torch >= 2.1 (the single real
+            # torch >= 2.1: each gather inside the coalescing context
+            # returns an _IllegalWork placeholder (the single real
             # coalesced op is issued by the manager's exit), so the
             # per-op handles must never be waited on or returned.
             # Capture the yielded manager instead: its exit completes
             # synchronous calls, and for asynchronous calls it holds
-            # the real coalesced work handle (torch >= 2.1). On
-            # torch 2.0 the manager yields nothing and appends the
-            # end-coalescing work to `reqs` instead.
+            # the real coalesced work handle.
+            # torch <= 2.0 is different: its _coalescing_manager yields
+            # nothing, and its exit calls _end_coalescing(device, reqs),
+            # whose NCCL implementation requires one request per
+            # collective (ProcessGroupNCCL::endCoalescing raises
+            # "Number of requests do not match number of collectives"
+            # otherwise). The caller must therefore keep each per-op
+            # handle in `reqs` itself; nothing is appended on exit.
             reqs = []
+            keep_per_op_handles = not required_torch_version(min_version=2.1)
             with get_coalescing_manager(group, input_tensors[0].device, reqs, async_op) as manager:
                 for output, input in zip(output_tensors, input_tensors):
-                    torch.distributed.distributed_c10d.all_gather_into_tensor(output,
-                                                                              input,
-                                                                              group=group,
-                                                                              async_op=True)
-            if async_op:
-                if manager is not None and hasattr(manager, "works"):
-                    return manager
-                if reqs:
-                    return reqs[-1]
-                return None
+                    handle = torch.distributed.distributed_c10d.all_gather_into_tensor(output,
+                                                                                       input,
+                                                                                       group=group,
+                                                                                       async_op=True)
+                    if keep_per_op_handles and handle is not None:
+                        reqs.append(handle)
             if manager is not None and hasattr(manager, "works"):
                 # torch >= 2.1: the manager's exit already completed the
                 # coalesced op (or the backend synced at C++ level).
+                return manager if async_op else None
+            if async_op:
+                if reqs:
+                    return _CoalescedWork(reqs)
                 return None
-            if reqs:
-                reqs[-1].wait()
+            for req in reqs:
+                req.wait()
             return None
         else:
             # No coalescing support on this backend (e.g. Gloo): issue the
