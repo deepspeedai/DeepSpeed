@@ -57,7 +57,7 @@ Set `quantization.torchao.hifloat8.enabled=false` to return to the high-precisio
 AutoEP topology and trainable-parameter selection are configured separately.
 Every pattern must match an eligible module. Optional `expected_module_count`
 checks the complete selection before backend loading. The `torchao` backend
-currently accepts the HiFloat8 recipe. Existing `quantization.hifloat8` and
+accepts HiFloat8 and the experimental CUDA FP8 training recipe. Existing `quantization.hifloat8` and
 top-level `hifloat8` files, including the `backend="torchao_npu"` alias, still
 work. Use one location for HiFloat8 options.
 
@@ -165,3 +165,33 @@ permutation index generation. These reuse AutoEP's existing preset and kernel
 extension points without adding HiFloat8 configuration. Full-parameter convergence,
 LoRA, offload, compile, EP8, multi-node and CUDA low-precision hardware validation
 remain separate gates.
+
+## Experimental CUDA FP8
+
+`quantization.torchao.fp8` uses the same module selection rules for dense
+`nn.Linear` layers. Its numerical `config` is passed to the public AO
+`Float8TrainingOpConfig`; `module_configs` can assign different
+`float8_linear_recipe` values to different layers. See the
+[JSON configuration reference](../config-json/#training-quantization) for an example.
+The supported dependency API is TorchAO 0.18, on NVIDIA compute capability 9.0
+or newer, with BF16 parameters. Validated on two NVIDIA H20-3e GPUs with
+PyTorch 2.12.0+cu130 and TorchAO 0.18.0: ZeRO stages 0–2, a matched 20-step
+BF16 comparison, per-module rowwise/tensorwise recipes and checkpoint
+continuation. These small dense-model regressions establish correctness,
+not model-scale convergence or a throughput advantage:
+
+```bash
+pytest tests/unit/v1/runtime/test_torchao_fp8.py::TestTorchAOFP8Training
+```
+
+Conversion runs after device placement and before optimizer setup, with one
+`quantize_` call. FP8 replaces parameters with AO training wrappers. DeepSpeed
+remaps client optimizers and eager parameter lists with its existing replacement
+map, then binds the wrappers to the optimizer's flat storage through tensor
+operations. Wrapped weights share the flat buffer through zero-offset storage
+views, so PyTorch can serialize them; checkpoint loading uses an explicit CPU
+restore location. DeepSpeed keeps AO recipes out of collective buffers and
+stores no extra persistent weight copy. HiFloat8 conversion continues to preserve ordinary
+parameter identities. Neither adapter implements quantization kernels in DeepSpeed.
+FP8 AutoEP, optimizer offload, dynamic state offload and full-model convergence
+remain unvalidated. Disable `quantization.torchao.fp8.enabled` to return to BF16.

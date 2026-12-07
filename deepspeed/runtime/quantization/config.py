@@ -116,69 +116,82 @@ HIFLOAT8_DEFAULT = {
 }
 
 
-def _parse_hifloat8_config(config):
+def _parse_torchao_config(config, format_name):
     if not isinstance(config, dict):
-        raise DeepSpeedConfigError(f"'{HIFLOAT8}' must be an object, got {type(config).__name__}")
+        raise DeepSpeedConfigError(f"'{format_name}' must be an object, got {type(config).__name__}")
 
     unknown = sorted(set(config) - set(HIFLOAT8_DEFAULT))
     if unknown:
-        raise DeepSpeedConfigError(f"Unknown '{HIFLOAT8}' fields: {unknown}")
+        raise DeepSpeedConfigError(f"Unknown '{format_name}' fields: {unknown}")
 
     result = dict(HIFLOAT8_DEFAULT)
     result.update(config)
     if not isinstance(result["enabled"], bool):
-        raise DeepSpeedConfigError("'hifloat8.enabled' must be a boolean")
-    if result["backend"] == "torchao_npu":
+        raise DeepSpeedConfigError(f"'{format_name}.enabled' must be a boolean")
+    if format_name == HIFLOAT8 and result["backend"] == "torchao_npu":
         result["backend"] = "torchao"
     if result["backend"] != "torchao":
-        raise DeepSpeedConfigError("'hifloat8.backend' must be 'torchao'; the legacy torch_npu helper was removed")
+        raise DeepSpeedConfigError(
+            f"'{format_name}.backend' must be 'torchao'; the legacy torch_npu helper was removed")
     policy = result["config"]
     if policy is not None:
         if not isinstance(policy, dict):
-            raise DeepSpeedConfigError("'hifloat8.config' must be an object or null")
+            raise DeepSpeedConfigError(f"'{format_name}.config' must be an object or null")
     module_configs = result["module_configs"]
     if module_configs is not None:
         if not isinstance(module_configs, dict):
-            raise DeepSpeedConfigError("'hifloat8.module_configs' must be an object or null")
+            raise DeepSpeedConfigError(f"'{format_name}.module_configs' must be an object or null")
         for selector, recipe in module_configs.items():
             if not isinstance(selector, str):
-                raise DeepSpeedConfigError("'hifloat8.module_configs' keys must be module names or re: patterns")
+                raise DeepSpeedConfigError(f"'{format_name}.module_configs' keys must be module names or re: patterns")
             if recipe is not None and not isinstance(recipe, dict):
-                raise DeepSpeedConfigError(f"HiFloat8 recipe for {selector!r} must be an object or null")
+                raise DeepSpeedConfigError(f"{format_name} recipe for {selector!r} must be an object or null")
             if selector.startswith("re:"):
                 try:
                     re.compile(selector[3:])
                 except re.error as error:
                     raise DeepSpeedConfigError(
-                        f"Invalid HiFloat8 module_configs regex {selector!r}: {error}") from error
+                        f"Invalid {format_name} module_configs regex {selector!r}: {error}") from error
     patterns = result["module_name_patterns"]
     if not isinstance(patterns,
                       (list, tuple)) or not all(isinstance(pattern, str) and pattern for pattern in patterns):
-        raise DeepSpeedConfigError("'hifloat8.module_name_patterns' must be a list of non-empty strings")
+        raise DeepSpeedConfigError(f"'{format_name}.module_name_patterns' must be a list of non-empty strings")
     if result["enabled"] and not patterns and not module_configs:
-        raise DeepSpeedConfigError("HiFloat8 requires module_name_patterns or module_configs when enabled")
+        raise DeepSpeedConfigError(f"{format_name} requires module_name_patterns or module_configs when enabled")
     min_numel = result["min_numel"]
     if isinstance(min_numel, bool) or not isinstance(min_numel, int) or min_numel < 0:
-        raise DeepSpeedConfigError("'hifloat8.min_numel' must be a non-negative integer")
+        raise DeepSpeedConfigError(f"'{format_name}.min_numel' must be a non-negative integer")
     expected_count = result["expected_module_count"]
     if expected_count is not None and (isinstance(expected_count, bool) or not isinstance(expected_count, int)
                                        or expected_count <= 0):
-        raise DeepSpeedConfigError("'hifloat8.expected_module_count' must be a positive integer or null")
+        raise DeepSpeedConfigError(f"'{format_name}.expected_module_count' must be a positive integer or null")
     result["module_name_patterns"] = tuple(patterns)
     return result
 
 
 class TorchAOQuantizationConfig(DeepSpeedConfigModel):
     hifloat8: dict[str, Any] = Field(default_factory=dict)
+    fp8: dict[str, Any] = Field(default_factory=dict)
 
     @field_validator("hifloat8", mode="before")
     @classmethod
     def _validate_hifloat8(cls, value):
-        return _parse_hifloat8_config(value)
+        return _parse_torchao_config(value, "hifloat8")
+
+    @field_validator("fp8", mode="before")
+    @classmethod
+    def _validate_fp8(cls, value):
+        return _parse_torchao_config(value, "fp8")
+
+    @model_validator(mode="after")
+    def _validate_format_selection(self):
+        if self.hifloat8["enabled"] and self.fp8["enabled"]:
+            raise DeepSpeedConfigError("Enable only one of quantization.torchao.hifloat8 and quantization.torchao.fp8")
+        return self
 
     @property
     def enabled(self):
-        return self.hifloat8["enabled"]
+        return self.hifloat8["enabled"] or self.fp8["enabled"]
 
 
 # The nested spelling sets the GEMM format family. The old flat spelling

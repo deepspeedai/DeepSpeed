@@ -453,7 +453,7 @@ def test_quantization_hifloat8_and_legacy_config_normalize_identically():
         get_hifloat8_config({**canonical, "hifloat8": options})
 
 
-@pytest.mark.parametrize("backend,recipe", [("torchao", "fp8"), ("torchao", "mxfp8"), ("subchannel", "mxfp8")])
+@pytest.mark.parametrize("backend,recipe", [("torchao", "int8"), ("torchao", "mxfp8"), ("subchannel", "mxfp8")])
 def test_backend_config_rejects_unimplemented_recipes(backend, recipe):
     with pytest.raises(ValueError, match=recipe):
         get_quantization_config({"quantization": {backend: {recipe: {"enabled": True}}}})

@@ -287,6 +287,15 @@ class CUDA_Accelerator(DeepSpeedAccelerator):
             return False
         return major < 9
 
+    def get_training_quantization_config(self, format_name):
+        if format_name != "fp8":
+            return None
+        if torch.version.hip is not None or torch.cuda.get_device_capability() < (9, 0):
+            raise RuntimeError("TorchAO FP8 training requires an NVIDIA GPU with compute capability 9.0 or newer")
+        from torchao.prototype.moe_training.config import Float8TrainingOpConfig
+
+        return Float8TrainingOpConfig
+
     def supported_subchannel_quantization_formats(self):
         # The Triton kernels need FP8 tensor cores (sm89+) for FP8 and integer tensor cores (sm80+) for INT8.
         from deepspeed.ops.triton_ops import is_triton_available

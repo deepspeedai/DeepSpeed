@@ -652,7 +652,11 @@ class DeepSpeedEngine(Module):
         # Configure distributed model
         self._configure_distributed_model(model)
         if training_quantizer is not None and training_quantizer.convert_after_device_placement:
-            training_quantizer.convert(self, self.module)
+            quantization_sources = training_quantizer.convert(self, self.module)
+            _remap_client_optimizer_after_module_replacement(self.client_optimizer, model, quantization_sources)
+            if eager_model_parameters:
+                _remap_model_parameters_after_module_replacement(model_parameters, model, quantization_sources)
+            del quantization_sources
 
         # These hooks should be disabled later if DeepCompile is not active.
         self.module_forward_pre_hook = self._create_module_forward_pre_hook()

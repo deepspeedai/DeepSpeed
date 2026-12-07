@@ -13,7 +13,7 @@ from deepspeed.moe.ep_experts import GroupedExperts
 from deepspeed.utils import logger
 
 
-def _select_modules(model, config):
+def _select_modules(model, config, format_name="hifloat8"):
     patterns = config["module_name_patterns"]
     min_numel = config["min_numel"]
     candidates = {}
@@ -23,22 +23,22 @@ def _select_modules(model, config):
             continue
         if type(module) is torch.nn.Linear and module.weight.numel() >= min_numel:
             candidates[name] = module
-        elif isinstance(module, GroupedExperts):
+        elif format_name == "hifloat8" and isinstance(module, GroupedExperts):
             if min(module.w1[0].numel(), module.w2[0].numel(), module.w3[0].numel()) >= min_numel:
                 candidates[name] = module
 
     if not candidates:
-        raise RuntimeError("hifloat8 module selection matched no nn.Linear or AutoEP GroupedExperts modules")
+        raise RuntimeError(f"{format_name} module selection matched no nn.Linear modules or eligible AutoEP experts")
     unmatched = [pattern for pattern in patterns if not any(fnmatchcase(name, pattern) for name in candidates)]
     if unmatched:
-        raise RuntimeError(f"hifloat8 patterns matched no eligible modules: {unmatched}")
+        raise RuntimeError(f"{format_name} patterns matched no eligible modules: {unmatched}")
 
     overrides = config.get("module_configs") or {}
     regexes = {key: re.compile(key[3:]) for key in overrides if key.startswith("re:")}
     for key in overrides:
         if key != "_default" and key not in candidates:
             if key not in regexes or not any(regexes[key].fullmatch(name) for name in candidates):
-                raise RuntimeError(f"hifloat8 module_configs selector matched no eligible modules: {key!r}")
+                raise RuntimeError(f"{format_name} module_configs selector matched no eligible modules: {key!r}")
 
     groups = {}
     for name, module in candidates.items():
@@ -62,10 +62,10 @@ def _select_modules(model, config):
 
     count = sum(len(linears) + len(experts) for _, linears, experts in groups.values())
     if not count:
-        raise RuntimeError("hifloat8 module selection matched no nn.Linear or AutoEP GroupedExperts modules")
+        raise RuntimeError(f"{format_name} module selection matched no nn.Linear modules or eligible AutoEP experts")
     expected = config["expected_module_count"]
     if expected is not None and count != expected:
-        raise RuntimeError(f"hifloat8 expected_module_count={expected}, selected {count} modules")
+        raise RuntimeError(f"{format_name} expected_module_count={expected}, selected {count} modules")
     return groups.values()
 
 
@@ -112,3 +112,20 @@ def configure_hifloat8(model, config, device):
     logger.info("Training quantization hifloat8 converted %d Linear and %d AutoEP modules", len(selected_linears),
                 len(selected_experts))
     return tuple(selected_linears), tuple(selected_experts)
+
+
+def configure_fp8(model, config, device):
+    """Apply public AO FP8 training configs to dense CUDA modules in one pass."""
+    module_configs = {}
+    for options, linears, _ in _select_modules(model, config, "fp8"):
+        config_class = get_accelerator().get_training_quantization_config("fp8")
+        if config_class is None or torch.device(device).type != "cuda":
+            raise RuntimeError(f"No fp8 training backend for {device}")
+        recipe = config_class(**options)
+        module_configs.update(dict.fromkeys(linears, recipe))
+
+    from torchao.quantization import FqnToConfig, quantize_
+
+    quantize_(model, FqnToConfig(module_configs), filter_fn=None)
+    logger.info("Training quantization fp8 converted %d Linear modules", len(module_configs))
+    return tuple(module_configs)

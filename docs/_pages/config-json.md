@@ -414,6 +414,35 @@ selector must match an eligible module inside the scope. The old
 `quantization.hifloat8` and top-level `hifloat8` spellings remain accepted.
 Use a single spelling for the recipe.
 
+For experimental CUDA FP8 training, use `quantization.torchao.fp8`. It accepts the
+same module-selection fields as HiFloat8, scoped to dense `nn.Linear` modules.
+`config` and `module_configs` supply keyword arguments to AO's public
+`Float8TrainingOpConfig`, for example `float8_linear_recipe` set to `rowwise`,
+`tensorwise` or `rowwise_with_gw_hp`. Scaling and numerical behavior belong to AO.
+Enable one AO format per engine. This path requires BF16 parameters,
+`torchao>=0.18,<0.19` and NVIDIA compute capability 9.0 or newer. ZeRO-3,
+AutoTP, PipelineModule and custom model-parallel units are rejected; FP8 AutoEP
+and offload have not been validated.
+
+```json
+{
+  "bf16": {"enabled": true},
+  "quantization": {
+    "torchao": {
+      "fp8": {
+        "enabled": true,
+        "config": {"float8_linear_recipe": "rowwise"},
+        "module_configs": {
+          "model.layers.0.self_attn.q_proj": {"float8_linear_recipe": "tensorwise"},
+          "re:model\\.layers\\.[0-9]+\\.self_attn\\.q_proj": {},
+          "_default": null
+        }
+      }
+    }
+  }
+}
+```
+
 See [HiFloat8 training](../tutorials/hifloat8_training/) for numerical fields and
 the conversion lifecycle.
 

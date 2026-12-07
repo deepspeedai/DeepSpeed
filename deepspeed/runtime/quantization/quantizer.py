@@ -48,24 +48,38 @@ class TorchAOQuantizer(TrainingQuantizer):
         from deepspeed.moe.layer import MoE
         from deepspeed.runtime.zero.config import ZeroStageEnum
 
+        format_name = "FP8" if self.config.fp8["enabled"] else "HiFloat8"
         if not engine.bfloat16_enabled():
-            raise RuntimeError("HiFloat8 training requires BF16 model parameters")
+            raise RuntimeError(f"{format_name} training requires BF16 model parameters")
         if engine.pipeline_parallelism:
-            raise RuntimeError("HiFloat8 training has not been validated with DeepSpeed PipelineModule")
+            raise RuntimeError(f"{format_name} training has not been validated with DeepSpeed PipelineModule")
         if engine.autotp_size() > 1:
-            raise RuntimeError("HiFloat8 training has not been validated with DeepSpeed AutoTP")
+            raise RuntimeError(f"{format_name} training has not been validated with DeepSpeed AutoTP")
         if engine.mpu is not None:
-            raise RuntimeError("HiFloat8 training has not been validated with a custom model-parallel unit")
+            raise RuntimeError(f"{format_name} training has not been validated with a custom model-parallel unit")
         if any(isinstance(module, MoE) for module in model.modules()):
-            raise RuntimeError("HiFloat8 experts require AutoEP, not the explicit DeepSpeed MoE layer")
+            raise RuntimeError(f"{format_name} experts require AutoEP, not the explicit DeepSpeed MoE layer")
         if engine.zero_optimization_stage() >= ZeroStageEnum.weights:
-            raise RuntimeError("HiFloat8 phase-1 supports DeepSpeed ZeRO stages 0, 1, and 2 only")
+            raise RuntimeError(f"{format_name} phase-1 supports DeepSpeed ZeRO stages 0, 1, and 2 only")
 
     def convert(self, engine, model):
-        from deepspeed.runtime.hifloat8 import configure_hifloat8
+        from .torchao import configure_fp8, configure_hifloat8
 
-        engine.hifloat8_converted_module_names, engine.hifloat8_grouped_module_names = configure_hifloat8(
-            model, self.config.hifloat8, engine.device)
+        if self.config.fp8["enabled"]:
+            from deepspeed.module_inject.auto_ep_layer import ReplacementSourceMap
+
+            before = dict(model.named_parameters(remove_duplicate=False))
+            engine.fp8_converted_module_names = configure_fp8(model, self.config.fp8, engine.device)
+            replacements = ReplacementSourceMap()
+            for name, parameter in model.named_parameters(remove_duplicate=False):
+                source = before[name]
+                if parameter is not source:
+                    replacements.sources[id(parameter)] = [source]
+                    replacements.discarded.add(id(source))
+            return replacements
+        else:
+            engine.hifloat8_converted_module_names, engine.hifloat8_grouped_module_names = configure_hifloat8(
+                model, self.config.hifloat8, engine.device)
 
 
 _QUANTIZERS = {
