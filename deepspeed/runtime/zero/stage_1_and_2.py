@@ -11,7 +11,8 @@ from collections import OrderedDict, defaultdict
 from dataclasses import dataclass, field
 from typing import List, Dict, Set
 
-from torch._utils import _flatten_dense_tensors, _unflatten_dense_tensors
+from torch._utils import _unflatten_dense_tensors
+from deepspeed.runtime.utils import flatten_dense_tensors as _flatten_dense_tensors, set_tensor_data
 from deepspeed.runtime.zenflow import zenflow_utils
 
 import gc
@@ -459,7 +460,7 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
                 # move all the parameters to cpu to free up accelerator memory for creating flat buffer
                 for param in self.bit16_groups[i]:
                     param.cpu_data = param.data.cpu()
-                    param.data = torch.empty(1).to(param.device)
+                    set_tensor_data(param, torch.empty(1, dtype=param.dtype, device=param.device))
 
                 empty_cache()
                 see_memory_usage(f"After moving param group {i} to CPU", force=False)
@@ -913,12 +914,12 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
         for p, meta, offset in zip(self.round_robin_bit16_groups[group_index],
                                    self.round_robin_bit16_meta[group_index],
                                    self.round_robin_bit16_offsets[group_index]):
-            p.data = flat_group.narrow(0, offset, meta.numel()).view(meta.shape).data
+            set_tensor_data(p, flat_group.narrow(0, offset, meta.numel()).view(meta.shape))
 
         # set model fp16 weight to slices of reordered flattened buffer
         for param_index, param in enumerate(self.bit16_groups[group_index]):
             new_index = self.round_robin_bit16_indices[group_index][param_index]
-            param.data = self.round_robin_bit16_groups[group_index][new_index].data
+            set_tensor_data(param, self.round_robin_bit16_groups[group_index][new_index].detach())
 
     def _round_robin_reorder(self, tensor_list, num_partitions):
 
@@ -4027,7 +4028,7 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
             self._clear_lp_params_references()
             for group in self.bit16_groups:
                 for param in group:
-                    param.data = torch.empty(0, dtype=param.dtype, device=param.device)
+                    set_tensor_data(param, torch.empty(0, dtype=param.dtype, device=param.device))
             for group_partitions in self.parallel_partitioned_bit16_groups:
                 group_partitions.clear()
 
