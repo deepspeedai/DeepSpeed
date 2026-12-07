@@ -93,6 +93,18 @@ def parse_arguments():
                         dest='strict',
                         action='store_false',
                         help='Do not perform validity checks on converted checkpoint.')
+    parser.add_argument('--aio_block_size',
+                        type=int,
+                        default=None,
+                        help='block_size in bytes of the DeepNVMe handles (default: tuned for the converter)')
+    parser.add_argument('--aio_queue_depth',
+                        type=int,
+                        default=None,
+                        help='queue_depth of the DeepNVMe handles (default: tuned for the converter)')
+    parser.add_argument('--aio_intra_op_parallelism',
+                        type=int,
+                        default=None,
+                        help='Threads per DeepNVMe handle; replaces the default derived from the number of workers')
     parser.add_argument('--inject_missing_state',
                         action='store_true',
                         help='Inject missing checkpoint state into the checkpoint if it is absent.')
@@ -137,7 +149,7 @@ def _fragment_path(dir, tp_index, dp_index, state_name, param_name):
     return os.path.join(dir, param_name, str(tp_index), f"{state_name}.{dp_index_to_str(dp_index)}")
 
 
-def extract_zero_shards(dir, ds_checkpoint, indices_3D, raw_names=frozenset(), aio_par=0):
+def extract_zero_shards(dir, ds_checkpoint, indices_3D, raw_names=frozenset(), aio_par=0, aio_settings=None):
     """``raw_names``: parameters whose fp32 fragments are written as raw O_DIRECT files (see ``direct_io``).
     ``aio_par`` > 0: those fragments are read from the shard file and written with DeepNVMe (``aio_io``) when the
     shard's flat tensors can be located in the file; anything that cannot takes the general path."""
@@ -158,6 +170,8 @@ def extract_zero_shards(dir, ds_checkpoint, indices_3D, raw_names=frozenset(), a
     fp32_groups = optim_sd[SINGLE_PARTITION_OF_FP32_GROUPS]
     param_groups_cnt = len(state_groups)
 
+    if aio_settings is not None:
+        aio_io.configure(**aio_settings)
     # Offsets of the flat tensors in the shard file, for DeepNVMe reads of the raw (expert) fragments.
     aio_offsets, aio_file = {}, None
     if raw_names and aio_par and aio_io.enabled():
@@ -692,7 +706,12 @@ def _extract_zero_shard_files(args, ds_checkpoint, temp_dir, raw_names=frozenset
                           range(ds_checkpoint.dp_degree)))
 
     aio_par = aio_io.default_par(args.num_extract_workers) if raw_names and aio_io.enabled() else 0
-    do_work = partial(extract_zero_shards, temp_dir, ds_checkpoint, raw_names=frozenset(raw_names), aio_par=aio_par)
+    do_work = partial(extract_zero_shards,
+                      temp_dir,
+                      ds_checkpoint,
+                      raw_names=frozenset(raw_names),
+                      aio_par=aio_par,
+                      aio_settings=aio_io.settings())
     _do_parallel_work(do_work, _3d_range_list, args.num_extract_workers)
 
 
@@ -1319,6 +1338,9 @@ def _aggregate_autoep_zero12_metadata(model_state_metadata):
 
 def main(args):
     print('Convert DeepSpeed Checkpoint to Universal Checkpoint')
+    aio_io.configure(block_size=getattr(args, 'aio_block_size', None),
+                     queue_depth=getattr(args, 'aio_queue_depth', None),
+                     intra_op_parallelism=getattr(args, 'aio_intra_op_parallelism', None))
 
     print(f'Converting DeepSpeed checkpoint in {args.input_folder} to Universal checkpoint in {args.output_folder}')
 

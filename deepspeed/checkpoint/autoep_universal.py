@@ -293,8 +293,10 @@ def _zero12_values_equal(left, right):
 _ZERO12_JOB = None
 
 
-def _init_zero12_worker(info, args, aio_par=None):
+def _init_zero12_worker(info, args, aio_par=None, aio_settings=None):
     global _ZERO12_JOB
+    if aio_settings is not None:
+        aio_io.configure(**aio_settings)
     _ZERO12_JOB = (info, args)
     if aio_par is not None:
         aio_io.set_par(aio_par)
@@ -591,11 +593,13 @@ def _load_keys(path):
 _PHASE_TIMEOUT = 3600
 
 
-def _init_phase_worker(barrier, num_workers, aio_par, nbytes, rows):
+def _init_phase_worker(barrier, num_workers, aio_par, nbytes, rows, aio_settings=None):
     """Spawn, imports, DeepNVMe handles and (when the size is known) the page-locked buffers happen here, so a pool started
     early (``prestart_zero12_pool``) has all of it done by the time 2.6 starts."""
     global _ZERO12_PHASE
     _ZERO12_PHASE = (barrier, num_workers)
+    if aio_settings is not None:
+        aio_io.configure(**aio_settings)
     aio_io.set_par(aio_par)
     torch.set_num_threads(1)
     if nbytes:
@@ -635,7 +639,7 @@ def prestart_zero12_pool(expert_param_info, slice_shapes, dp_degree, num_workers
     barrier = ctx.Barrier(num_workers)
     pool = ctx.Pool(num_workers,
                     initializer=_init_phase_worker,
-                    initargs=(barrier, num_workers, aio_par, nbytes, dp_degree))
+                    initargs=(barrier, num_workers, aio_par, nbytes, dp_degree, aio_io.settings()))
     _PRESTARTED = (pool, barrier, num_workers, aio_par)
     atexit.register(_stop_prestarted)
     print(
@@ -767,7 +771,9 @@ def _consolidate_zero12_phased(work, args, aio_par, num_workers, slice_shapes):
     _stop_prestarted()
     ctx = multiprocessing.get_context("spawn")
     barrier = ctx.Barrier(num_workers)
-    with ctx.Pool(num_workers, initializer=_init_phase_worker, initargs=(barrier, num_workers, aio_par, 0, 0)) as pool:
+    with ctx.Pool(num_workers,
+                  initializer=_init_phase_worker,
+                  initargs=(barrier, num_workers, aio_par, 0, 0, aio_io.settings())) as pool:
         pool.map(_phased_worker, tasks, chunksize=1)
 
 
@@ -814,7 +820,7 @@ def consolidate_autoep_zero12_expert_states(temp_dir,
     import multiprocessing
     with multiprocessing.get_context("spawn").Pool(num_workers,
                                                    initializer=_init_zero12_worker,
-                                                   initargs=(dict(work), args, aio_par)) as pool:
+                                                   initargs=(dict(work), args, aio_par, aio_io.settings())) as pool:
         for _ in pool.imap_unordered(_consolidate_zero12_worker, [name for name, _ in work]):
             pass
 

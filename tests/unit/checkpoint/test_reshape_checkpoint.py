@@ -16,7 +16,7 @@ from deepspeed.checkpoint import utils as checkpoint_utils
 from deepspeed.checkpoint.constants import (AUTOEP_LAYERS_KEY, CHECKPOINT_PARALLEL_DIMS, CHECKPOINT_PP_DEGREE,
                                             CHECKPOINT_TP_DEGREE, PARAM_SHAPES, UNIVERSAL_CHECKPOINT_INFO,
                                             UNIVERSAL_CHECKPOINT_VERSION_KEY, UNIVERSAL_CHECKPOINT_VERSION_VALUE)
-from deepspeed.checkpoint import ds_to_universal
+from deepspeed.checkpoint import aio_io, ds_to_universal
 from deepspeed.checkpoint.ds_to_universal import _aggregate_autoep_zero12_metadata, _skip_expert_fp32
 from deepspeed.runtime.base_optimizer import _universal_checkpoint_tp_info
 from deepspeed.runtime.config import DeepSpeedConfig
@@ -273,3 +273,30 @@ def test_universal_skip_expert_fp32_config_knob():
             "universal_skip_expert_fp32": False
         }
     }).universal_skip_expert_fp32 is False
+
+
+def test_aio_settings_are_chosen_by_the_caller_and_default_to_the_tuned_values():
+    try:
+        aio_io.configure()
+        assert (aio_io.block_size(), aio_io.queue_depth()) == (aio_io.BLOCK_SIZE, aio_io.QUEUE_DEPTH)
+        assert [aio_io.default_par(n) for n in (8, 16, 32)] == [4, 2, 1]
+        aio_io.configure(block_size=4 << 20, queue_depth=32, intra_op_parallelism=3)
+        assert (aio_io.block_size(), aio_io.queue_depth()) == (4 << 20, 32)
+        assert [aio_io.default_par(n) for n in (8, 16, 32)] == [3, 3, 3]
+        assert aio_io.settings() == dict(block_size=4 << 20, queue_depth=32, intra_op_parallelism=3)
+        with pytest.raises(ValueError, match="queue_depth must be positive"):
+            aio_io.configure(queue_depth=0)
+    finally:
+        aio_io.configure()
+
+
+def test_ds_to_universal_takes_aio_arguments(monkeypatch):
+    monkeypatch.setattr("sys.argv", [
+        "ds_to_universal", "--input_folder", "in", "--output_folder", "out", "--aio_block_size", "2097152",
+        "--aio_queue_depth", "64", "--aio_intra_op_parallelism", "2"
+    ])
+    args = ds_to_universal.parse_arguments()
+    assert (args.aio_block_size, args.aio_queue_depth, args.aio_intra_op_parallelism) == (2097152, 64, 2)
+    monkeypatch.setattr("sys.argv", ["ds_to_universal", "--input_folder", "in", "--output_folder", "out"])
+    args = ds_to_universal.parse_arguments()
+    assert (args.aio_block_size, args.aio_queue_depth, args.aio_intra_op_parallelism) == (None, None, None)

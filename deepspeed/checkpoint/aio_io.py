@@ -35,6 +35,9 @@ SAVE_PAR = 4  # intra_op_parallelism of the handle that writes universal files
 SAVE_WINDOW = 256 << 20  # bytes per write window of that handle
 _available = None
 _par_override = None
+BLOCK_SIZE = 1 << 20  # default block_size of the handles
+QUEUE_DEPTH = 128  # default queue_depth of the handles
+_settings = dict(block_size=None, queue_depth=None, intra_op_parallelism=None)  # set by the caller; None: the default
 _disabled = False
 
 
@@ -81,8 +84,26 @@ def disable(reason):
         print(f"[universal checkpoint] DeepNVMe I/O disabled in process {os.getpid()}: {reason}", flush=True)
 
 
+def configure(block_size=None, queue_depth=None, intra_op_parallelism=None):
+    """Handle settings for this process; ``None`` keeps the tuned default. They depend on the machine the converter runs
+    on, so the caller chooses them (``ds_to_universal --aio_block_size`` and so on). ``intra_op_parallelism`` is per
+    handle and replaces the worker-count heuristic of ``default_par``."""
+    for name, value in (("block_size", block_size), ("queue_depth", queue_depth), ("intra_op_parallelism",
+                                                                                   intra_op_parallelism)):
+        if value is not None and value < 1:
+            raise ValueError(f"aio {name} must be positive, got {value}")
+    _settings.update(block_size=block_size, queue_depth=queue_depth, intra_op_parallelism=intra_op_parallelism)
+
+
+def settings():
+    """The arguments of ``configure``, for a worker process that does not inherit them."""
+    return dict(_settings)
+
+
 def default_par(num_workers):
     """``intra_op_parallelism``: fewer threads per handle when many workers already keep the device busy."""
+    if _settings["intra_op_parallelism"] is not None:
+        return _settings["intra_op_parallelism"]
     if _par_override is not None:
         return _par_override
     return 4 if num_workers <= 8 else 2 if num_workers <= 16 else 1
@@ -109,9 +130,17 @@ def _op():
     return AsyncIOBuilder().load()
 
 
+def block_size():
+    return _settings["block_size"] or BLOCK_SIZE
+
+
+def queue_depth():
+    return _settings["queue_depth"] or QUEUE_DEPTH
+
+
 def _handle(par):
-    return _op().aio_handle(block_size=1 << 20,
-                            queue_depth=128,
+    return _op().aio_handle(block_size=block_size(),
+                            queue_depth=queue_depth(),
                             single_submit=False,
                             overlap_events=True,
                             intra_op_parallelism=par)
@@ -598,13 +627,13 @@ class _Io:
     """Per-process DeepNVMe write handle, page-locked write window buffers and reader."""
 
     def __init__(self):
-        par = SAVE_PAR
+        par = _settings["intra_op_parallelism"] or SAVE_PAR
         unit = BLOCK * par
         window = max(unit, SAVE_WINDOW // unit * unit)
         self.threads = SAVE_THREADS
         self.handle = _handle(par)
         self.buffer = _pinned(self.handle, 2 * window)
-        self.reader = FastFileReader(par)
+        self.reader = FastFileReader(par, block_size=block_size(), queue_depth=queue_depth())
 
 
 _io, _io_pid = None, None
