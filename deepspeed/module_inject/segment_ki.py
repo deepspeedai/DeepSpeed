@@ -318,7 +318,13 @@ def _fused_gdn_forward(self, hidden_states, *args, **kwargs):
     # Consume the layer-level kwargs so they cannot leak into the scan call
     # (the native forward's named parameters absorb them; ours must too).
     attention_mask = kwargs.pop("attention_mask", None)
-    cache_params = kwargs.pop("cache_params", None) or (args[0] if args else None)
+    # Transformers >= 5.24 passes `cache=` instead of `cache_params=`; consume
+    # both so neither leaks into downstream calls and precomputed states work
+    # across Transformers versions.
+    cache_params = kwargs.pop("cache_params", None)
+    cache_kw = kwargs.pop("cache", None)
+    if cache_params is None:
+        cache_params = cache_kw if cache_kw is not None else (args[0] if args else None)
     hidden_states = apply_mask_to_padding_states(hidden_states, attention_mask)
 
     batch_size, seq_len, _ = hidden_states.shape
@@ -1220,6 +1226,11 @@ def _fused_norm_layer_forward(self,
     state there, with no add to fuse — and the final post-MLP add stays a
     plain add for the same reason. Attention and MLP are called unchanged,
     so attention-level patches (decode_attn / grouped_linear) still apply."""
+    # Transformers >= 5.24 passes `cache=` instead of `past_key_values=`;
+    # normalize it up front so both the fused path and the positional fallback
+    # to `_ki_orig_layer_forward` work across Transformers versions without
+    # triggering duplicate `cache` arguments.
+    past_key_values = kwargs.pop("cache", past_key_values)
     if (hidden_states.shape[1] > 1 or hidden_states.dtype is not torch.bfloat16 or not hidden_states.is_contiguous()
             or getattr(self, "_ki_norm_op", None) is None or torch.is_grad_enabled()):
         # Prefill, a non-graph path, or any grad-enabled

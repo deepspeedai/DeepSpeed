@@ -884,6 +884,181 @@ class TestInjectionInvariants:
         assert attn_q_only._ki_k_norm_w is None
 
 
+    def test_fused_norm_layer_forward_accepts_cache_kwarg(self):
+        """_fused_norm_layer_forward must normalize Transformers >= 5.24 `cache=`
+        on both fallback (prefill / grad-enabled) and fused single-token decode paths,
+        including repeated HybridEngineRollout graph-capture rollouts on GPU."""
+        pytest.importorskip("transformers.models.qwen3_5.modeling_qwen3_5")
+        import copy
+        from types import SimpleNamespace
+        from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
+        from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5ForCausalLM
+        from deepspeed.module_inject.segment_ki import install_fused_norm
+
+        cfg = Qwen3_5TextConfig(
+            vocab_size=128,
+            hidden_size=128,
+            intermediate_size=256,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=64,
+            layer_types=["full_attention"],
+            num_hidden_layers=1,
+        )
+
+        torch.manual_seed(7)
+        model = Qwen3_5ForCausalLM(cfg).bfloat16().eval()
+        ref_model = copy.deepcopy(model)
+
+        class StubFusedNormOp:
+
+            def __init__(self):
+                self.calls = 0
+
+            def fused_add_norm(self, residual_in_out, addend, weight, eps):
+                self.calls += 1
+                residual_in_out.add_(addend)
+                x = residual_in_out.float()
+                normed = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps) * weight.float()
+                return normed.to(residual_in_out.dtype)
+
+        op = StubFusedNormOp()
+        assert install_fused_norm(model, op) == 1
+
+        prefill_ids = torch.randint(5, 100, (2, 6))
+        decode_id = torch.randint(5, 100, (2, 1))
+        with torch.no_grad():
+            # Prefill fallback (seq_len > 1): must not fail with duplicate `cache` kwarg
+            prefill_patched = model(input_ids=prefill_ids, use_cache=True)
+            prefill_native = ref_model(input_ids=prefill_ids, use_cache=True)
+            assert op.calls == 0
+            torch.testing.assert_close(prefill_patched.logits.float(),
+                                       prefill_native.logits.float(),
+                                       atol=1e-2,
+                                       rtol=1e-2)
+
+            # Single-token fused decode: must normalize `cache=` without dropping or duplicating it
+            decode_patched = model(input_ids=decode_id,
+                                   past_key_values=prefill_patched.past_key_values,
+                                   use_cache=True)
+            decode_native = ref_model(input_ids=decode_id,
+                                      past_key_values=prefill_native.past_key_values,
+                                      use_cache=True)
+            assert op.calls == 1
+            torch.testing.assert_close(decode_patched.logits.float(),
+                                       decode_native.logits.float(),
+                                       atol=2e-2,
+                                       rtol=2e-2)
+
+        # Grad-enabled fallback after injection must work cleanly without duplicate `cache`
+        model.train()
+        train_out = model(input_ids=prefill_ids, use_cache=False)
+        train_out.logits.float().sum().backward()
+        assert model.model.layers[0].post_attention_layernorm.weight.grad is not None
+
+        # On-device native-kernel + CUDA graph capture verification when accelerator is available
+        accelerator = get_accelerator()
+        builder = accelerator.create_op_builder("FusedGLUBuilder")
+        builder_name = type(builder).__name__ if builder is not None else "None"
+        if accelerator.device_name() != "cpu" and builder is not None and builder_name != "NotImplementedBuilder":
+            from deepspeed.runtime.rollout.base import RolloutRequest, SamplingConfig
+            from deepspeed.runtime.rollout.hybrid_engine_rollout import (
+                HybridEngineRollout,
+                HybridEngineRolloutConfig,
+            )
+
+            device = accelerator.device_name()
+            gpu_model = Qwen3_5ForCausalLM(cfg).to(device=device, dtype=torch.bfloat16).eval()
+            tok = SimpleNamespace(pad_token_id=0, eos_token_id=None)
+            rollout = HybridEngineRollout(
+                SimpleNamespace(module=gpu_model),
+                tok,
+                HybridEngineRolloutConfig(use_graph_capture=True, use_segki=True),
+            )
+            gpu_prompt = torch.randint(5, 100, (2, 8), device=device)
+            req = RolloutRequest(prompt_ids=gpu_prompt, prompt_attention_mask=torch.ones_like(gpu_prompt))
+            sampling = SamplingConfig(max_new_tokens=4, temperature=0.0)
+
+            out1 = rollout.generate(req, sampling)
+            assert getattr(gpu_model.model.layers[0], "_ki_norm_op", None) is not None
+            out2 = rollout.generate(req, sampling)
+            assert torch.equal(out1.input_ids, out2.input_ids)
+
+            gpu_model.train()
+            gpu_train = gpu_model(input_ids=gpu_prompt, use_cache=False)
+            gpu_train.logits.float().sum().backward()
+            assert gpu_model.model.layers[0].post_attention_layernorm.weight.grad is not None
+            rollout.shutdown()
+
+    def test_fused_gdn_forward_accepts_cache_kwarg(self):
+        """_fused_gdn_forward must accept both `cache=` (Transformers >= 5.24)
+        and `cache_params=` (Transformers < 5.24) without dropping state."""
+        pytest.importorskip("transformers.models.qwen3_5.modeling_qwen3_5")
+        from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
+        from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5GatedDeltaNet
+        from deepspeed.module_inject.segment_ki import _fused_gdn_forward
+
+        cfg = Qwen3_5TextConfig(
+            hidden_size=64,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=16,
+            linear_num_key_heads=2,
+            linear_num_value_heads=4,
+            linear_key_head_dim=16,
+            linear_value_head_dim=16,
+            linear_conv_kernel_dim=4,
+            layer_types=["linear_attention"],
+            num_hidden_layers=1,
+        )
+        torch.manual_seed(0)
+        gdn = Qwen3_5GatedDeltaNet(cfg, layer_idx=0).float()
+
+        class LayerState:
+
+            def __init__(self, conv_dim, kdim, b, nh, hk, hv):
+                self.record_past = False
+                self.conv_states = [torch.zeros(b, conv_dim, kdim)]
+                self.recurrent_states = [torch.zeros(b, nh, hk, hv)]
+
+        class DummyGDNCache:
+
+            def __init__(self, conv_dim, kdim, b, nh, hk, hv):
+                self.layers = [LayerState(conv_dim, kdim, b, nh, hk, hv)]
+                self.updated_conv = 0
+                self.updated_rec = 0
+                self._has_prev = False
+
+            def has_previous_state(self, layer_idx):
+                return self._has_prev
+
+            def update_conv_state(self, x, layer_idx, conv_kernel_size=4):
+                self.updated_conv += 1
+                self._has_prev = True
+                return x
+
+            def update_recurrent_state(self, state, layer_idx):
+                self.updated_rec += 1
+                self.layers[layer_idx].recurrent_states[0] = state
+
+        gdn._ki_gdn_op = None
+        gdn._ki_gdn_conv_fn = lambda x, **kw: x
+        gdn._ki_gdn_conv_update = lambda x, s: x
+        gdn._ki_gdn_scan = lambda q, k, v, **kw: (v, torch.ones(q.shape[0], q.shape[2], q.shape[3], v.shape[3]))
+
+        x = torch.randn(1, 2, 64)
+        c_legacy = DummyGDNCache(gdn.conv_dim, 4, 1, 4, 16, 16)
+        c_new = DummyGDNCache(gdn.conv_dim, 4, 1, 4, 16, 16)
+        with torch.no_grad():
+            y_legacy = _fused_gdn_forward(gdn, x, cache_params=c_legacy)
+            y_new = _fused_gdn_forward(gdn, x, cache=c_new)
+
+        assert c_legacy.updated_conv == 1 and c_legacy.updated_rec == 1
+        assert c_new.updated_conv == 1 and c_new.updated_rec == 1
+        assert torch.equal(y_legacy, y_new)
+
+
+
 class TestSegkiRefreshDispatcher:
     """segki_refresh is a pure dispatcher over the refresh_weights opbuilder
     contract (segki_design.md §2.4): it collects every injected opbuilder
