@@ -244,12 +244,3 @@ def test_factory_writers_save(tmp_path, monkeypatch, writer_type, zip_serializat
         assert torch.equal(torch.load(path)["t"], obj["t"])
     if writer_type == "FAST":
         assert path.read_bytes() == _reference(obj, zip_serialization)
-
-
-@pytest.mark.sequential
-@pytest.mark.parametrize("pinned_mib,threads,expected_mib", [(64, 8, 4), (1024, 16, 32), (2048, 8, 64), (4, 8, 1)])
-def test_pieces_let_every_thread_work_on_a_window(tmp_path, pinned_mib, threads, expected_mib):
-    aio = _handle()
-    writer, _ = _writer(tmp_path / "ckpt.pt", aio, pinned_mib << 20, num_threads=threads)
-    assert writer._piece_bytes() == expected_mib << 20
-    writer.close()

@@ -1881,6 +1881,30 @@ Example of <i>**comms_logger**</i> configuration for logging specific operations
 | ------------------------------------------------------------- | ------- |
 | Use pipeline stages to parallelize the writing of checkpoints.| `false` |
 
+<i>**writer**</i>: [dictionary]
+
+Selects how checkpoint files are written. Without a `writer` entry, checkpoints are written with `torch.save`.
+
+```json
+"checkpoint": {
+    "writer": {
+        "type": "FAST",
+        "io_buffer_size": 67108864,
+        "io_buffer_double": true,
+        "show_statistics": false
+    }
+}
+```
+
+| Option | Description | Default |
+| ------ | ----------- | ------- |
+| `type` | `FAST` writes through a pinned host buffer with DeepNVMe, `PYTHON` through Python file I/O, and `MOCK` writes nothing (for benchmarking). | `FAST` |
+| `io_buffer_size` | Size in bytes of the pinned buffer the `FAST` writer stages data in. Two halves are used, one filled while the other is written. | 64 MiB |
+| `io_buffer_double` | Use double buffering with the `FAST` writer. | `true` |
+| `show_statistics` | Print the writer's I/O statistics when a file is closed. | `false` |
+
+With the `FAST` writer every file is an ordinary `torch.save` checkpoint: for the default zip format it is byte-identical to `torch.save(obj, file)` and loads with `torch.load`. The speedup, which comes from computing checksums on a thread pool and overlapping them with DeepNVMe writes, needs stock PyTorch with `torch.serialization.skip_data` and the `async_io` op, and a pinned host buffer (a GDS device buffer is rejected). The legacy format (`"checkpoint_serialization": false`), and any object or PyTorch version that fails DeepSpeed's check of the zip layout, are written through a plain stream without the speedup.
+
 ### AutoSP options
 
 DeepSpeed provides compiler-based optimization passes through the `compile` configuration. This includes enabling Ulysses-styled sequence paralllelism and a custom heuristic selective activation checkpointing pass. To enable Automatic Sequence Parallelism (AutoSP), configure the `compile` section:
