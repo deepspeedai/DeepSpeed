@@ -15,10 +15,12 @@ from concurrent.futures import ProcessPoolExecutor
 import os
 import re
 import shutil
+import time
 import torch
 import tqdm
 
 from deepspeed.checkpoint import DeepSpeedCheckpoint
+from deepspeed.checkpoint import aio_io, direct_io
 from deepspeed.checkpoint.utils import copy_file, torch_load_mmap
 from deepspeed.checkpoint import (
     OPTIMIZER_STATE_DICT,
@@ -130,9 +132,19 @@ def _save_checkpoint(file_path, chkpt_sd):
     torch.save(chkpt_sd, file_path)
 
 
-def extract_zero_shards(dir, ds_checkpoint, indices_3D):
+def _fragment_path(dir, tp_index, dp_index, state_name, param_name):
+    return os.path.join(dir, param_name, str(tp_index), f"{state_name}.{dp_index_to_str(dp_index)}")
+
+
+def extract_zero_shards(dir, ds_checkpoint, indices_3D, raw_names=frozenset(), aio_par=0):
+    """``raw_names``: parameters whose fp32 fragments are written as raw O_DIRECT files (see ``direct_io``).
+    ``aio_par`` > 0: those fragments are read from the shard file and written with DeepNVMe (``aio_io``) when the
+    shard's flat tensors can be located in the file; anything that cannot takes the general path."""
     pp_index, tp_index, dp_index = indices_3D
+    _t = {"start": time.perf_counter()}
+    _cpu0 = os.times()
     sd = ds_checkpoint.get_zero_checkpoint_state(pp_index=pp_index, tp_index=tp_index, dp_index=dp_index)
+    _t["load"] = time.perf_counter()
 
     optim_sd = sd[OPTIMIZER_STATE_DICT]
     param_slice_mappings = optim_sd[PARAM_SLICE_MAPPINGS]
@@ -144,6 +156,28 @@ def extract_zero_shards(dir, ds_checkpoint, indices_3D):
     # list
     fp32_groups = optim_sd[SINGLE_PARTITION_OF_FP32_GROUPS]
     param_groups_cnt = len(state_groups)
+
+    # Offsets of the flat tensors in the shard file, for DeepNVMe reads of the raw (expert) fragments.
+    aio_offsets, aio_file = {}, None
+    if raw_names and aio_par and aio_io.enabled():
+        try:
+            files = ds_checkpoint.get_zero_files(pp_index, tp_index, dp_index)
+            if len(files) == 1:
+                aio_file, file_size = files[0], os.path.getsize(files[0])
+                base = aio_io.mapping_base(aio_file)
+                for group_id in range(param_groups_cnt):
+                    for state_key, tensor in (("exp_avg", state_groups[group_id]["exp_avg"]),
+                                              ("exp_avg_sq",
+                                               state_groups[group_id]["exp_avg_sq"]), ("fp32", fp32_groups[group_id])):
+                        offset = aio_io.tensor_file_offset(aio_file, tensor, base, file_size)
+                        if offset is not None:
+                            aio_offsets[(group_id, state_key)] = offset
+        except Exception as e:
+            aio_io.disable(f"locating tensors in the shard failed: {type(e).__name__}: {e}")
+            aio_offsets = {}
+    aio_items = []  # (file offset, nbytes, output path, group id, state key, param name, fragment start, numel)
+    dense_pointers = [] if aio_file is not None and aio_io.dense_fuse_enabled() else None
+    _t["locate"] = time.perf_counter()
 
     for param_group_id in range(param_groups_cnt):
 
@@ -162,8 +196,72 @@ def extract_zero_shards(dir, ds_checkpoint, indices_3D):
                 continue
 
             for state_key in flat_state.keys():
-                dump_param_fragment(dir, tp_index, dp_index, state_key, flat_state[state_key], name,
-                                    fragment_mapping.start, fragment_mapping.numel)
+                if name in raw_names and (param_group_id, state_key) in aio_offsets and fragment_mapping.numel > 0:
+                    aio_items.append(
+                        (aio_offsets[(param_group_id, state_key)] + fragment_mapping.start * 4,
+                         fragment_mapping.numel * 4, _fragment_path(dir, tp_index, dp_index, state_key, name),
+                         param_group_id, state_key, name, fragment_mapping.start, fragment_mapping.numel))
+                    continue
+                if (dense_pointers is not None and state_key != "step" and (param_group_id, state_key) in aio_offsets
+                        and fragment_mapping.numel > 0):
+                    path = _fragment_path(dir, tp_index, dp_index, state_key, name)
+                    dense_pointers.append((aio_offsets[(param_group_id, state_key)] + fragment_mapping.start * 4,
+                                           fragment_mapping.numel * 4, path, flat_state[state_key], name,
+                                           fragment_mapping.start, fragment_mapping.numel, state_key))
+                    continue
+                dump_param_fragment(dir,
+                                    tp_index,
+                                    dp_index,
+                                    state_key,
+                                    flat_state[state_key],
+                                    name,
+                                    fragment_mapping.start,
+                                    fragment_mapping.numel,
+                                    raw=name in raw_names)
+
+    if dense_pointers:
+        try:  # the merge reads these fragments from the shard (see aio_io.read_fragments)
+            aio_io.write_pointers(aio_file, [item[:3] for item in dense_pointers])
+        except Exception as e:
+            print(
+                f"[universal checkpoint] dense fragment pointers not written ({type(e).__name__}: {e}); "
+                f"writing the fragments",
+                flush=True)
+            for _, _, _, flat, name, start, numel, state_key in dense_pointers:
+                dump_param_fragment(dir, tp_index, dp_index, state_key, flat, name, start, numel)
+    _t["general"] = time.perf_counter()
+    if aio_items:
+        try:
+            if aio_io.fuse_enabled():  # leave the bytes in the shard; the consolidation stage reads them from there
+                aio_io.write_pointers(aio_file, [(item[0], item[1], item[2]) for item in aio_items])
+            else:
+                aio_io.extract_fragments(aio_file, [(item[0], item[1], item[2]) for item in aio_items], aio_par)
+        except Exception as e:  # the fragments are rewritten from the loaded shard by the general path
+            aio_io.disable(f"extract failed: {type(e).__name__}: {e}")
+            flat_by_group = {
+                group_id:
+                dict(exp_avg=state_groups[group_id]["exp_avg"],
+                     exp_avg_sq=state_groups[group_id]["exp_avg_sq"],
+                     fp32=fp32_groups[group_id])
+                for group_id in range(param_groups_cnt)
+            }
+            for _, _, _, group_id, state_key, name, start, numel in aio_items:
+                dump_param_fragment(dir,
+                                    tp_index,
+                                    dp_index,
+                                    state_key,
+                                    flat_by_group[group_id][state_key],
+                                    name,
+                                    start,
+                                    numel,
+                                    raw=True)
+    _end, _cpu1 = time.perf_counter(), os.times()
+    print(
+        f"[universal checkpoint] extract shard timing pid {os.getpid()} dp {dp_index}: total {_end - _t['start']:.1f}s | "
+        f"load shard state {_t['load'] - _t['start']:.1f} | locate tensors in file {_t['locate'] - _t['load']:.1f} | "
+        f"general path items {_t['general'] - _t['locate']:.1f} | aio extract {_end - _t['general']:.1f} | "
+        f"process cpu user={_cpu1.user - _cpu0.user:.1f}s sys={_cpu1.system - _cpu0.system:.1f}s",
+        flush=True)
 
 
 def extract_zero_shards_stage3(optim_files_grid,
@@ -216,7 +314,7 @@ def dp_index_to_str(dp_index):
     return f"{dp_index:0>2d}"
 
 
-def dump_param_fragment(dir, tp_index, dp_index, state_name, state_flat_tensor, param_name, offset, numel):
+def dump_param_fragment(dir, tp_index, dp_index, state_name, state_flat_tensor, param_name, offset, numel, raw=False):
 
     global cnt  # temp hack
 
@@ -229,8 +327,41 @@ def dump_param_fragment(dir, tp_index, dp_index, state_name, state_flat_tensor, 
 
     # State might be a python int or a tensor
     if state_name != "step" and torch.is_tensor(state_flat_tensor):
+        if raw and direct_io.enabled() and direct_io.write_fragment(path, state_flat_tensor.narrow(0, offset, numel)):
+            return
         state_flat_tensor = state_flat_tensor.narrow(0, offset, numel).clone()
     _save_checkpoint(path, state_flat_tensor)
+
+
+def _load_fragments(paths):
+    """The fragment tensors in ``paths``. Pointer files (``DS_UC_FUSE_DENSE``) are read from their shards with DeepNVMe,
+    as views of a page-locked buffer that the next read reuses: callers copy them (``torch.cat``) before reading more."""
+    if aio_io.dense_fuse_enabled():
+        pointers = [direct_io.read_info(p) is not None for p in paths]
+        if any(pointers):
+            read = iter(aio_io.read_fragments([p for p, is_ptr in zip(paths, pointers) if is_ptr]))
+            return [
+                next(read) if is_ptr else torch_load_mmap(p, weights_only=False) for p, is_ptr in zip(paths, pointers)
+            ]
+    return [torch_load_mmap(p, weights_only=False) for p in paths]
+
+
+def _save_universal(file_path, chkpt_sd):
+    """``_save_checkpoint`` with O_DIRECT writes when ``DS_UC_AIO_SAVE=1`` (see ``aio_io.save``)."""
+    os.makedirs(os.path.dirname(file_path), exist_ok=True)
+    aio_io.save(chkpt_sd, file_path)
+
+
+def _save_fp32_copy(tensor, path, model_file):
+    """``torch.save({PARAM: tensor.float()}, path)`` for a tensor of the memory-mapped ``model_file``. With
+    ``DS_UC_AIO_SAVE=1`` the tensor is read with O_DIRECT rather than through its mapping."""
+    if not aio_io.save_enabled():
+        torch.save({PARAM: tensor.float()}, path)
+    elif tensor.dtype == torch.float32:  # .float() is the tensor itself, whose whole storage torch.save writes
+        aio_io.save({PARAM: tensor}, path, src_path=model_file)
+    else:
+        staged = aio_io.read_tensors([tensor], model_file)[0]
+        aio_io.save({PARAM: (tensor if staged is None else staged).float()}, path)
 
 
 def _merge_zero_shards(param_base_path, state, tp_degree, slice_shapes=None):
@@ -261,7 +392,7 @@ def _merge_zero_shards(param_base_path, state, tp_degree, slice_shapes=None):
                 raise ValueError(f"Cannot parse dp_rank from {p}")
 
         paths = [f"{prefix_path}.{dp_index_to_str(dp_index)}" for dp_index in sorted(list(dp_indices))]
-        shards = [torch_load_mmap(p, weights_only=False) for p in paths]
+        shards = _load_fragments(paths) if state != "step" else [torch_load_mmap(p, weights_only=False) for p in paths]
 
         if state == "step":
             assert all(v == shards[0] for v in shards), "All shards must have the same step value"
@@ -365,7 +496,7 @@ def merge_tp_slices(uc_info, dir, slice_dir, tp_degree, name_and_shapes):
 
     step_merged = _merge_zero_shards(slice_base_path, "step", tp_degree, per_tp_shapes)
     if step_merged:
-        _save_checkpoint(os.path.join(param_base_path, "step.pt"), step_merged[0])
+        _save_universal(os.path.join(param_base_path, "step.pt"), step_merged[0])
 
     # How a piece's scale applies to each state. Scaling a parameter by `s` scales its
     # gradient by `1 / s`, so Adam's first moment carries the inverse and its second moment
@@ -504,7 +635,7 @@ def merge_tp_slices(uc_info, dir, slice_dir, tp_degree, name_and_shapes):
             ckpt_dict[VOCAB_TENSOR] = True
 
         ckpt_dict[PARAM] = param
-        _save_checkpoint(final_path, ckpt_dict)
+        _save_universal(final_path, ckpt_dict)
 
     return unmatched_patterns
 
@@ -554,12 +685,13 @@ def _do_parallel_work(do_work, work_chunks, num_workers):
     return results
 
 
-def _extract_zero_shard_files(args, ds_checkpoint, temp_dir):
+def _extract_zero_shard_files(args, ds_checkpoint, temp_dir, raw_names=frozenset()):
     _3d_range_list = list(
         itertools.product(range(ds_checkpoint.pp_degree), range(ds_checkpoint.tp_degree),
                           range(ds_checkpoint.dp_degree)))
 
-    do_work = partial(extract_zero_shards, temp_dir, ds_checkpoint)
+    aio_par = aio_io.default_par(args.num_extract_workers) if raw_names and aio_io.enabled() else 0
+    do_work = partial(extract_zero_shards, temp_dir, ds_checkpoint, raw_names=frozenset(raw_names), aio_par=aio_par)
     _do_parallel_work(do_work, _3d_range_list, args.num_extract_workers)
 
 
@@ -1212,9 +1344,15 @@ def main(args):
         autoep_expert_file_type = _classify_autoep_expert_file_consolidation(autoep_metadata, expert_files)
         autoep_expert_param_info = (get_autoep_zero12_expert_param_info(autoep_metadata)
                                     if autoep_expert_file_type == 'autoep' else {})
+        if autoep_expert_param_info:
+            from deepspeed.checkpoint.autoep_universal import prestart_zero12_pool
+            prestart_zero12_pool(autoep_expert_param_info, {
+                name: per_tp_shapes[0]
+                for name, per_tp_shapes in slice_shapes.items()
+            }, ds_checkpoint.dp_degree, args.num_merge_workers)
 
         print('*** 1. Extracting ZeRO fragments')
-        _extract_zero_shard_files(args, ds_checkpoint, temp_dir)
+        _extract_zero_shard_files(args, ds_checkpoint, temp_dir, raw_names=set(autoep_expert_param_info))
 
         print('*** 2. Merging slices .....')
         _merge_tp_slice_files(args,
@@ -1227,6 +1365,11 @@ def main(args):
         # ZeRO may not create optimizer fragments for parameters that have not
         # received a gradient. Universal restore still needs their model values.
         zero_output_folder = os.path.join(args.output_folder, "zero")
+        # 2.6 writes the fp32.pt of every AutoEP expert weight (from the masters or the per-expert fallback), so a copy
+        # of the expert stack the model states hold (EP rank 0's) would only be overwritten.
+        consolidated_later = (set(autoep_expert_param_info) if autoep_expert_file_type == 'autoep'
+                              and os.environ.get("DS_UC_SKIP_EXPERT_FP32", "0") == "1" else set())
+        t_fill, filled, skipped = time.perf_counter(), 0, 0
         for model_file in ds_checkpoint.mp_rank_files:
             model_state = torch_load_mmap(model_file, map_location="cpu", weights_only=False)
             module_state = model_state.get("module")
@@ -1238,8 +1381,14 @@ def main(args):
                 fp32_path = os.path.join(param_dir, "fp32.pt")
                 if os.path.isfile(fp32_path):
                     continue
+                if name in consolidated_later:
+                    skipped += tensor.numel() * 4
+                    continue
                 os.makedirs(param_dir, exist_ok=True)
-                torch.save({PARAM: tensor.float()}, fp32_path)
+                _save_fp32_copy(tensor, fp32_path, model_file)
+                filled += tensor.numel() * 4
+        print(f'    fp32 copies for parameters without optimizer fragments: {filled / 1e9:.1f} GB written, '
+              f'{skipped / 1e9:.1f} GB of AutoEP expert weights left to 2.6, {time.perf_counter() - t_fill:.1f}s')
 
         if autoep_expert_file_type == 'autoep':
             print('*** 2.5. Consolidating AutoEP expert model states')
@@ -1262,7 +1411,8 @@ def main(args):
                                                     ds_checkpoint.dp_degree,
                                                     ds_checkpoint.tp_degree,
                                                     use_data_before_expert_parallel,
-                                                    fp32_fallback_dir=temp_dir)
+                                                    fp32_fallback_dir=temp_dir,
+                                                    num_workers=args.num_merge_workers)
         elif autoep_expert_file_type == 'native_moe':
             print(f'    Found {len(expert_files)} expert checkpoint file(s) but no AutoEP metadata; '
                   'assuming native DeepSpeed MoE and skipping AutoEP consolidation')
@@ -1286,7 +1436,9 @@ def main(args):
                 mp_sd[UNIVERSAL_CHECKPOINT_INFO][EXPERT_PARAMETER_PATTERNS] = [r'\.experts\.w[123]$']
                 mp_sd[UNIVERSAL_CHECKPOINT_INFO][AUTOEP_LAYERS_KEY] = autoep_metadata
                 out_path = os.path.join(args.output_folder, os.path.basename(f))
-                torch.save(mp_sd, out_path)
+                t_copy = time.perf_counter()
+                aio_io.save(mp_sd, out_path, src_path=f)  # module tensors read from f with O_DIRECT
+                print(f'    {os.path.basename(f)} written with AutoEP metadata in {time.perf_counter() - t_copy:.1f}s')
             else:
                 copy_file(f, args.output_folder)
 
