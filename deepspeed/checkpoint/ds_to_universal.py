@@ -22,6 +22,7 @@ import tqdm
 from deepspeed.checkpoint import DeepSpeedCheckpoint
 from deepspeed.checkpoint import aio_io, direct_io
 from deepspeed.checkpoint.utils import copy_file, torch_load_mmap
+from deepspeed.runtime.constants import (CHECKPOINT, UNIVERSAL_SKIP_EXPERT_FP32, UNIVERSAL_SKIP_EXPERT_FP32_DEFAULT)
 from deepspeed.checkpoint import (
     OPTIMIZER_STATE_DICT,
     ZERO_STAGE,
@@ -176,7 +177,7 @@ def extract_zero_shards(dir, ds_checkpoint, indices_3D, raw_names=frozenset(), a
             aio_io.disable(f"locating tensors in the shard failed: {type(e).__name__}: {e}")
             aio_offsets = {}
     aio_items = []  # (file offset, nbytes, output path, group id, state key, param name, fragment start, numel)
-    dense_pointers = [] if aio_file is not None and aio_io.dense_fuse_enabled() else None
+    dense_pointers = [] if aio_file is not None and aio_io.enabled() else None
     _t["locate"] = time.perf_counter()
 
     for param_group_id in range(param_groups_cnt):
@@ -232,7 +233,7 @@ def extract_zero_shards(dir, ds_checkpoint, indices_3D, raw_names=frozenset(), a
     _t["general"] = time.perf_counter()
     if aio_items:
         try:
-            if aio_io.fuse_enabled():  # leave the bytes in the shard; the consolidation stage reads them from there
+            if aio_io.enabled():  # leave the bytes in the shard; the consolidation stage reads them from there
                 aio_io.write_pointers(aio_file, [(item[0], item[1], item[2]) for item in aio_items])
             else:
                 aio_io.extract_fragments(aio_file, [(item[0], item[1], item[2]) for item in aio_items], aio_par)
@@ -327,16 +328,16 @@ def dump_param_fragment(dir, tp_index, dp_index, state_name, state_flat_tensor, 
 
     # State might be a python int or a tensor
     if state_name != "step" and torch.is_tensor(state_flat_tensor):
-        if raw and direct_io.enabled() and direct_io.write_fragment(path, state_flat_tensor.narrow(0, offset, numel)):
+        if raw and direct_io.write_fragment(path, state_flat_tensor.narrow(0, offset, numel)):
             return
         state_flat_tensor = state_flat_tensor.narrow(0, offset, numel).clone()
     _save_checkpoint(path, state_flat_tensor)
 
 
 def _load_fragments(paths):
-    """The fragment tensors in ``paths``. Pointer files (``DS_UC_FUSE_DENSE``) are read from their shards with DeepNVMe,
+    """The fragment tensors in ``paths``. Pointer files are read from their shards with DeepNVMe,
     as views of a page-locked buffer that the next read reuses: callers copy them (``torch.cat``) before reading more."""
-    if aio_io.dense_fuse_enabled():
+    if aio_io.enabled():
         pointers = [direct_io.read_info(p) is not None for p in paths]
         if any(pointers):
             read = iter(aio_io.read_fragments([p for p, is_ptr in zip(paths, pointers) if is_ptr]))
@@ -347,15 +348,15 @@ def _load_fragments(paths):
 
 
 def _save_universal(file_path, chkpt_sd):
-    """``_save_checkpoint`` with O_DIRECT writes when ``DS_UC_AIO_SAVE=1`` (see ``aio_io.save``)."""
+    """``_save_checkpoint`` with O_DIRECT writes when DeepNVMe is available (see ``aio_io.save``)."""
     os.makedirs(os.path.dirname(file_path), exist_ok=True)
     aio_io.save(chkpt_sd, file_path)
 
 
 def _save_fp32_copy(tensor, path, model_file):
     """``torch.save({PARAM: tensor.float()}, path)`` for a tensor of the memory-mapped ``model_file``. With
-    ``DS_UC_AIO_SAVE=1`` the tensor is read with O_DIRECT rather than through its mapping."""
-    if not aio_io.save_enabled():
+    DeepNVMe the tensor is read with O_DIRECT rather than through its mapping."""
+    if not aio_io.enabled():
         torch.save({PARAM: tensor.float()}, path)
     elif tensor.dtype == torch.float32:  # .float() is the tensor itself, whose whole storage torch.save writes
         aio_io.save({PARAM: tensor}, path, src_path=model_file)
@@ -1253,6 +1254,20 @@ def _classify_autoep_expert_file_consolidation(autoep_metadata, expert_files):
     return 'none'
 
 
+def _skip_expert_fp32(model_state_metadata):
+    """``checkpoint.universal_skip_expert_fp32`` of the ds_config the source checkpoint was saved with (default true)."""
+    values = set()
+    for model_file, metadata in model_state_metadata:
+        source_ds_config = metadata['ds_config']
+        checkpoint_config = source_ds_config.get(CHECKPOINT, {}) if isinstance(source_ds_config, dict) else {}
+        value = checkpoint_config.get(UNIVERSAL_SKIP_EXPERT_FP32, UNIVERSAL_SKIP_EXPERT_FP32_DEFAULT)
+        if not isinstance(value, bool):
+            raise RuntimeError(f"DeepSpeed checkpoint {CHECKPOINT}.{UNIVERSAL_SKIP_EXPERT_FP32} must be a boolean "
+                               f"in {model_file}.")
+        values.add(value)
+    return all(values)
+
+
 def _aggregate_autoep_zero12_metadata(model_state_metadata):
     slice_shapes_by_tp = []
     metadata_by_prefix = {}
@@ -1325,6 +1340,7 @@ def main(args):
 
         slice_shapes_by_tp, autoep_metadata, use_data_before_expert_parallel = _aggregate_autoep_zero12_metadata(
             ds_checkpoint.model_state_metadata)
+        skip_expert_fp32 = _skip_expert_fp32(ds_checkpoint.model_state_metadata)
         # Each mp_rank file stores one TP rank's PARAM_SHAPES for one PP stage.
         # mp_rank_files are ordered pp-major (pp0_tp0, pp0_tp1, ..., pp1_tp0, ...),
         # matching meg_2d_parallel_map.simple_init() (i -> pp=i // tp_degree,
@@ -1367,8 +1383,8 @@ def main(args):
         zero_output_folder = os.path.join(args.output_folder, "zero")
         # 2.6 writes the fp32.pt of every AutoEP expert weight (from the masters or the per-expert fallback), so a copy
         # of the expert stack the model states hold (EP rank 0's) would only be overwritten.
-        consolidated_later = (set(autoep_expert_param_info) if autoep_expert_file_type == 'autoep'
-                              and os.environ.get("DS_UC_SKIP_EXPERT_FP32", "0") == "1" else set())
+        consolidated_later = (set(autoep_expert_param_info)
+                              if autoep_expert_file_type == 'autoep' and skip_expert_fp32 else set())
         t_fill, filled, skipped = time.perf_counter(), 0, 0
         for model_file in ds_checkpoint.mp_rank_files:
             model_state = torch_load_mmap(model_file, map_location="cpu", weights_only=False)

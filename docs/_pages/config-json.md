@@ -1850,6 +1850,7 @@ Example of <i>**comms_logger**</i> configuration for logging specific operations
 "checkpoint": {
     "tag_validation"="Warn",
     "load_universal"=false,
+    "universal_skip_expert_fp32"=true,
     "use_node_local_storage"=false,
     "parallel_write":{
         "pipeline_stage": false
@@ -1868,6 +1869,12 @@ Example of <i>**comms_logger**</i> configuration for logging specific operations
 | Description                            | Default |
 | -------------------------------------- | ------- |
 | Load the latest checkpoint for all.    | `false` |
+
+<i>**universal_skip_expert_fp32**</i>: [boolean]
+
+| Description | Default |
+| ----------- | ------- |
+| Read by `ds_to_universal` from the `ds_config` saved in the checkpoint it converts. For AutoEP models, the conversion consolidates the fp32 copy of every expert weight from the optimizer states, so it does not also write the fp32 copy of the expert stack held in the model-states file, which would be overwritten. Set to `false` to write it anyway. | `true` |
 
 <i>**use_node_local_storage**</i>: [boolean]
 

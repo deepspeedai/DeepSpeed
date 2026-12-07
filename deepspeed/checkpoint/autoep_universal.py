@@ -365,8 +365,6 @@ def _consolidate_zero12_state_raw(param_name, state_name, metadata, local_shape,
     ep_size, num_experts = metadata['ep_size'], metadata['num_experts']
     if local_shape[0] != metadata['num_local_experts'] or num_experts != ep_size * local_shape[0]:
         return False
-    if not direct_io.enabled():
-        return False
     layout = _zero12_state_reads(param_name, state_name, metadata, local_shape, temp_dir, dp_degree,
                                  use_data_before_expert_parallel)
     if layout is None:
@@ -407,14 +405,11 @@ def _consolidate_zero12_state_raw(param_name, state_name, metadata, local_shape,
         EP_IS_EXPERT_PARAM: True,
         EP_NUM_EXPERTS: num_experts,
     }
-    if direct_io.direct_output_enabled():
-        writer = direct_io.DirectWriter(out_path)
-        try:
-            torch.save(state, writer)
-        finally:
-            writer.close()
-    else:
-        torch.save(state, out_path)
+    writer = direct_io.DirectWriter(out_path)
+    try:
+        torch.save(state, writer)
+    finally:
+        writer.close()
     return True
 
 
@@ -607,8 +602,7 @@ def _init_phase_worker(barrier, num_workers, aio_par, nbytes, rows):
         z12 = aio_io.zero12()
         z12.ensure(nbytes)
         z12.ensure_stage(nbytes + rows * 2 * z12.unit)
-        if z12.save_threads > 0:
-            z12.serialize_check()
+        z12.serialize_check()
 
 
 _PRESTARTED = None  # (pool, barrier, num_workers, aio_par)
@@ -624,12 +618,10 @@ def prestart_zero12_pool(expert_param_info, slice_shapes, dp_degree, num_workers
     """Start the phased 2.6 worker pool now, while the earlier stages run, so that its process start-up and buffer
     allocation (about a minute for 16 workers) are off the critical path. A no-op unless phased consolidation applies;
     ``consolidate_autoep_zero12_expert_states`` uses the pool if its worker count matches and stops it otherwise.
-    ``DS_UC_PRESTART=0`` turns this off."""
+    """
     global _PRESTARTED
     work = list(expert_param_info.items())
-    if _PRESTARTED is not None or not work or not aio_io.phase_enabled() or not aio_io.fuse_enabled():
-        return
-    if os.environ.get("DS_UC_PRESTART", "1") == "0":
+    if _PRESTARTED is not None or not work or not aio_io.enabled():
         return
     if any(name not in slice_shapes for name, _ in work) or not _phased_eligible(work, slice_shapes):
         return
@@ -799,14 +791,14 @@ def consolidate_autoep_zero12_expert_states(temp_dir,
             raise RuntimeError(f"AutoEP expert parameter {param_name} is missing from checkpoint parameter shapes.")
     num_workers, aio_par = zero12_workers(expert_param_info, num_workers)
     args = (temp_dir, output_dir, slice_shapes, dp_degree, use_data_before_expert_parallel, fp32_fallback_dir)
-    if not (aio_io.phase_enabled() and num_workers > 1 and _phased_eligible(work, slice_shapes)):
+    if not (aio_io.enabled() and num_workers > 1 and _phased_eligible(work, slice_shapes)):
         _stop_prestarted()
     if num_workers == 1:
         aio_io.set_par(aio_par)
         for param_name, metadata in work:
             _consolidate_zero12_param(param_name, metadata, *args)
         return
-    if aio_io.phase_enabled() and _phased_eligible(work, slice_shapes):
+    if aio_io.enabled() and _phased_eligible(work, slice_shapes):
         try:
             _consolidate_zero12_phased(work, args, aio_par, num_workers, slice_shapes)
             return

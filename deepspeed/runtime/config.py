@@ -559,6 +559,9 @@ class DeepSpeedConfig(object):
         self.load_universal_checkpoint = checkpoint_params.get(LOAD_UNIVERSAL_CHECKPOINT,
                                                                LOAD_UNIVERSAL_CHECKPOINT_DEFAULT)
 
+        self.universal_skip_expert_fp32 = checkpoint_params.get(UNIVERSAL_SKIP_EXPERT_FP32,
+                                                                UNIVERSAL_SKIP_EXPERT_FP32_DEFAULT)
+
         self.use_node_local_storage = checkpoint_params.get(USE_NODE_LOCAL_STORAGE_CHECKPOINT,
                                                             USE_NODE_LOCAL_STORAGE_CHECKPOINT_DEFAULT)
 

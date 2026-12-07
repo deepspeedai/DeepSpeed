@@ -16,8 +16,10 @@ from deepspeed.checkpoint import utils as checkpoint_utils
 from deepspeed.checkpoint.constants import (AUTOEP_LAYERS_KEY, CHECKPOINT_PARALLEL_DIMS, CHECKPOINT_PP_DEGREE,
                                             CHECKPOINT_TP_DEGREE, PARAM_SHAPES, UNIVERSAL_CHECKPOINT_INFO,
                                             UNIVERSAL_CHECKPOINT_VERSION_KEY, UNIVERSAL_CHECKPOINT_VERSION_VALUE)
-from deepspeed.checkpoint.ds_to_universal import _aggregate_autoep_zero12_metadata
+from deepspeed.checkpoint import ds_to_universal
+from deepspeed.checkpoint.ds_to_universal import _aggregate_autoep_zero12_metadata, _skip_expert_fp32
 from deepspeed.runtime.base_optimizer import _universal_checkpoint_tp_info
+from deepspeed.runtime.config import DeepSpeedConfig
 from deepspeed.runtime.engine import _checkpoint_parallel_metadata, _default_universal_checkpoint_info
 
 PP2_TP1 = {CHECKPOINT_PP_DEGREE: 2, CHECKPOINT_TP_DEGREE: 1}
@@ -229,3 +231,45 @@ def test_copy_file_refuses_to_copy_a_file_onto_itself(tmpdir, monkeypatch, clone
         checkpoint_utils.copy_file(src, out, num_workers=3)
     with open(src, "rb") as f:
         assert f.read() == data
+
+
+@pytest.mark.parametrize("configs, expected", [
+    ([{}, {}], True),
+    ([{
+        "checkpoint": {}
+    }], True),
+    ([{
+        "checkpoint": {
+            "universal_skip_expert_fp32": True
+        }
+    }], True),
+    ([{
+        "checkpoint": {
+            "universal_skip_expert_fp32": False
+        }
+    }], False),
+    ([{
+        "checkpoint": {
+            "universal_skip_expert_fp32": False
+        }
+    }, {}], False),
+])
+def test_skip_expert_fp32_is_read_from_the_checkpointed_ds_config(configs, expected):
+    metadata = [(f"mp_rank_0{i}_model_states.pt", {"ds_config": config}) for i, config in enumerate(configs)]
+    assert _skip_expert_fp32(metadata) is expected
+
+
+def test_skip_expert_fp32_must_be_a_boolean():
+    metadata = [("mp_rank_00_model_states.pt", {"ds_config": {"checkpoint": {"universal_skip_expert_fp32": "no"}}})]
+    with pytest.raises(RuntimeError, match="must be a boolean"):
+        _skip_expert_fp32(metadata)
+
+
+def test_universal_skip_expert_fp32_config_knob():
+    base = {"train_batch_size": 1}
+    assert DeepSpeedConfig(base).universal_skip_expert_fp32 is True
+    assert DeepSpeedConfig({
+        **base, "checkpoint": {
+            "universal_skip_expert_fp32": False
+        }
+    }).universal_skip_expert_fp32 is False

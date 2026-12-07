@@ -12,7 +12,7 @@
   while the caller goes on to the next state.
 
 All transfers are O_DIRECT. Every function raises on anything unexpected, and the callers fall back to the older paths.
-Setting ``DS_UC_AIO=0`` disables this module.
+The converter uses this module whenever the async_io op loads and has not failed in the process.
 """
 
 import json
@@ -30,7 +30,9 @@ BLOCK = 4096
 CHUNK = 256 * 1024 * 1024
 NSLOT = 3
 _MAX_PAR = 16
-_ENV = "DS_UC_AIO"
+SAVE_THREADS = 8  # threads that copy and checksum tensors into a write buffer
+SAVE_PAR = 4  # intra_op_parallelism of the handle that writes universal files
+SAVE_WINDOW = 256 << 20  # bytes per write window of that handle
 _available = None
 _par_override = None
 _disabled = False
@@ -68,7 +70,7 @@ def available():
 
 
 def enabled():
-    return not _disabled and os.environ.get(_ENV, "1") != "0" and direct_io.enabled() and available()
+    return not _disabled and available()
 
 
 def disable(reason):
@@ -81,9 +83,6 @@ def disable(reason):
 
 def default_par(num_workers):
     """``intra_op_parallelism``: fewer threads per handle when many workers already keep the device busy."""
-    env = os.environ.get(_ENV + "_PAR")
-    if env:
-        return int(env)
     if _par_override is not None:
         return _par_override
     return 4 if num_workers <= 8 else 2 if num_workers <= 16 else 1
@@ -92,24 +91,6 @@ def default_par(num_workers):
 def set_par(par):
     global _par_override
     _par_override = par
-
-
-def fuse_enabled():
-    """Extract writes pointer files instead of copying the expert fragments, and the consolidation stage reads them from
-    the shards (``DS_UC_FUSE=1``; off by default). Needs the aio path, since only that reads pointers directly."""
-    return os.environ.get("DS_UC_FUSE", "0") == "1" and enabled()
-
-
-def dense_fuse_enabled():
-    """Extract also writes pointer files for the other (dense) parameters' fragments, and the merge reads them from the
-    shards with DeepNVMe (``DS_UC_FUSE_DENSE=1``; off by default; needs ``DS_UC_FUSE=1``)."""
-    return os.environ.get("DS_UC_FUSE_DENSE", "0") == "1" and fuse_enabled()
-
-
-def phase_enabled():
-    """Consolidate the expert states in lock step across workers: every worker reads, then every worker writes, so the
-    device sees reads and writes in separate phases (``DS_UC_PHASE=1``; off by default; needs ``DS_UC_FUSE=1``)."""
-    return os.environ.get("DS_UC_PHASE", "0") == "1" and enabled()
 
 
 def write_pointers(shard, items):
@@ -369,7 +350,7 @@ class Zero12:
         self.xbuf, self.xcap = None, 0  # staging for fragments read from a shard at unaligned offsets
         self.pending = [False, False]
         self.slot = 0
-        self.save_threads = int(os.environ.get("DS_UC_SAVE_THREADS", "8"))
+        self.save_threads = SAVE_THREADS
         self.fast_ok = None  # None: not checked yet
         self.stat = dict(states=0, read=0.0, copy=0.0, write_wait=0.0, save=0.0)  # cumulative seconds, fused path
 
@@ -507,10 +488,10 @@ class Zero12:
         """``torch.save(obj)`` into output buffer ``slot``; returns the serialized size. The buffer must be idle.
 
         The bytes are those of ``torch.save``; ``fast_zip`` produces them with the tensor copied and checksummed by several
-        threads (``DS_UC_SAVE_THREADS``, default 8; 0 turns it off) once a self-check against ``torch.save`` has passed."""
+        threads once a self-check against ``torch.save`` has passed."""
         t0 = time.monotonic()
         n = None
-        if self.save_threads > 0 and self.fast_ok is None:
+        if self.fast_ok is None:
             self.serialize_check()
         if self.fast_ok:
             try:
@@ -530,7 +511,7 @@ class Zero12:
         """``serialize`` of an object whose tensor is ``tensor()``, with the rows still in the staging buffer where
         ``read_planned`` put them: ``fast_zip`` gathers them straight into the output buffer, so the consolidated buffer is
         never filled. Falls back to ``copy_planned`` and ``serialize``. Returns ``(nbytes, copy_seconds)``."""
-        if self.save_threads > 0 and self.fast_ok is None:
+        if self.fast_ok is None:
             self.serialize_check()
         if self.fast_ok:
             t0 = time.monotonic()
@@ -613,19 +594,14 @@ def flush_zero12():
 # ---------------------------------------------------------------------------------------------------------------------
 
 
-def save_enabled():
-    """``DS_UC_AIO_SAVE=1`` (and the aio path): universal files are written with ``FastFileWriter.save``."""
-    return os.environ.get("DS_UC_AIO_SAVE", "0") == "1" and enabled()
-
-
 class _Io:
     """Per-process DeepNVMe write handle, page-locked write window buffers and reader."""
 
     def __init__(self):
-        par = int(os.environ.get("DS_UC_AIO_SAVE_PAR", "4"))
+        par = SAVE_PAR
         unit = BLOCK * par
-        window = max(unit, (int(os.environ.get("DS_UC_AIO_SAVE_WINDOW_MB", "256")) << 20) // unit * unit)
-        self.threads = int(os.environ.get("DS_UC_SAVE_THREADS", "8"))
+        window = max(unit, SAVE_WINDOW // unit * unit)
+        self.threads = SAVE_THREADS
         self.handle = _handle(par)
         self.buffer = _pinned(self.handle, 2 * window)
         self.reader = FastFileReader(par)
@@ -644,7 +620,7 @@ def _io_for_process():
 def save(obj, path, src_path=None):
     """``torch.save(obj, path)`` through ``FastFileWriter.save`` when enabled, complete when it returns. With
     ``src_path``, tensors that are views of that memory-mapped file are read from it with O_DIRECT."""
-    if not save_enabled():
+    if not enabled():
         torch.save(obj, path)
         return
     io = _io_for_process()

@@ -19,11 +19,6 @@ import torch
 BLOCK = 4096
 CHUNK = 8 * 1024 * 1024
 MAGIC = b"DSRAWFRAG1\n"
-_ENV = "DS_UC_DIRECT_IO"
-
-
-def enabled():
-    return os.environ.get(_ENV, "1") != "0"
 
 
 def alloc_aligned(nbytes):
@@ -83,10 +78,6 @@ def write_fragment(path, src):
 
 _out_stage = None
 OUT_CHUNK = 64 * 1024 * 1024
-
-
-def direct_output_enabled():
-    return enabled() and os.environ.get("DS_UC_DIRECT_OUT", "1") != "0"
 
 
 class DirectWriter:
