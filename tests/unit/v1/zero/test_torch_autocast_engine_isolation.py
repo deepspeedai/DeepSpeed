@@ -22,6 +22,7 @@ the precision of the reduced gradients, so either leak breaks the loss
 trajectory comparison.
 """
 
+import pytest
 import torch
 
 import deepspeed
@@ -59,11 +60,16 @@ def _autoconfig(**extra):
             "type": "Adam",
             "params": {
                 "lr": 1e-3,
-                "torch_adam": True
+                "torch_adam": True,
+                # The fp32 references train with torch.optim.Adam
+                "adam_w_mode": False
             }
         },
     }
     config.update(extra)
+    # The default 5e8-element reduce bucket would allocate ~1.86 GiB of buffer for
+    # this 72-element model; size the fixtures to the model.
+    config["zero_optimization"]["reduce_bucket_size"] = 1024
     return config
 
 
@@ -100,10 +106,7 @@ def _disabled_engine_configs():
         },
         {
             "zero_optimization": {
-                "stage": 3,
-                # The default 5e8-element reduce bucket would allocate ~1.86 GiB of
-                # buffer for this 72-element model; size the fixture to the model.
-                "reduce_bucket_size": 1024
+                "stage": 3
             }
         },
     ]
@@ -145,6 +148,12 @@ def _train_step(engines, step):
 class TestTorchAutocastEngineIsolation(DistributedTest):
     world_size = 1
 
+    @pytest.fixture(autouse=True)
+    def _require_fp16(self):
+        # The autocast engine and the fp16-communication fixture both need fp16
+        if not get_accelerator().is_fp16_supported():
+            pytest.skip("fp16 is not supported on this accelerator")
+
     @staticmethod
     def _check_disabled_engines(engines):
         for eng in engines:
@@ -182,6 +191,11 @@ class TestTorchAutocastEngineIsolation(DistributedTest):
         independent reference.
         """
         probe = torch.randn(2, 8, generator=torch.Generator().manual_seed(_PROBE_SEED))
+        device = next(enabled.module.parameters()).device
+
+        def engine_probe(eng):
+            return eng.module(probe.to(device)).cpu()
+
         refs = []
         for eng in disabled:
             if next(eng.module.parameters()).dtype != torch.float32:
@@ -195,7 +209,7 @@ class TestTorchAutocastEngineIsolation(DistributedTest):
         # this point is attributable to the training path, not construction.
         with torch.no_grad():
             for ref_eng, ref_model, _ in refs:
-                assert torch.allclose(ref_eng.module(probe), ref_model(probe)), "pre-step reference mismatch"
+                assert torch.allclose(engine_probe(ref_eng), ref_model(probe)), "pre-step reference mismatch"
         for step in range(_STEPS):
             _train_step(all_engines, step)
             for ref_eng, ref_model, ref_opt in refs:
@@ -208,7 +222,7 @@ class TestTorchAutocastEngineIsolation(DistributedTest):
             # where the isolated reference lands.
             with torch.no_grad():
                 for ref_eng, ref_model, _ in refs:
-                    torch.testing.assert_close(ref_eng.module(probe), ref_model(probe), rtol=1e-3, atol=1e-5)
+                    torch.testing.assert_close(engine_probe(ref_eng), ref_model(probe), rtol=1e-3, atol=1e-5)
 
     def test_disabled_engines_after_autocast_engine(self):
         enabled = _make_engine(_autocast_config())
@@ -242,3 +256,34 @@ class TestTorchAutocastEngineIsolation(DistributedTest):
         finally:
             for eng in disabled:
                 eng.destroy()
+
+
+class TestTorchAutocastBF16Optimizer(DistributedTest):
+    world_size = 1
+
+    def test_param_comm_dtype_follows_autocast(self):
+        # ZeRO-1 with bf16 parameters and fp32 gradient accumulation runs on BF16_Optimizer,
+        # which must still see its engine's torch_autocast setting.
+        if not get_accelerator().is_bf16_supported():
+            pytest.skip("bf16 is not supported on this accelerator")
+        engine = _make_engine({
+            "zero_optimization": {
+                "stage": 1
+            },
+            "bf16": {
+                "enabled": True
+            },
+            "data_types": {
+                "grad_accum_dtype": "fp32"
+            },
+            "torch_autocast": {
+                "enabled": True,
+                "dtype": "bfloat16"
+            },
+        })
+        try:
+            assert type(engine.optimizer).__name__ == "BF16_Optimizer"
+            for p in engine.module.parameters():
+                assert engine.optimizer.get_param_comm_dtype(p) == torch.bfloat16
+        finally:
+            engine.destroy()
