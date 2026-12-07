@@ -23,11 +23,14 @@ from deepspeed.accelerator import get_accelerator
 from deepspeed.ops.transformer.inference.op_binding.workspace import WorkspaceOp
 from deepspeed.runtime.hybrid_engine import DeepSpeedHybridEngine
 from deepspeed.runtime.rollout.base import RolloutRequest, SamplingConfig
+from deepspeed.runtime.zero.linear import _get_autocast_dtype, _is_autocast_enabled
 from deepspeed.runtime.rollout.hybrid_engine_rollout import (
     GlobalWorkRemaining,
     HybridEngineRollout,
     HybridEngineRolloutConfig,
     _GlobalEosStoppingCriteria,
+    _full_vocabulary_logits,
+    _disable_autocast_weight_cache,
 )
 from deepspeed.utils.static_cache import DeepSpeedStaticCache
 from unit.common import DistributedTest
@@ -45,6 +48,195 @@ def _make_tokenizer():
     tok.pad_token_id = 0
     tok.eos_token_id = 2
     return tok
+
+
+def test_graph_signature_supports_legacy_autocast_getters(monkeypatch):
+
+    def legacy_enabled():
+        return True
+
+    monkeypatch.setattr(torch, "is_autocast_enabled", legacy_enabled)
+    monkeypatch.setattr(torch, "is_autocast_cuda_enabled", lambda: True, raising=False)
+    monkeypatch.delattr(torch, "get_autocast_dtype")
+    monkeypatch.setattr(torch, "get_autocast_gpu_dtype", lambda: torch.bfloat16, raising=False)
+
+    assert _is_autocast_enabled("cuda")
+    assert _get_autocast_dtype("cuda") is torch.bfloat16
+
+
+def test_disable_autocast_weight_cache_restores_previous_setting(monkeypatch):
+    state = [True]
+    monkeypatch.setattr(torch, "is_autocast_cache_enabled", lambda: state[0], raising=False)
+    monkeypatch.setattr(torch,
+                        "set_autocast_cache_enabled",
+                        lambda enabled: state.__setitem__(0, enabled),
+                        raising=False)
+
+    with _disable_autocast_weight_cache():
+        assert state[0] is False
+    assert state[0] is True
+
+
+def test_graph_signature_tracks_inference_mode_attention_and_segki_backend(monkeypatch):
+    from deepspeed.module_inject import segment_ki
+    # segki_refresh below advances the process-wide generation; keep it from leaking into other tests.
+    monkeypatch.setattr(segment_ki, "_BACKEND_GENERATION", segment_ki._BACKEND_GENERATION)
+    module = torch.nn.Linear(2, 2)
+    module.config = PretrainedConfig()
+    module.config._attn_implementation = "sdpa"
+    rollout = HybridEngineRollout(SimpleNamespace(module=module), _make_tokenizer())
+    rollout.use_segki = True
+    device = torch.device("cpu")
+
+    def signature():
+        return rollout._graph_signature(module, 1, 8, device, torch.float32)
+
+    base = signature()
+    with torch.inference_mode():
+        assert signature() != base
+    module.config._attn_implementation = "eager"
+    assert signature() != base
+    module.config._attn_implementation = "sdpa"
+    assert signature() == base
+
+    # Refreshing another model empties the backend's process-wide GLU cache, which this model's graph may read.
+    other = torch.nn.Linear(2, 2)
+    other._ki_dual_op = SimpleNamespace(clear_glu_cat_cache=lambda: None)
+    from deepspeed.module_inject.segment_ki import segki_refresh
+    segki_refresh(other)
+    assert signature() != base
+
+
+def test_rollout_without_segki_refreshes_kernels_another_rollout_installed(monkeypatch):
+    from deepspeed.module_inject import segment_ki
+    monkeypatch.setattr(segment_ki, "_BACKEND_GENERATION", segment_ki._BACKEND_GENERATION)
+    model = torch.nn.Sequential(torch.nn.Linear(2, 2))
+    model.config = PretrainedConfig()
+    rollout = HybridEngineRollout(SimpleNamespace(module=model), _make_tokenizer())
+    assert not rollout.use_segki
+    device = torch.device("cpu")
+
+    def signature():
+        return rollout._graph_signature(model, 1, 8, device, torch.float32)
+
+    # Without injected kernels the graphs read only the parameters, so an in-place sync keeps them.
+    rollout._static_graph_state = kept = object()
+    rollout._continuous_graph_state = kept_continuous = object()
+    rollout.refresh_weights()
+    assert rollout._static_graph_state is kept
+    assert rollout._continuous_graph_state is kept_continuous
+    assert not hasattr(model, "_ki_refresh_generation")
+
+    # Another rollout over the same model installs segment kernels, which cache tensors derived from the weights.
+    linear = model[0]
+    linear._ki_attn_op = object()
+    linear._ki_attn_cat_w = (linear.weight, linear.weight.detach().clone())
+    before = signature()
+    rollout.refresh_weights()
+    assert rollout._static_graph_state is None
+    assert rollout._continuous_graph_state is None
+    assert not hasattr(linear, "_ki_attn_cat_w")
+    # A refresh through either rollout invalidates graphs that replay the injected kernels.
+    assert signature() != before
+
+
+@pytest.mark.parametrize("autotp_size", [2, lambda: 2])
+def test_capture_groups_accept_autotp_size_attribute_or_method(autotp_size, monkeypatch):
+    from deepspeed.utils import groups
+    tp_group = object()
+    monkeypatch.setattr(groups, "get_tensor_model_parallel_group", lambda: tp_group)
+    rollout = HybridEngineRollout.__new__(HybridEngineRollout)
+    rollout.engine = SimpleNamespace(autotp_size=autotp_size)
+    assert rollout._capture_groups() == [tp_group]
+
+
+def test_recapture_is_agreed_over_the_hybrid_engine_inference_tp_group(monkeypatch):
+    engine = DeepSpeedHybridEngine.__new__(DeepSpeedHybridEngine)
+    engine.mp_group = object()
+    # inference_tp_size > 1 without AutoTP: only the hybrid engine's own group shards the decode forward.
+    engine.autotp_size = lambda: 1
+    rollout = HybridEngineRollout.__new__(HybridEngineRollout)
+    rollout.engine = engine
+    reduced = []
+
+    def all_reduce(tensor, op=None, group=None):
+        reduced.append(group)
+        tensor.fill_(1)
+
+    monkeypatch.setattr(dist, "get_world_size", lambda group=None: 2)
+    monkeypatch.setattr(dist, "all_reduce", all_reduce)
+    # A peer's signature changed, so this rank captures with it even though its own did not.
+    assert rollout._group_needs_capture(False, None)
+    assert reduced == [engine.mp_group]
+
+
+def test_recapture_is_agreed_over_the_segki_lm_head_tp_group(monkeypatch):
+    model = torch.nn.Module()
+    model.lm_head = torch.nn.Linear(2, 4, bias=False)
+    # segKI's lm_head all-gathers over the model's tensor-parallel group, which AutoTP did not create here.
+    model.lm_head._ki_tp_group = object()
+    rollout = HybridEngineRollout.__new__(HybridEngineRollout)
+    rollout.engine = SimpleNamespace(autotp_size=1)
+    reduced = []
+
+    def all_reduce(tensor, op=None, group=None):
+        reduced.append(group)
+        tensor.fill_(1)
+
+    monkeypatch.setattr(dist, "all_reduce", all_reduce)
+    assert rollout._group_needs_capture(False, model)
+    assert reduced == [model.lm_head._ki_tp_group]
+
+
+@pytest.mark.parametrize("fails_here", [True, False])
+def test_capture_failure_on_any_rank_fails_capture_on_every_rank(fails_here, monkeypatch):
+    from deepspeed.runtime.rollout import hybrid_engine_rollout
+    from deepspeed.utils import groups
+    capturing = False
+
+    @contextmanager
+    def capture_to_graph(_graph):
+        nonlocal capturing
+        capturing = True
+        yield
+        capturing = False
+
+    class DecodeModule(torch.nn.Module):
+
+        def forward(self, input_ids, **_kwargs):
+            if capturing and fails_here:
+                raise ValueError("capture failed on this rank")
+            return SimpleNamespace(logits=torch.zeros((input_ids.shape[0], 1, 8)))
+
+    accelerator = MagicMock()
+    accelerator.current_device_name.return_value = "cpu"
+    accelerator.stream.side_effect = lambda _stream: nullcontext()
+    accelerator.capture_to_graph.side_effect = capture_to_graph
+    monkeypatch.setattr(hybrid_engine_rollout, "get_accelerator", lambda: accelerator)
+    tp_group = object()
+    monkeypatch.setattr(groups, "get_tensor_model_parallel_group", lambda: tp_group)
+    reduced = []
+
+    def all_reduce(tensor, op=None, group=None):
+        reduced.append(group)
+        # The peer's capture failed when this rank's did not.
+        tensor.fill_(1)
+
+    monkeypatch.setattr(dist, "all_reduce", all_reduce)
+    rollout = HybridEngineRollout.__new__(HybridEngineRollout)
+    rollout.engine = SimpleNamespace(autotp_size=2)
+    module = DecodeModule()
+
+    def capture():
+        return rollout._capture_continuous_graph(module, MagicMock(), torch.zeros((2, 1), dtype=torch.long),
+                                                 torch.zeros((2, 6)), torch.zeros(2, dtype=torch.long),
+                                                 torch.tensor([5]), torch.zeros((2, 1), dtype=torch.long))
+
+    # Every rank meets its peers before raising, so none keeps a graph whose replay waits on the failed rank.
+    expected = (ValueError, "capture failed on this rank") if fails_here else (RuntimeError, "peer rank")
+    with pytest.raises(expected[0], match=expected[1]):
+        rollout._capture_on_all_ranks(module, capture)
+    assert reduced == [tp_group]
 
 
 def _make_request():
@@ -76,6 +268,8 @@ def test_config_defaults():
     assert cfg.enable_profiling is False
     assert cfg.use_shared_prefill is False
     assert cfg.align_decode_fronts is False
+    assert cfg.adaptive_prefill is False
+    assert cfg.prefill_max_tokens == 65536
     assert cfg.enable_cache_trimming is False
     assert cfg.continuous_cache_capacity is None
 
@@ -112,8 +306,10 @@ def test_constructor_defaults_without_cfg():
     assert rollout.continuous_cache_capacity is None
 
 
-def test_continuous_generation_rejects_unsupported_inputs():
-    rollout = HybridEngineRollout(_make_engine(), _make_tokenizer())
+@pytest.mark.parametrize("adaptive_prefill", [False, True])
+def test_continuous_generation_rejects_unsupported_inputs(adaptive_prefill):
+    rollout = HybridEngineRollout(_make_engine(), _make_tokenizer(),
+                                  HybridEngineRolloutConfig(adaptive_prefill=adaptive_prefill))
     request = RolloutRequest(
         prompt_ids=torch.tensor([[0, 1, 2]]),
         prompt_attention_mask=torch.tensor([[0, 1, 1]]),
@@ -124,6 +320,9 @@ def test_continuous_generation_rejects_unsupported_inputs():
         rollout.generate(empty_request, SamplingConfig(max_new_tokens=2, continuous_batch_size=1))
     with pytest.raises(ValueError, match="positive"):
         rollout.generate(request, SamplingConfig(max_new_tokens=2, continuous_batch_size=0))
+    if adaptive_prefill:
+        with pytest.raises(ValueError, match="adaptive prefill.*greedy"):
+            rollout.generate(request, SamplingConfig(max_new_tokens=2, temperature=0.7, continuous_batch_size=1))
 
 
 @pytest.mark.parametrize(
@@ -338,13 +537,16 @@ def test_continuous_graph_keeps_cache_position_alive_for_replay():
     rollout = HybridEngineRollout(SimpleNamespace(module=module), _make_tokenizer())
     state = rollout._get_continuous_graph_state(module, 1, 5, torch.device(accelerator.current_device_name()),
                                                 torch.float32, DeepSpeedStaticCache)
+    bucket = rollout._decode_bucket(highest_row=1)
+    rollout._capture_bucket_if_needed(module, state.cache, bucket, state.static_cache_position, bucket.write_positions)
     gc.collect()
 
-    # A captured kernel retains only the device pointer, not the Python tensor.
+    # A captured kernel retains only the device pointer, not the Python tensor; the state
+    # itself is what keeps the tensor alive between capture and replay.
     assert module.cache_position_ref() is not None
     state.static_input.fill_(7)
-    accelerator.replay_graph(state.graph)
-    assert torch.equal(state.static_logits, torch.full_like(state.static_logits, 11))
+    accelerator.replay_graph(bucket.graph)
+    assert torch.equal(bucket.logits, torch.full_like(bucket.logits, 11))
 
 
 def test_continuous_graph_state_survives_in_place_weight_updates():
@@ -376,23 +578,41 @@ def test_continuous_graph_state_survives_in_place_weight_updates():
 
     with patch.object(rollout, "_capture_continuous_graph", return_value=(graph, logits)) as capture:
         first = rollout._get_continuous_graph_state(module, 1, 5, device, torch.float32, GraphCache)
+        # Capture is lazy: fetching the state allocates buffers, the first step that needs a
+        # width captures it.
+        assert capture.call_count == 0
+
+        def bucket_for(state):
+            bucket = rollout._decode_bucket(highest_row=1)
+            return rollout._capture_bucket_if_needed(module, state.cache, bucket, state.static_cache_position,
+                                                     bucket.write_positions)
+
+        bucket_for(first)
+        assert capture.call_count == 1
         # An optimizer step writes in place, so replay already reads the new values.
         with torch.no_grad():
             module.weight.add_(1)
         updated = rollout._get_continuous_graph_state(module, 1, 5, device, torch.float32, GraphCache)
+        bucket_for(updated)
+        assert capture.call_count == 1
         # Captured kernels keep the old strides even when the address is unchanged.
         with torch.no_grad():
             module.weight.transpose_(0, 1)
         relaid = rollout._get_continuous_graph_state(module, 1, 5, device, torch.float32, GraphCache)
+        bucket_for(relaid)
         # A replaced parameter lives at an address the captured kernels never read.
         module.weight = torch.nn.Parameter(torch.zeros(2, 3))
         moved = rollout._get_continuous_graph_state(module, 1, 5, device, torch.float32, GraphCache)
+        bucket_for(moved)
         # Re-registering a buffer, e.g. a rotary inv_freq or quant scale, moves it too.
         module.register_buffer("inv_freq", torch.full((3, ), 2.0), persistent=False)
         rebuffered = rollout._get_continuous_graph_state(module, 1, 5, device, torch.float32, GraphCache)
+        bucket_for(rebuffered)
         resized = rollout._get_continuous_graph_state(module, 1, 6, device, torch.float32, GraphCache)
+        bucket_for(resized)
         rollout.shutdown()
         released = rollout._get_continuous_graph_state(module, 1, 6, device, torch.float32, GraphCache)
+        bucket_for(released)
 
     assert updated is first
     assert relaid is not first
@@ -401,6 +621,300 @@ def test_continuous_graph_state_survives_in_place_weight_updates():
     assert resized is not rebuffered
     assert released is not resized
     assert capture.call_count == 6
+
+
+def _mock_graph_accelerator(mock_get_accelerator):
+    stream = MagicMock()
+    accelerator = mock_get_accelerator.return_value
+    accelerator.Stream.return_value = stream
+    accelerator.current_stream.return_value = stream
+    accelerator.stream.side_effect = lambda _stream: nullcontext()
+    accelerator.capture_to_graph.side_effect = lambda _graph: nullcontext()
+    return accelerator
+
+
+class _RetiringModel(torch.nn.Module):
+    """Gives each row its own first token and retires the last row as soon as it decodes it."""
+
+    _supports_cache_class = True
+
+    def __init__(self):
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.zeros(1))
+        self.config = PretrainedConfig(
+            max_position_embeddings=32,
+            num_hidden_layers=1,
+            num_attention_heads=1,
+            num_key_value_heads=1,
+            hidden_size=1,
+            head_dim=1,
+        )
+
+    def forward(self,
+                input_ids,
+                attention_mask=None,
+                past_key_values=None,
+                use_cache=True,
+                cache_position=None,
+                position_ids=None,
+                **kwargs):
+        states = input_ids[:, None, :, None].to(dtype=torch.float32)
+        past_key_values.update(states, states, layer_idx=0, cache_position=cache_position)
+        if input_ids.shape[1] > 1:
+            next_tokens = 3 + torch.arange(input_ids.shape[0]).long()
+        else:
+            next_tokens = torch.where(input_ids[:, 0] == 5, 2, 3).long()
+        logits = torch.zeros((input_ids.shape[0], input_ids.shape[1], 8))
+        logits.scatter_(2, next_tokens[:, None, None].expand(-1, input_ids.shape[1], 1), 1)
+        return SimpleNamespace(logits=logits, past_key_values=past_key_values)
+
+
+def _retiring_request(rows):
+    """One request per row for `_RetiringModel`; the third admitted row retires after its first decode."""
+    prompt = torch.cat([torch.arange(1, 6).repeat(rows, 1), (6 + torch.arange(rows)).unsqueeze(1)], dim=1)
+    return RolloutRequest(prompt, torch.ones_like(prompt))
+
+
+def _ladder_stats(mock_get_accelerator, rows, continuous_batch_size, max_new_tokens, configured=None):
+    """Run one continuous-graph rollout on `_RetiringModel` and return its public stats."""
+    _mock_graph_accelerator(mock_get_accelerator)
+    rollout = HybridEngineRollout(
+        SimpleNamespace(module=_RetiringModel()),
+        SimpleNamespace(pad_token_id=0, eos_token_id=2),
+        cfg=HybridEngineRolloutConfig(use_graph_capture=True, graph_capture_batch_sizes=configured),
+    )
+    rollout.generate(
+        _retiring_request(rows),
+        SamplingConfig(max_new_tokens=max_new_tokens, temperature=0, continuous_batch_size=continuous_batch_size))
+    return rollout.get_last_continuous_stats()
+
+
+@patch("deepspeed.runtime.rollout.hybrid_engine_rollout.get_accelerator")
+def test_graph_capture_ladder_defaults_and_overrides(mock_get_accelerator):
+    """The reported ladder is the powers-of-two default, or the configured widths plus the full batch."""
+    stats = _ladder_stats(mock_get_accelerator, rows=3, continuous_batch_size=5, max_new_tokens=2)
+    assert stats["graph_capture_ladder"] == [1, 2, 4, 5]
+
+    stats = _ladder_stats(mock_get_accelerator, rows=3, continuous_batch_size=4, max_new_tokens=2, configured=(3, ))
+    assert stats["graph_capture_ladder"] == [3, 4]
+
+
+def test_graph_capture_ladder_must_be_positive_and_fit_the_batch(graph_capture_accelerator):
+    request = _make_request()
+    for configured, message in (((0, ), "positive integers"), ((True, ), "positive integers"),
+                                ((5, ), "cannot exceed continuous_batch_size")):
+        rollout = HybridEngineRollout(
+            _make_engine(),
+            _make_tokenizer(),
+            cfg=HybridEngineRolloutConfig(use_graph_capture=True, graph_capture_batch_sizes=configured),
+        )
+        with pytest.raises(ValueError, match=message):
+            rollout.generate(request, SamplingConfig(max_new_tokens=2, temperature=0, continuous_batch_size=2))
+
+
+@patch("deepspeed.runtime.rollout.hybrid_engine_rollout.get_accelerator")
+def test_graph_capture_bucket_width_rounds_up_and_pads(mock_get_accelerator):
+    """A decode step replays the smallest captured width that holds its rows; the rest is padding."""
+    stats = _ladder_stats(mock_get_accelerator,
+                          rows=3,
+                          continuous_batch_size=8,
+                          max_new_tokens=4,
+                          configured=(1, 2, 4, 8))
+    # The three-row wave rounds up to the width-4 bucket (one padded row), then the two
+    # surviving rows fit the width-2 bucket exactly. That padding is ladder rounding rather
+    # than a vacant slot inside the replay, so no hole rows are reported.
+    assert stats["decode_bucket_widths"] == {4: 1, 2: 2}
+    assert stats["decode_padded_rows"] == 1
+    assert stats["decode_hole_rows"] == 0
+    assert stats["graph_captures"] == 2
+
+
+@patch("deepspeed.runtime.rollout.hybrid_engine_rollout.get_accelerator")
+def test_graph_capture_dispatches_smaller_buckets_as_rows_retire(mock_get_accelerator):
+    """Decode steps pick the smallest captured width that covers the highest occupied row."""
+    stats = _ladder_stats(mock_get_accelerator, rows=3, continuous_batch_size=3, max_new_tokens=4)
+
+    # Ladder is (1, 2, 3): the three row batch retires to two rows after its first decode, so
+    # only that step runs on the three wide graph, both widths are captured lazily, and no
+    # step replays a graph wider than its highest occupied row.
+    assert stats["decode_bucket_widths"] == {3: 1, 2: 2}
+    assert stats["decode_padded_rows"] == 0
+    assert stats["graph_captures"] == 2
+
+
+@patch("deepspeed.runtime.rollout.hybrid_engine_rollout.get_accelerator")
+def test_graph_capture_keeps_the_wider_bucket_over_a_retired_middle_slot(mock_get_accelerator):
+    """A vacant slot below the highest occupied row still rides the wider replay."""
+    stats = _ladder_stats(mock_get_accelerator, rows=4, continuous_batch_size=4, max_new_tokens=4)
+
+    # The third row retires after its first decode, leaving slots 0, 1 and 3 live. Bucket
+    # views start at row 0, so the two remaining steps stay on the width-4 graph and count
+    # the vacant slot as a hole alongside the ladder rounding.
+    assert stats["decode_bucket_widths"] == {4: 3}
+    assert stats["decode_padded_rows"] == 2
+    assert stats["decode_hole_rows"] == 2
+    assert stats["graph_captures"] == 1
+
+
+@patch("deepspeed.runtime.rollout.hybrid_engine_rollout.get_accelerator")
+def test_graph_capture_failure_without_capture_groups_falls_back_to_eager(mock_get_accelerator):
+    """Without a model-parallel group a failed capture runs that bucket eagerly, token for token."""
+    _mock_graph_accelerator(mock_get_accelerator)
+    graph_rollout = HybridEngineRollout(SimpleNamespace(module=_RetiringModel()),
+                                        SimpleNamespace(pad_token_id=0, eos_token_id=2),
+                                        cfg=HybridEngineRolloutConfig(use_graph_capture=True))
+    eager_rollout = HybridEngineRollout(SimpleNamespace(module=_RetiringModel()),
+                                        SimpleNamespace(pad_token_id=0, eos_token_id=2),
+                                        cfg=HybridEngineRolloutConfig(use_graph_capture=False))
+    request = _retiring_request(rows=3)
+    sampling = SamplingConfig(max_new_tokens=3, temperature=0, continuous_batch_size=3)
+
+    with patch.object(graph_rollout, "_capture_continuous_graph", side_effect=RuntimeError("simulated capture OOM")):
+        output = graph_rollout.generate(request, sampling)
+
+    assert graph_rollout.get_last_continuous_stats()["graph_captures"] == 0
+    assert torch.equal(output.input_ids, eager_rollout.generate(request, sampling).input_ids)
+
+
+@patch("deepspeed.runtime.rollout.hybrid_engine_rollout.get_accelerator")
+def test_graph_capture_time_is_reported_outside_decode_forwards(mock_get_accelerator):
+    """The profile times captures separately from decode forwards and counts them."""
+    _mock_graph_accelerator(mock_get_accelerator)
+    rollout = HybridEngineRollout(SimpleNamespace(module=_RetiringModel()),
+                                  SimpleNamespace(pad_token_id=0, eos_token_id=2),
+                                  cfg=HybridEngineRolloutConfig(use_graph_capture=True, enable_profiling=True))
+
+    rollout.generate(_retiring_request(rows=4), SamplingConfig(max_new_tokens=3,
+                                                               temperature=0,
+                                                               continuous_batch_size=4))
+
+    profile = rollout.get_last_profile()
+    assert profile["num_graph_captures"] == rollout.get_last_continuous_stats()["graph_captures"] == 1
+    assert profile["graph_capture_ms"] > 0.0
+
+
+@patch("deepspeed.runtime.rollout.hybrid_engine_rollout.get_accelerator")
+def test_capture_agreement_is_taken_once_per_width(mock_get_accelerator, monkeypatch):
+    """A retained state must not rendezvous on every replay: one agreement per width."""
+    _mock_graph_accelerator(mock_get_accelerator)
+    engine = MagicMock()
+    engine.module = _RetiringModel()
+    engine.autotp_size = lambda: 2
+    monkeypatch.setattr("deepspeed.utils.groups.get_tensor_model_parallel_group", lambda: object())
+    # The capture agreement is under test; the per-call RNG broadcast needs a live group.
+    monkeypatch.setattr(HybridEngineRollout, "_sync_rng_across_tp", lambda self: None)
+    agreements = []
+    monkeypatch.setattr(dist, "all_reduce", lambda flag, **kwargs: agreements.append(None))
+    rollout = HybridEngineRollout(engine,
+                                  SimpleNamespace(pad_token_id=0, eos_token_id=2),
+                                  cfg=HybridEngineRolloutConfig(use_graph_capture=True))
+    request = _retiring_request(rows=3)
+    sampling = SamplingConfig(max_new_tokens=4, temperature=0, continuous_batch_size=3)
+
+    rollout.generate(request, sampling)
+    first_call = len(agreements)
+    captures = rollout.get_last_continuous_stats()["graph_captures"]
+    rollout.generate(request, sampling)
+
+    # Each call agrees the state (1) and re-checks it after its single prefill wave (1). The
+    # first call then agrees, for each width it uses (3, then 2), the per-width decision plus
+    # the capture's own all-ranks failure check (2 x 2). The second call reuses both widths,
+    # so it adds no per-width agreement; a per-replay agreement would be one per decode step
+    # instead.
+    assert first_call == 6
+    assert captures == 2
+    assert len(agreements) - first_call == 2
+    assert rollout.get_last_continuous_stats()["graph_captures"] == 0
+
+
+@patch("deepspeed.runtime.rollout.hybrid_engine_rollout.get_accelerator")
+def test_profile_counts_only_successful_captures(mock_get_accelerator):
+    """A capture that fell back to eager forwards is timed but not counted as a capture."""
+    _mock_graph_accelerator(mock_get_accelerator)
+    rollout = HybridEngineRollout(SimpleNamespace(module=_RetiringModel()),
+                                  SimpleNamespace(pad_token_id=0, eos_token_id=2),
+                                  cfg=HybridEngineRolloutConfig(use_graph_capture=True, enable_profiling=True))
+
+    with patch.object(rollout, "_capture_continuous_graph", side_effect=RuntimeError("simulated capture OOM")):
+        rollout.generate(_retiring_request(rows=3),
+                         SamplingConfig(max_new_tokens=3, temperature=0, continuous_batch_size=3))
+
+    assert rollout.get_last_continuous_stats()["graph_captures"] == 0
+    assert rollout.get_last_profile()["num_graph_captures"] == 0
+
+
+def test_group_needs_capture_reduces_over_the_autotp_group(monkeypatch):
+    """A rank must capture when any peer of the tensor-parallel groups needs to."""
+    autotp_group = object()
+    reduced = []
+
+    def all_reduce(flag, op=None, group=None):
+        assert op is dist.ReduceOp.MAX
+        reduced.append(group)
+        flag.fill_(1)
+
+    engine = MagicMock()
+    engine.autotp_size = lambda: 2
+    monkeypatch.setattr(dist, "all_reduce", all_reduce)
+    monkeypatch.setattr("deepspeed.utils.groups.get_tensor_model_parallel_group", lambda: autotp_group)
+    rollout = HybridEngineRollout(engine, _make_tokenizer())
+
+    # This rank's own state is current, but a peer's is not, so the capture runs here too.
+    assert rollout._group_needs_capture(False, device=torch.device("cpu")) is True
+    assert rollout._capture_groups() == [autotp_group]
+    assert reduced == [autotp_group]
+
+
+def test_group_needs_capture_covers_hybrid_engine_inference_group(monkeypatch):
+    """inference_tp_size > 1 shards the decode forward over the hybrid engine's own mp_group."""
+    engine = DeepSpeedHybridEngine.__new__(DeepSpeedHybridEngine)
+    engine.mp_group = object()
+    engine.autotp_size = lambda: 1
+    rollout = HybridEngineRollout.__new__(HybridEngineRollout)
+    rollout.engine = engine
+    reduced = []
+
+    def all_reduce(flag, op=None, group=None):
+        reduced.append(group)
+        flag.fill_(1)
+
+    monkeypatch.setattr(dist, "get_world_size", lambda group=None: 2)
+    monkeypatch.setattr(dist, "all_reduce", all_reduce)
+
+    assert rollout._group_needs_capture(False, device=torch.device("cpu")) is True
+    assert reduced == [engine.mp_group]
+
+
+def test_group_needs_capture_is_local_without_model_parallel_groups(monkeypatch):
+    """A rollout with no capture group decides locally and issues no agreement collective."""
+    rollout = HybridEngineRollout(SimpleNamespace(module=_RetiringModel()), _make_tokenizer())
+    all_reduce = MagicMock()
+    monkeypatch.setattr(dist, "all_reduce", all_reduce)
+
+    assert rollout._group_needs_capture(True, device=torch.device("cpu")) is True
+    assert rollout._group_needs_capture(False, device=torch.device("cpu")) is False
+    all_reduce.assert_not_called()
+
+
+@pytest.mark.parametrize("layer_types, sliding_window, expect_deepspeed_cache", [
+    (None, None, True),
+    (["full_attention", "full_attention"], None, True),
+    (None, 4, False),
+    (["full_attention", "sliding_attention"], 4, False),
+    (["full_attention", "linear_attention"], None, False),
+])
+def test_prefill_cache_keeps_hf_static_cache_unless_full_attention_only(layer_types, sliding_window,
+                                                                        expect_deepspeed_cache):
+    # DeepSpeedStaticCache models every layer as full attention. Prefilling a sliding-window model into it
+    # would silently attend outside the window, and hybrid models bind their GDN slots to the HF cache.
+    from transformers import LlamaConfig, StaticCache
+
+    config = LlamaConfig(hidden_size=8, num_hidden_layers=2, num_attention_heads=2, num_key_value_heads=1)
+    config.layer_types = layer_types
+    config.sliding_window = sliding_window
+    cache = HybridEngineRollout._create_prefill_cache(StaticCache, config, 1, 4, torch.device("cpu"), torch.float32)
+
+    assert isinstance(cache, DeepSpeedStaticCache) == expect_deepspeed_cache
 
 
 def test_static_cache_constructor_supports_max_batch_keyword():
@@ -425,7 +939,9 @@ def test_continuous_cache_span_does_not_sum_independent_requests():
     assert cache_len < 64 + 64 * 100
 
 
-def test_continuous_generation_validates_each_request_length():
+@pytest.mark.parametrize("adaptive_prefill", [False, True])
+@pytest.mark.parametrize("length,max_positions", [(3, 4), (65536, 32768)])
+def test_continuous_generation_validates_each_request_length(adaptive_prefill, length, max_positions):
 
     class LimitedModel(torch.nn.Module):
 
@@ -434,11 +950,13 @@ def test_continuous_generation_validates_each_request_length():
         def __init__(self):
             super().__init__()
             self.weight = torch.nn.Parameter(torch.zeros(1))
-            self.config = SimpleNamespace(max_position_embeddings=4)
+            self.config = SimpleNamespace(max_position_embeddings=max_positions)
 
     model = LimitedModel()
-    rollout = HybridEngineRollout(SimpleNamespace(module=model), SimpleNamespace(eos_token_id=None))
-    request = RolloutRequest(torch.tensor([[1, 2, 3]]), torch.ones((1, 3), dtype=torch.long))
+    rollout = HybridEngineRollout(SimpleNamespace(module=model), SimpleNamespace(eos_token_id=None),
+                                  HybridEngineRolloutConfig(adaptive_prefill=adaptive_prefill))
+    prompt = torch.ones((1, length), dtype=torch.long)
+    request = RolloutRequest(prompt, torch.ones_like(prompt))
 
     with pytest.raises(ValueError, match="request exceeds"):
         rollout.generate(request, SamplingConfig(max_new_tokens=2, temperature=0, continuous_batch_size=1))
@@ -629,6 +1147,29 @@ def test_continuous_prefill_requests_last_logits_only():
     assert model.prefill_logits_to_keep == [1]
 
 
+def _forward_with_logits_to_keep(input_ids, logits_to_keep=0):
+    pass
+
+
+def _forward_with_num_logits_to_keep(input_ids, num_logits_to_keep=0):
+    pass
+
+
+def _forward_without_logits_to_keep(input_ids):
+    pass
+
+
+@pytest.mark.parametrize("forward, argument", [
+    (_forward_with_logits_to_keep, "logits_to_keep"),
+    (_forward_with_num_logits_to_keep, "num_logits_to_keep"),
+    (_forward_without_logits_to_keep, None),
+])
+def test_last_logits_kwargs_follow_the_transformers_argument_name(forward, argument):
+    # Transformers 4.45-4.48 call the argument num_logits_to_keep.
+    expected = {} if argument is None else {argument: 1}
+    assert HybridEngineRollout._last_logits_kwargs(SimpleNamespace(forward=forward)) == expected
+
+
 def test_aligned_continuous_generation_supports_mixed_effective_prompt_lengths():
 
     class CacheConfig(SimpleNamespace):
@@ -765,7 +1306,8 @@ def test_aligned_continuous_generation_reclaims_dead_prefix_when_cache_would_exh
     assert rollout.get_last_continuous_stats()["trim_count"] == 1
 
 
-def test_continuous_generation_trims_cache_after_staggered_eos():
+@pytest.mark.parametrize("adaptive_prefill", [False, True])
+def test_continuous_generation_trims_cache_after_staggered_eos(adaptive_prefill):
 
     class CacheClassModel(torch.nn.Module):
         _supports_cache_class = True
@@ -796,7 +1338,7 @@ def test_continuous_generation_trims_cache_after_staggered_eos():
     rollout = HybridEngineRollout(
         SimpleNamespace(module=model),
         SimpleNamespace(pad_token_id=0, eos_token_id=2),
-        cfg=HybridEngineRolloutConfig(enable_cache_trimming=True),
+        cfg=HybridEngineRolloutConfig(enable_cache_trimming=True, adaptive_prefill=adaptive_prefill),
     )
     request = RolloutRequest(
         torch.tensor([[1, 2, 3], [1, 2, 4], [1, 2, 5], [1, 2, 6], [1, 2, 7], [1, 2, 8]]),
@@ -1103,15 +1645,189 @@ def test_zero3_rendezvous_uses_optimizer_dp_group(monkeypatch):
     assert rendezvous.process_group is process_group
 
 
-def test_non_zero3_generation_uses_native_eos():
+def test_full_vocabulary_logits_gathers_only_vocabulary_parallel_heads_and_restores_them():
+    head = torch.nn.Linear(2, 2)
+    head.is_vocab_parallel_lm_head = True
+    head.gather_output = False
+    column_parallel = torch.nn.Linear(2, 2)
+    column_parallel.gather_output = False
+    module = torch.nn.Sequential(column_parallel, head)
+
+    with _full_vocabulary_logits(module):
+        assert head.gather_output is True
+        assert column_parallel.gather_output is False
+    assert head.gather_output is False
+
+    with pytest.raises(RuntimeError):
+        with _full_vocabulary_logits(module):
+            raise RuntimeError("generation failed")
+    # Training must get rank-local logits back even when generation fails.
+    assert head.gather_output is False
+
+
+def test_generate_decodes_with_full_vocabulary_logits():
+    engine = _make_engine()
+    engine.zero_optimization_partition_weights.return_value = False
+    head = SimpleNamespace(is_vocab_parallel_lm_head=True, gather_output=False)
+    engine.module.modules.return_value = [head]
+    gathered = []
+
+    def generate(*args, **kwargs):
+        gathered.append(head.gather_output)
+        return torch.tensor([[0, 1, 2, 5, 6], [0, 3, 4, 7, 8]])
+
+    engine.module.generate.side_effect = generate
+    HybridEngineRollout(engine, _make_tokenizer()).generate(_make_request(), _make_sampling())
+
+    assert gathered == [True]
+    assert head.gather_output is False
+
+
+def test_full_vocabulary_logits_accepts_a_head_without_gather_output():
+    from deepspeed.runtime.rollout.hybrid_engine_rollout import _full_vocabulary_logits
+
+    head = SimpleNamespace(is_vocab_parallel_lm_head=True)
+    with _full_vocabulary_logits(SimpleNamespace(modules=lambda: [head])):
+        assert head.gather_output is True
+    assert head.gather_output is False
+
+
+def _patch_random_state_sync(monkeypatch, events, src_rank=3):
+    """Have the broadcast copy a source-rank state into the tensor, and record the state the rank then sets."""
+    group = object()
+    source_state = torch.arange(8, dtype=torch.uint8)
+    accelerator = get_accelerator()
+
+    def broadcast(tensor, src, group=None):
+        events.append(("broadcast", src, group))
+        tensor.copy_(source_state.to(tensor.device))
+
+    def set_rng_state(state, *args, **kwargs):
+        events.append(("set_rng_state", state.clone()))
+
+    monkeypatch.setattr("deepspeed.runtime.rollout.hybrid_engine_rollout.dist.broadcast", broadcast)
+    monkeypatch.setattr(accelerator, "get_rng_state", lambda *args, **kwargs: torch.zeros(8, dtype=torch.uint8))
+    monkeypatch.setattr(accelerator, "set_rng_state", set_rng_state)
+    monkeypatch.setattr("deepspeed.utils.groups.get_tensor_model_parallel_src_rank", lambda: src_rank)
+    monkeypatch.setattr("deepspeed.utils.groups.get_tensor_model_parallel_group", lambda: group)
+    return group, source_state
+
+
+@pytest.mark.parametrize("autotp_size", [2, 1])
+def test_generate_shares_the_random_state_across_the_autotp_group(autotp_size, monkeypatch):
+    engine = _make_engine()
+    engine.zero_optimization_partition_weights.return_value = False
+    engine.autotp_size.return_value = autotp_size
+    events = []
+
+    def generate(*args, **kwargs):
+        events.append(("generate", ))
+        return torch.tensor([[0, 1, 2, 5, 6], [0, 3, 4, 7, 8]])
+
+    engine.module.generate.side_effect = generate
+    group, source_state = _patch_random_state_sync(monkeypatch, events)
+
+    HybridEngineRollout(engine, _make_tokenizer()).generate(_make_request(), _make_sampling())
+
+    if autotp_size == 1:
+        assert events == [("generate", )]
+        return
+    # The rank adopts the source rank's state before it samples anything.
+    assert [event[0] for event in events] == ["broadcast", "set_rng_state", "generate"]
+    assert events[0][1:] == (3, group)
+    assert torch.equal(events[1][1].cpu(), source_state)
+
+
+def test_generate_shares_the_random_state_when_the_engine_is_wrapped(monkeypatch):
     engine = _make_engine()
     engine.zero_optimization_partition_weights.return_value = False
     engine.module.generate.return_value = torch.tensor([[0, 1, 2, 5, 6], [0, 3, 4, 7, 8]])
+    # A wrapper that exposes the module but not autotp_size(), as tests/integration/zero3_arena_e2e.py does.
+    wrapper = SimpleNamespace(module=engine.module)
+    events = []
+    _patch_random_state_sync(monkeypatch, events)
+    monkeypatch.setattr("deepspeed.runtime.rollout.hybrid_engine_rollout.dist.is_initialized", lambda: True)
+    monkeypatch.setattr("deepspeed.utils.groups.get_tensor_model_parallel_world_size", lambda: 2)
+
+    HybridEngineRollout(wrapper, _make_tokenizer()).generate(_make_request(), _make_sampling())
+
+    assert [event[0] for event in events] == ["broadcast", "set_rng_state"]
+
+
+def test_tp_input_check_treats_deepspeed_static_cache_as_a_cache():
+    from deepspeed.runtime.utils import compare_tensors_in_structures
+
+    # Each rank builds its own cache, so the check must not compare the objects themselves.
+    first, second = (DeepSpeedStaticCache(_cache_config(), max_cache_len=4) for _ in range(2))
+
+    assert compare_tensors_in_structures([torch.ones(2), first], [torch.ones(2), second])
+    assert compare_tensors_in_structures({"past_key_values": first}, {"past_key_values": second})
+
+
+def test_tp_input_check_payload_carries_no_device_tensors():
+    from torch.utils._pytree import tree_flatten
+    from deepspeed.runtime.utils import _to_check_payload
+    from deepspeed.accelerator import get_accelerator
+
+    device = torch.device(get_accelerator().device_name()) if get_accelerator().is_available() else torch.device("cpu")
+    cache = DeepSpeedStaticCache(_cache_config(), max_cache_len=4)
+    payload = {
+        "input_ids": torch.ones(2, 4, dtype=torch.long, device=device),
+        "attention_mask": torch.ones(2, 4, dtype=torch.long, device=device),
+        "past_key_values": cache,
+        "num_beams": 3,
+    }
+
+    checked = _to_check_payload(payload)
+
+    # Nothing that would be pickled with a device index may survive: tensors are CPU copies and
+    # caches (whose contents the check never compares) collapse to their type.
+    for leaf in tree_flatten(checked)[0]:
+        assert not torch.is_tensor(leaf) or leaf.device.type == "cpu"
+    assert checked["past_key_values"] is type(cache)
+    assert checked["num_beams"] == 3
+    # The original payload the model runs on is untouched.
+    assert payload["input_ids"].device.type == device.type
+    assert payload["past_key_values"] is cache
+
+
+@pytest.mark.parametrize("tokenizer_eos, config_eos, expected", [
+    (2, None, [2]),
+    (2, 7, [2, 7]),
+    (2, [7, 2, 9], [2, 7, 9]),
+    (None, [7, 9], [7, 9]),
+    (None, None, []),
+    (-1, [7], [7]),
+])
+def test_eos_token_ids_merge_tokenizer_and_generation_config(tokenizer_eos, config_eos, expected):
+    module = SimpleNamespace(generation_config=SimpleNamespace(eos_token_id=config_eos))
+    rollout = HybridEngineRollout(SimpleNamespace(module=module),
+                                  SimpleNamespace(pad_token_id=0, eos_token_id=tokenizer_eos))
+
+    assert rollout._eos_token_ids() == expected
+
+
+def test_continuous_rows_end_on_a_generation_config_eos_id():
+    module = SimpleNamespace(generation_config=SimpleNamespace(eos_token_id=[2, 7]))
+    rollout = HybridEngineRollout(SimpleNamespace(module=module), SimpleNamespace(pad_token_id=0, eos_token_id=2))
+
+    assert rollout._is_eos(torch.tensor([[7]]))
+    assert not rollout._is_eos(torch.tensor([[5]]))
+
+
+def test_non_zero3_generation_stops_on_every_eos_id():
+    engine = _make_engine()
+    engine.zero_optimization_partition_weights.return_value = False
+    engine.module.generation_config = SimpleNamespace(eos_token_id=[2, 7])
+    engine.module.generate.return_value = torch.tensor([[0, 1, 2, 7, 6], [0, 3, 4, 5, 8]])
     rollout = HybridEngineRollout(engine, _make_tokenizer())
 
-    rollout.generate(_make_request(), _make_sampling())
+    output = rollout.generate(_make_request(), _make_sampling())
 
-    assert engine.module.generate.call_args.kwargs["eos_token_id"] == 2
+    # generate() takes the list in place of generation_config.eos_token_id, so the tokenizer's id alone would drop 7.
+    assert engine.module.generate.call_args.kwargs["eos_token_id"] == [2, 7]
+    # A row ends at its first id of either kind, and everything after it is padding.
+    assert output.attention_mask[:, 3:].tolist() == [[1, 0], [1, 1]]
     assert engine.module.generate.call_args.kwargs["stopping_criteria"] is None
     # Non-ZeRO-3 generation must keep the Transformers default.
     assert engine.module.generate.call_args.kwargs["synced_gpus"] is None
@@ -1300,6 +2016,200 @@ class TestZero3SynchronizedEarlyStop(DistributedTest):
         assert [count.item() for count in counts] == [5, 5]
         assert int(result.attention_mask[:, 2:].sum()) == target_eos_step
         assert result.input_ids[0, 1 + target_eos_step].item() == 2
+
+
+def _init_gloo_topology(ranks):
+    """Initialize a CPU/Gloo topology and return the requested subgroup.
+
+    This is a topology test, so the device lookup that would bind Gloo to a visible
+    accelerator is patched exactly as in the other rollout topology tests.
+    """
+    with patch("deepspeed.comm.torch.get_accelerator") as mock_accelerator:
+        mock_accelerator.return_value.device_name.return_value = "cpu"
+        deepspeed.init_distributed(dist_backend="gloo")
+    return dist.new_group(ranks=ranks)
+
+
+def _hybrid_tp_engine(model, mp_group):
+    """An engine whose decode forward is sharded over a two-rank inference TP group."""
+    engine = DeepSpeedHybridEngine.__new__(DeepSpeedHybridEngine)
+    # nn.Module.__setattr__ needs an initialized module; rollout only reads these.
+    object.__setattr__(engine, "module", model)
+    object.__setattr__(engine, "mp_group", mp_group)
+    object.__setattr__(engine, "autotp_size", lambda: 1)
+    return engine
+
+
+class TestContinuousGraphCaptureAgreement(DistributedTest):
+    """Capture must take the same path on every rank of the model-parallel group.
+
+    A capture runs a fixed count of forwards that hold the group's collectives, so a rank
+    that captured or fell back alone would leave later collectives unpaired and hang it.
+    """
+    world_size = 2
+    backend = "gloo"
+    requires_cuda_env = False
+    init_distributed = False
+
+    def test(self):
+        group = _init_gloo_topology([0, 1])
+        rank = dist.get_rank()
+        with patch("deepspeed.runtime.rollout.hybrid_engine_rollout.get_accelerator") as mock_accelerator:
+            _mock_graph_accelerator(mock_accelerator)
+            rollout = HybridEngineRollout(_hybrid_tp_engine(_RetiringModel(), group),
+                                          SimpleNamespace(pad_token_id=0, eos_token_id=2),
+                                          cfg=HybridEngineRolloutConfig(use_graph_capture=True))
+            request = _retiring_request(rows=2)
+            sampling = SamplingConfig(max_new_tokens=2, temperature=0, continuous_batch_size=2)
+            first = rollout.generate(request, sampling)
+            assert rollout.get_last_continuous_stats()["graph_captures"] == 1
+            rollout.generate(request, sampling)
+            assert rollout.get_last_continuous_stats()["graph_captures"] == 0
+
+            # A rank-local signature change (state dropped on this rank only) must not let
+            # that rank capture alone: the group agrees, so every rank rebuilds its state
+            # and re-captures the width the loop needs. Gathering the counts fails on every
+            # rank when the decisions diverge, so the test cannot pass by rank majority.
+            if rank == 1:
+                rollout._continuous_graph_state = None
+            output = rollout.generate(request, sampling)
+            captures = [torch.zeros(1, dtype=torch.int32) for _ in range(2)]
+            dist.all_gather(captures,
+                            torch.tensor([rollout.get_last_continuous_stats()["graph_captures"]], dtype=torch.int32))
+
+        assert [capture.item() for capture in captures] == [1, 1]
+        assert torch.equal(output.input_ids, first.input_ids)
+
+
+class TestContinuousGraphCaptureFailure(DistributedTest):
+    """A capture failure in a model-parallel group must fail the rollout, not fall back here.
+
+    The failed rank has already run some of the capture's collective forwards, so running
+    the step eagerly would leave the group's collectives to pair across ranks.
+    """
+    world_size = 2
+    backend = "gloo"
+    requires_cuda_env = False
+    init_distributed = False
+
+    def test(self):
+        group = _init_gloo_topology([0, 1])
+        with patch("deepspeed.runtime.rollout.hybrid_engine_rollout.get_accelerator") as mock_accelerator:
+            _mock_graph_accelerator(mock_accelerator)
+            rollout = HybridEngineRollout(_hybrid_tp_engine(_RetiringModel(), group),
+                                          SimpleNamespace(pad_token_id=0, eos_token_id=2),
+                                          cfg=HybridEngineRolloutConfig(use_graph_capture=True))
+            with patch.object(rollout, "_capture_continuous_graph", side_effect=RuntimeError("simulated capture OOM")):
+                with pytest.raises(RuntimeError, match="tensor-parallel group"):
+                    rollout.generate(_retiring_request(rows=2),
+                                     SamplingConfig(max_new_tokens=2, temperature=0, continuous_batch_size=2))
+
+
+class TestContinuousGraphCaptureAgreementDevice(DistributedTest):
+    """Capture agreement on real accelerator devices, sharded over an AutoTP tensor-parallel group.
+
+    The Gloo tests above pin the decision logic; here two ranks capture and replay real
+    device graphs whose forwards hold the TP group's collectives, so a rank that captured
+    or fell back on its own would hang on unpaired collectives instead of merely
+    diverging. The model keeps its native HuggingFace forwards (the rollout drives its
+    own static KV cache), so AutoTP shards the layers rather than the hybrid engine's
+    inference containers, whose own KV store the continuous path does not use. ZeRO
+    stays at stage 0 because partitioned-parameter fetches wait on a side stream, which
+    stream capture does not allow.
+    """
+    world_size = 2
+
+    def test(self):
+        accelerator = get_accelerator()
+        if accelerator.create_graph() is None:
+            # Without capture the continuous path falls back to eager batching, which has no
+            # graph stats to assert on; the CPU multi-rank job otherwise runs this test.
+            pytest.skip("requires graph capture")
+
+        from transformers import LlamaConfig, LlamaForCausalLM
+
+        rank = dist.get_rank()
+        device = torch.device(accelerator.current_device_name())
+        model = LlamaForCausalLM(
+            LlamaConfig(
+                vocab_size=32,
+                max_position_embeddings=32,
+                hidden_size=32,
+                intermediate_size=64,
+                num_hidden_layers=1,
+                num_attention_heads=4,
+                num_key_value_heads=4,
+                tie_word_embeddings=False,
+            ))
+        ds_config = {
+            "train_micro_batch_size_per_gpu": 1,
+            "optimizer": {
+                "type": "Adam",
+                "params": {
+                    "lr": 1e-6,
+                    "torch_adam": True
+                },
+            },
+            "tensor_parallel": {
+                "autotp_size": 2,
+                "vocab_parallel_lm_head": True,
+            },
+            "zero_optimization": {
+                "stage": 0
+            },
+        }
+        engine, _, _, _ = deepspeed.initialize(model=model, model_parameters=model.parameters(), config=ds_config)
+        rollout = HybridEngineRollout(engine,
+                                      SimpleNamespace(pad_token_id=0, eos_token_id=2),
+                                      cfg=HybridEngineRolloutConfig(use_graph_capture=True, enable_profiling=True))
+        request = RolloutRequest(
+            prompt_ids=torch.tensor([[5, 6], [7, 8]], device=device),
+            prompt_attention_mask=torch.ones(2, 2, dtype=torch.long, device=device),
+        )
+        sampling = SamplingConfig(max_new_tokens=4, temperature=0, continuous_batch_size=2)
+
+        def gather(value):
+            values = [torch.zeros(1, dtype=torch.int32, device=device) for _ in range(2)]
+            dist.all_gather(values, torch.tensor([value], dtype=torch.int32, device=device))
+            return [tensor.item() for tensor in values]
+
+        # One decode width is in play, so the first rollout captures exactly once, and the
+        # capture's warmup and record forwards keep both ranks' collective counts in step.
+        first = rollout.generate(request, sampling)
+        assert gather(rollout.get_last_continuous_stats()["graph_captures"]) == [1, 1]
+
+        # A rank-local state drop must not let that rank re-capture alone: without the
+        # agreement its peer would replay its kept graph while this rank ran the capture's
+        # extra forwards, leaving the group's collectives unpaired. Every rank rebuilds
+        # instead, and the replayed tokens stay identical to the agreed first pass.
+        if rank == 1:
+            rollout._continuous_graph_state = None
+        second = rollout.generate(request, sampling)
+        assert gather(rollout.get_last_continuous_stats()["graph_captures"]) == [1, 1]
+        assert gather(rollout.get_last_profile()["num_graph_captures"]) == [1, 1]
+        assert torch.equal(second.input_ids, first.input_ids)
+
+        # A capture failure inside the TP group must fail the rollout on every rank instead
+        # of falling back eagerly here. The patch is deterministic on both ranks, so both
+        # raise locally at the same point and no collective is left unpaired.
+        rollout._continuous_graph_state = None
+        with patch.object(rollout, "_capture_continuous_graph", side_effect=RuntimeError("simulated capture OOM")):
+            with pytest.raises(RuntimeError, match="tensor-parallel group"):
+                rollout.generate(request, sampling)
+
+
+def test_continuous_repetition_penalty_matches_hf_in_bfloat16():
+    from transformers import RepetitionPenaltyLogitsProcessor
+
+    logits = torch.tensor([[1.0, 0.333984375]], dtype=torch.bfloat16)
+    prompt = torch.tensor([[0]])
+    request = RolloutRequest(prompt, torch.ones_like(prompt))
+    model = SimpleNamespace(generation_config=SimpleNamespace(repetition_penalty=3.0))
+    expected = RepetitionPenaltyLogitsProcessor(3.0)(prompt, logits.float()).argmax(dim=-1, keepdim=True)
+    # Pin the BF16 rounding bug: dividing in BF16 ties the scores and incorrectly selects token 0.
+    actual = HybridEngineRollout._continuous_next_tokens(logits, (0, ), {0: request}, {0: ()}, model, _argmax)
+    assert expected.tolist() == [[1]]
+    assert torch.equal(actual, expected)
 
 
 @patch("deepspeed.runtime.rollout.hybrid_engine_rollout.time.perf_counter")
@@ -1584,12 +2494,108 @@ def test_engine_pairs_shared_prefill_cache_tensors():
     workspace.repeat_kv_cache.assert_called_once_with(2, 2)
 
 
-# -- sync_weights is no-op ---------------------------------------------
+# -- sync_weights invalidates derived caches ---------------------------
 
 
-def test_sync_weights_is_noop():
-    rollout = HybridEngineRollout(_make_engine(), _make_tokenizer())
-    assert rollout.sync_weights(step=0) is None
+def test_sync_weights_drops_derived_caches():
+    # refresh_weights resolves the module through engine.module; the mock
+    # engine only has to expose it. A fake derived cache on the module
+    # must vanish after the training-step hook fires.
+    engine = _make_engine()
+    # a real module, not the mock's auto-attribute: segki_refresh walks
+    # .modules() and delattr must actually remove
+    engine.module = torch.nn.Identity()
+    engine.module._ki_tp_cat_w = object()  # a derived-weight cache stand-in
+    rollout = HybridEngineRollout(engine, _make_tokenizer())
+    rollout.use_segki = True
+    rollout.sync_weights(step=0)
+    assert not hasattr(engine.module, "_ki_tp_cat_w")
+
+
+def test_sync_weights_continuous_graph_safe():
+    """Continuous graph + weight sync must not replay freed derived tensors.
+
+    The retained continuous graph captures the derived tensors' addresses
+    (GLU concat cache, attention cat weights); a refresh that drops them
+    while the graph survives leaves replays reading freed memory. The
+    graph must be released across a sync (interim contract) until refresh
+    refills derived tensors in place."""
+    pytest.importorskip("transformers")
+    from deepspeed.accelerator import get_accelerator
+    accelerator = get_accelerator()
+    if not accelerator.is_available() or not accelerator.is_graph_capture_supported():
+        pytest.skip("requires graph capture")
+
+    model = _make_small_qwen()
+    device = next(model.parameters()).device
+
+    def make_rollout():
+        return HybridEngineRollout(SimpleNamespace(module=model), SimpleNamespace(pad_token_id=0, eos_token_id=None),
+                                   HybridEngineRolloutConfig(use_segki=True, use_graph_capture=True))
+
+    prompt = torch.randint(3, 28, (2, 8), device=device)
+    sampling = SamplingConfig(max_new_tokens=8, temperature=0, continuous_batch_size=2)
+
+    rollout = make_rollout()
+    rollout.generate(RolloutRequest(prompt, torch.ones_like(prompt)), sampling)  # capture
+    rollout.generate(RolloutRequest(prompt, torch.ones_like(prompt)), sampling)  # reuse -> retained
+    # the hazard only exists when the graph actually survives across calls
+    assert rollout._continuous_graph_state is not None, "expected the continuous graph to be retained"
+
+    with torch.no_grad():
+        for p in model.parameters():
+            p.mul_(3.0)
+    rollout.sync_weights(step=0)
+    # interim contract: the sync must release the retained graph. It captures
+    # the derived tensors' addresses wherever they exist (TP>1 cat weights,
+    # Ampere/Hopper GLU concat cache, GDN gates); refresh drops those tensors,
+    # so a surviving graph would replay freed memory. On configs without any
+    # derived tensor the replay would stay correct by luck -- pin the release
+    # so every config is safe by construction.
+    assert rollout._continuous_graph_state is None, "sync must release the retained continuous graph"
+    synced = rollout.generate(RolloutRequest(prompt, torch.ones_like(prompt)), sampling)
+
+    fresh = make_rollout().generate(RolloutRequest(prompt, torch.ones_like(prompt)), sampling)
+    assert torch.equal(synced.input_ids, fresh.input_ids), \
+        "post-sync continuous generate must match a fresh injection"
+
+
+def test_sync_weights_generate_matches_fresh_injection():
+    """Rollout-path weight sync: inject -> generate -> in-place write ->
+    sync_weights -> generate must equal a fresh injection of the same
+    weights (derived caches rebuilt, live reads see the new values)."""
+    pytest.importorskip("transformers")
+    from deepspeed.accelerator import get_accelerator
+    from transformers import AutoModelForCausalLM
+    if get_accelerator().device_name() == "cpu":
+        pytest.skip("segKI injection needs an accelerator")
+
+    torch.manual_seed(0)
+    device = torch.device(get_accelerator().device_name())
+    try:
+        model = AutoModelForCausalLM.from_pretrained("Qwen/Qwen3.5-0.8B-Base", dtype=torch.bfloat16).to(device).eval()
+    except Exception as e:
+        pytest.skip(f"model unavailable: {e}")
+
+    def make_rollout():
+        return HybridEngineRollout(SimpleNamespace(module=model), SimpleNamespace(pad_token_id=0, eos_token_id=None),
+                                   HybridEngineRolloutConfig(use_segki=True, use_graph_capture=False))
+
+    prompt = torch.randint(3, 1500, (2, 16), device=device)
+    sampling = SamplingConfig(max_new_tokens=8, temperature=0)
+
+    rollout = make_rollout()
+    rollout.generate(RolloutRequest(prompt, torch.ones_like(prompt)), sampling)  # build caches
+
+    # in-place weight write, the arena/reshard contract
+    with torch.no_grad():
+        for p in model.parameters():
+            p.add_(0.01)
+    rollout.sync_weights(step=0)
+    synced = rollout.generate(RolloutRequest(prompt, torch.ones_like(prompt)), sampling)
+
+    fresh = make_rollout().generate(RolloutRequest(prompt, torch.ones_like(prompt)), sampling)
+    assert torch.equal(synced.input_ids, fresh.input_ids), "post-sync generate must match a fresh injection"
 
 
 # -- generate dispatches correctly -------------------------------------
@@ -1877,3 +2883,505 @@ def test_static_graph_capture_receives_a_prebuilt_4d_mask(mock_get_accelerator):
         expected[:, :prompt_len] = prompt_attention == 0
         expected[:, prompt_len:position + 1] = False
         assert torch.equal(masked, expected), f"replay {step}"
+
+
+def _make_small_qwen(max_position_embeddings=64):
+    from transformers import Qwen2Config, Qwen2ForCausalLM
+    from deepspeed.accelerator import get_accelerator
+
+    torch.manual_seed(8497)
+    device = get_accelerator().device_name()
+    config = Qwen2Config(vocab_size=32,
+                         hidden_size=32,
+                         intermediate_size=64,
+                         num_hidden_layers=2,
+                         num_attention_heads=4,
+                         num_key_value_heads=2,
+                         max_position_embeddings=max_position_embeddings,
+                         pad_token_id=0,
+                         eos_token_id=None)
+    return Qwen2ForCausalLM(config).to(device).eval()
+
+
+@pytest.mark.parametrize("lengths,capacity,strategy", [
+    ([4, 4, 3, 3], 4, "batched"),
+    ([4, 4, 3, 3], 2, "bucketed"),
+    ([16, 1, 1, 1], 4, "batched"),
+    ([4, 2, 1, 1], 4, "batched"),
+    ([1], 1, "batched"),
+])
+def test_adaptive_generation_matches_single_request_eager(lengths, capacity, strategy):
+    model = _make_small_qwen()
+    device = next(model.parameters()).device
+    tokenizer = SimpleNamespace(pad_token_id=0, eos_token_id=None)
+    width = max(lengths)
+    prompt_ids = torch.zeros((len(lengths), width), dtype=torch.long, device=device)
+    mask = torch.zeros_like(prompt_ids, dtype=torch.float32)
+    expected = []
+    with torch.no_grad():
+        for row, length in enumerate(lengths):
+            prompt = torch.arange(1, length + 1, device=device).unsqueeze(0)
+            prompt_ids[row, -length:] = prompt
+            mask[row, -length:] = 1
+            expected.append(model.generate(prompt, max_new_tokens=3, do_sample=False)[0, length:])
+        rollout = HybridEngineRollout(
+            SimpleNamespace(module=model), tokenizer,
+            HybridEngineRolloutConfig(adaptive_prefill=True, enable_profiling=True, align_decode_fronts=True))
+        sampling = SamplingConfig(max_new_tokens=3, temperature=0, continuous_batch_size=capacity)
+        result = rollout.generate(RolloutRequest(prompt_ids, mask), sampling)
+
+    assert torch.equal(result.input_ids[:, width:], torch.stack(expected))
+    assert torch.equal(result.input_ids[:, :width], prompt_ids)
+    assert torch.equal(result.attention_mask[:, :width], mask)
+    assert result.response_start_idx.tolist() == [width] * len(lengths)
+    assert rollout.get_last_profile()["generation_strategy"] == strategy
+    assert sampling.continuous_batch_size == capacity
+    assert rollout.align_decode_fronts is True
+    if strategy == "batched":
+        assert rollout.get_last_continuous_stats() is None
+    else:
+        assert rollout.get_last_profile()["active_batch_size"] <= capacity
+
+
+@pytest.mark.parametrize("adaptive_prefill", [False, True])
+def test_continuous_opt_matches_eager_with_static_cache(adaptive_prefill):
+    from deepspeed.accelerator import get_accelerator
+    from transformers import OPTConfig, OPTForCausalLM
+
+    torch.manual_seed(8497)
+    config = OPTConfig(vocab_size=32,
+                       hidden_size=32,
+                       ffn_dim=64,
+                       num_hidden_layers=2,
+                       num_attention_heads=4,
+                       max_position_embeddings=32,
+                       pad_token_id=0,
+                       eos_token_id=None,
+                       attn_implementation="sdpa")
+    model = OPTForCausalLM(config).to(get_accelerator().device_name()).eval()
+    prompt = torch.tensor([[1, 4, 5], [0, 4, 5]], device=next(model.parameters()).device)
+    mask = prompt.ne(0).long()
+    with torch.no_grad():
+        expected = model.generate(prompt, attention_mask=mask, max_new_tokens=3, do_sample=False)
+    rollout = HybridEngineRollout(SimpleNamespace(module=model), SimpleNamespace(pad_token_id=0, eos_token_id=None),
+                                  HybridEngineRolloutConfig(adaptive_prefill=adaptive_prefill))
+    result = rollout.generate(RolloutRequest(prompt, mask),
+                              SamplingConfig(max_new_tokens=3, temperature=0, continuous_batch_size=1))
+    assert torch.equal(result.input_ids, expected)
+    assert result.attention_mask[:, :3].tolist() == mask.tolist()
+
+
+@pytest.mark.parametrize("name,value", [
+    ("prefill_fixed_cost_ms", -1.0),
+    ("prefill_token_cost_ms", float("nan")),
+    ("prefill_attention_cost_ms", float("inf")),
+    ("prefill_max_tokens", 0),
+])
+def test_adaptive_prefill_rejects_invalid_cost_settings(name, value):
+    with pytest.raises(ValueError, match=name):
+        HybridEngineRollout(_make_engine(), _make_tokenizer(),
+                            HybridEngineRolloutConfig(adaptive_prefill=True, **{name: value}))
+
+
+@patch("deepspeed.comm.get_world_size", return_value=2)
+@patch("deepspeed.comm.is_initialized", return_value=True)
+def test_adaptive_prefill_rejects_unsynchronized_distributed_selection(_initialized, _world_size):
+    rollout = HybridEngineRollout(_make_engine(), _make_tokenizer(), HybridEngineRolloutConfig(adaptive_prefill=True))
+    with pytest.raises(ValueError, match="single-process"):
+        rollout.generate(_make_request(), SamplingConfig(max_new_tokens=2, temperature=0, continuous_batch_size=2))
+
+
+def test_config_preserves_legacy_positional_arguments():
+    cfg = HybridEngineRolloutConfig(False, False, False, False, True, 16)
+    assert cfg.enable_cache_trimming is True
+    assert cfg.continuous_cache_capacity == 16
+    assert cfg.adaptive_prefill is False
+    assert cfg.prefill_max_tokens == 65536
+
+
+@pytest.mark.parametrize("setting,value", [
+    ("no_repeat_ngram_size", 1),
+    ("num_beams", 2),
+    ("return_dict_in_generate", True),
+])
+@pytest.mark.parametrize("config_source", ["generation", "model"])
+def test_adaptive_generation_rejects_unsupported_generation_settings(setting, value, config_source):
+    model = _make_small_qwen()
+    config = model.generation_config if config_source == "generation" else model.config
+    setattr(config, setting, value)
+    prompt = torch.tensor([[1, 2, 3, 4], [1, 2, 3, 4]], device=next(model.parameters()).device)
+    rollout = HybridEngineRollout(SimpleNamespace(module=model), SimpleNamespace(pad_token_id=0, eos_token_id=None),
+                                  HybridEngineRolloutConfig(adaptive_prefill=True))
+    with pytest.raises(ValueError, match=setting):
+        rollout.generate(RolloutRequest(prompt, torch.ones_like(prompt)),
+                         SamplingConfig(max_new_tokens=4, temperature=0, continuous_batch_size=2))
+
+
+@pytest.mark.parametrize("value", [True, False, None])
+@pytest.mark.parametrize("config_source", ["generation", "prepared"])
+def test_adaptive_generation_rejects_unknown_public_settings(value, config_source):
+    from transformers import Qwen2Config, Qwen2ForCausalLM
+
+    model = Qwen2ForCausalLM(
+        Qwen2Config(vocab_size=32,
+                    hidden_size=32,
+                    intermediate_size=64,
+                    num_hidden_layers=1,
+                    num_attention_heads=4,
+                    num_key_value_heads=2)).eval()
+    native_prepare = model._prepare_generation_config
+    if config_source == "generation":
+        model.generation_config.custom_generation_switch = value
+
+    def prepare(*args, **kwargs):
+        config, model_kwargs = native_prepare(*args, **kwargs)
+        if config_source == "prepared":
+            config.custom_generation_switch = value
+        return config, model_kwargs
+
+    prompt = torch.tensor([[1, 2, 3]])
+    rollout = HybridEngineRollout(SimpleNamespace(module=model), SimpleNamespace(pad_token_id=0, eos_token_id=None),
+                                  HybridEngineRolloutConfig(adaptive_prefill=True))
+    with patch.object(model, "_prepare_generation_config", side_effect=prepare):
+        with pytest.raises(ValueError, match="custom_generation_switch"):
+            rollout.generate(RolloutRequest(prompt, torch.ones_like(prompt)),
+                             SamplingConfig(max_new_tokens=1, temperature=0, continuous_batch_size=1))
+
+
+@pytest.mark.parametrize("capacity", [1, 2])
+@pytest.mark.parametrize("stop_at_first", [True, False])
+def test_adaptive_profile_counts_only_productive_tokens_after_eos(capacity, stop_at_first):
+    model = _make_small_qwen()
+    device = next(model.parameters()).device
+    prompt_tokens = [1, 2, 3, 4] if stop_at_first else [1, 5]
+    width = len(prompt_tokens)
+    prompt = torch.tensor([prompt_tokens, prompt_tokens], device=device)
+    with torch.no_grad():
+        if stop_at_first:
+            eos = model.generate(prompt[:1], max_new_tokens=1, do_sample=False)[0, -1].item()
+        else:
+            # A zero output head deterministically emits PAD 0 before EOS 2.
+            model.lm_head.weight.zero_()
+            eos = 2
+    tokenizer = SimpleNamespace(pad_token_id=0, eos_token_id=eos)
+    rollout = HybridEngineRollout(SimpleNamespace(module=model), tokenizer,
+                                  HybridEngineRolloutConfig(adaptive_prefill=True, enable_profiling=True))
+    result = rollout.generate(
+        RolloutRequest(prompt, torch.ones_like(prompt)),
+        SamplingConfig(max_new_tokens=4 if stop_at_first else 1, temperature=0, continuous_batch_size=capacity))
+    profile = rollout.get_last_profile()
+    assert result.attention_mask[:, width:].sum().item() == 2
+    if not stop_at_first:
+        assert result.input_ids[:, width:].tolist() == [[0], [0]]
+    assert profile["num_generated_tokens"] == 2
+    if stop_at_first:
+        assert profile["num_decode_forwards"] == 0
+        assert result.input_ids.shape[1] == width + 1
+    assert profile["tokens_per_second"] == pytest.approx(2 * 1000 / profile["total_ms"])
+    assert profile["active_batch_size"] == min(capacity, 2)
+    assert profile["continuous_batch_size"] == capacity
+
+
+@pytest.mark.parametrize("capacity", [1, 2])
+@pytest.mark.parametrize("config_source", ["generation", "model"])
+def test_adaptive_generation_applies_repetition_penalty_from_first_token(capacity, config_source):
+    from transformers import GenerationConfig
+
+    model = _make_small_qwen()
+    model._supports_cache_class = True
+    if config_source == "generation":
+        # An explicitly changed generation config takes precedence over legacy model settings.
+        if hasattr(model.config, "_get_non_default_generation_parameters"):
+            model.config.num_beams = 2
+        model.generation_config.repetition_penalty = 3.0
+        expected_config = model.generation_config
+    else:
+        model.config.repetition_penalty = 3.0
+        expected_config = GenerationConfig.from_model_config(model.config)
+    prompt = torch.tensor([[11, 1, 2, 3, 4], [11, 1, 2, 3, 4]], device=next(model.parameters()).device)
+    if config_source == "model" and not hasattr(model.config, "_get_non_default_generation_parameters"):
+        with pytest.raises(ValueError, match="model.generation_config"):
+            model.generate(prompt, max_new_tokens=2, do_sample=False)
+        rollout = HybridEngineRollout(SimpleNamespace(module=model), SimpleNamespace(pad_token_id=0,
+                                                                                     eos_token_id=None),
+                                      HybridEngineRolloutConfig(adaptive_prefill=True))
+        with pytest.raises(ValueError, match="model.generation_config"):
+            rollout.generate(RolloutRequest(prompt, torch.ones_like(prompt)),
+                             SamplingConfig(max_new_tokens=2, temperature=0, continuous_batch_size=capacity))
+        return
+    with torch.no_grad():
+        # Passing the oracle config explicitly leaves the target's stale default untouched.
+        expected = model.generate(prompt[:1], generation_config=expected_config, max_new_tokens=2, do_sample=False)[0,
+                                                                                                                    5:]
+    rollout = HybridEngineRollout(SimpleNamespace(module=model), SimpleNamespace(pad_token_id=0, eos_token_id=None),
+                                  HybridEngineRolloutConfig(adaptive_prefill=True))
+    result = rollout.generate(RolloutRequest(prompt, torch.ones_like(prompt)),
+                              SamplingConfig(max_new_tokens=2, temperature=0, continuous_batch_size=capacity))
+    assert torch.equal(result.input_ids[:, 5:], expected.unsqueeze(0).expand(2, -1))
+
+
+@pytest.mark.parametrize("cache_support,bucketed,adaptive_prefill", [(True, True, True), (True, False, True),
+                                                                     (None, True, True), (None, False, True),
+                                                                     (True, True, False)])
+def test_adaptive_generation_preserves_padded_repetition_history(cache_support, bucketed, adaptive_prefill):
+    model = _make_small_qwen()
+    model._supports_cache_class = cache_support
+    model.generation_config.repetition_penalty = 3.0
+    device = next(model.parameters()).device
+    prompt = torch.full((8, 16), 11, dtype=torch.long, device=device)
+    mask = torch.zeros_like(prompt)
+    prompt[0] = torch.arange(1, 17, device=device)
+    mask[0] = 1
+    prompt[1:, -4:] = torch.arange(1, 5, device=device)
+    mask[1:, -4:] = 1
+    with torch.no_grad():
+        expected = torch.cat([
+            model.generate(prompt[row:row + 1],
+                           attention_mask=mask[row:row + 1],
+                           max_new_tokens=1,
+                           do_sample=False,
+                           eos_token_id=None,
+                           pad_token_id=11)[:, -1:] for row in range(8)
+        ])
+    rollout = HybridEngineRollout(
+        SimpleNamespace(module=model), SimpleNamespace(pad_token_id=11, eos_token_id=11),
+        HybridEngineRolloutConfig(adaptive_prefill=adaptive_prefill,
+                                  align_decode_fronts=not adaptive_prefill,
+                                  prefill_fixed_cost_ms=0.01 if bucketed else 1e6,
+                                  prefill_token_cost_ms=1.0,
+                                  prefill_attention_cost_ms=0.0,
+                                  prefill_kv_cost_ms=0.0,
+                                  continuous_decode_cost_ms=0.0))
+    result = rollout.generate(RolloutRequest(prompt, mask),
+                              SamplingConfig(max_new_tokens=1, temperature=0, continuous_batch_size=8))
+    assert torch.equal(result.input_ids[:, 16:], expected)
+    assert result.attention_mask[:, 16:].tolist() == [[1]] * 8
+
+
+@pytest.mark.parametrize("cache_support", [True, None])
+@pytest.mark.parametrize("capacity,prefill_forwards", [(4, 2), (2, 3)])
+def test_dp_prefill_groups_requests_and_matches_eager(cache_support, capacity, prefill_forwards):
+    model = _make_small_qwen()
+    model._supports_cache_class = cache_support
+    device = next(model.parameters()).device
+    lengths = [1, 16, 2, 3]
+    prompt = torch.zeros((4, 16), dtype=torch.long, device=device)
+    mask = torch.zeros_like(prompt)
+    expected = []
+    with torch.no_grad():
+        for row, length in enumerate(lengths):
+            prompt[row, -length:] = torch.arange(1, length + 1, device=device)
+            mask[row, -length:] = 1
+            expected.append(
+                model.generate(prompt[row:row + 1],
+                               attention_mask=mask[row:row + 1],
+                               max_new_tokens=3,
+                               do_sample=False)[0, 16:])
+    cfg = HybridEngineRolloutConfig(adaptive_prefill=True,
+                                    enable_profiling=True,
+                                    prefill_fixed_cost_ms=2.0,
+                                    prefill_token_cost_ms=1.0,
+                                    prefill_attention_cost_ms=0.0,
+                                    prefill_kv_cost_ms=0.0,
+                                    continuous_decode_cost_ms=0.0)
+    rollout = HybridEngineRollout(SimpleNamespace(module=model), SimpleNamespace(pad_token_id=0, eos_token_id=None),
+                                  cfg)
+    result = rollout.generate(RolloutRequest(prompt, mask),
+                              SamplingConfig(max_new_tokens=3, temperature=0, continuous_batch_size=capacity))
+    assert torch.equal(result.input_ids[:, 16:], torch.stack(expected))
+    assert torch.equal(result.attention_mask[:, :16], mask)
+    assert result.response_start_idx.tolist() == [16] * 4
+    assert rollout.get_last_profile()["generation_strategy"] == "bucketed"
+    assert rollout.get_last_profile()["num_prefill_forwards"] == prefill_forwards
+
+
+def test_dp_prefill_rejects_single_prompt_above_forward_limit():
+    model = _make_small_qwen()
+    prompt = torch.ones((1, 17), dtype=torch.long, device=next(model.parameters()).device)
+    rollout = HybridEngineRollout(SimpleNamespace(module=model), SimpleNamespace(pad_token_id=0, eos_token_id=None),
+                                  HybridEngineRolloutConfig(adaptive_prefill=True, prefill_max_tokens=16))
+    with pytest.raises(ValueError, match="prefill.*limit"):
+        rollout.generate(RolloutRequest(prompt, torch.ones_like(prompt)),
+                         SamplingConfig(max_new_tokens=1, temperature=0, continuous_batch_size=1))
+
+
+def test_adaptive_short_batch_does_not_read_one_gpu_scalar_per_request():
+    model = _make_small_qwen()
+    prompt = torch.ones((128, 4), dtype=torch.long, device=next(model.parameters()).device)
+    request = RolloutRequest(prompt, torch.ones_like(prompt))
+    tokenizer = SimpleNamespace(pad_token_id=0, eos_token_id=None)
+    scalar_reads = []
+    outputs = []
+    for adaptive in (False, True):
+        rollout = HybridEngineRollout(SimpleNamespace(module=model), tokenizer,
+                                      HybridEngineRolloutConfig(adaptive_prefill=adaptive))
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as profile:
+            output = rollout.generate(
+                request,
+                SamplingConfig(max_new_tokens=2, temperature=0, continuous_batch_size=128 if adaptive else None))
+        outputs.append(output.input_ids)
+        # Pin the reported regression: per-row mask.any() caused 128 device-to-host scalar reads.
+        scalar_reads.append(
+            sum(event.count for event in profile.key_averages() if event.key == "aten::_local_scalar_dense"))
+    assert torch.equal(*outputs)
+    assert scalar_reads[1] <= scalar_reads[0] + 4
+
+
+@pytest.mark.parametrize("capacity", [1, 2])
+@pytest.mark.parametrize("trigger", ["budget", "eos"])
+@pytest.mark.parametrize(("name", "value"), [("min_length", 5), ("do_sample", True), ("max_new_tokens", 1)])
+def test_adaptive_generation_resolves_custom_generation_config(capacity, trigger, name, value):
+    model = _make_small_qwen()
+    native_prepare = model._prepare_generation_config
+
+    def prepare(*args, **kwargs):
+        config, model_kwargs = native_prepare(*args, **kwargs)
+        if ((trigger == "budget" and kwargs.get("max_new_tokens") == 2)
+                or (trigger == "eos" and kwargs.get("eos_token_id") == 2)):
+            setattr(config, name, value)
+        return config, model_kwargs
+
+    prompt = torch.ones((2, 4), dtype=torch.long, device=next(model.parameters()).device)
+    rollout = HybridEngineRollout(SimpleNamespace(module=model), SimpleNamespace(pad_token_id=0, eos_token_id=2),
+                                  HybridEngineRolloutConfig(adaptive_prefill=True))
+    with patch.object(model, "_prepare_generation_config", side_effect=prepare):
+        with pytest.raises(ValueError, match=name):
+            rollout.generate(RolloutRequest(prompt, torch.ones_like(prompt)),
+                             SamplingConfig(max_new_tokens=2, temperature=0, continuous_batch_size=capacity))
+
+
+@pytest.mark.parametrize("capacity", [1, 2])
+@pytest.mark.parametrize("mode", ["clone", "in_place", "drop"])
+def test_adaptive_generation_rejects_mask_changed_by_custom_preparer(capacity, mode):
+    model = _make_small_qwen()
+    native_prepare = model._prepare_generation_config
+
+    def prepare(*args, **kwargs):
+        config, model_kwargs = native_prepare(*args, **kwargs)
+        if mode == "drop":
+            # generate() would infer an all-ones mask instead of using the request mask.
+            del model_kwargs["attention_mask"]
+            return config, model_kwargs
+        mask = model_kwargs["attention_mask"]
+        if mode == "clone":
+            mask = model_kwargs["attention_mask"] = mask.clone()
+        # Hide the first prompt token from generate() only.
+        mask[:, 0] = 0
+        return config, model_kwargs
+
+    prompt = torch.ones((2, 4), dtype=torch.long, device=next(model.parameters()).device)
+    rollout = HybridEngineRollout(SimpleNamespace(module=model), SimpleNamespace(pad_token_id=0, eos_token_id=2),
+                                  HybridEngineRolloutConfig(adaptive_prefill=True))
+    with patch.object(model, "_prepare_generation_config", side_effect=prepare):
+        with pytest.raises(ValueError, match="model kwargs"):
+            rollout.generate(RolloutRequest(prompt, torch.ones_like(prompt)),
+                             SamplingConfig(max_new_tokens=2, temperature=0, continuous_batch_size=capacity))
+
+
+@pytest.mark.parametrize("align_decode_fronts", [False, True])
+def test_aligned_generation_counts_bfloat16_mask_lengths_exactly(align_decode_fronts):
+    if not get_accelerator().is_bf16_supported():
+        pytest.skip("BF16 is not supported on this accelerator")
+    model = _make_small_qwen(max_position_embeddings=512)
+    # A BF16 sum rounds 257 real tokens to 256, which no longer matches the selected prompt tokens.
+    prompt = torch.ones((2, 257), dtype=torch.long, device=next(model.parameters()).device)
+    cfg = HybridEngineRolloutConfig(adaptive_prefill=not align_decode_fronts, align_decode_fronts=align_decode_fronts)
+    rollout = HybridEngineRollout(SimpleNamespace(module=model), SimpleNamespace(pad_token_id=0, eos_token_id=None),
+                                  cfg)
+    sampling = SamplingConfig(max_new_tokens=2, temperature=0, continuous_batch_size=1)
+
+    expected = rollout.generate(RolloutRequest(prompt, torch.ones_like(prompt)), sampling)
+    actual = rollout.generate(RolloutRequest(prompt, torch.ones_like(prompt, dtype=torch.bfloat16)), sampling)
+
+    assert torch.equal(actual.input_ids, expected.input_ids)
+
+
+@pytest.mark.parametrize("cache_support", [True, None])
+@pytest.mark.parametrize("capacity", [1, 2])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+def test_adaptive_generation_uses_resolved_penalty_on_both_routes(cache_support, capacity, dtype):
+    from transformers import GenerationConfig
+
+    if dtype == torch.bfloat16 and not get_accelerator().is_bf16_supported():
+        pytest.skip("BF16 is not supported on this accelerator")
+    model = _make_small_qwen().to(dtype=dtype)
+    model._supports_cache_class = cache_support
+    native_prepare = model._prepare_generation_config
+    original_penalty = model.generation_config.repetition_penalty
+    prompt = torch.tensor([[11, 1, 2, 3, 4], [11, 1, 2, 3, 4]], device=next(model.parameters()).device)
+    expected_config = GenerationConfig.from_model_config(model.config)
+    expected_config.repetition_penalty = 3.0
+    with torch.no_grad():
+        expected = model.generate(prompt, generation_config=expected_config, max_new_tokens=3, do_sample=False)
+        unpenalized = model.generate(prompt, max_new_tokens=3, do_sample=False)
+    assert not torch.equal(expected[:, 5:], unpenalized[:, 5:])
+
+    prepared_penalties = []
+
+    def prepare(*args, **kwargs):
+        config, model_kwargs = native_prepare(*args, **kwargs)
+        config.repetition_penalty = (config.repetition_penalty or 1.0) * 3.0
+        prepared_penalties.append(config.repetition_penalty)
+        return config, model_kwargs
+
+    rollout = HybridEngineRollout(SimpleNamespace(module=model), SimpleNamespace(pad_token_id=0, eos_token_id=None),
+                                  HybridEngineRolloutConfig(adaptive_prefill=True))
+    with patch.object(model, "_prepare_generation_config", side_effect=prepare):
+        result = rollout.generate(RolloutRequest(prompt, torch.ones_like(prompt)),
+                                  SamplingConfig(max_new_tokens=3, temperature=0, continuous_batch_size=capacity))
+    assert torch.equal(result.input_ids, expected)
+    assert prepared_penalties and all(penalty == 3.0 for penalty in prepared_penalties)
+    assert model.generation_config.repetition_penalty == original_penalty
+    assert (rollout.get_last_continuous_stats() is None) == (capacity == 2)
+
+
+@pytest.mark.parametrize("align_decode_fronts", [False, True])
+def test_manual_continuous_generation_omits_unsupported_output_logits(align_decode_fronts):
+    model = _make_small_qwen()
+    model._supports_cache_class = None
+    native_generate = model.generate
+    prompt = torch.tensor([[1, 2, 3, 4], [1, 2, 3, 4]], device=next(model.parameters()).device)
+    with torch.no_grad():
+        expected = native_generate(prompt, max_new_tokens=2, do_sample=False)
+
+    def legacy_generate(*args, **kwargs):
+        if "output_logits" in kwargs:
+            raise ValueError("output_logits is not supported by this generation API")
+        return native_generate(*args, **kwargs)
+
+    rollout = HybridEngineRollout(SimpleNamespace(module=model), SimpleNamespace(pad_token_id=0, eos_token_id=None),
+                                  HybridEngineRolloutConfig(align_decode_fronts=align_decode_fronts))
+    with patch.object(model, "generate", side_effect=legacy_generate):
+        result = rollout.generate(RolloutRequest(prompt, torch.ones_like(prompt)),
+                                  SamplingConfig(max_new_tokens=2, temperature=0, continuous_batch_size=1))
+    assert torch.equal(result.input_ids, expected)
+
+
+@pytest.mark.parametrize("force_cb", [False, True])
+def test_adaptive_profile_includes_route_planning_time(force_cb):
+    model = _make_small_qwen()
+    native_prepare = model._prepare_generation_config
+    device = next(model.parameters()).device
+    prompt = torch.ones((1024, 4), dtype=torch.long, device=device)
+    rollout = HybridEngineRollout(
+        SimpleNamespace(module=model), SimpleNamespace(pad_token_id=0, eos_token_id=None),
+        HybridEngineRolloutConfig(adaptive_prefill=True, enable_profiling=True, enable_cache_trimming=force_cb))
+    # The clock advances only inside the model's generation-config preparer, which Auto calls while planning.
+    clock = [0.0]
+
+    def slow_prepare(*args, **kwargs):
+        clock[0] += 1.0
+        return native_prepare(*args, **kwargs)
+
+    with patch("deepspeed.runtime.rollout.hybrid_engine_rollout.time.perf_counter", side_effect=lambda: clock[0]):
+        with patch.object(model, "_prepare_generation_config", side_effect=slow_prepare):
+            result = rollout.generate(RolloutRequest(prompt, torch.ones_like(prompt)),
+                                      SamplingConfig(max_new_tokens=1, temperature=0, continuous_batch_size=1024))
+    profile = rollout.get_last_profile()
+    # The former profile excluded initial DP planning and over-reported throughput.
+    assert profile["generation_strategy"] == ("bucketed" if force_cb else "batched")
+    assert clock[0] > 0
+    assert profile["total_ms"] == pytest.approx(clock[0] * 1000)
+    assert profile["num_generated_tokens"] == result.attention_mask[:, 4:].sum().item()
+    if force_cb:
+        assert rollout.get_last_continuous_stats()["end_to_end_ms"] == pytest.approx(clock[0] * 1000)
