@@ -262,6 +262,8 @@ class _StaticGraphState:
     penalized_tokens: torch.Tensor
     # Rows that have produced EOS.
     finished: torch.Tensor
+    # The EOS ids the captured step reads; the state keeps them alive for the graph.
+    eos_ids: torch.Tensor = None
     graph: object = None
 
 
@@ -274,7 +276,7 @@ class HybridEngineRollout(RolloutEngine):
         cfg: Optional HybridEngineRolloutConfig.
     """
 
-    # Decode steps between the graph path's EOS checks, each of which waits for the device.
+    # Decode steps between the b=1 graph path's EOS checks, each of which waits for the device.
     _EOS_CHECK_INTERVAL = 16
 
     def __init__(self, engine, tokenizer, cfg=None):
@@ -618,11 +620,10 @@ class HybridEngineRollout(RolloutEngine):
             use_graph_capture = False
         if use_graph_capture and self._zero3_partitioned():
             # ZeRO-3 gathers fresh parameter buffers per forward, so a replayed graph
-            # would read the weights gathered at capture time. The eager path below
-            # handles ZeRO-3 synchronization instead.
-            logger.warning_once("HybridEngineRollout: graph capture is not supported with ZeRO-3 partitioned "
-                                "weights; falling back to eager continuous batching.")
-            use_graph_capture = False
+            # would read the weights gathered at capture time, and the eager continuous
+            # loop retires rows on rank-local EOS, which would leave peers waiting in
+            # later parameter gathers.
+            raise ValueError("continuous graph capture does not support ZeRO-3 partitioned weights")
         module = self.engine.module
         prepared_generation_config = None
         if self.adaptive_prefill and dist.is_initialized() and dist.get_world_size() > 1:
@@ -2134,8 +2135,8 @@ class HybridEngineRollout(RolloutEngine):
 
         A captured graph keeps the parameter buffers that were gathered at
         capture time, while ZeRO-3 gathers fresh buffers per forward, so replaying
-        it reads stale weights. The eager path already synchronizes ZeRO-3 via
-        ``_zero3_work_remaining()``, so callers fall back to it.
+        it reads stale weights. The eager batched path synchronizes ZeRO-3 via
+        ``_zero3_work_remaining()``, so it is the fallback for batched generation.
         """
         is_zero3 = getattr(self.engine, "zero_optimization_partition_weights", None)
         return bool(callable(is_zero3) and is_zero3())
@@ -2413,10 +2414,12 @@ class HybridEngineRollout(RolloutEngine):
             load_decode_inputs()
 
         # --- Decode loop: each replay picks the next token and advances the static state on the device ---
+        # Checking for EOS synchronizes with the device. At b>1 early-EOS rollouts lose more to the
+        # steps replayed after the last row finishes than per-step checks cost.
+        eos_check_interval = 1 if batch_size > 1 else self._EOS_CHECK_INTERVAL
         generated_len = prompt_len + 1
         for step in range(max_new_tokens - 1):
-            # Checking for EOS synchronizes with the device, so poll only periodically.
-            if eos_ids is not None and step % self._EOS_CHECK_INTERVAL == 0 and bool(state.finished.all()):
+            if eos_ids is not None and step % eos_check_interval == 0 and bool(state.finished.all()):
                 break
             self._prepare_decode_replay(state)
             get_accelerator().replay_graph(state.graph)
@@ -2520,6 +2523,7 @@ class HybridEngineRollout(RolloutEngine):
                 token_buffer=torch.zeros(batch_size, max_len, dtype=torch.long, device=device),
                 penalized_tokens=torch.zeros(batch_size, max_len, dtype=torch.bool, device=device),
                 finished=torch.zeros(batch_size, dtype=torch.bool, device=device),
+                eos_ids=eos_ids,
             )
             self._static_graph_state = state
 
@@ -2624,8 +2628,8 @@ class HybridEngineRollout(RolloutEngine):
                 token_buffer.scatter_(1, next_pos, next_token)
                 penalized.scatter_(1, next_pos, True)
                 static_attn.view(batch_size, -1).scatter_(1, next_pos, True)
-            if eos_ids is not None:
-                state.finished.logical_or_(torch.isin(next_token, eos_ids).reshape(batch_size))
+            if state.eos_ids is not None:
+                state.finished.logical_or_(torch.isin(next_token, state.eos_ids).reshape(batch_size))
 
         return decode_step
 

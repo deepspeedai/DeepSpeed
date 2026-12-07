@@ -68,8 +68,8 @@ in a CUDA graph and replays it for every generated token. The step is the model
 forward followed by the choice of the next token and the update of the decode
 position, attention mask and output buffer, so replay performs the complete decode
 step without host token processing. Cache backends may optionally perform fixed
-metadata planning immediately before replay. The host checks EOS every 16 steps
-and stops once every row has produced it.
+metadata planning immediately before replay. The host checks EOS after every step
+(every 16 steps for a single row) and stops once every row has produced it.
 Greedy decoding (``temperature <= 0``) takes the argmax. Sampling applies the
 ``temperature``, ``top_k`` and ``top_p`` settings of ``SamplingConfig`` with
 Hugging Face's logits warpers, in the order ``generate()`` applies them, so both

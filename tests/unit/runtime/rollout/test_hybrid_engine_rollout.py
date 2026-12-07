@@ -40,6 +40,7 @@ def _make_engine():
     engine = MagicMock()
     engine.module = MagicMock()
     engine.module.parameters.return_value = iter([])
+    engine.zero_optimization_partition_weights.return_value = False
     return engine
 
 
@@ -64,7 +65,7 @@ def test_static_graph_signature_includes_cache_metadata(monkeypatch):
         def graph_signature_extra(self):
             return ("paged", self.metadata)
 
-    sampling = SamplingConfig(temperature=0.0)
+    sampling = SamplingConfig(max_new_tokens=4, temperature=0.0)
     device = torch.device("cpu")
     eos_ids = torch.tensor([2], dtype=torch.long)
 
@@ -120,7 +121,7 @@ def test_cache_signature_change_replaces_static_graph_state(monkeypatch):
     monkeypatch.setattr(static_cache, "DeepSpeedStaticCache", PagedCache)
 
     device = torch.device("cpu")
-    sampling = SamplingConfig(temperature=0.0)
+    sampling = SamplingConfig(max_new_tokens=4, temperature=0.0)
     eos_ids = torch.tensor([2], dtype=torch.long)
     first = rollout._get_static_graph_state(module, 1, 8, device, torch.float32, False, True, sampling, 1.0, eos_ids)
 
@@ -200,7 +201,7 @@ def test_static_pad_after_eos_handles_staggered_rows():
                                                                mask_padding=True)
 
     assert padded.tolist() == [[1, 2, 0, 0], [1, 3, 2, 0]]
-    assert response_attn.tolist() == [[1, 1, 0, 0], [1, 1, 1, 0]]
+    assert response_attn.tolist() == [[1, 0, 0], [1, 1, 0]]
 
 
 def test_static_decode_graph_metadata_updates_before_model_read():
@@ -232,6 +233,7 @@ def test_static_decode_graph_metadata_updates_before_model_read():
         token_buffer=torch.zeros((1, 4), dtype=torch.long),
         penalized_tokens=torch.zeros((1, 4), dtype=torch.bool),
         finished=torch.zeros(1, dtype=torch.bool),
+        eos_ids=None,
         write_position=torch.tensor([1], dtype=torch.long),
     )
 
@@ -538,6 +540,18 @@ def test_continuous_graph_rejects_incompatible_fixed_layout_options(cfg, message
     )
 
     with pytest.raises(ValueError, match=message):
+        rollout.generate(request, SamplingConfig(max_new_tokens=2, temperature=0, continuous_batch_size=1))
+
+
+def test_continuous_graph_rejects_zero3_partitioned_weights(graph_capture_accelerator):
+    # The eager continuous loop retires rows on rank-local EOS, so it cannot stand in for
+    # the graph under ZeRO-3: a rank that finished first would leave its peers in a gather.
+    engine = _make_engine()
+    engine.zero_optimization_partition_weights.return_value = True
+    rollout = HybridEngineRollout(engine, _make_tokenizer(), cfg=HybridEngineRolloutConfig(use_graph_capture=True))
+    request = RolloutRequest(torch.tensor([[1, 2]]), torch.ones((1, 2), dtype=torch.long))
+
+    with pytest.raises(ValueError, match="ZeRO-3"):
         rollout.generate(request, SamplingConfig(max_new_tokens=2, temperature=0, continuous_batch_size=1))
 
 
@@ -997,6 +1011,7 @@ def test_capture_agreement_is_taken_once_per_width(mock_get_accelerator, monkeyp
     engine = MagicMock()
     engine.module = _RetiringModel()
     engine.autotp_size = lambda: 2
+    engine.zero_optimization_partition_weights.return_value = False
     monkeypatch.setattr("deepspeed.utils.groups.get_tensor_model_parallel_group", lambda: object())
     # The capture agreement is under test; the per-call RNG broadcast needs a live group.
     monkeypatch.setattr(HybridEngineRollout, "_sync_rng_across_tp", lambda self: None)
@@ -2234,6 +2249,7 @@ def _hybrid_tp_engine(model, mp_group):
     object.__setattr__(engine, "module", model)
     object.__setattr__(engine, "mp_group", mp_group)
     object.__setattr__(engine, "autotp_size", lambda: 1)
+    object.__setattr__(engine, "zero_optimization_partition_weights", lambda: False)
     return engine
 
 
@@ -2859,6 +2875,7 @@ def test_generate_falls_back_to_eager_without_graph_capture_opt_in(mock_get_acce
 
 def test_generate_keeps_ranks_in_lockstep_and_pads_after_eos():
     engine = _make_engine()
+    engine.zero_optimization_partition_weights.return_value = True
     tok = _make_tokenizer()
     rollout = HybridEngineRollout(engine, tok)
     engine.module.generate.return_value = torch.tensor([[10, 11, 5, 2, 7, 8]])
@@ -2882,6 +2899,7 @@ def test_generate_keeps_ranks_in_lockstep_and_pads_after_eos():
 
 def test_generate_forwards_top_k_for_sampling_with_multiple_samples_and_eos():
     engine = _make_engine()
+    engine.zero_optimization_partition_weights.return_value = True
     tok = _make_tokenizer()
     rollout = HybridEngineRollout(engine, tok)
     engine.module.generate.return_value = torch.tensor([
