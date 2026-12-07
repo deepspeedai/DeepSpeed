@@ -276,7 +276,7 @@ class HybridEngineRollout(RolloutEngine):
         cfg: Optional HybridEngineRolloutConfig.
     """
 
-    # Decode steps between the b=1 graph path's EOS checks, each of which waits for the device.
+    # Decode steps between the graph path's EOS checks, each of which waits for the device.
     _EOS_CHECK_INTERVAL = 16
 
     def __init__(self, engine, tokenizer, cfg=None):
@@ -2414,12 +2414,10 @@ class HybridEngineRollout(RolloutEngine):
             load_decode_inputs()
 
         # --- Decode loop: each replay picks the next token and advances the static state on the device ---
-        # Checking for EOS synchronizes with the device. At b>1 early-EOS rollouts lose more to the
-        # steps replayed after the last row finishes than per-step checks cost.
-        eos_check_interval = 1 if batch_size > 1 else self._EOS_CHECK_INTERVAL
         generated_len = prompt_len + 1
         for step in range(max_new_tokens - 1):
-            if eos_ids is not None and step % eos_check_interval == 0 and bool(state.finished.all()):
+            # Checking for EOS synchronizes with the device, so poll only periodically.
+            if eos_ids is not None and step % self._EOS_CHECK_INTERVAL == 0 and bool(state.finished.all()):
                 break
             self._prepare_decode_replay(state)
             get_accelerator().replay_graph(state.graph)
