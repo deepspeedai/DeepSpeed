@@ -81,8 +81,11 @@ class FastFileWriter(BaseFileWriter):
         return buffer_num_bytes
 
     def save(self, obj, use_zipfile=True):
-        """Write ``torch.save(obj, stream)``'s bytes as this writer's whole file, completely written (not yet synced;
-        ``close`` does that) when it returns."""
+        """Write ``torch.save(obj, stream)``'s bytes as this writer's whole file.
+
+        On the fast path the file is completely written (not yet synced; ``close`` does that) when this returns. When
+        it falls back to the stream path (``use_zipfile=False``, a torch without ``skip_data``, or an object the plan
+        cannot lay out), the file is complete only after ``close``, as with ``torch.save(obj, writer)``."""
         if not use_zipfile:
             return super(FastFileWriter, self).save(obj, use_zipfile)
         if self._pinned_tensor.device.type != 'cpu':
@@ -149,11 +152,13 @@ class FastFileWriter(BaseFileWriter):
                 body = (hi - lo) // align * align
                 if hi - lo > body:
                     t1 = time.time()
-                    os.pwrite(tail_fd, arrays[slot][body:hi - lo].tobytes(), lo + body)
+                    self._pwrite_all(tail_fd, arrays[slot][body:hi - lo].tobytes(), lo + body)
                     self._incr_stats(SLOW_WRITE_SEC_KEY, time.time() - t1)
                     self._incr_stats(SLOW_WRITE_BYTES_KEY, hi - lo - body)
                 if body:
-                    assert 0 == self._dnvme_handle.async_pwrite(bufs[slot].narrow(0, 0, body), self._aio_fd, lo)
+                    status = self._dnvme_handle.async_pwrite(bufs[slot].narrow(0, 0, body), self._aio_fd, lo)
+                    if status != 0:
+                        raise RuntimeError(f'DeepNVMe could not submit a write to {self._file_path}: status {status}')
                     pending = True
                     self._incr_stats(AIO_WRITE_BYTES_KEY, body)
                 self._incr_stats(AIO_WRITE_SEC_KEY, time.time() - t)
@@ -176,6 +181,14 @@ class FastFileWriter(BaseFileWriter):
         self._incr_stats(SAVE_STORAGE_KEY, len(sizes))
         self._incr_stats(SAVE_STORAGE_BYTES_KEY, sum(sizes))
         self._update_write_stats(plan.n, time.time() - st)
+
+    def _pwrite_all(self, fd, data, offset):
+        """``os.pwrite`` may write less than asked (full device, quota) without raising."""
+        view = memoryview(data)
+        while len(view) > 0:
+            written = os.pwrite(fd, view, offset)
+            view = view[written:]
+            offset += written
 
     def _wait_for_write(self):
         if self._dnvme_handle.wait() != 1:
