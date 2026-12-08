@@ -34,7 +34,9 @@ from deepspeed.runtime.base_optimizer import ZeROOptimizer
 from deepspeed.runtime.zero.stage_1_and_2 import DeepSpeedZeroOptimizer
 from deepspeed.runtime.zenflow.zenflow_stage_1_and_2 import ZenFlowZeroOptimizer
 from deepspeed.runtime.zero.partition_parameters import ZeroParamStatus
-from deepspeed.runtime.zero.utils import is_zero_supported_optimizer, ZeRORuntimeException
+from deepspeed.runtime.zero.weight_quantizer import get_weight_quantizer
+from deepspeed.runtime.zero.utils import (is_zero_supported_optimizer, ZeRORuntimeException, is_quantized_partition,
+                                          QUANT_SCALE_ATTR)
 from deepspeed.runtime.zero.parameter_offload import DeepSpeedZeRoOffload, ZeROOrderedDict, ensure_zero_ordered_dict
 from deepspeed.runtime.zero.config import ZERO_OPTIMIZATION
 from deepspeed.runtime.zenflow.engine import (configure_zenflow, zenflow_step, is_zenflow_update_boundary,
@@ -109,7 +111,7 @@ from deepspeed.utils.timer import NoopTimer, ThroughputTimer, SynchronizedWallCl
     STEP_GLOBAL_TIMER
 from deepspeed.utils.debug import debug_extract_module_and_param_names, debug_clear_module_and_param_names
 from deepspeed.monitor.monitor import MonitorMaster
-from deepspeed.runtime.utils import clip_grad_norm_, compare_tensors_in_structures, maybe_loss_for_backward, is_optimized_parameter
+from deepspeed.runtime.utils import clip_grad_norm_, compare_tensors_in_structures, maybe_loss_for_backward, is_optimized_parameter, _to_check_payload
 from deepspeed.runtime.data_pipeline.constants import DATA_SAMPLING, \
     DATA_ROUTING, DATA_SAMPLING_ENABLED, CURRICULUM_LEARNING, \
     CURRICULUM_LEARNING_ENABLED, DATA_SAMPLING_NUM_WORKERS, RANDOM_LTD, \
@@ -427,12 +429,23 @@ def _remap_client_optimizer_after_module_replacement(optimizer, model, replaceme
 def _checkpoint_parallel_metadata(mpu):
     from deepspeed.utils.bwc import bwc_pipeline_parallel_world_size, bwc_tensor_model_parallel_world_size
 
+    # A Ulysses sequence-parallel mpu reports its sequence-parallel group through the model-parallel
+    # accessors, but its ranks hold full parameter replicas.
+    if hasattr(mpu, 'initialize_sequence_parallel'):
+        mpu = None
     return {
         CHECKPOINT_PARALLEL_DIMS: {
             CHECKPOINT_PP_DEGREE: bwc_pipeline_parallel_world_size(mpu),
             CHECKPOINT_TP_DEGREE: bwc_tensor_model_parallel_world_size(mpu),
         }
     }
+
+
+def _default_universal_checkpoint_info(parallel_dims):
+    """Universal-checkpoint info for checkpoints whose parameters need no TP or PP merge patterns."""
+    if parallel_dims[CHECKPOINT_PP_DEGREE] != 1 or parallel_dims[CHECKPOINT_TP_DEGREE] != 1:
+        return None
+    return {UNIVERSAL_CHECKPOINT_VERSION_KEY: UNIVERSAL_CHECKPOINT_VERSION_VALUE}
 
 
 class _EngineBackwardGraphState:
@@ -1021,12 +1034,14 @@ class DeepSpeedEngine(Module):
 
         self.first_dataloader_check = None
 
+        # Send a tensor-free copy: a pickled device tensor is restored on the sender's device.
         def check_dataloader_inputs_same_across_ranks(module, args, kwargs):
 
             def broadcast_and_check(args, bcast_rank, bcast_group):
                 if isinstance(args, tuple):
                     args = list(args)
                 if len(args) > 0:
+                    args = _to_check_payload(args)
                     if self.mpu.get_tensor_model_parallel_rank() == 0:
                         _src_args = [args]
                         dist.broadcast_object_list(object_list=_src_args,
@@ -4522,14 +4537,11 @@ class DeepSpeedEngine(Module):
                 if param not in self.param_names:
                     raise ValueError(f"failed to find frozen {param} in named params")
                 name = self.param_names[param]
-                if hasattr(param, 'ds_id'):
-                    param.ds_tensor.data.copy_(saved_frozen_params[name].data)
-                elif name in restored_experts and name in module_state_dict:
+                if not hasattr(param, 'ds_id') and name in restored_experts and name in module_state_dict:
                     # AutoEP already loaded this rank's expert files above. The
                     # shared checkpoint's frozen fragments belong to EP rank 0.
                     continue
-                else:
-                    param.data.copy_(saved_frozen_params[name].data)
+                self._restore_frozen_param_fragment(param, saved_frozen_params[name].data)
 
     def _get_zero_ckpt_prefix(self, dp_rank, bf16_mode):
         return f'{"bf16_" if bf16_mode else ""}zero_pp_rank_{dp_rank}'
@@ -5697,6 +5709,8 @@ class DeepSpeedEngine(Module):
 
         state = self._common_checkpoint_state(module, zero_optimizer_state, save_frozen_param)
         autotp_uc_info = getattr(self.module, UNIVERSAL_CHECKPOINT_INFO, None)
+        if autotp_uc_info is None and zero_optimizer_state:
+            autotp_uc_info = _default_universal_checkpoint_info(state[CHECKPOINT_PARALLEL_DIMS])
         if autotp_uc_info is not None:
             state[UNIVERSAL_CHECKPOINT_INFO] = autotp_uc_info
         if CHECKPOINT_PARALLEL_DIMS in client_state:
@@ -5733,7 +5747,34 @@ class DeepSpeedEngine(Module):
         return param.ds_shape if hasattr(param, 'ds_id') else param.shape
 
     def _get_param_fragment_func(self, param):
-        return param.ds_tensor.detach().cpu() if hasattr(param, 'ds_id') else param.detach().cpu()
+        tensor = param.ds_tensor if hasattr(param, 'ds_id') else param
+        if is_quantized_partition(tensor):
+            # Checkpoints store full-precision fragments; raw int8 codes have no scales.
+            tensor = get_weight_quantizer().dequantize(tensor.data,
+                                                       getattr(tensor, QUANT_SCALE_ATTR),
+                                                       dtype=param.dtype)
+        return tensor.detach().cpu()
+
+    def _restore_frozen_param_fragment(self, param, saved):
+        if saved.dtype == torch.int8:
+            raise RuntimeError("This checkpoint stores frozen parameter fragments as int8 codes without their "
+                               "scales, so the frozen weights cannot be restored. Reload the base model "
+                               "weights and save a new checkpoint with this version.")
+
+        if not hasattr(param, 'ds_id'):
+            param.data.copy_(saved.to(param.device))
+            return
+
+        tensor = param.ds_tensor
+        if not is_quantized_partition(tensor):
+            tensor.data.copy_(saved.to(tensor.device))
+            return
+
+        restored = get_weight_quantizer().dequantize(tensor.data, getattr(tensor, QUANT_SCALE_ATTR), dtype=param.dtype)
+        restored.copy_(saved.to(restored.device))
+        quantized, scale = get_weight_quantizer().quantize(restored)
+        tensor.data = quantized
+        setattr(tensor, QUANT_SCALE_ATTR, scale)
 
     def _get_zero_frozen_param_attributes(self, attr_func):
         frozen_param_fragments = OrderedDict()
