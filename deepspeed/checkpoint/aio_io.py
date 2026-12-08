@@ -188,7 +188,7 @@ def tensor_file_offset(path, tensor, base, file_size):
         for pos in (0, tensor.numel() - count):
             f.seek(offset + pos * 4)
             raw = np.frombuffer(f.read(count * 4), dtype=np.float32)
-            if raw.size != count or not np.array_equal(raw, tensor[pos:pos + count].numpy()):
+            if raw.size != count or not np.array_equal(raw, tensor[pos:pos + count].detach().numpy()):
                 return None
     return offset
 
