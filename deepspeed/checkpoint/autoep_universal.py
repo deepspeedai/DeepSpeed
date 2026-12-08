@@ -293,8 +293,20 @@ def _zero12_values_equal(left, right):
 _ZERO12_JOB = None
 
 
+def _exit_on_sigterm():
+    """Make ``Pool.terminate()`` (SIGTERM) unwind the worker instead of killing it outright.
+
+    A worker killed while it loads the async_io op leaves torch's extension lock behind, and every later load of the op
+    waits for that lock forever. Unwinding runs torch's ``finally`` that releases the lock.
+    """
+    import signal
+    import sys
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
+
+
 def _init_zero12_worker(info, args, aio_par=None, aio_settings=None):
     global _ZERO12_JOB
+    _exit_on_sigterm()
     if aio_settings is not None:
         aio_io.configure(**aio_settings)
     _ZERO12_JOB = (info, args)
@@ -597,6 +609,7 @@ def _init_phase_worker(barrier, num_workers, aio_par, nbytes, rows, aio_settings
     """Spawn, imports, DeepNVMe handles and (when the size is known) the page-locked buffers happen here, so a pool started
     early (``prestart_zero12_pool``) has all of it done by the time 2.6 starts."""
     global _ZERO12_PHASE
+    _exit_on_sigterm()
     _ZERO12_PHASE = (barrier, num_workers)
     if aio_settings is not None:
         aio_io.configure(**aio_settings)
@@ -649,11 +662,15 @@ def prestart_zero12_pool(expert_param_info, slice_shapes, dp_degree, num_workers
 
 
 def _stop_prestarted():
+    """Stop the early pool once its workers have finished their initializers: ``close()`` lets a worker that is still
+    loading the async_io op finish (see ``_exit_on_sigterm``), and stops the pool from replacing workers whose
+    initializer failed."""
     global _PRESTARTED
     if _PRESTARTED is not None:
-        _PRESTARTED[0].terminate()
-        _PRESTARTED[0].join()
+        pool = _PRESTARTED[0]
         _PRESTARTED = None
+        pool.close()
+        pool.join()
 
 
 def _phased_eligible(work, slice_shapes):
@@ -765,7 +782,8 @@ def _consolidate_zero12_phased(work, args, aio_par, num_workers, slice_shapes):
         try:
             pool.map(_phased_worker, tasks, chunksize=1)
         finally:
-            pool.terminate()
+            # map() returns at the first failed task, while other workers may still be in their initializer.
+            pool.close()
             pool.join()
         return
     _stop_prestarted()
