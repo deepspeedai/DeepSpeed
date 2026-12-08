@@ -3,6 +3,7 @@
 
 # DeepSpeed Team
 
+from ctypes import c_char_p
 from types import SimpleNamespace
 
 import pytest
@@ -21,14 +22,14 @@ def test_available_memory_uses_uuid_lookup(monkeypatch, selector):
     calls = []
     fake_pynvml = SimpleNamespace(
         nvmlDeviceGetHandleByIndex=lambda index: calls.append(("index", index)) or "index-handle",
-        nvmlDeviceGetHandleByUUID=lambda uuid: calls.append(("uuid", uuid)) or "uuid-handle",
+        nvmlDeviceGetHandleByUUID=lambda uuid: calls.append(("uuid", c_char_p(uuid).value)) or "uuid-handle",
         nvmlDeviceGetMemoryInfo=lambda handle: SimpleNamespace(free=42 if handle == "uuid-handle" else 0),
     )
     monkeypatch.setattr(cuda_accelerator, "pynvml", fake_pynvml)
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", selector)
 
     assert accelerator.available_memory(0) == 42
-    assert calls == [("uuid", selector)]
+    assert calls == [("uuid", selector.encode())]
 
 
 def test_available_memory_preserves_index_lookup(monkeypatch):

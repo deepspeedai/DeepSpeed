@@ -179,7 +179,7 @@ class CUDA_Accelerator(DeepSpeedAccelerator):
         """
         credit: https://discuss.pytorch.org/t/making-pynvml-match-torch-device-ids-cuda-visible-devices/103020
 
-        Remap torch device id to nvml device id, respecting CUDA_VISIBLE_DEVICES.
+        Map a torch device id to an NVML integer index or UUID string, respecting CUDA_VISIBLE_DEVICES.
 
         If the latter isn't set return the same id
         """
@@ -200,7 +200,7 @@ class CUDA_Accelerator(DeepSpeedAccelerator):
                 device_index = self.current_device()
             nvml_gpu_id = self._get_nvml_gpu_id(device_index)
             if isinstance(nvml_gpu_id, str):
-                handle = pynvml.nvmlDeviceGetHandleByUUID(nvml_gpu_id)
+                handle = pynvml.nvmlDeviceGetHandleByUUID(nvml_gpu_id.encode())
             else:
                 handle = pynvml.nvmlDeviceGetHandleByIndex(nvml_gpu_id)
             info = pynvml.nvmlDeviceGetMemoryInfo(handle)
