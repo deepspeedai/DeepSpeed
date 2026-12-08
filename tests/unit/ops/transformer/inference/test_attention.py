@@ -22,7 +22,7 @@ def ref_torch_attention(q, k, v, mask, sm_scale):
 @pytest.mark.inference_ops
 @pytest.mark.parametrize("BATCH", [1])  # batch
 @pytest.mark.parametrize("H", [12])  # heads
-@pytest.mark.parametrize("N_CTX", [16, 128])  # sequence length
+@pytest.mark.parametrize("N_CTX", [16, 128, 333])  # sequence length
 @pytest.mark.parametrize("D_HEAD", [64, 128])
 @pytest.mark.parametrize("causal", [True, False])
 @pytest.mark.parametrize("use_flash", [True, False])
