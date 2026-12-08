@@ -361,11 +361,9 @@ class TestZeroLinearFrozenInputRelease(DistributedTest):
                 self.fc2 = nn.Linear(16, 4)
                 for p in self.fc2.parameters():
                     p.requires_grad = False
-                self.last_gelu_ref = None
 
             def forward(self, x):
                 act = F.gelu(self.fc1(x))
-                self.last_gelu_ref = weakref.ref(act)
                 out = self.fc2(act)
                 del act
                 return out
@@ -398,22 +396,34 @@ class TestZeroLinearFrozenInputRelease(DistributedTest):
         )
         assert F.linear is zero3_linear_wrap
 
-        device = engine.device
-        ref_model = ref_model.to(device)
-        x = torch.randn(2, 8, device=device)
+        # Register after deepspeed.initialize() so this pre-hook runs after
+        # ZeRO-3's own pre-hook and tracks the actual tensor passed into fc2.
+        fc2_input_refs = []
 
-        # Reference forward + backward using standard PyTorch F.linear.
-        ref_act = F.gelu(original_linear(x, ref_model.fc1.weight, ref_model.fc1.bias))
-        ref_out = original_linear(ref_act, ref_model.fc2.weight, ref_model.fc2.bias)
-        ref_out.sum().backward()
+        def _track_fc2_input(_module, inputs):
+            fc2_input_refs.append(weakref.ref(inputs[0]))
 
-        out = engine(x)
-        gc.collect()
-        assert engine.module.last_gelu_ref() is None, (
-            "ZeRO-3 frozen linear layer retained the intermediate activation after forward")
+        hook_handle = engine.module.fc2.register_forward_pre_hook(_track_fc2_input)
+        try:
+            device = engine.device
+            ref_model = ref_model.to(device)
+            x = torch.randn(2, 8, device=device)
 
-        engine.backward(out.sum())
-        torch.testing.assert_close(out, ref_out)
-        torch.testing.assert_close(safe_get_full_grad(engine.module.fc1.weight), ref_model.fc1.weight.grad)
-        torch.testing.assert_close(safe_get_full_grad(engine.module.fc1.bias), ref_model.fc1.bias.grad)
-        engine.step()
+            # Reference forward + backward using standard PyTorch F.linear.
+            ref_act = F.gelu(original_linear(x, ref_model.fc1.weight, ref_model.fc1.bias))
+            ref_out = original_linear(ref_act, ref_model.fc2.weight, ref_model.fc2.bias)
+            ref_out.sum().backward()
+
+            out = engine(x)
+            gc.collect()
+            assert len(fc2_input_refs) == 1
+            assert fc2_input_refs[0]() is None, (
+                "ZeRO-3 frozen linear layer retained the intermediate activation after forward")
+
+            engine.backward(out.sum())
+            torch.testing.assert_close(out, ref_out)
+            torch.testing.assert_close(safe_get_full_grad(engine.module.fc1.weight), ref_model.fc1.weight.grad)
+            torch.testing.assert_close(safe_get_full_grad(engine.module.fc1.bias), ref_model.fc1.bias.grad)
+            engine.step()
+        finally:
+            hook_handle.remove()
