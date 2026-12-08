@@ -9,15 +9,18 @@ import weakref
 
 import pytest
 import torch
-from torch.nn.attention import SDPBackend
 
 import deepspeed
 from deepspeed.accelerator import get_accelerator
-from deepspeed.runtime.activation_checkpointing import attention_stash as stash_module
-from deepspeed.runtime.activation_checkpointing.attention_stash import install_attention_stash
 from deepspeed.utils import safe_get_full_grad
 from unit.common import DistributedTest
 from unit.v1.moe.autoep_test_utils import make_autoep_config, seed_everything
+
+# PyTorch versions the requirements still allow lack torch.nn.attention, which the stash imports.
+pytest.importorskip("torch.nn.attention", reason="the attention stash needs torch.nn.attention")
+from torch.nn.attention import SDPBackend  # noqa: E402
+from deepspeed.runtime.activation_checkpointing import attention_stash as stash_module  # noqa: E402
+from deepspeed.runtime.activation_checkpointing.attention_stash import install_attention_stash  # noqa: E402
 
 transformers = pytest.importorskip("transformers")
 pytest.importorskip("transformers.modeling_layers", reason="the attention stash needs GradientCheckpointingLayer")
@@ -196,6 +199,34 @@ class TestAttentionStashCPU:
         assert cpu_cudnn == {"kept": 2 * NUM_LAYERS, "replayed": 2 * NUM_LAYERS}
         assert all(not stash.entries for stash in _stashes(model))
 
+    @pytest.mark.parametrize("alias", [False, True], ids=["same-leaf", "same-storage-aliases"])
+    def test_live_checkpoint_calls_on_one_input_keep_separate_outputs(self, cpu_cudnn, alias):
+        # Two live forwards whose first stashed layer reads the same storage, then their backwards in reverse order.
+        embeddings = torch.randn(2, 24, 32)
+        labels = [_batch(12), _batch(13)]
+
+        def run(model):
+            source = embeddings.clone()
+            if alias:
+                inputs = [source.detach().requires_grad_(True) for _ in labels]
+            else:
+                inputs = [source.requires_grad_(True)] * len(labels)
+            losses = [model(inputs_embeds=x, labels=y).loss for x, y in zip(inputs, labels)]
+            for loss in reversed(losses):
+                loss.backward()
+            grads = {name: p.grad.clone() for name, p in model.named_parameters() if p.grad is not None}
+            return torch.stack(losses).detach(), grads, [x.grad for x in inputs]
+
+        reference_losses, reference_grads, reference_input_grads = run(_tiny_model())
+        model = _tiny_model()
+        install_attention_stash(model, NUM_LAYERS)
+        losses, grads, input_grads = run(model)
+        assert cpu_cudnn == {"kept": 2 * NUM_LAYERS, "replayed": 2 * NUM_LAYERS}
+        _assert_close((reference_losses, reference_grads), (losses, grads))
+        for actual, expected in zip(input_grads, reference_input_grads):
+            torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-6)
+        assert all(not stash.entries for stash in _stashes(model))
+
     def test_consumed_input_cleanup_cannot_remove_a_new_alias_entry(self, cpu_cudnn):
         input_ids = _batch(2)
         embeddings = torch.randn(2, input_ids.shape[1], 32)
@@ -263,7 +294,7 @@ class TestAttentionStashCPU:
         with torch.no_grad():
             model(input_ids=input_ids, labels=input_ids)
         # Transformers versions that still checkpoint under no_grad make the embedding output require grad, so the
-        # first layer may keep an output; it is released with that input.
+        # first layer may keep an output; it is released with that call's graph.
         assert cpu_cudnn["kept"] <= 1
         kept_without_grad = cpu_cudnn["kept"]
         model.eval()
@@ -405,7 +436,7 @@ class TestAttentionStashCPU:
         loss = model(input_ids=input_ids, labels=input_ids).loss
         for stash in _stashes(model):
             stash.entries.clear()
-        with pytest.raises(RuntimeError, match="found no attention output kept for its input"):
+        with pytest.raises(RuntimeError, match="found no attention output kept for its checkpoint call"):
             loss.backward()
 
     def test_install_requires_the_pytorch_entry_points(self, monkeypatch):

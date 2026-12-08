@@ -10,12 +10,14 @@ rotary embedding, then builds the attention node from the kept output; its backw
 derivative makes. This trades one attention output plus its log-sum-exp per stashed layer, held from that layer's
 forward to its recompute, for one attention forward per layer and micro-batch.
 
-Each kept output is keyed by the decoder layer's input. The reentrant recompute runs on a detached alias of that
-same tensor, so a recompute can only take the output its own forward produced; a key that does not match fails.
+Each kept output belongs to one checkpoint call of its decoder layer. The reentrant recompute runs the callable that
+call checkpointed again, so a recompute can only take the output its own forward produced, even when several live
+calls read the same input tensor; a recompute that finds none fails.
 """
 
 from __future__ import annotations
 
+import itertools
 import weakref
 from functools import partial
 
@@ -25,6 +27,7 @@ from torch.nn.attention import SDPBackend
 from torch.utils.checkpoint import checkpoint as torch_checkpoint
 
 _WRAPPER_MARKER = "_deepspeed_attention_stash_wrapper"
+_call_keys = itertools.count()
 
 
 def _cudnn_forward(query, key, value, scale):
@@ -87,6 +90,16 @@ class _StashedAttention(torch.autograd.Function):
         return grad_query, grad_key, grad_value, None
 
 
+class _CheckpointCall:
+    """One checkpoint call of a decoder layer, shared by its first forward and its reentrant recompute.
+
+    The checkpoint's autograd graph holds the callable that holds this object, so it is freed with that graph.
+    """
+
+    def __init__(self):
+        self.key = next(_call_keys)
+
+
 class _RecordingCheckpoint(partial):
     """A decoder layer's reentrant ``torch.utils.checkpoint`` call that also records the layer's input for its stash.
 
@@ -99,9 +112,11 @@ class _RecordingCheckpoint(partial):
 
     def __call__(self, function, *args, **kwargs):
         stash = self.stash
+        # Input storage does not identify a call: two live forwards can read the same tensor.
+        call = _CheckpointCall()
 
         def run_and_record(*inputs):
-            stash.record_layer_input(inputs[0] if inputs else None)
+            stash.record_layer_input(inputs[0] if inputs else None, call)
             try:
                 return function(*inputs)
             finally:
@@ -117,24 +132,20 @@ def _is_reentrant_checkpoint(decoder_layer: nn.Module) -> bool:
 
 
 class AttentionStash:
-    """The kept attention outputs of one decoder layer, keyed by that layer's input."""
+    """The kept attention outputs of one decoder layer, one per checkpoint call."""
 
     def __init__(self, decoder_layer: nn.Module, layer_index: int):
         # Held weakly: the decoder layer owns the attention module that holds this object.
         self._decoder_layer = weakref.ref(decoder_layer)
         self.layer_index = layer_index
-        self.entries: dict[tuple, tuple] = {}
-        # The decoder layer's input for the call in progress, when it requires grad: (key, tensor).
-        self.pending: tuple | None = None
+        self.entries: dict[int, tuple] = {}
+        # The checkpoint call in progress, when its input requires grad.
+        self.pending: _CheckpointCall | None = None
 
-    def record_layer_input(self, hidden_states) -> None:
-        self.pending = None
-        if not isinstance(hidden_states, torch.Tensor):
-            return
-        # Only an input that requires grad is recomputed; an inference tensor has no version counter to read.
-        if hidden_states.requires_grad and not hidden_states.is_inference():
-            key = (hidden_states.data_ptr(), hidden_states._version, tuple(hidden_states.shape))
-            self.pending = (key, hidden_states)
+    def record_layer_input(self, hidden_states, call: _CheckpointCall) -> None:
+        # Only a call whose input requires grad builds a graph for the reentrant recompute to replay.
+        requires_grad = isinstance(hidden_states, torch.Tensor) and hidden_states.requires_grad
+        self.pending = call if requires_grad else None
 
     def raise_not_checkpointed(self) -> None:
         raise RuntimeError(
@@ -154,22 +165,22 @@ class AttentionStash:
                                "again. Enable reentrant checkpointing first, then install the stash.")
 
     def keep(self, kept: tuple) -> None:
-        key, layer_input = self.pending
-        if key in self.entries:
+        call = self.pending
+        if call.key in self.entries:
             raise RuntimeError(f"attention stash: decoder layer {self.layer_index} kept two attention "
-                               "outputs for the same input.")
-        # Dropped if the input's graph is freed without a backward through this layer.
-        cleanup = weakref.finalize(layer_input, self.entries.pop, key, None)
-        self.entries[key] = (kept, cleanup)
+                               "outputs in one checkpoint call.")
+        # Dropped if the call's graph is freed without a backward through this layer.
+        cleanup = weakref.finalize(call, self.entries.pop, call.key, None)
+        self.entries[call.key] = (kept, cleanup)
 
     def take(self) -> tuple:
-        entry = None if self.pending is None else self.entries.pop(self.pending[0], None)
+        entry = None if self.pending is None else self.entries.pop(self.pending.key, None)
         if entry is None:
             raise RuntimeError(f"attention stash: the recompute of decoder layer {self.layer_index} found no "
-                               "attention output kept for its input. The forward must run inside the same reentrant "
-                               "checkpoint, with an input that requires grad, and not modify that input in place.")
+                               "attention output kept for its checkpoint call. The forward must run inside the same "
+                               "reentrant checkpoint, with an input that requires grad.")
         kept, cleanup = entry
-        # A later forward can reuse the same storage key after this entry is consumed.
+        # The recompute consumed the entry; its graph is about to be freed with nothing left to drop.
         cleanup.detach()
         return kept
 

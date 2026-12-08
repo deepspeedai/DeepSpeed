@@ -761,15 +761,14 @@ accumulation steps: 30 stashed layers took
 528 ms (2.8%) off a 18.7 s step and raised peak allocated memory by 4.1 GB;
 all 48 layers took 826 ms (4.4%) for 6.5 GB.
 
-Each kept output is keyed by its decoder layer's input. The reentrant recompute
-runs on a detached alias of that same tensor, so a backward can only use the
-output its own forward kept. The input is recorded inside the callable the
-layer's reentrant checkpoint runs, so the first forward and the recompute both
-record it whether Transformers checkpoints the layer's ``__call__`` or only its
-``forward``. The output of a forward whose graph is freed
-without a backward is released with the forward's input. Consuming an entry
-cancels that input's cleanup callback, so freeing an older
-same-storage input cannot remove a later forward's saved output.
+Each kept output belongs to one checkpoint call of its decoder layer. The stash
+records the call inside the callable the layer's reentrant checkpoint runs, and
+the recompute runs that same callable again, so a backward can only use the
+output its own forward kept. This holds whether Transformers checkpoints the
+layer's ``__call__`` or only its ``forward``, and when several live forwards
+read the same input tensor, such as one ``inputs_embeds`` passed twice; their
+backwards may run in any order. The output of a forward whose graph is freed
+without a backward is released with that graph.
 Transformers versions that still checkpoint under ``torch.no_grad()`` make the
 embedding output require grad, so such forwards in training mode may keep the
 first stashed layer's output briefly; it is released the same way.
