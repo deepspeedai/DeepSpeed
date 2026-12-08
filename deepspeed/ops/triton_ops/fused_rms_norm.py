@@ -207,6 +207,46 @@ def is_available() -> bool:
     return _TRITON_AVAILABLE
 
 
+_HELION_RMSNORM_RESOLVED = False
+_HELION_RMSNORM = None
+
+
+def _helion_rmsnorm():
+    """The ``deepspeed.ops.helion_ops`` rmsnorm callable when this device prefers it.
+
+    Returns None (keep Triton/eager) unless the accelerator opts in per-op
+    (validated on ROCm/gfx950, where the Helion kernel is the preferred
+    backend), Helion is installed, and the op is validated for this backend.
+    Resolved once.
+    """
+    global _HELION_RMSNORM_RESOLVED, _HELION_RMSNORM
+    if not _HELION_RMSNORM_RESOLVED:
+        _HELION_RMSNORM_RESOLVED = True
+        try:
+            import deepspeed
+            if deepspeed.HAS_HELION:
+                from deepspeed.accelerator import get_accelerator
+                if get_accelerator().prefer_helion("rmsnorm"):
+                    from deepspeed.ops.helion_ops import rmsnorm
+                    _HELION_RMSNORM = rmsnorm
+        except Exception:
+            _HELION_RMSNORM = None
+    return _HELION_RMSNORM
+
+
+def _helion_module_forward(self, hidden_states, eager_forward, rmsnorm_fn):
+    from deepspeed.ops.helion_ops.kernels.rmsnorm import assert_supported as helion_assert_supported
+    try:
+        helion_assert_supported(hidden_states, self.weight, self.variance_epsilon)
+    except RuntimeError as unsupported:
+        logger.warning_once(f"{unsupported} Running eager {type(self).__name__} instead.")
+        return eager_forward(self, hidden_states)
+    original_shape = hidden_states.shape
+    weight = self.weight if self.weight.is_contiguous() else self.weight.contiguous()
+    hidden_2d = hidden_states.reshape(-1, original_shape[-1]).contiguous()
+    return rmsnorm_fn(hidden_2d, weight, self.variance_epsilon).reshape(original_shape)
+
+
 def assert_supported(hidden: torch.Tensor, weight: torch.Tensor) -> None:
     """Reject unsupported inputs before the fused path runs."""
     if not _TRITON_AVAILABLE:
@@ -407,6 +447,9 @@ def _runs_supported_rms_norm_forward(module: torch.nn.Module) -> bool:
 
 
 def _fused_module_forward(self, hidden_states, eager_forward):
+    helion = _helion_rmsnorm()
+    if helion is not None:
+        return _helion_module_forward(self, hidden_states, eager_forward, helion)
     try:
         assert_supported(hidden_states, self.weight)
     except RuntimeError as unsupported:
@@ -454,18 +497,24 @@ def replace_rms_norm(module: torch.nn.Module) -> int:
     Returns the number of modules replaced.
     """
     count = 0
+    helion = _helion_rmsnorm()
     for child in module.modules():
         if not _runs_supported_rms_norm_forward(child):
             continue
-        # The kernels hold a whole row in one block, so wider norms keep their eager forward.
-        if child.weight.numel() > _MAX_FORWARD_BLOCK:
+        # The Triton kernels hold a whole row in one block, so wider norms keep their eager forward.
+        # The Helion kernels tile rows in chunks and have no width cap.
+        if helion is None and child.weight.numel() > _MAX_FORWARD_BLOCK:
             continue
         module_class = type(child)
         if module_class.forward is not _FUSED_CLASS_FORWARDS.get(module_class):
             _install_fused_class_forward(module_class)
         setattr(child, _FUSED_INSTANCE_ATTRIBUTE, _FUSED_INSTANCE_OPT_IN)
         count += 1
-    if count and not is_available():
+    if count and helion is not None:
+        logger.warning_once(f"fused RMSNorm replaced {count} modules on the Helion kernel backend "
+                            f"(deepspeed.ops.helion_ops). Assign deepspeed.HAS_HELION = False before "
+                            f"installing to keep the eager forward on this device.")
+    elif count and not is_available():
         logger.warning(f"fused RMSNorm replaced {count} modules, but its kernels need Triton, which is not "
                        f"available, so those modules will run their eager forward.")
     return count
