@@ -675,7 +675,7 @@ class DeepSpeedEngine(Module):
                 raise ValueError(
                     f"The model was already sharded by AutoTP with tensor parallel size {sharded_tp_size}, "
                     f"but this engine has tensor parallel size {max(requested_tp_size, 1)}.")
-        if self._will_hold_other_groups(mesh_device, requested_tp_size):
+        if self._will_hold_other_groups(mesh_device, requested_tp_size, model):
             self._check_supported_with_own_groups(model, mesh_device, max(requested_tp_size, 1))
         if self._config.deterministic_mode:
             from .determinism import apply_determinism
@@ -1751,7 +1751,7 @@ class DeepSpeedEngine(Module):
             assert self.client_lr_scheduler is None
             raise ValueError('not yet support')
 
-    def _will_hold_other_groups(self, mesh_device, requested_tp_size):
+    def _will_hold_other_groups(self, mesh_device, requested_tp_size, model):
         """Whether this engine will run on TP/DP groups other than the process-wide ones (#9081)."""
         if isinstance(self.mpu, groups.TensorParallelGroups):
             # Another engine's groups, passed as mpu to share them.
@@ -1764,7 +1764,11 @@ class DeepSpeedEngine(Module):
                                  f"size {borrowed_tp_size}, but this engine has tensor parallel size "
                                  f"{max(requested_tp_size, 1)}.")
             return not self.mpu.process_wide or groups._holds_explicit_mpu() or groups.mesh_device is not None
-        if requested_tp_size > 1 and self.mpu is not None and self.mpu is not groups:
+        if requested_tp_size > 1 and self.mpu is not None and self.mpu is not groups \
+                and not isinstance(model, PipelineModule):
+            # An explicit mpu this engine was given, not the process-wide groups. A pipeline
+            # engine's mpu is its own topology, which it publishes to groups.mpu as before, so
+            # the per-engine groups of #9081 do not apply to it.
             from deepspeed.utils.bwc import bwc_pipeline_parallel_world_size, bwc_tensor_model_parallel_group, \
                 bwc_tensor_model_parallel_world_size
             if bwc_pipeline_parallel_world_size(self.mpu) > 1:
