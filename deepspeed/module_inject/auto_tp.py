@@ -1170,8 +1170,13 @@ class AutoTP():
             self._configure_gathered_column_tie_fallbacks()
 
         for name, child in r_module.named_children():
-            if getattr(child, "ds_autotp_parsed", False) or isinstance(child, TensorParallel_Layer):
+            if getattr(child, "ds_autotp_parsed", False):
                 continue
+            if isinstance(child, TensorParallel_Layer):
+                # A TP1 layer with mp_group=None (e.g., LinearLayer.from_weights) is not
+                # sharded; only skip layers that carry their own partition groups.
+                if child.mp_group is not None and child.tp_world_size > 1:
+                    continue
             if getattr(child, "_is_autoep_layer", False):
                 full_name = prev_name + '.' + name if prev_name else name
                 self._replace_autoep_shared_experts(child, full_name)

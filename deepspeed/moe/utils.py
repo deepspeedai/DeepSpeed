@@ -71,6 +71,11 @@ def split_params_grads_into_shared_and_expert_params(
                 setattr(grad, PIPE_REPLICATED, True)
             if is_model_parallel_parameter(p):
                 grad.tensor_model_parallel = True
+            # GPTBigCode's fused QKV has replicated K/V rows; carry the offset so the
+            # norm counts them once instead of once per TP rank.
+            kv_start = getattr(p, '_ds_replicated_kv_start', None)
+            if kv_start is not None:
+                grad._ds_replicated_kv_start = kv_start
             if is_moe_param(p):
                 expert_grads.append(grad)
             else:

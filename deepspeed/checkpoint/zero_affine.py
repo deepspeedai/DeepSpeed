@@ -259,7 +259,7 @@ def _autotp_layout_map(name, param, tp_world_size):
     return ParamAffineMap.from_dict(meta['affine_map'])
 
 
-def autotp_storage_affine_maps(model, optimizer_states=False, tp_group=None):
+def autotp_storage_affine_maps(model, optimizer_states=False, tp_group=None, dp_group=None):
     """Describe what every process stores of each parameter of an AutoTP ``model`` under ZeRO.
 
     Returns ``{name: map}`` over ``model.named_parameters()``. Each map nests the parameter's
@@ -330,7 +330,14 @@ def autotp_storage_affine_maps(model, optimizer_states=False, tp_group=None):
         if optimizer_states:
             storage_maps = zero_optimizer_storage_affine_maps(params)
         else:
-            default_dp_group = getattr(model, '_ds_autotp_dp_group', None)
+            default_dp_group = dp_group or getattr(model, '_ds_autotp_dp_group', None)
+            if default_dp_group is None:
+                # The attribute may live on a submodule when the model is wrapped (e.g.,
+                # Sequential(inner_module)); search before falling back to globals.
+                for module in model.modules():
+                    default_dp_group = getattr(module, '_ds_autotp_dp_group', None)
+                    if default_dp_group is not None:
+                        break
             storage_maps = [
                 zero_param_storage_affine_map(param,
                                               replica_group=getattr(param, '_dp_group', None) or default_dp_group)

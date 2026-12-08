@@ -176,6 +176,11 @@ class FP16_Optimizer(DeepSpeedOptimizer):
                     setattr(grad, PIPE_REPLICATED, True)
                 if is_model_parallel_parameter(p):
                     grad.tensor_model_parallel = True
+                # GPTBigCode's fused QKV has replicated K/V rows; carry the offset so the
+                # norm counts them once instead of once per TP rank.
+                kv_start = getattr(p, '_ds_replicated_kv_start', None)
+                if kv_start is not None:
+                    grad._ds_replicated_kv_start = kv_start
                 group_grads.append(grad)
             grads_groups_flat.append(_flatten_dense_tensors(group_grads))
             norm_groups.append(get_weight_norm(group_grads, mpu=self.mpu))

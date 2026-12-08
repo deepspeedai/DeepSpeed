@@ -652,19 +652,28 @@ def get_weight_norm(parameters, norm_type=2, mpu=None):
     else:
         total_norm = 0.
         tensor_mp_rank = bwc_tensor_model_parallel_rank(mpu=mpu)
+        # Filter to avoid over-counting replicated tensors from tensor model
+        # parallelism, then compute one norm over the flat buffer instead of
+        # one cast+norm per parameter.
+        filtered = []
         for p in parameters:
             # Pipeline parallelism may replicate parameters. Avoid multi-counting.
             if hasattr(p, PIPE_REPLICATED) and p.ds_pipe_replicated:
                 continue
-
             # Filter to avoid over-counting replicated tensors from tensor
             # model parallelism
             if (tensor_mp_rank > 0) and not is_model_parallel_parameter(p):
                 continue
-
-            param_norm = p.data.float().norm(norm_type)
-            total_norm += param_norm**norm_type
-
+            # GPTBigCode's fused QKV gradient has replicated K/V rows that every TP rank
+            # holds a copy of. Count them only on rank 0 so the cross-rank sum does not
+            # multiply them by the TP size.
+            kv_start = getattr(p, '_ds_replicated_kv_start', None)
+            if kv_start is not None and tensor_mp_rank > 0:
+                p = p.narrow(0, 0, kv_start)
+            filtered.append(p.data.view(-1))
+        if filtered:
+            flat = torch.cat(filtered)
+            total_norm = flat.float().norm(norm_type)**norm_type
         # Sum across all model parallel GPUs.
         total_norm_cuda = get_accelerator().FloatTensor([float(total_norm)])
         if mpu is not None:

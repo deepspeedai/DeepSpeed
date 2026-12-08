@@ -115,8 +115,17 @@ def merge_tp_model_init_into_config(config_dict: dict, mpu, mesh_param, dist_mod
         # an earlier engine, the engine creates its own groups, which may differ from an earlier engine's (#9081).
         groups._init_tp_mesh_device(tensor_model_parallel_size=tp_size)
 
-    tp_section = config_dict.get("tensor_parallel")
-    if tp_section is None:
+    # Copy the nested TP dicts so that merging tp_model_init settings does not mutate the
+    # caller's dict: two models sharing one config would otherwise leak the first model's
+    # TP settings into the second.
+    existing_tp = config_dict.get("tensor_parallel")
+    if existing_tp is not None:
+        tp_section = dict(existing_tp)
+        existing_tp_config = tp_section.get("tp")
+        if existing_tp_config is not None:
+            tp_section["tp"] = dict(existing_tp_config)
+        config_dict["tensor_parallel"] = tp_section
+    else:
         tp_section = {}
         config_dict["tensor_parallel"] = tp_section
 

@@ -210,7 +210,9 @@ def _init_tp_groups_with_new_group(tensor_model_parallel_size=1, data_parallel_s
 def _existing_tp_groups_match(tensor_model_parallel_size):
     """Whether an engine with this tensor parallel size can use the process-wide TP/DP groups."""
     if _TENSOR_MODEL_PARALLEL_GROUP is None:
-        return not _EXPERT_PARALLEL_GROUP or tensor_model_parallel_size == 1
+        # No process-wide TP groups exist yet. Expert groups created before TP groups
+        # (the first AutoEP+AutoTP engine) do not block this engine from establishing its own.
+        return True
     return dist.get_world_size(group=_TENSOR_MODEL_PARALLEL_GROUP) == tensor_model_parallel_size
 
 

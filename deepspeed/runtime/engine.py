@@ -623,6 +623,11 @@ class DeepSpeedEngine(Module):
         # Reject incompatible layouts before changing process-wide mesh or expert state.
         # An explicit mpu replaces groups.mpu; a data/sequence parallel mesh does not.
         requested_tp_size = self.autotp_size()
+        if requested_tp_size <= 1 and self.mpu is not None and not isinstance(self.mpu, groups.TensorParallelGroups):
+            # AutoTP disabled but the caller supplied an mpu with TP > 1; use its TP size so
+            # validation compares against the layout the model was built with.
+            requested_tp_size = getattr(self.mpu, 'get_tensor_model_parallel_world_size',
+                                        lambda: self.mpu.get_model_parallel_world_size)()
         if requested_tp_size > 1 and (mesh_device is not None or groups.mesh_device is not None):
             # The data parallel getters read groups.mesh_device before any mpu. A data/sequence parallel mesh
             # spans every rank, so its data parallel group would mix ranks that hold different TP shards.
@@ -750,12 +755,19 @@ class DeepSpeedEngine(Module):
                 and self.mesh_device is None and not self._sequence_parallel_from_groups_mpu():
             # Without an mpu of its own, this engine would inherit groups.mpu or groups.mesh_device: the layout of
             # an earlier engine, whose data parallel group may cover only part of the ranks.
+            if self._config._param_dict.get("sequence_parallel_size", 1) > 1:
+                # The config divided the batch world size by the SP size, but no compatible SP mpu
+                # exists to provide the SP group; running plain DP would process too many samples.
+                raise RuntimeError("sequence_parallel_size > 1 but no compatible sequence-parallel mpu is available; "
+                                   "the engine would run plain DP with a batch world size already divided by SP. "
+                                   "Provide an mpu with get_sequence_parallel_world_size or use a mesh device.")
             self.mpu = groups._get_or_create_tp_groups(tensor_model_parallel_size=1,
                                                        process_wide=not groups._holds_explicit_mpu()
                                                        and groups.mesh_device is None)
         if self._owns_parallel_groups():
             setattr(model, "_ds_autotp_group", self.mpu.get_tensor_model_parallel_group())
-            setattr(model, "_ds_autotp_dp_group", self.mpu.get_data_parallel_group())
+            self._autotp_dp_group = self.mpu.get_data_parallel_group()
+            setattr(model, "_ds_autotp_dp_group", self._autotp_dp_group)
         self._configure_quantization(model)
         see_memory_usage("DeepSpeed Engine: After args sanity test", force=self.memory_breakdown())
 
@@ -1161,7 +1173,11 @@ class DeepSpeedEngine(Module):
         replacement_sources = self._apply_autotp_partitioning(model, tp_config)
         setattr(model, "ds_autotp_size", self.autotp_size())
         setattr(model, "_ds_autotp_group", self.mpu.get_tensor_model_parallel_group())
-        setattr(model, "_ds_autotp_dp_group", self.mpu.get_data_parallel_group())
+        # Store the DP group on the engine so callers with a shared model can pass the
+        # correct replica group to autotp_storage_affine_maps instead of reading the model's
+        # attribute, which a second engine would overwrite.
+        self._autotp_dp_group = self.mpu.get_data_parallel_group()
+        setattr(model, "_ds_autotp_dp_group", self._autotp_dp_group)
         if hasattr(model, "_ds_autotp_tp_world_size"):
             delattr(model, "_ds_autotp_tp_world_size")
         return replacement_sources

@@ -112,8 +112,12 @@ class DummyMPU:
         self.rank = dist.get_rank()
         self.world_size = dist.get_world_size()
         self.tp_world_size = tp_world_size
-        self.dp_group = dist.get_world_group()
-        self.tp_group = dist.get_world_group()
+        # Create real TP/DP groups so validation in _will_hold_other_groups accepts
+        # the mpu instead of rejecting the world group as a TP group.
+        tp_ranks = [r for r in range(self.world_size) if r % tp_world_size == self.rank % tp_world_size]
+        dp_ranks = [r for r in range(self.world_size) if r // tp_world_size == self.rank // tp_world_size]
+        self.tp_group = dist.new_group(ranks=tp_ranks)
+        self.dp_group = dist.new_group(ranks=dp_ranks)
 
     def get_model_parallel_rank(self):
         return self.rank % self.tp_world_size

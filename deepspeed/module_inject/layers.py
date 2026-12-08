@@ -1680,6 +1680,9 @@ class fused_LinearLayer(SubParamColumnParallel):
                 param.register_hook(reducer.tensor_hook)
                 register_grad_hook(param, reducer.post_accumulate_hook)
                 param._ds_replicated_kv_reducer = reducer
+                # Store the K/V row offset so the gradient norm can count replicated K/V
+                # rows only once instead of once per TP rank.
+                param._ds_replicated_kv_start = kv_start
 
     def _freeze_partition_sizes(self, total_size):
         super()._freeze_partition_sizes(total_size)
