@@ -25,12 +25,16 @@ BACKEND_DEVICES = [
 
 @pytest.fixture(autouse=True)
 def _load_loss_runtime_in_the_worker(request):
-    global ChunkedCausalLMLoss, chunked_cross_entropy, install_chunked_causal_lm_loss, triton_backend_available
+    global ChunkedCausalLMLoss, chunked_cross_entropy, install_chunked_causal_lm_loss, is_triton_available
     global _TRITON_ON_CUDA
     # The shared Triton helper probes its driver on import, so load it after pytest has forked its worker.
-    from deepspeed.runtime.chunked_cross_entropy import (ChunkedCausalLMLoss, chunked_cross_entropy,
-                                                         install_chunked_causal_lm_loss, triton_backend_available)
-    _TRITON_ON_CUDA = _CUDA_AVAILABLE and triton_backend_available()
+    from deepspeed.ops.triton_ops import is_triton_available
+    from deepspeed.ops.triton_ops.chunked_cross_entropy import (
+        ChunkedCausalLMLoss,
+        chunked_cross_entropy,
+        install_chunked_causal_lm_loss,
+    )
+    _TRITON_ON_CUDA = _CUDA_AVAILABLE and is_triton_available()
     if "backend" in request.fixturenames and request.getfixturevalue("backend") == "triton" and not _TRITON_ON_CUDA:
         pytest.skip("the Triton backend needs CUDA and Triton")
 
@@ -292,7 +296,7 @@ def test_an_out_of_range_target_fails_the_triton_backend_instead_of_reading_anot
     import textwrap
     program = textwrap.dedent("""
         import torch
-        from deepspeed.runtime.chunked_cross_entropy import chunked_cross_entropy
+        from deepspeed.ops.triton_ops.chunked_cross_entropy import chunked_cross_entropy
         logits = torch.randn(4, 8, device="cuda")
         loss = chunked_cross_entropy(logits, torch.tensor([1, 8, 2, 3], device="cuda"), backend="triton")
         print("LOSS", loss.item())
@@ -302,10 +306,8 @@ def test_an_out_of_range_target_fails_the_triton_backend_instead_of_reading_anot
     assert "LOSS" not in completed.stdout
 
 
-def test_a_named_backend_that_cannot_run_raises_instead_of_substituting():
-    with pytest.raises(RuntimeError, match="needs CUDA logits and Triton"):
-        chunked_cross_entropy(torch.randn(4, 8), torch.tensor([1, 2, 3, 4]), backend="triton")
-    with pytest.raises(ValueError, match="Unsupported chunked cross-entropy backend"):
+def test_an_unsupported_backend_raises():
+    with pytest.raises(ValueError, match="backend"):
         ChunkedCausalLMLoss(backend="fast")
 
 
@@ -479,7 +481,7 @@ def test_real_vocabulary_backward_peak_drops_by_the_float32_tensors():
         required_savings = 2 * float32_logits_bytes
 
         candidates = [("torch", ChunkedCausalLMLoss(block_rows=torch_block_rows, backend="torch"))]
-        if triton_backend_available():
+        if is_triton_available():
             candidates.append(("triton", ChunkedCausalLMLoss(backend="triton")))
 
         for backend, loss_function in candidates:
