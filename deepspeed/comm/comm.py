@@ -835,15 +835,29 @@ def enable_symm_mem_for_group(group_name: str):
         raise RuntimeError(f"Backend {cdb.name} does not support symmetric memory initialization")
 
 
-def symm_mem_rendezvous(numel: int, dtype, group=None, backend=None):
+def symm_mem_empty(numel: int, dtype, backend=None):
+    global cdb
+    assert cdb is not None and cdb.is_initialized(
+    ), 'DeepSpeed backend not set, please initialize it using init_process_group()'
+    if not hasattr(cdb, 'symm_mem_empty'):
+        raise RuntimeError(f"Backend {cdb.name} does not support symmetric memory")
+    if backend is None:
+        return cdb.symm_mem_empty(numel, dtype)
+    return cdb.symm_mem_empty(numel, dtype, backend)
+
+
+def symm_mem_rendezvous(buffer, group=None):
     global cdb
     assert cdb is not None and cdb.is_initialized(
     ), 'DeepSpeed backend not set, please initialize it using init_process_group()'
     if not hasattr(cdb, 'symm_mem_rendezvous'):
         raise RuntimeError(f"Backend {cdb.name} does not support symmetric memory")
-    if backend is None:
-        return cdb.symm_mem_rendezvous(numel, dtype, group)
-    return cdb.symm_mem_rendezvous(numel, dtype, group, backend)
+    return cdb.symm_mem_rendezvous(buffer, group)
+
+
+def symm_mem_has_puts() -> bool:
+    global cdb
+    return bool(cdb.symm_mem_has_puts()) if cdb is not None and hasattr(cdb, 'symm_mem_has_puts') else False
 
 
 def symm_mem_handle_at(buffer, byte_offset: int, nbytes: int, group=None):

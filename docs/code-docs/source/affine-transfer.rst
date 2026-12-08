@@ -104,9 +104,10 @@ with no message, arena or budget. Everything else runs as before::
     window = TransferWindow(nbytes, group=group, direction='pull')
     prepared = prepare_transfers(requests, endpoints, dtype, budget, group, window=window)
 
-Every process must pass the same window. Windows that disagree are refused, but
-a window passed on some processes and not on others, or a window that fails to
-build on one process, leaves the others waiting rather than refusing. The
+Every process must pass the same window. Windows that disagree, a window passed
+on some processes and not on others, and a process that cannot allocate its
+window memory are refused on every process. A failure inside the symmetric-memory
+rendezvous itself is not, and leaves the others waiting. The
 handle keeps a view of each
 region it copies, peer memory included. A run with window copies anywhere in
 the group ends with a group barrier, so no peer touches a window shard while

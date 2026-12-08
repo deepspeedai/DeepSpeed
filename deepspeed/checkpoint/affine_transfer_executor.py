@@ -120,11 +120,10 @@ class TransferWindow:
     and the target of an operation lie in a window; which one is faster depends on the interconnect, so
     it is the caller's.
 
-    Pass the same window on every process or on none. Windows that disagree are refused, and so is a
-    construction that fails on any process after its first gather, as one whose options are bad or whose
-    symmetric memory cannot be allocated: every process refuses together. A construction that fails before
-    the first gather, as an allocation out of memory, still leaves the other processes waiting instead of
-    refusing.
+    Pass the same window on every process or on none. Windows that disagree, a window passed on some
+    processes only, bad window options on any process, and a process that cannot allocate its memory are
+    refused on every process. A failure inside the rendezvous itself is not, and leaves the other
+    processes waiting.
 
     A group whose processes are on more than one host needs CUDA: the window is then allocated with torch's
     NCCL symmetric-memory backend, which is process-wide, so it must be the first symmetric memory the
@@ -169,83 +168,106 @@ class TransferWindow:
             # No process group: one process, so nothing to agree on or to refuse collectively.
             world_size = 1
         device = get_accelerator().current_device_name()
-        # The first collective shares the window's parameters and names its processes, and it runs before
-        # anything that may refuse: a rank that refuses must still reach every gather after it, or its
-        # peers wait in one instead of refusing with it. The hostname gather sits outside the refusal
-        # try below for the same reason: a rank whose options are bad must still join it.
-        local = torch.tensor([nbytes, pack_bytes, TransferWindow._created, rank], dtype=torch.int64, device=device)
-        seen = torch.empty((world_size, 4), dtype=torch.int64, device=device)
+        # Validate options locally before any collective: a rank that fails must still enter the first
+        # gather so every process refuses together instead of entering different collectives.
+        error = None
+        try:
+            if not isinstance(nbytes, int) or isinstance(nbytes, bool) or nbytes < 0:
+                raise AffineTransferExecutionError('window nbytes must be a non-negative integer')
+            if direction not in ('pull', 'push'):
+                raise AffineTransferExecutionError("window direction must be 'pull' or 'push'")
+            _check_window_options(puts, pack_bytes)
+        except Exception as caught:
+            error = caught
+            print(f'[transfer] rank {rank} refused the window: {caught}', file=sys.stderr, flush=True)
+        if not (initialized and world_size > 1):
+            if error is not None:
+                raise error
+        # Symmetric memory needs one size on every process, while shard sizes differ between processes. The
+        # same gather names the window's processes and gives it an identity the whole group shares, newer than
+        # any window any of them made before, so that windows passed on different processes can be told apart.
+        local = torch.tensor([
+            nbytes if error is None else 0, pack_bytes if error is None else 0, TransferWindow._created, rank,
+            int(error is not None)
+        ],
+                             dtype=torch.int64,
+                             device=device)
         if initialized and world_size > 1:
+            seen = torch.empty((world_size, 5), dtype=torch.int64, device=device)
             dist.all_gather(list(seen.unbind(0)), local, group=group)
+            if seen[:, 4].any().item():
+                raise AffineTransferExecutionError(
+                    'a rank refused the window before it was built; no data moved') from error
         else:
-            seen = local.reshape(1, 4)
+            seen = local.reshape(1, 5)
+        sizes, packings, created, members, _ = zip(*seen.cpu().tolist())
+        self.group = group
+        self.direction = direction
+        self.identity = max(created) + 1
+        TransferWindow._created = self.identity
+        self.members = tuple(members)
+        shards, packing = (-(-max(size) // self.ALIGNMENT) * self.ALIGNMENT for size in (sizes, packings))
+        # The packing region follows the shards, at the same offset in every process's window.
+        self.pack_start, self.pack_bytes = shards, packing
+        self.nbytes = shards + packing
         names = [None] * world_size
         if initialized and world_size > 1:
             dist.all_gather_object(names, socket.gethostname(), group=group)
         else:
             names = [socket.gethostname()]
-        error = None
-        rejected = 0
+        # Per process, the first process that can map its window: what every process must agree on to tell
+        # a put apart. Hostnames only pick the backend; NCCL then says which windows are mapped, which
+        # also covers hosts that share an NVLink domain.
+        self.hosts = tuple(names.index(name) for name in names)
+        backend = None
+        effective_puts = puts
+        # The rendezvous is collective, so agree that every process holds its memory before any enters it;
+        # a process that cannot allocate then fails them all instead of leaving the others waiting.
+        pool, failure = None, None
         try:
-            sizes, packings, created, members = zip(*seen.cpu().tolist())
-            if direction not in ('pull', 'push'):
-                raise AffineTransferExecutionError("window direction must be 'pull' or 'push'")
-            _check_window_options(puts, pack_bytes)
-            self.group = group
-            self.direction = direction
-            self.puts = puts
-            # Symmetric memory needs one size on every process, while shard sizes differ between processes. The
-            # same gather names the window's processes and gives it an identity the whole group shares, newer than
-            # any window any of them made before, so that windows passed on different processes can be told apart.
-            self.identity = max(created) + 1
-            TransferWindow._created = self.identity
-            self.members = tuple(members)
-            shards, packing = (-(-max(size) // self.ALIGNMENT) * self.ALIGNMENT for size in (sizes, packings))
-            # The packing region follows the shards, at the same offset in every process's window.
-            self.pack_start, self.pack_bytes = shards, packing
-            self.nbytes = shards + packing
-            # Per process, the first process that can map its window: what every process must agree on to tell
-            # a put apart. Hostnames only pick the backend; NCCL then says which windows are mapped, which
-            # also covers hosts that share an NVLink domain.
-            self.hosts = tuple(names.index(name) for name in names)
-            backend = None
             if len(set(self.hosts)) > 1:
                 if get_accelerator().device_name() != 'cuda':
                     raise AffineTransferExecutionError('a window across hosts needs CUDA, whose NCCL puts reach them')
                 backend = 'NCCL'
-            self.pool, self._handle = dist.symm_mem_rendezvous(self.nbytes, torch.uint8, group, backend)
-            if backend is not None:
-                mapped = [None] * world_size
-                dist.all_gather_object(mapped, tuple(dist.symm_mem_mapped_peers(self._handle)), group=group)
-                if any(mapped[peer] != reach for reach in mapped for peer in reach):
-                    raise AffineTransferExecutionError(
-                        f'processes that map each other disagree on whom they map: {mapped}')
-                self.hosts = tuple(reach[0] for reach in mapped)
-            # Keyed by the pool's storage, which a shard keeps alive after the window object is gone.
-            storage = self.pool.untyped_storage()
-            key = id(storage)
-            TransferWindow._live_spans[key] = (self.pool.device, self.pool.data_ptr(), self.nbytes)
-            weakref.finalize(storage, TransferWindow._live_spans.pop, key, None)
-            self._used = 0
-            self._peers: Dict[Tuple[int, torch.dtype], torch.Tensor] = {}
-            self._remotes: Dict[int, object] = {}
+                has_puts = dist.symm_mem_has_puts()
+                if puts is True and not has_puts:
+                    raise RuntimeError(
+                        f'NCCL symmetric-memory puts need a newer torch. Current version: {torch.__version__}')
+                if puts == 'auto' and not has_puts:
+                    effective_puts = False
+            pool = (dist.symm_mem_empty(self.nbytes, torch.uint8) if backend is None else dist.symm_mem_empty(
+                self.nbytes, torch.uint8, backend))
         except Exception as caught:
-            # Any refusal must join the collective below: one rank raising alone leaves its peers waiting in
-            # the next collective instead of refusing with it.
-            error = caught
-            rejected = 1
-            print(f'[transfer] rank {rank} refused the window: {caught}', file=sys.stderr, flush=True)
-        # The same refusal protocol as _agree: every rank all-gathers its flag, and one that is set refuses
-        # on every process, before any of them is handed a half-built window.
+            failure = caught
+            print(f'[transfer] rank {rank} could not allocate the window: {caught}', file=sys.stderr, flush=True)
         if initialized and world_size > 1:
-            local = torch.tensor([rejected], dtype=torch.int64, device=device)
-            seen = torch.empty((world_size, 1), dtype=torch.int64, device=device)
-            dist.all_gather(list(seen.unbind(0)), local, group=group)
-            if any(int(flag) for flag in seen.cpu().tolist()[0]):
+            allocated = torch.tensor([pool is not None], dtype=torch.int64, device=device)
+            everyone = torch.empty((world_size, 1), dtype=torch.int64, device=device)
+            dist.all_gather(list(everyone.unbind(0)), allocated, group=group)
+            if not everyone.all().item():
                 raise AffineTransferExecutionError(
-                    'a rank refused the window before it was built; no data moved') from error
-        elif rejected:
-            raise AffineTransferExecutionError(f'the window was refused before it was built: {error}') from error
+                    'a process could not allocate the window; no window was built') from failure
+        elif pool is None:
+            raise AffineTransferExecutionError(
+                'a process could not allocate the window; no window was built') from failure
+        self.puts = effective_puts
+        self.pool = pool
+        self._handle = dist.symm_mem_rendezvous(pool, group)
+        if backend is not None:
+            mapped = [None] * world_size
+            dist.all_gather_object(mapped, tuple(dist.symm_mem_mapped_peers(self._handle)), group=group)
+            if any(mapped[peer] != reach for reach in mapped for peer in reach):
+                raise AffineTransferExecutionError(
+                    f'processes that map each other disagree on whom they map: {mapped}')
+            self.hosts = tuple(reach[0] for reach in mapped)
+        # Keyed by the pool's storage, which a shard keeps alive after the window object is gone.
+        storage = self.pool.untyped_storage()
+        key = id(storage)
+        TransferWindow._live_spans[key] = (self.pool.device, self.pool.data_ptr(), self.nbytes)
+        weakref.finalize(storage, TransferWindow._live_spans.pop, key, None)
+        self._used = 0
+        self._peers: Dict[Tuple[int, torch.dtype], torch.Tensor] = {}
+        self._remotes: Dict[int, object] = {}
 
     def tensor(self, shape: Sequence[int], dtype: torch.dtype) -> torch.Tensor:
         """A new shard inside the window; never freed before the window."""
@@ -355,15 +377,22 @@ def _chunks(segment: TransferSegment, max_elements: int):
                               shape=shape)
 
 
-def build_operations(plan: TransferPlan, endpoints: TransferEndpoints, budget: StagingBudget,
-                     element_size: int) -> List[_Operation]:
-    """The complete schedule, as a list every rank derives identically."""
+def build_operations(plan: TransferPlan,
+                     endpoints: TransferEndpoints,
+                     budget: StagingBudget,
+                     element_size: int,
+                     whole: Optional[Callable[[TransferSegment], bool]] = None) -> List[_Operation]:
+    """The complete schedule, as a list every rank derives identically.
+
+    A segment for which ``whole`` returns True is one operation, not tiled to the staging budget.
+    """
     if element_size <= 0 or budget.bytes_per_peer < element_size:
         raise AffineTransferExecutionError('the staging budget must hold at least one element')
     operations: List[_Operation] = []
     for segment in plan.segments:
         _validate_segment(segment, len(plan.logical_shape))
-        for index, chunk in enumerate(_chunks(segment, budget.bytes_per_peer // element_size)):
+        max_elements = segment.numel if whole is not None and whole(segment) else budget.bytes_per_peer // element_size
+        for index, chunk in enumerate(_chunks(segment, max_elements)):
             operation = _Operation(segment=segment,
                                    chunk=index,
                                    chunk_shape=chunk.shape,
@@ -608,18 +637,34 @@ def _direct_payload(entries, requests, dtype, source):
     return _region(flat, offset, operation.chunk_shape, strides).view(-1)
 
 
-def _indexed_operations(plans: Sequence[TransferPlan], endpoints: TransferEndpoints, budget: StagingBudget,
-                        element_size: int) -> List[Tuple[int, _Operation]]:
+def _indexed_operations(plans: Sequence[TransferPlan],
+                        endpoints: TransferEndpoints,
+                        budget: StagingBudget,
+                        element_size: int,
+                        window_locations: Optional['_WindowLocations'] = None,
+                        hosts: Optional[Sequence[int]] = None) -> List[Tuple[int, _Operation]]:
     """Every chunk of a batch in execution order, tagged with the index of its plan.
 
-    Many parameters share one plan object; its geometry is built once per call.
+    Many parameters share one plan object; its geometry is built once per call. A same-host segment
+    copied in place through a window uses no staging, so it is not tiled to the budget.
     """
-    built: Dict[int, List[_Operation]] = {}
+    built: Dict[Tuple, List[_Operation]] = {}
     indexed: List[Tuple[int, _Operation]] = []
+    hosts_key = None if hosts is None else tuple(hosts)
     for item, plan in enumerate(plans):
-        if id(plan) not in built:
-            built[id(plan)] = build_operations(plan, endpoints, budget, element_size)
-        indexed.extend((item, operation) for operation in built[id(plan)])
+        sources, targets = (frozenset(), frozenset()) if window_locations is None else window_locations[item]
+
+        def in_window(segment, sources=sources, targets=targets):
+            from_proc = endpoints.source[segment.source_rank]
+            to_proc = endpoints.target[segment.target_rank]
+            crosses = from_proc != to_proc
+            same_host = hosts is None or hosts[from_proc] == hosts[to_proc]
+            return crosses and same_host and (segment.source_rank in sources or segment.target_rank in targets)
+
+        key = (id(plan), frozenset(sources), frozenset(targets), hosts_key)
+        if key not in built:
+            built[key] = build_operations(plan, endpoints, budget, element_size, in_window)
+        indexed.extend((item, operation) for operation in built[key])
     return indexed
 
 
@@ -631,6 +676,9 @@ def _window_offsets(requests: Sequence[TransferRequest], window: TransferWindow)
     """This process's shards that lie in the window, keyed so that every process can look them up."""
     offsets = {}
     for request in requests:
+        if not isinstance(request.key, str):
+            # The agreement refuses such a key; it must not fail to serialize inside the gather.
+            continue
         for side, buffers in (('source', request.source_buffers), ('target', request.target_buffers)):
             for location, buffer in buffers.items():
                 if isinstance(buffer, torch.Tensor) and buffer.is_contiguous():
@@ -982,12 +1030,12 @@ def schedule_transfers(plans: Sequence[TransferPlan],
     if window_locations is not None and len(window_locations) != len(plans):
         raise AffineTransferExecutionError('window_locations must name one pair of location sets per plan')
     _check_window_options(window_puts, window_pack_bytes)
-    indexed = _indexed_operations(plans, endpoints, budget, element_size)
     named = set(endpoints.source.values()) | set(endpoints.target.values())
     if process is not None and process not in named:
         raise AffineTransferExecutionError(f'process {process} is not named by the endpoints')
     if window_hosts is not None and any(member >= len(window_hosts) for member in named):
         raise AffineTransferExecutionError('window_hosts must name a host for every process')
+    indexed = _indexed_operations(plans, endpoints, budget, element_size, window_locations, window_hosts)
     processes = sorted(named) if process is None else [process]
     schedules = {}
     senders = _put_senders(indexed, window_locations, window_hosts, window_puts)
@@ -1147,17 +1195,33 @@ def _agree(requests: Sequence[TransferRequest],
     pack_copies, unpack_copies, pack_copy, unpack_copy = (), (), None, None
     offsets: Dict[Tuple, int] = {}
     hosts = None if window is None or len(set(window.hosts)) == 1 else window.hosts
-    if window is not None and world_size > 1:
-        # Collective, so it runs before anything that may reject; a bad buffer simply publishes nothing.
-        try:
-            local_offsets = _window_offsets(requests, window)
-        except (AttributeError, RuntimeError, TypeError):
-            local_offsets = {}
-        published = [None] * world_size
-        dist.all_gather_object(published, local_offsets, group=group)
-        for table in published:
-            offsets.update(table)
+    window_error = None
+    if world_size > 1:
+        # Collective and unconditional: a process without a window must not run ahead of peers that publish
+        # theirs. A process that cannot compute its offsets refuses on every process, since a table missing
+        # its shards would send the others down a different path.
+        local_offsets, offsets_ok = {}, True
+        if window is not None:
+            try:
+                local_offsets = _window_offsets(requests, window)
+            except Exception:
+                offsets_ok = False
+        flags = torch.tensor([window is not None, offsets_ok], dtype=torch.int64, device=device)
+        seen_flags = torch.empty((world_size, 2), dtype=torch.int64, device=device)
+        dist.all_gather(list(seen_flags.unbind(0)), flags, group=group)
+        has_window, flags_ok = seen_flags[:, 0].tolist(), seen_flags[:, 1].tolist()
+        if any(has_window) and not all(has_window):
+            window_error = 'a window was passed on some processes only'
+        elif not all(flags_ok):
+            window_error = 'a process could not locate its window shards'
+        elif any(has_window):
+            published = [None] * world_size
+            dist.all_gather_object(published, local_offsets, group=group)
+            for table in published:
+                offsets.update(table)
     try:
+        if window_error is not None:
+            raise AffineTransferExecutionError(window_error)
         element_size = torch.empty((), dtype=dtype).element_size()
         if (not isinstance(budget.bytes_per_peer, int) or isinstance(budget.bytes_per_peer, bool)
                 or budget.bytes_per_peer < element_size):
@@ -1180,16 +1244,16 @@ def _agree(requests: Sequence[TransferRequest],
         aliased = _buffers_alias(requests)
         # Many parameters share the same plan. Reuse only geometry within this call;
         # every request still validates its own buffers and participates in the digest.
+        if window is not None and initialized and (len(window.members) != world_size
+                                                   or window.members[rank] != dist.get_rank()):
+            raise AffineTransferExecutionError('the window was created over a different group than the transfer')
         plans = [request.plan for request in requests]
-        indexed = _indexed_operations(plans, endpoints, budget, element_size)
+        window_locations = None if window is None else _window_locations(requests, offsets)
+        indexed = _indexed_operations(plans, endpoints, budget, element_size, window_locations, hosts)
         digests = {}
         for plan in plans:
             if id(plan) not in digests:
                 digests[id(plan)] = plan_digest(plan, endpoints, budget, element_size)
-        if window is not None and initialized and (len(window.members) != world_size
-                                                   or window.members[rank] != dist.get_rank()):
-            raise AffineTransferExecutionError('the window was created over a different group than the transfer')
-        window_locations = None if window is None else _window_locations(requests, offsets)
         if window is not None:
             # Options changed after the window was made are checked here, where a refusal is collective.
             _check_window_options(window.puts, window.pack_bytes)
@@ -1561,11 +1625,14 @@ class PreparedTransfer:
         else the tensors the handle holds, which catches a buffer re-pointed in place (``.data = ...``).
         One small all-gather then refuses, on every process and before any data moves, if a buffer
         moved or changed shape, or the window's ``puts`` or ``pack_bytes`` changed, on any process, or
-        if the processes are not running the same handle for the same time. Prepare the batch again after a refusal. ``check=False`` skips that collective,
-        for a caller that already guarantees all three; every process must pass the same ``check``.
-        The aliases between buffers, and which local copies are dropped because their source and target
-        are the same memory, were decided at prepare too, so ``check=False`` cannot see that a moved
-        buffer changed them.
+        if the processes are not running the same handle for the same time. Prepare the batch again after
+        a refusal. ``check=False`` skips that collective, for a caller that already guarantees all three;
+        every process must pass the same ``check``. The aliases between buffers, and which local copies
+        are dropped because their source and target are the same memory, were decided at prepare too, so
+        ``check=False`` cannot see that a moved buffer changed them.
+
+        A run after ``release_staging`` first allocates the staging again and rebuilds its views. With
+        ``check``, a process that cannot refuses on every process; without it, that process raises alone.
 
         A run with window copies anywhere in the group ends with a group barrier, and without ``check``
         every run also starts with one, so owners and copiers never overlap on a window shard.
@@ -1574,6 +1641,9 @@ class PreparedTransfer:
         # Views of a moved buffer may not even build, and the check refuses the run anyway: skip restaging.
         moved = self._moved(requests) if check else 0
         if self._released and not moved:
+            if check and requests is not None:
+                # The check passed for these buffers, not for what the held requests' dicts point at now.
+                self._requests = tuple(requests)
             try:
                 self._restage()
             except Exception as caught:
@@ -1636,14 +1706,19 @@ class PreparedTransfer:
             local = torch.tensor([self._identity, self._runs, moved, failed], dtype=torch.int64, device=self._device)
             seen = torch.empty((self._world_size, 4), dtype=torch.int64, device=self._device)
             dist.all_gather(list(seen.unbind(0)), local, group=self._group)
-            decisions = seen.cpu().tolist()
-            if any(row[3] for row in decisions):
-                failed = 1
-            elif any(row[2] for row in decisions):
-                moved = 1
-            elif len({(row[0], row[1]) for row in decisions}) != 1:
-                raise AffineTransferExecutionError('processes are not running the same prepared transfer for the '
-                                                   'same time; no data moved')
+            # The decision is taken on the device, so a run whose buffers did not move pays no host
+            # round-trip: only a refusal reads the gathered rows back. The scalar read below is that
+            # round-trip's floor, since Python must know whether to raise before it can do anything else.
+            refused = seen[:, 3].any() | seen[:, 2].any() | (seen[:, :2] != seen[0, :2]).any()
+            if refused.item():
+                decisions = seen.cpu().tolist()
+                if any(row[3] for row in decisions):
+                    failed = 1
+                elif any(row[2] for row in decisions):
+                    moved = 1
+                elif len({(row[0], row[1]) for row in decisions}) != 1:
+                    raise AffineTransferExecutionError('processes are not running the same prepared transfer for the '
+                                                       'same time; no data moved')
         if failed:
             raise AffineTransferExecutionError('a process could not rebuild the released staging; '
                                                'no data moved')

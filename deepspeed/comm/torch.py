@@ -671,8 +671,8 @@ class TorchBackend(Backend):
         from torch.distributed._symmetric_memory import enable_symm_mem_for_group
         return enable_symm_mem_for_group(group_name)
 
-    def symm_mem_rendezvous(self, numel, dtype, group=None, backend=None):
-        """Allocate ``numel`` elements every member of ``group`` can address, and exchange handles.
+    def symm_mem_empty(self, numel, dtype, backend=None):
+        """Allocate ``numel`` elements that ``symm_mem_rendezvous`` can then share with a group.
 
         ``backend`` selects torch's symmetric-memory backend, which is process-wide and fixed by the first
         allocation in the process.
@@ -684,15 +684,23 @@ class TorchBackend(Backend):
         if not (hasattr(symm_mem, 'empty') and hasattr(symm_mem, 'rendezvous')):
             raise RuntimeError(f"symmetric memory allocation is not available in torch {torch.__version__}")
         device = get_accelerator().current_device_name()
-        if backend is not None:
-            if backend == 'NCCL' and not hasattr(symm_mem, 'put_signal'):
-                raise RuntimeError(f"NCCL symmetric-memory puts need a newer torch. "
-                                   f"Current version: {torch.__version__}")
-            if symm_mem.get_backend(device) != backend:
-                symm_mem.set_backend(backend)
+        if backend is not None and symm_mem.get_backend(device) != backend:
+            symm_mem.set_backend(backend)
+        return symm_mem.empty(numel, dtype=dtype, device=device)
+
+    def symm_mem_rendezvous(self, buffer, group=None):
+        """Exchange handles of ``buffer`` with every member of ``group``; collective."""
+        import torch.distributed._symmetric_memory as symm_mem
         group = group if group is not None else torch.distributed.group.WORLD
-        buffer = symm_mem.empty(numel, dtype=dtype, device=device)
-        return buffer, symm_mem.rendezvous(buffer, group.group_name)
+        return symm_mem.rendezvous(buffer, group.group_name)
+
+    def symm_mem_has_puts(self):
+        """Whether this torch build exposes symmetric-memory put and signal operations."""
+        try:
+            import torch.distributed._symmetric_memory as symm_mem
+        except ImportError:
+            return False
+        return hasattr(symm_mem, 'put_signal') and hasattr(symm_mem, 'wait_signal')
 
     def symm_mem_handle_at(self, buffer, byte_offset, nbytes, group=None):
         """A handle for ``nbytes`` at ``byte_offset`` of a rendezvoused ``buffer``, made by this process alone.

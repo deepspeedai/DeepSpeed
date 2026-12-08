@@ -238,42 +238,6 @@ class TestB2Transfer(DistributedTest):
         with pytest.raises(AffineTransferExecutionError, match='batch schedule'):
             execute_transfers(requests, endpoints, torch.float32)
 
-    @pytest.mark.parametrize('failure', [KeyError('chunk'), TypeError('chunk')], ids=['whitelisted', 'unexpected'])
-    def test_a_copier_that_fails_on_one_process_refuses_everywhere(self, failure):
-        """A copier is caller code, and its errors are not the executor's to sort by kind.
-
-        A refusal keyed on which kind the caller raises would let one kind escape a lone process
-        while its peers wait, so every kind must reach the same collective refusal: this asserts
-        that all ranks see the collective outcome, and that rank 0's error kind never leaks.
-        """
-        _join_transfer_group()
-        rank = dist.get_rank()
-        source, target = _row_to_column(self.world_size)
-        full = _full(16, 16, torch.float32)
-        endpoints = TransferEndpoints(source={loc: loc
-                                              for loc in source.shard_shapes},
-                                      target={loc: loc
-                                              for loc in target.shard_shapes})
-        plan = plan_transfer(target, source)
-        requests = [
-            TransferRequest(
-                str(index), plan, {
-                    location: source.extract(full, location).contiguous()
-                    for location, process in endpoints.source.items() if process == rank
-                }, _targets(target, endpoints, torch.float32)) for index in range(4)
-        ]
-
-        def copier(pairs):
-            if rank == 0:
-                raise failure
-            return sequential_copies(list(pairs))
-
-        with pytest.raises(AffineTransferExecutionError, match='rejected the transfer batch'):
-            prepare_transfers(requests, endpoints, torch.float32, StagingBudget(1 << 20), copier=copier)
-        for request in requests:
-            for buffer in request.target_buffers.values():
-                assert torch.isnan(buffer).all().item()
-
 
 class TestB2Schedule(DistributedTest):
     world_size = 2
@@ -584,6 +548,58 @@ class TestB2Prepared(DistributedTest):
         for targets, target_map, full in other_checks:
             _assert_matches(targets, target_map, full + 1000.0)
 
+    @pytest.mark.parametrize('failure', [AssertionError('no'), OSError('io')])
+    def test_a_copier_that_fails_on_one_process_refuses_everywhere(self, failure):
+        """A copier is caller code, and its errors are not the executor's to sort by kind.
+
+        A refusal keyed on which kind the caller raises would let one kind escape a lone process
+        while its peers wait, so every kind must reach the same collective refusal: this asserts
+        that all ranks see the collective outcome, and that rank 0's error kind never leaks.
+        """
+        _join_transfer_group()
+        rank = dist.get_rank()
+        source, target = _row_to_column(self.world_size)
+        full = _full(16, 16, torch.float32)
+        endpoints = TransferEndpoints(source={loc: loc
+                                              for loc in source.shard_shapes},
+                                      target={loc: loc
+                                              for loc in target.shard_shapes})
+        plan = plan_transfer(target, source)
+        requests = [
+            TransferRequest(
+                str(index), plan, {
+                    location: source.extract(full, location).contiguous()
+                    for location, process in endpoints.source.items() if process == rank
+                }, _targets(target, endpoints, torch.float32)) for index in range(4)
+        ]
+
+        def copier(pairs):
+            if rank == 0:
+                raise failure
+            return sequential_copies(list(pairs))
+
+        with pytest.raises(AffineTransferExecutionError, match='rejected the transfer batch'):
+            prepare_transfers(requests, endpoints, torch.float32, StagingBudget(1 << 20), copier=copier)
+        for request in requests:
+            for buffer in request.target_buffers.values():
+                assert torch.isnan(buffer).all().item()
+
+        fail_restage = False
+
+        def restage_copier(pairs):
+            if fail_restage and rank == 0:
+                raise failure
+            return sequential_copies(list(pairs))
+
+        prepared = prepare_transfers(requests, endpoints, torch.float32, StagingBudget(64), copier=restage_copier)
+        prepared.release_staging()
+        fail_restage = True
+        with pytest.raises(AffineTransferExecutionError, match='could not rebuild the released staging'):
+            prepared.run()
+        for request in requests:
+            for buffer in request.target_buffers.values():
+                assert torch.isnan(buffer).all().item()
+
 
 def _window_batch(window, placement, dtype):
     """A row-to-column batch whose sources, targets, both or neither are carved from ``window``."""
@@ -658,13 +674,25 @@ class TestWindowTransfer(DistributedTest):
             pytest.skip('symmetric memory needs a CUDA or XPU device')
         _join_transfer_group()
         dtype = torch.bfloat16
-        # One rank passes a direction the check refuses, so it raises locally after the first gather; the
-        # refusal protocol then makes every rank raise the window's refusal together instead of one rank
-        # raising alone and leaving its peers waiting in the next collective.
+        # Each rank would make itself the copier, so both would write every target.
+        window = TransferWindow(1 << 20, direction='pull' if dist.get_rank() == 0 else 'push')
+        endpoints, request, _, _, _ = _window_batch(window, 'both_pull', dtype)
+        with pytest.raises(AffineTransferExecutionError, match='disagree'):
+            prepare_transfers([request], endpoints, dtype, window=window)
+        for buffer in request.target_buffers.values():
+            assert buffer.isnan().all(), 'a refused batch must not write'
+
+    def test_an_invalid_window_option_on_one_rank_refuses_everywhere(self):
+        if get_accelerator().device_name() not in ('cuda', 'xpu'):
+            pytest.skip('symmetric memory needs a CUDA or XPU device')
+        _join_transfer_group()
+        rank = dist.get_rank()
         with pytest.raises(AffineTransferExecutionError, match='refused the window') as refused:
-            TransferWindow(1 << 20, direction='pull' if dist.get_rank() == 0 else 'diagonal')
-        # The cause is the rank-local check that found the bad option, not the collective refusal.
-        assert "window direction must be 'pull' or 'push'" in str(refused.value.__cause__)
+            TransferWindow(1 << 20, direction='pull' if rank == 0 else 'diagonal')
+        if rank == 0:
+            assert refused.value.__cause__ is None
+        else:
+            assert "window direction must be 'pull' or 'push'" in str(refused.value.__cause__)
 
     @pytest.mark.parametrize('failure', [RuntimeError('map'), OSError('map')], ids=['whitelisted', 'unexpected'])
     def test_a_one_shot_refuses_whole_before_data_moves_when_a_map_fails_on_one_rank(self, failure):
@@ -677,7 +705,7 @@ class TestWindowTransfer(DistributedTest):
         if get_accelerator().device_name() not in ('cuda', 'xpu'):
             pytest.skip('symmetric memory needs a CUDA or XPU device')
         _join_transfer_group()
-        rank, world_size = dist.get_rank(), dist.get_world_size()
+        rank = dist.get_rank()
         dtype = torch.bfloat16
         window = TransferWindow(1 << 20)
         endpoints, request, _, _, _ = _window_batch(window, 'both_pull', dtype)
@@ -691,7 +719,7 @@ class TestWindowTransfer(DistributedTest):
                 raise failure
             return real_peer(self, process, dtype)
 
-        with mock.patch.object(TransferWindow, 'peer', side_effect=peer):
+        with mock.patch.object(TransferWindow, 'peer', new=peer):
             with pytest.raises(AffineTransferExecutionError, match='rejected the transfer batch'):
                 execute_transfers([request], endpoints, dtype, StagingBudget(), window=window)
         for buffer in request.target_buffers.values():
@@ -711,19 +739,20 @@ class TestWindowTransfer(DistributedTest):
         for buffer in request.target_buffers.values():
             assert buffer.isnan().all(), 'a refused batch must not write'
 
-    def test_a_process_that_cannot_allocate_the_window_stops_every_process(self):
+    @pytest.mark.parametrize('failing_rank', [0, 1])
+    def test_a_process_that_cannot_allocate_the_window_stops_every_process(self, failing_rank):
         if get_accelerator().device_name() not in ('cuda', 'xpu'):
             pytest.skip('symmetric memory needs a CUDA or XPU device')
         _join_transfer_group()
         rank = dist.get_rank()
 
-        def out_of_memory(numel, dtype, group=None, backend=None):
+        def out_of_memory(numel, dtype, backend=None):
             raise RuntimeError('out of memory for the window')
 
         with mock.patch.object(dist,
-                               'symm_mem_rendezvous',
-                               new=out_of_memory if rank == 0 else dist.symm_mem_rendezvous):
-            with pytest.raises(AffineTransferExecutionError, match='refused the window before it was built'):
+                               'symm_mem_empty',
+                               new=out_of_memory if rank == failing_rank else dist.symm_mem_empty):
+            with pytest.raises(AffineTransferExecutionError, match='could not allocate the window'):
                 TransferWindow(1 << 20)
 
     def test_a_shard_is_window_memory_after_its_window_is_dropped(self):
@@ -752,9 +781,9 @@ class TestWindowTransfer(DistributedTest):
         dtype, rank = torch.bfloat16, dist.get_rank()
         window = TransferWindow(1 << 20)
         endpoints, request, _, _, _ = _window_batch(window, 'both_pull', dtype)
-        # One rank holds a window and the other holds none, so the two disagree about the batch's mapping.
-        with pytest.raises(AffineTransferExecutionError, match='disagree'):
+        with pytest.raises(AffineTransferExecutionError, match='rejected the transfer batch') as refused:
             prepare_transfers([request], endpoints, dtype, window=window if rank == 0 else None)
+        assert 'some processes only' in str(refused.value.__cause__ or refused.value)
         for buffer in request.target_buffers.values():
             assert buffer.isnan().all(), 'a refused batch must not write'
 
@@ -1009,6 +1038,45 @@ class TestWindowAcrossHosts(DistributedTest):
         assert stats.sent_bytes == 0 and stats.mapped_bytes == 4 * 16 * 2
         for location, tensor in target.items():
             assert torch.equal(tensor, rows.extract(logical, location))
+
+    def test_cross_host_window_without_put_signal_falls_back_for_auto_and_staged(self):
+        if get_accelerator().device_name() != 'cuda':
+            pytest.skip('a window across hosts needs CUDA')
+        _join_transfer_group()
+        dtype, rank = torch.bfloat16, dist.get_rank()
+        with mock.patch('deepspeed.checkpoint.affine_transfer_executor.socket.gethostname',
+                        return_value=f'host{rank // 2}'), mock.patch('deepspeed.comm.symm_mem_mapped_peers',
+                                                                     return_value=[
+                                                                         rank // 2 * 2, rank // 2 * 2 + 1
+                                                                     ]), mock.patch('deepspeed.comm.symm_mem_has_puts',
+                                                                                    return_value=False):
+            with pytest.raises(AffineTransferExecutionError, match='could not allocate the window') as refused:
+                TransferWindow(1 << 20, puts=True)
+            assert 'newer torch' in str(refused.value.__cause__)
+
+            staged_window = TransferWindow(1 << 20, puts=False)
+            auto_window = TransferWindow(1 << 20, puts='auto')
+        assert staged_window.puts is False
+        assert auto_window.puts is False
+        rows = contiguous_split_map((16, 16), [4] * 4, 0)
+        shifted = TransferEndpoints({location: location
+                                     for location in range(4)},
+                                    {location: (location + 2) % 4
+                                     for location in range(4)})
+        plan = plan_transfer(rows, rows, PlanBudget())
+        full = _full(16, 16, dtype)
+        source = {rank: auto_window.tensor((4, 16), dtype)}
+        source[rank].copy_(rows.extract(full, rank))
+        target = {(rank + 2) % 4: auto_window.tensor((4, 16), dtype).fill_(UNWRITTEN)}
+        with mock.patch.object(TransferWindow, 'AUTO_PUT_BYTES', 4 * 16 * 2):
+            stats = execute_transfers([TransferRequest('rows', plan, source, target)],
+                                      shifted,
+                                      dtype,
+                                      StagingBudget(16),
+                                      window=auto_window)
+        assert stats.sent_bytes > 0 and stats.mapped_bytes == 0
+        for location, tensor in target.items():
+            assert torch.equal(tensor, rows.extract(full, location))
 
 
 class TestB2DisjointEndpoints(DistributedTest):
