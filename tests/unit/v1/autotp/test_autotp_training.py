@@ -1430,6 +1430,95 @@ def test_replicated_kv_gradient_fallback_spans_the_whole_window(monkeypatch, ten
         reducer.set_accumulation_state(is_boundary=True, defer_allowed=False)
 
 
+def test_replicated_kv_gradient_fallback_reduces_a_cleared_gradient_whole(monkeypatch):
+    """A non-local window clears param.grad every micro-batch; reduce each one whole.
+
+    BF16_Optimizer (immediate_grad_update=False) zeroes the same tensor in place before each
+    backward. With the tensor hook skipped, the fallback sees only this micro-batch's rows.
+    """
+    import deepspeed.module_inject.layers as layers_module
+
+    param = nn.Parameter(torch.zeros(4, 1))
+    param.grad = torch.zeros(4, 1)
+    calls = []
+
+    def fake_all_reduce(tensor, group=None):
+        calls.append(tensor.shape)
+        tensor.mul_(2)
+
+    monkeypatch.setattr(layers_module, "_all_reduce_replicated_kv_rows", fake_all_reduce)
+    reducer = _ReplicatedKvGradReducer(param, kv_start=2, group=None)
+    try:
+        for local in (1.0, 2.0):
+            # BF16 zeroes in place after the prologue; only this micro-batch's rows remain.
+            reducer.set_accumulation_state(is_boundary=False, defer_allowed=False, gradient_is_local=False)
+            param.grad.zero_()
+            param.grad[2:] += local
+            reducer.post_accumulate_hook()
+            torch.testing.assert_close(param.grad[2:], torch.full((2, 1), 2 * local))
+        assert calls == [(2, 1), (2, 1)]
+    finally:
+        reducer.set_accumulation_state(is_boundary=True, defer_allowed=False)
+
+
+def test_replicated_kv_gradient_clears_the_snapshot_across_a_non_local_window(monkeypatch):
+    """A local window after a non-local one must not reuse the earlier snapshot."""
+    import deepspeed.module_inject.layers as layers_module
+
+    param = nn.Parameter(torch.zeros(4, 1))
+    param.grad = torch.zeros(4, 1)
+    monkeypatch.setattr(layers_module, "_all_reduce_replicated_kv_rows", lambda tensor, group=None: tensor.mul_(2))
+    reducer = _ReplicatedKvGradReducer(param, kv_start=2, group=None)
+    try:
+        for is_local, local in ((True, 1.0), (False, 2.0), (True, 3.0)):
+            reducer.set_accumulation_state(is_boundary=False, defer_allowed=False, gradient_is_local=is_local)
+            param.grad.zero_()
+            param.grad[2:] += local
+            reducer.post_accumulate_hook()
+            torch.testing.assert_close(param.grad[2:], torch.full((2, 1), 2 * local))
+    finally:
+        reducer.set_accumulation_state(is_boundary=True, defer_allowed=False)
+
+
+def _remove_kv_tensor_hooks(engine):
+    removed = 0
+    for reducer in engine._replicated_kv_reducers:
+        hooks = getattr(reducer.param, "_backward_hooks", None) or {}
+        for key, hook in list(hooks.items()):
+            if getattr(hook, "__self__", None) is reducer:
+                del hooks[key]
+                removed += 1
+    assert removed == len(engine._replicated_kv_reducers)
+    return removed
+
+
+def test_replicated_kv_gradient_boundary_only_deferred_window(monkeypatch):
+    """A boundary-only window must not reuse the previous window's reentrant state."""
+    import deepspeed.module_inject.layers as layers_module
+
+    param = nn.Parameter(torch.zeros(4, 1))
+    param.grad = torch.zeros(4, 1)
+    monkeypatch.setattr(layers_module, "_all_reduce_replicated_kv_rows", lambda tensor, group=None: tensor.mul_(2))
+    reducer = _ReplicatedKvGradReducer(param, kv_start=2, group=None)
+    try:
+        # Window 1: a deferred partial followed by the boundary.
+        reducer.set_accumulation_state(is_boundary=False, defer_allowed=True)
+        param.grad[2:] += 1.0
+        reducer.post_accumulate_hook()
+        reducer.set_accumulation_state(is_boundary=True, defer_allowed=True)
+        reducer.post_accumulate_hook()
+        torch.testing.assert_close(param.grad[2:], torch.full((2, 1), 2.0))
+
+        # Window 2: its only backward is the boundary; the tensor is cleared in place.
+        param.grad.zero_()
+        param.grad[2:] += 2.0
+        reducer.set_accumulation_state(is_boundary=True, defer_allowed=True)
+        reducer.post_accumulate_hook()
+        torch.testing.assert_close(param.grad[2:], torch.full((2, 1), 4.0))
+    finally:
+        reducer.set_accumulation_state(is_boundary=True, defer_allowed=False)
+
+
 @contextmanager
 def _count_kv_gradient_all_reduces(kv_rows, hidden):
     """Count the K/V-row all-reduces issued by the fused c_attn gradient hook.
@@ -1731,6 +1820,9 @@ class TestGPTBigCodeMultiQueryAccumulation(DistributedTest):
         ds_config[model_dtype] = {"enabled": True}
         try:
             engine, _, _, _ = deepspeed.initialize(model=build_model(), config=ds_config)
+            from deepspeed.runtime.bf16_optimizer import BF16_Optimizer
+
+            assert isinstance(engine.optimizer, BF16_Optimizer)
             for step_batches in batches:
                 with _count_kv_gradient_all_reduces(kv_rows, hidden) as counts:
                     for input_ids in step_batches:
@@ -1740,12 +1832,97 @@ class TestGPTBigCodeMultiQueryAccumulation(DistributedTest):
                 # bf16 with fp32 accumulation stores earlier micro-batches outside param.grad,
                 # so the K/V reduce must stay per micro-batch.
                 assert counts == {"weight": 4, "bias": 4}, counts
+                assert engine._replicated_kv_reducers
+                assert all(reducer._gradient_is_local is False for reducer in engine._replicated_kv_reducers)
 
                 c_attn = engine.module.transformer.h[0].attn.c_attn
                 kv_on_ranks = [None] * dist.get_world_size()
                 dist.all_gather_object(kv_on_ranks, c_attn.weight.detach()[-kv_rows:].float().cpu())
                 for kv in kv_on_ranks[1:]:
                     torch.testing.assert_close(kv, kv_on_ranks[0], atol=1e-2, rtol=1e-2)
+        finally:
+            reset_tp_model_init_state()
+
+    @pytest.mark.world_size(2)
+    def test_bf16_fallback_matches_hook_losses(self):
+        """BF16_Optimizer fallback and tensor-hook paths must agree on the same data."""
+        skip_on_device()
+        assert dist.get_world_size() == 2
+        transformers = pytest.importorskip("transformers")
+        from deepspeed.runtime.bf16_optimizer import BF16_Optimizer
+
+        hidden, heads, gas, steps, lr = 32, 4, 2, 2, 0.5
+        kv_rows = 2 * (hidden // heads)
+        device = torch.device(get_accelerator().current_device_name())
+
+        def build_model():
+            torch.manual_seed(0)
+            config = transformers.GPTBigCodeConfig(vocab_size=64,
+                                                   n_positions=32,
+                                                   n_embd=hidden,
+                                                   n_layer=2,
+                                                   n_head=heads,
+                                                   multi_query=True,
+                                                   attn_pdrop=0.0,
+                                                   resid_pdrop=0.0,
+                                                   embd_pdrop=0.0)
+            return transformers.GPTBigCodeForCausalLM(config).to(dtype=torch.bfloat16)
+
+        batches = [[
+            torch.randint(0, 64, (2, 16), generator=torch.Generator().manual_seed(step * gas + micro)).to(device)
+            for micro in range(gas)
+        ] for step in range(steps)]
+        ds_config = {
+            "train_micro_batch_size_per_gpu": 2,
+            "gradient_accumulation_steps": gas,
+            "optimizer": {
+                "type": "SGD",
+                "params": {
+                    "lr": lr,
+                },
+            },
+            "gradient_clipping": 0.0,
+            "zero_allow_untested_optimizer": True,
+            "data_types": {
+                "grad_accum_dtype": "fp32"
+            },
+            "tensor_parallel": {
+                "autotp_size": 2,
+            },
+            "zero_optimization": {
+                "stage": 1,
+            },
+            "bf16": {
+                "enabled": True,
+            },
+        }
+
+        def run(fallback):
+            engine, _, _, _ = deepspeed.initialize(model=build_model(), config=ds_config)
+            assert isinstance(engine.optimizer, BF16_Optimizer)
+            if fallback:
+                _remove_kv_tensor_hooks(engine)
+            losses = []
+            counts_per_step = []
+            for step_batches in batches:
+                with _count_kv_gradient_all_reduces(kv_rows, hidden) as counts:
+                    for input_ids in step_batches:
+                        loss = engine(input_ids=input_ids, labels=input_ids).loss
+                        engine.backward(loss)
+                        engine.step()
+                        losses.append(loss.item())
+                counts_per_step.append(dict(counts))
+            assert all(reducer._gradient_is_local is False for reducer in engine._replicated_kv_reducers)
+            engine.destroy()
+            reset_tp_model_init_state()
+            return torch.tensor(losses), counts_per_step
+
+        try:
+            hook_losses, _ = run(fallback=False)
+            fallback_losses, fallback_counts = run(fallback=True)
+            torch.testing.assert_close(fallback_losses, hook_losses, rtol=1e-4, atol=1e-6)
+            for counts in fallback_counts:
+                assert counts == {"weight": 4, "bias": 4}, counts
         finally:
             reset_tp_model_init_state()
 

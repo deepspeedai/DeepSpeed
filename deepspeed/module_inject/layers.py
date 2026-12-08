@@ -1520,8 +1520,8 @@ class _ReplicatedKvGradReducer:
     since its previous call: reducing the whole accumulated gradient again would scale earlier
     micro-batches once per later backward.
 
-    When the engine allows deferred reduction, both hooks leave the local partial in place and
-    the boundary hook reduces the window's rows once.
+    With deferral, the boundary hook reduces the window's rows once. The fallback reduces each
+    micro-batch whole only when param.grad is not cumulative.
     """
 
     def __init__(self, param, kv_start, group):
@@ -1534,21 +1534,26 @@ class _ReplicatedKvGradReducer:
         self._boundary_reduced = False
         self._accumulation_boundary = True
         self._defer_allowed = False
+        # Pipelines never publish engine state; their param.grad is cumulative.
+        self._gradient_is_local = True
 
-    def set_accumulation_state(self, is_boundary, defer_allowed):
+    def set_accumulation_state(self, is_boundary, defer_allowed, gradient_is_local=True):
         """Record the engine's accumulation state for this backward.
 
         State lives on each reducer, so two engines in one process do not overwrite each other.
         Deferred windows drop the snapshot at non-boundary backwards; the fallback keeps it so
-        each row is reduced once.
+        each row is reduced once. ``gradient_is_local`` is the engine's cumulative-window flag.
         """
         self._accumulation_boundary = is_boundary
         self._defer_allowed = defer_allowed
+        self._gradient_is_local = gradient_is_local
         self._tensor_hook_ran = False
-        if defer_allowed and not is_boundary:
+        # A non-local window, like a new deferred window, has no cumulative baseline yet.
+        if not gradient_is_local or (defer_allowed and not is_boundary):
             self._grad = None
             self._kv = None
-            self._boundary_reduced = False
+        # A new backward starts a new boundary sequence; reentrant hooks set it again.
+        self._boundary_reduced = False
 
     def tensor_hook(self, grad):
         self._tensor_hook_ran = True
@@ -1556,18 +1561,24 @@ class _ReplicatedKvGradReducer:
             return grad
         return _sum_replicated_kv_gradient(grad, self.kv_start, self.group)
 
+    def _save_snapshot(self, grad, kv_grad):
+        if self._gradient_is_local:
+            # Keep the cumulative baseline; non-local windows start each backward fresh.
+            self._grad = grad
+            self._kv = kv_grad.clone()
+
     def _reduce_new_kv_rows(self, grad, kv_grad, use_delta):
-        if use_delta and self._grad is grad and self._kv is not None:
+        can_delta = use_delta and self._grad is grad and self._kv is not None
+        if can_delta:
             delta = kv_grad - self._kv
         else:
             delta = kv_grad.clone()
         _all_reduce_replicated_kv_rows(delta, self.group)
-        if use_delta and self._grad is grad and self._kv is not None:
+        if can_delta:
             kv_grad.copy_(self._kv + delta)
         else:
             kv_grad.copy_(delta)
-        self._grad = grad
-        self._kv = kv_grad.clone()
+        self._save_snapshot(grad, kv_grad)
 
     def post_accumulate_hook(self, *_unused):
         # Both hook forms leave the gradient on the parameter; the pre-2.1
@@ -1597,10 +1608,11 @@ class _ReplicatedKvGradReducer:
             # The tensor hook already summed this micro-batch before it was accumulated.
             # Snapshot it so a later fallback micro-batch subtracts only its own rows.
             self._tensor_hook_ran = False
-            self._grad = grad
-            self._kv = kv_grad.clone()
+            self._save_snapshot(grad, kv_grad)
         else:
-            self._reduce_new_kv_rows(grad, kv_grad, use_delta=True)
+            # Non-local paths clear or move param.grad every micro-batch; reduce it whole
+            # instead of subtracting a snapshot it no longer contains.
+            self._reduce_new_kv_rows(grad, kv_grad, use_delta=self._gradient_is_local)
 
 
 class FusedModuleWrapper:
