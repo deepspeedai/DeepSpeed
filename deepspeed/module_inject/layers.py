@@ -6,6 +6,7 @@
 import logging
 import torch
 import re
+import weakref
 from deepspeed import comm as dist
 from deepspeed.comm import pg_utils
 from torch import nn
@@ -1529,7 +1530,7 @@ class _ReplicatedKvGradReducer:
         self.kv_start = kv_start
         self.group = group
         self._tensor_hook_ran = False
-        self._grad = None
+        self._grad_ref = None
         self._kv = None
         self._boundary_reduced = False
         self._accumulation_boundary = True
@@ -1556,7 +1557,7 @@ class _ReplicatedKvGradReducer:
         # A fresh non-cumulative backward, a new deferred window, or a switch back to a
         # cumulative window has no reusable baseline yet.
         if (not gradient_accumulates or not was_accumulating or (defer_allowed and not is_boundary)):
-            self._grad = None
+            self._grad_ref = None
             self._kv = None
         # A new backward starts a new boundary sequence; reentrant hooks set it again.
         self._boundary_reduced = False
@@ -1568,13 +1569,14 @@ class _ReplicatedKvGradReducer:
         return _sum_replicated_kv_gradient(grad, self.kv_start, self.group)
 
     def _save_snapshot(self, grad, kv_grad):
-        # Keep this backward's baseline for reentrant hooks; a non-cumulative window clears
-        # it at the next set_accumulation_state.
-        self._grad = grad
+        # Keep this backward's identity for reentrant hooks without extending the full
+        # gradient's lifetime; a non-cumulative window clears it at the next backward.
+        self._grad_ref = weakref.ref(grad)
         self._kv = kv_grad.clone()
 
     def _reduce_new_kv_rows(self, grad, kv_grad, use_delta):
-        can_delta = use_delta and self._grad is grad and self._kv is not None
+        grad_snapshot = self._grad_ref() if self._grad_ref is not None else None
+        can_delta = use_delta and grad_snapshot is grad and self._kv is not None
         if can_delta:
             delta = kv_grad - self._kv
         else:
@@ -1593,7 +1595,7 @@ class _ReplicatedKvGradReducer:
         if grad is None:
             self._tensor_hook_ran = False
             self._reduced_in_backward = False
-            self._grad = None
+            self._grad_ref = None
             self._kv = None
             self._boundary_reduced = False
             return
@@ -1602,7 +1604,7 @@ class _ReplicatedKvGradReducer:
             if not self._accumulation_boundary:
                 # Only the boundary reduces; keep this window's local partial for it.
                 self._tensor_hook_ran = False
-                self._grad = None
+                self._grad_ref = None
                 self._kv = None
                 return
             # Reentrant checkpoints can run this hook more than once; reduce the delta so each

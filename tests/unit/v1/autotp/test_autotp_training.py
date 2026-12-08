@@ -1520,6 +1520,31 @@ def test_replicated_kv_gradient_cumulative_non_local_window_uses_the_delta(monke
         reducer.set_accumulation_state(is_boundary=True, defer_allowed=False)
 
 
+def test_replicated_kv_gradient_snapshot_does_not_keep_the_full_gradient_alive(monkeypatch):
+    """The reentrant snapshot keeps the small K/V copy, not the whole fused gradient."""
+    import gc
+    import weakref
+    import deepspeed.module_inject.layers as layers_module
+
+    param = nn.Parameter(torch.zeros(4, 1))
+    param.grad = torch.zeros(4, 1)
+    monkeypatch.setattr(layers_module, "_all_reduce_replicated_kv_rows", lambda tensor, group=None: tensor.mul_(2))
+    reducer = _ReplicatedKvGradReducer(param, kv_start=2, group=None)
+    try:
+        reducer.set_accumulation_state(is_boundary=False, defer_allowed=False, gradient_accumulates=False)
+        param.grad[2:] += 1.0
+        grad_ref = weakref.ref(param.grad)
+        reducer.post_accumulate_hook()
+        assert grad_ref() is not None
+
+        param.grad = None
+        gc.collect()
+        assert grad_ref() is None
+        assert reducer._kv is not None
+    finally:
+        reducer.set_accumulation_state(is_boundary=True, defer_allowed=False)
+
+
 def _remove_kv_tensor_hooks(engine):
     removed = 0
     for reducer in engine._replicated_kv_reducers:
@@ -1968,11 +1993,12 @@ class TestGPTBigCodeMultiQueryAccumulation(DistributedTest):
 
     @pytest.mark.world_size(2)
     def test_coalesce_grad_reduction_keeps_fallback_cumulative(self):
-        """coalesce_grad_reduction() keeps param.grad cumulative for the fallback."""
+        """coalesce_grad_reduction() fallback must match a single-device K/V gradient."""
         skip_on_device()
         assert dist.get_world_size() == 2
         transformers = pytest.importorskip("transformers")
         hidden, heads, gas = 32, 4, 2
+        kv_rows = 2 * (hidden // heads)
         device = torch.device(get_accelerator().current_device_name())
 
         def build_model():
@@ -2011,28 +2037,27 @@ class TestGPTBigCodeMultiQueryAccumulation(DistributedTest):
             },
         }
 
-        def run(fallback):
+        reference = build_model().to(device)
+        for input_ids in batches:
+            loss = reference(input_ids=input_ids, labels=input_ids).loss
+            (loss / gas).backward()
+        reference_kv_grad = reference.transformer.h[0].attn.c_attn.weight.grad[hidden:].clone()
+
+        try:
             engine, _, _, _ = deepspeed.initialize(model=build_model(), config=ds_config)
-            if fallback:
-                _remove_kv_tensor_hooks(engine)
-            losses = []
+            _remove_kv_tensor_hooks(engine)
             with engine.coalesce_grad_reduction():
                 for micro, input_ids in enumerate(batches):
                     engine.set_gradient_accumulation_boundary(micro == gas - 1)
                     loss = engine(input_ids=input_ids, labels=input_ids).loss
                     engine.backward(loss)
-                    losses.append(loss.item())
+                c_attn = engine.module.transformer.h[0].attn.c_attn
+                kv_grad = c_attn.weight.grad[-kv_rows:].detach().clone()
             assert engine._replicated_kv_reducers
             assert all(reducer._gradient_accumulates is True for reducer in engine._replicated_kv_reducers)
+            torch.testing.assert_close(kv_grad, reference_kv_grad)
             engine.step()
             engine.destroy()
-            reset_tp_model_init_state()
-            return torch.tensor(losses)
-
-        try:
-            hook_losses = run(fallback=False)
-            fallback_losses = run(fallback=True)
-            torch.testing.assert_close(fallback_losses, hook_losses, rtol=1e-4, atol=1e-6)
         finally:
             reset_tp_model_init_state()
 
