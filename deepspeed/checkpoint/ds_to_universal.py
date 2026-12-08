@@ -20,8 +20,12 @@ import tqdm
 
 from deepspeed.checkpoint import DeepSpeedCheckpoint
 from deepspeed.checkpoint import (
+    DS_VERSION,
     OPTIMIZER_STATE_DICT,
     ZERO_STAGE,
+    ZERO3_SUB_GROUP_PARAMS,
+    PARAM_GROUP_PARAM_NAMES,
+    BUFFER_NAMES,
     BASE_OPTIMIZER_STATE,
     SINGLE_PARTITION_OF_FP32_GROUPS,
     PARAM_GROUPS,
@@ -138,23 +142,24 @@ def extract_zero_shards(dir, ds_checkpoint, indices_3D):
     universal_checkpoint_info = ds_checkpoint.get_checkpoint_info(UNIVERSAL_CHECKPOINT_INFO)
     pipeline_replicated_params = universal_checkpoint_info.get(PIPELINE_REPLICATED_PARAMETER_PATTERNS, [])
 
-    # dict
+    # dict of this rank's optimizer state, keyed by the saved group (param) id
     state_groups = optim_sd[BASE_OPTIMIZER_STATE]["state"]
-    # list
+    # list indexed by group id
     fp32_groups = optim_sd[SINGLE_PARTITION_OF_FP32_GROUPS]
-    param_groups_cnt = len(state_groups)
 
-    for param_group_id in range(param_groups_cnt):
+    # The names each of this rank's optimizer groups holds, so the loaders can match groups by membership.
+    group_param_names = {}
+    # Every group has fp32 weights, but Adam state exists only after the first step, and only on a rank that owns
+    # a fragment of the group -- e.g. not on the wider of several DP ranks for a group whose parameter is one
+    # element. Such a group is missing from state_groups, so only fp32 is written for it.
+    for param_group_id, fp32_group in enumerate(fp32_groups):
+        flat_state = dict(fp32=fp32_group)
+        group_state = state_groups.get(param_group_id, {})
+        for state_key in ("exp_avg", "exp_avg_sq", "step"):
+            if state_key in group_state:
+                flat_state[state_key] = group_state[state_key]
 
-        flat_state = dict(
-            exp_avg=state_groups[param_group_id]["exp_avg"],
-            exp_avg_sq=state_groups[param_group_id]["exp_avg_sq"],
-            fp32=fp32_groups[param_group_id],
-        )
-
-        if "step" in state_groups[param_group_id]:
-            flat_state["step"] = state_groups[param_group_id]["step"]
-
+        group_param_names[param_group_id] = list(param_slice_mappings[param_group_id].keys())
         for name, fragment_mapping in param_slice_mappings[param_group_id].items():
             if pp_index > 0 and any(re.match(pattern, name) for pattern in pipeline_replicated_params):
                 # Skip tied weights that are replicated in first and last pp stages
@@ -163,6 +168,8 @@ def extract_zero_shards(dir, ds_checkpoint, indices_3D):
             for state_key in flat_state.keys():
                 dump_param_fragment(dir, tp_index, dp_index, state_key, flat_state[state_key], name,
                                     fragment_mapping.start, fragment_mapping.numel)
+
+    return pp_index, optim_sd[BASE_OPTIMIZER_STATE][PARAM_GROUPS], group_param_names
 
 
 def extract_zero_shards_stage3(optim_files_grid,
@@ -375,6 +382,11 @@ def merge_tp_slices(uc_info, dir, slice_dir, tp_degree, name_and_shapes):
         slices = _merge_zero_shards(slice_base_path, state, tp_degree, per_tp_shapes)
         final_path = os.path.join(param_base_path, f"{state}.pt")
 
+        if not slices:
+            # ZeRO creates Adam state only on the first step, and none for parameters that never
+            # received a gradient, so there may be nothing to merge for this state.
+            continue
+
         ckpt_dict = {}
         if matched_affine_map is not None:
             # The pieces say where every element of the parameter lives, so none of the
@@ -484,13 +496,12 @@ def merge_tp_slices(uc_info, dir, slice_dir, tp_degree, name_and_shapes):
             param = torch.cat(merged_chunks, dim=partition_dim)
             ckpt_dict[SUB_PARAM_SHAPE] = normalized_subparam_shape
         else:
-            if not slices:
-                # ZeRO does not materialize optimizer state for parameters that have
-                # never received a gradient. Their model state is copied separately
-                # below, so there is no optimizer tensor to merge here.
-                continue
             cat_dim = 1 if get_matched_pattern(parameters_with_row_parallelism, name) else 0
-            param = torch.cat(slices, dim=cat_dim)
+            if len(slices) == 1:
+                # cat rejects a 0-D tensor, such as a scalar parameter.
+                param = slices[0]
+            else:
+                param = torch.cat(slices, dim=cat_dim)
             ckpt_dict[CAT_DIM] = cat_dim
 
         if get_matched_pattern(vocabulary_parameters, name):
@@ -559,7 +570,7 @@ def _extract_zero_shard_files(args, ds_checkpoint, temp_dir):
                           range(ds_checkpoint.dp_degree)))
 
     do_work = partial(extract_zero_shards, temp_dir, ds_checkpoint)
-    _do_parallel_work(do_work, _3d_range_list, args.num_extract_workers)
+    return _do_parallel_work(do_work, _3d_range_list, args.num_extract_workers)
 
 
 def _extract_zero_shard_files_stage3(args,
@@ -1017,22 +1028,78 @@ def _group_per_tp_shapes(slice_shapes_by_tp, pp_degree, tp_degree):
     return {name: [d.get(name) for d in per_tp] for name in all_names}
 
 
-def _save_optimizer_state(args, ds_checkpoint):
+def _get_pipeline_layer_buffers(input_folder, mp_rank_files):
+    """The persistent buffers of every pipeline stage, keyed by tensor-parallel rank.
+
+    A pipeline checkpoint keeps the module state, buffers included, in per-layer files rather than the
+    mp_rank files. The universal loader reads buffers only from an mp_rank file, which any target rank may
+    pick regardless of its stage, so each TP rank's buffers are gathered from all stages. Layer files saved
+    without a model-parallel axis are keyed by None.
+    """
+    layer_files = []
+    for path in glob.glob(os.path.join(input_folder, 'layer_*-model_states.pt')):
+        match = re.fullmatch(r'layer_(\d+)(?:-model_(\d+))?-model_states\.pt', os.path.basename(path))
+        if match:
+            tp_index = int(match.group(2)) if match.group(2) is not None else None
+            layer_files.append((int(match.group(1)), tp_index, path))
+    if not layer_files:
+        return {}
+
+    # The engine records each stage's persistent buffer names, named as the PipelineModule names them.
+    buffer_names = set()
+    for f in mp_rank_files:
+        buffer_names.update(torch.load(f, map_location='cpu', weights_only=False).get(BUFFER_NAMES) or ())
+
+    buffers = {}
+    for layer_index, tp_index, path in sorted(layer_files, key=lambda item: item[:2]):
+        layer_sd = torch.load(path, map_location='cpu', weights_only=False)
+        for key, tensor in layer_sd.items():
+            name = f'{layer_index}.{key}'
+            if name in buffer_names:
+                buffers.setdefault(tp_index, {})[name] = tensor
+    return buffers
+
+
+def _save_optimizer_state(args, ds_checkpoint, extracted_groups):
     sharded_states = [BASE_OPTIMIZER_STATE, PARAM_SLICE_MAPPINGS, SINGLE_PARTITION_OF_FP32_GROUPS]
     sd = ds_checkpoint.get_zero_checkpoint_state(pp_index=0, tp_index=0, dp_index=0)
 
     optim_sd = sd[OPTIMIZER_STATE_DICT]
     output_sd = {k: v for k, v in optim_sd.items() if k not in sharded_states}
-    output_sd[PARAM_GROUPS] = optim_sd[BASE_OPTIMIZER_STATE][PARAM_GROUPS]
+
+    # Each pipeline stage runs its own optimizer, whose groups may carry their own settings, so keep every
+    # stage's groups along with the parameter names each holds; a loader matches its groups by those names.
+    stage_param_groups = {}
+    stage_group_names = {}
+    for pp_index, param_groups, group_param_names in extracted_groups:
+        stage_param_groups[pp_index] = param_groups
+        group_names = stage_group_names.setdefault(pp_index, {})
+        for group_id, names in group_param_names.items():
+            group_names.setdefault(group_id, set()).update(names)
+    output_sd[PARAM_GROUPS] = []
+    output_sd[PARAM_GROUP_PARAM_NAMES] = []
+    for pp_index in sorted(stage_param_groups):
+        for group_id, param_group in enumerate(stage_param_groups[pp_index]):
+            output_sd[PARAM_GROUPS].append(param_group)
+            output_sd[PARAM_GROUP_PARAM_NAMES].append(sorted(stage_group_names[pp_index].get(group_id, ())))
     zero_output_folder = os.path.join(args.output_folder, "zero")
     output_file_path = os.path.join(zero_output_folder, "optimizer_state.pt")
     _save_checkpoint(output_file_path, output_sd)
 
 
-def _save_optimizer_state_stage3(args, optim_files):
+def _save_optimizer_state_stage3(args, optim_files, model_files):
     sd = torch.load(optim_files[0], map_location=torch.device('cpu'), weights_only=False)
     output_sd = sd[OPTIMIZER_STATE_DICT]
     output_sd[PARAM_GROUPS] = output_sd[OPTIMIZER_STATE_DICT][PARAM_GROUPS]
+    # A loader matches its own parameter groups to the source's fp32 sub-groups by parameter name, not by
+    # position, so record which names each sub-group holds; the steps live in this same file, keyed by id.
+    output_sd[ZERO3_SUB_GROUP_PARAMS] = {
+        sub_group_id: list(sub_group_shape.keys())
+        for sub_group_id, sub_group_shape in enumerate(_parse_model_states_stage3(model_files))
+    }
+    # ZeRO-3 keeps the version beside its optimizer state rather than in it; ZeRO-1/2 targets require it.
+    if sd.get(DS_VERSION):
+        output_sd[DS_VERSION] = sd[DS_VERSION]
     zero_output_folder = os.path.join(args.output_folder, "zero")
     output_file_path = os.path.join(zero_output_folder, "optimizer_state.pt")
     _save_checkpoint(output_file_path, output_sd)
@@ -1213,7 +1280,7 @@ def main(args):
                                     if autoep_expert_file_type == 'autoep' else {})
 
         print('*** 1. Extracting ZeRO fragments')
-        _extract_zero_shard_files(args, ds_checkpoint, temp_dir)
+        extracted_groups = _extract_zero_shard_files(args, ds_checkpoint, temp_dir)
 
         print('*** 2. Merging slices .....')
         _merge_tp_slice_files(args,
@@ -1269,20 +1336,27 @@ def main(args):
             print('    No AutoEP layers found, skipping')
 
         print('*** 3. Saving common optimizer states')
-        _save_optimizer_state(args, ds_checkpoint)
+        _save_optimizer_state(args, ds_checkpoint, extracted_groups)
 
         if not args.keep_temp_folder:
             shutil.rmtree(temp_dir, ignore_errors=True)
 
-        # Copy mp* files into output folder, injecting AutoEP metadata into UNIVERSAL_CHECKPOINT_INFO
-        for f in ds_checkpoint.mp_rank_files:
-            if autoep_metadata is not None:
-                # Load -> update with AutoEP metadata -> save
+        pipeline_buffers = _get_pipeline_layer_buffers(args.input_folder, ds_checkpoint.mp_rank_files)
+
+        # Copy mp* files into output folder, injecting AutoEP metadata into UNIVERSAL_CHECKPOINT_INFO and a
+        # pipeline checkpoint's persistent buffers into the module state, where a universal load reads them.
+        for mp_index, f in enumerate(ds_checkpoint.mp_rank_files):
+            if autoep_metadata is not None or pipeline_buffers:
+                # Load -> update -> save
                 mp_sd = torch.load(f, map_location=torch.device('cpu'), weights_only=False)
-                if UNIVERSAL_CHECKPOINT_INFO not in mp_sd:
-                    mp_sd[UNIVERSAL_CHECKPOINT_INFO] = {}
-                mp_sd[UNIVERSAL_CHECKPOINT_INFO][EXPERT_PARAMETER_PATTERNS] = [r'\.experts\.w[123]$']
-                mp_sd[UNIVERSAL_CHECKPOINT_INFO][AUTOEP_LAYERS_KEY] = autoep_metadata
+                if autoep_metadata is not None:
+                    if UNIVERSAL_CHECKPOINT_INFO not in mp_sd:
+                        mp_sd[UNIVERSAL_CHECKPOINT_INFO] = {}
+                    mp_sd[UNIVERSAL_CHECKPOINT_INFO][EXPERT_PARAMETER_PATTERNS] = [r'\.experts\.w[123]$']
+                    mp_sd[UNIVERSAL_CHECKPOINT_INFO][AUTOEP_LAYERS_KEY] = autoep_metadata
+                if pipeline_buffers and mp_sd.get('module') is None:
+                    tp_index = mp_index % ds_checkpoint.tp_degree
+                    mp_sd['module'] = pipeline_buffers.get(tp_index, pipeline_buffers.get(None, {}))
                 out_path = os.path.join(args.output_folder, os.path.basename(f))
                 torch.save(mp_sd, out_path)
             else:
@@ -1361,7 +1435,7 @@ def main(args):
             _consolidate_zero3_autoep_expert_states(args.output_folder, model_files, optim_files)
 
         print('*** 3. Saving common optimizer states')
-        _save_optimizer_state_stage3(args, optim_files)
+        _save_optimizer_state_stage3(args, optim_files, model_files)
 
         if not args.keep_temp_folder:
             shutil.rmtree(temp_dir, ignore_errors=True)

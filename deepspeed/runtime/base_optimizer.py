@@ -384,10 +384,27 @@ class ZeROOptimizer(DeepSpeedOptimizer):
         assert os.path.isfile(
             optim_state_path), f'{optim_state_path} containing optimizer global state is missing! Cannot proceed.'
         optim_sd = torch.load(optim_state_path, weights_only=False)
+
+        from deepspeed.checkpoint.constants import DS_VERSION, OPTIMIZER_STATE_DICT
+        from deepspeed.checkpoint.universal_checkpoint import (load_universal_optimizer_step,
+                                                               match_universal_param_groups,
+                                                               resolve_universal_optimizer_step,
+                                                               universal_groups_without_moments)
+        target_group_param_names = [[self.param_names[lp] for lp in lp_group] for lp_group in lp_groups]
+        matched_param_groups = match_universal_param_groups([set(names) for names in target_group_param_names],
+                                                            optim_sd['param_groups'], optim_sd, checkpoint_dir)
+        # Preload only in-memory ZeRO-3 steps here; ZeRO-1/2 sources store step.pt per parameter and
+        # read owned steps during fragment loading below, so avoid scanning every step.pt on every rank.
+        is_zero3_source = bool(optim_sd.get(OPTIMIZER_STATE_DICT, {}).get('state'))
+        global_steps = load_universal_optimizer_step(optim_sd, checkpoint_dir, ()) if is_zero3_source else {}
+        if is_zero3_source and not optim_sd.get(DS_VERSION):
+            raise ValueError(f"{optim_state_path} was converted from ZeRO-3 by a ds_to_universal that did not record "
+                             f"{DS_VERSION}; convert the source checkpoint again to load it into ZeRO-1/2.")
+        universal_groups_without_moments(checkpoint_dir, target_group_param_names, global_steps)
+
         self._load_global_state(optim_sd)
 
-        for i, (param_group,
-                loaded_param_group) in enumerate(zip(self.optimizer.param_groups, optim_sd['param_groups'])):
+        for i, (param_group, loaded_param_group) in enumerate(zip(self.optimizer.param_groups, matched_param_groups)):
             # We have an assumption that all params in the same param_group have the same keys
             opt_keys = set()
             steps = []
@@ -403,9 +420,33 @@ class ZeROOptimizer(DeepSpeedOptimizer):
                     steps.append(step)
 
             hp_param = param_group['params'][0]
-            assert all(step == steps[0] for step in steps), f"Steps {steps} are not equal"
-            if steps[0] is not None:
-                self.optimizer.state[hp_param]['step'] = steps[0]
+            saved_steps = [step for step in steps if step is not None]
+            if saved_steps and not all(step == saved_steps[0] for step in saved_steps):
+                raise ValueError(
+                    "Cannot restore universal checkpoint: parameters sharing one optimizer step counter have "
+                    f"different saved steps ({[int(s) for s in saved_steps]}).")
+
+            # Validate ZeRO-3 source steps for the whole group on every rank so parameters with differing
+            # saved steps cannot silently collapse onto one flat group counter.
+            group_step = resolve_universal_optimizer_step(global_steps,
+                                                          target_group_param_names[i]) if global_steps else None
+
+            if saved_steps:
+                step_to_restore = saved_steps[0]
+            elif opt_keys:
+                # A rank that owns this group's moments but whose source is ZeRO-3 (no per-parameter
+                # step.pt) takes the step the source recorded for the parameters this group owns. A rank
+                # with no fragment for the group has no local optimizer state at all, so it must not be
+                # seeded here: writing only a step would leave an incomplete state entry the optimizer
+                # cannot consume at the next step.
+                step_to_restore = group_step
+            else:
+                step_to_restore = None
+
+            if step_to_restore is not None:
+                # The optimizer advances step in place, so give each group its own copy of the restored step.
+                self.optimizer.state[hp_param]['step'] = step_to_restore.clone() if torch.is_tensor(
+                    step_to_restore) else step_to_restore
 
             map_to_flat_opt_states(hp_param, lp_groups[i], self.optimizer.state, opt_keys)
 
@@ -415,7 +456,8 @@ class ZeROOptimizer(DeepSpeedOptimizer):
                 param_group[key] = value
 
             # The restored group settings decide where step belongs, so place it after them.
-            place_restored_optimizer_step(self.optimizer.state[hp_param], hp_param, param_group)
+            if step_to_restore is not None:
+                place_restored_optimizer_step(self.optimizer.state[hp_param], hp_param, param_group)
 
     def report_ipg_memory_usage(self, tag, param_elems, dtype=None):
         dtypes = self.ipg_buckets.keys() if dtype is None else [dtype]

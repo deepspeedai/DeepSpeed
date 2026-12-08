@@ -499,6 +499,7 @@ def test_zero3_restore_extracts_ep_rank_before_zero_partition(tmp_path, monkeypa
     }, checkpoint_dir / "fp32.pt")
     param = _target_param(placement, full.shape, 1)
     param.ds_zero_partition_group_name = "ep"
+    param.ds_numel = expected_local.numel()
     partition_group = object()
     optimizer = SimpleNamespace(
         _get_param_partition_group=lambda _: partition_group,
