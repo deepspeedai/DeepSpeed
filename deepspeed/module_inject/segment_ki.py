@@ -26,6 +26,7 @@ the same pattern serves every family that lays out its MLP as
 gate_proj/up_proj/down_proj.
 """
 
+import inspect
 from dataclasses import dataclass
 from typing import List
 
@@ -1211,6 +1212,20 @@ def install_decode_attention(model: torch.nn.Module,
 # ─── Fused residual-add + RMSNorm in the decoder-layer forward ───
 
 
+def _detect_child_cache_kwarg(child, default_kwarg: str) -> str:
+    """Return the cache keyword name expected by ``child.forward`` (``cache``
+    on Transformers >= 5.24, otherwise ``default_kwarg``)."""
+    fn = (getattr(child, "_ki_orig_attn_forward", None) or getattr(child, "_ki_orig_gdn_forward", None)
+          or getattr(child, "forward", None))
+    if fn is None:
+        return default_kwarg
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return default_kwarg
+    return "cache" if "cache" in params else default_kwarg
+
+
 def _fused_norm_layer_forward(self,
                               hidden_states,
                               position_embeddings,
@@ -1227,9 +1242,11 @@ def _fused_norm_layer_forward(self,
     plain add for the same reason. Attention and MLP are called unchanged,
     so attention-level patches (decode_attn / grouped_linear) still apply."""
     # Transformers >= 5.24 passes `cache=` instead of `past_key_values=`;
-    # normalize it up front so both the fused path and the positional fallback
-    # to `_ki_orig_layer_forward` work across Transformers versions without
-    # triggering duplicate `cache` arguments.
+    # normalize it up front for the positional fallback to
+    # `_ki_orig_layer_forward` and dispatch to child attention using the
+    # child's expected cache keyword so native Transformers >= 5.24 children
+    # keep receiving `cache=`.
+    use_cache_kwarg = "cache" in kwargs
     past_key_values = kwargs.pop("cache", past_key_values)
     if (hidden_states.shape[1] > 1 or hidden_states.dtype is not torch.bfloat16 or not hidden_states.is_contiguous()
             or getattr(self, "_ki_norm_op", None) is None or torch.is_grad_enabled()):
@@ -1246,19 +1263,21 @@ def _fused_norm_layer_forward(self,
     hidden_states = self.input_layernorm(hidden_states)
 
     if self.block_type == "linear_attention":
+        cache_kwarg = getattr(self, "_ki_child_cache_kwarg", "cache" if use_cache_kwarg else "cache_params")
         hidden_states = self.linear_attn(
             hidden_states=hidden_states,
-            cache_params=past_key_values,
             attention_mask=attention_mask,
+            **{cache_kwarg: past_key_values},
             **kwargs,
         )
     else:
+        cache_kwarg = getattr(self, "_ki_child_cache_kwarg", "cache" if use_cache_kwarg else "past_key_values")
         hidden_states, _ = self.self_attn(
             hidden_states=hidden_states,
             attention_mask=attention_mask,
             position_ids=position_ids,
-            past_key_values=past_key_values,
             position_embeddings=position_embeddings,
+            **{cache_kwarg: past_key_values},
             **kwargs,
         )
 
@@ -1295,6 +1314,13 @@ def install_fused_norm(model: torch.nn.Module, kernel_op) -> int:
             continue
         if getattr(module, "_ki_orig_layer_forward", None) is None:
             module._ki_orig_layer_forward = module.forward
+        if module.block_type == "linear_attention":
+            child = getattr(module, "linear_attn", None)
+            default_kwarg = "cache_params"
+        else:
+            child = getattr(module, "self_attn", None)
+            default_kwarg = "past_key_values"
+        module._ki_child_cache_kwarg = _detect_child_cache_kwarg(child, default_kwarg)
         module._ki_norm_op = kernel_op
         module.forward = _fused_norm_layer_forward.__get__(module, type(module))
         patched += 1
