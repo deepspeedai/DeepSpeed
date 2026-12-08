@@ -1075,7 +1075,8 @@ def _validate_qwen3_5_decode_attention(module) -> bool:
     - Uses supported head_dim in (64, 128, 256)
     - Has 2x-wide gated query layout: q_out == 2 * o_in
     - Integer head counts matching projection shapes
-    - GQA ratio divides the kernel's 16 warps-per-block split
+    - Integer GQA ratio (any value; the kernel maps warps to KV chunks, not to
+      query heads per KV head)
     - Config layer_types is 'full_attention' if specified
     """
     projections = [getattr(module, name, None) for name in ("q_proj", "k_proj", "v_proj", "o_proj")]
@@ -1099,7 +1100,7 @@ def _validate_qwen3_5_decode_attention(module) -> bool:
     num_kv_heads = kv_out // head_dim
     if num_q_heads * head_dim * 2 != q_out or num_kv_heads * head_dim != kv_out:
         return False
-    if num_kv_heads == 0 or 16 % (num_q_heads // num_kv_heads) != 0:
+    if num_kv_heads == 0 or num_q_heads % num_kv_heads != 0:
         return False
 
     layer_types = getattr(getattr(module, "config", None), "layer_types", None)
