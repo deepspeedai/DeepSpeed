@@ -737,10 +737,20 @@ class TestSegkiRefreshDispatcher:
         # two carriers share op_a (same handle injected on several modules),
         # one carries op_b — op_a must be called exactly once
         model = self._model_with_ops(op_a, op_a, op_b, op_attr=op_attr)
-        model[1]._ki_attn_op = op_a
-        model[2]._ki_norm_op = op_b
         segki_refresh(model)
         assert refreshed == [op_a, op_b]
+
+    def test_shared_handle_across_attributes_is_refreshed_once(self):
+        from types import SimpleNamespace
+        from deepspeed.module_inject.segment_ki import segki_refresh
+
+        refreshed = []
+        op = SimpleNamespace(refresh_weights=lambda: refreshed.append(True))
+        model = self._model_with_ops(op, op, op_attr="_ki_attn_op")
+        model[0]._ki_qkv_op = op
+        model[1]._ki_norm_op = op
+        segki_refresh(model)
+        assert refreshed == [True]
 
     def test_stateless_handle_is_skipped(self):
         from deepspeed.module_inject.segment_ki import segki_refresh

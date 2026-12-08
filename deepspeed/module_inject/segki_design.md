@@ -39,11 +39,11 @@ deepspeed/runtime/rollout/hybrid_engine_rollout.py   engine: prefill/graph/conti
 
 ## 2. The contracts (in order of authority)
 
-### 2.1 The opbuilder interface — 10 exposed methods
+### 2.1 The opbuilder interface — 11 exposed methods
 
 Every `m.def` in the `.cu` file is a contract method: **11 unique names in
 12 bindings** (`decode_attn` is bound twice — a 9-arg simplified overload
-and the full 17-arg binding). Internal kernels (the gemv/gemm variants the
+and the full 18-arg binding). Internal kernels (the gemv/gemm variants the
 dispatcher routes to) are **not** exposed — routing is the dispatcher's job
 and other backends must not see internal kernels leak through the boundary.
 
@@ -57,7 +57,7 @@ and other backends must not see internal kernels leak through the boundary.
 | `gdn_recurrent_step` | compute | in-place recurrent update (TP=1 path; FLA wins at TP) |
 | `decode_step_graph` | compute | single-token full step incl. argmax (b=1) |
 | `repeat_qk`, `silu_mul` | glue | have `hasattr` eager fallbacks |
-| `capabilities` | mgmt | backend capability report (dtype/batch limits, §2.2) |
+| `capabilities` | mgmt | backend capability report (supported dtypes, grouped-batch limit, feature flags) |
 | `refresh_weights` | mgmt | drop backend-owned derived-state caches after an in-place weight sync (§2.4); optional — a stateless backend omits it |
 
 A backend porting segKI implements these methods — nothing else is the contract.
@@ -90,12 +90,12 @@ weight identity/pointer. In-place syncs keep keys valid while values change.
 The mechanism to drop stale ones is single-trigger, two-tier by which side of
 the opbuilder boundary the cache lives on:
 
-- **Python-side caches** (`_ki_*` module attributes): each injector registers
-  a refresh callback **on the module it injects into, at injection time** —
-  registration co-located with cache creation, so a new injection path
-  *structurally cannot* forget its refresh logic. Module-level (not
-  model-level): lifecycle automatic (callbacks die with the module), zero
-  added cost (`segki_refresh` already walks `model.modules()`).
+- **Python-side caches** (`_ki_*` module attributes): `segki_refresh()`
+  currently deletes a centralized list of cache attributes while walking
+  `model.modules()`. Module-level refresh callback registration is proposed
+  in #9109 but is not implemented yet. That proposal would co-locate
+  registration with cache creation and tie callback lifetime to the module,
+  avoiding the need to maintain a separate cache-name list.
 - **Backend-side caches** (inside the compiled extension): invisible to the
   Python registry by design — reaching in would expose internal state. The
   backend owns them and implements a uniform `refresh_weights()` opbuilder
@@ -112,7 +112,7 @@ the opbuilder boundary the cache lives on:
 over both tiers. Known interim flaws, both tracked:
 
 - the current centralized cache-name list vs distributed installers (the bug
-  class #9109 fixes with the registered callbacks above);
+  class #9109 proposes to fix with registered callbacks);
 - continuous-batching graphs bake derived-tensor addresses; the interim fix
   releases the graph on refresh (option (a)); option (b) — address-stable
   in-place refill — aligns better with the end state.
@@ -157,7 +157,7 @@ c. an accelerator-specific library;
 d. a portable kernel language such as Triton or TileLang.
 
 Accelerator owners pick the most appropriate way per op — the contract (§2.1)
-only fixes the 10 exposed methods, not how they are built.
+only fixes the 11 exposed methods, not how they are built.
 
 External components (libraries, frameworks) are legitimate **only in "bring
 your own pointers" mode**: they may lend math, never take ownership of state
@@ -239,19 +239,43 @@ conv1d) must stay replicated — AutoTP specs mark them `partition_type:
 "skip"`; a guard raises if they are sharded. Per-rank in_proj sharding (the
 better TP efficiency end state) retires this guard.
 
-### 3.7 Injection is model-agnostic: structural discovery and admission checks
+### 3.7 Injection: structural discovery and explicit admission checks
 
-Installers discover candidates by structural signatures rather than model
-names. Admission checks currently vary by path: GLU discovery verifies SiLU
-activation; decode-attention installation checks `config.layer_types` when
-present, but accepts a structural match when it is absent; GDN discovery
-and installation do not perform a config-identity check. Fused-norm
-installation checks the supported `block_type` values.
+**Design direction:** organize injection around reusable segment protocols,
+minimizing model-family-specific knowledge. Each installer should own an
+explicit admission contract and invoke the corresponding validator before
+replacing a forward. The validator checks compatibility with that forward's
+segment semantics and layout, not merely whether a backend kernel can run.
+Multiple model classes may share a validator when they obey the same segment
+contract; a distinct forward contract may need a different validator.
+
+Model-specific knowledge should be concentrated in adapters or registration
+entries rather than scattered through generic installation logic. The
+installer performs validation and binding; the opbuilder remains responsible
+for the backend operator interface. Attention's class registry is a current
+conservative admission mechanism, not the intended final abstraction boundary.
+This direction does not require nested validator wrappers or imply that a
+uniform segment-protocol admission interface is already implemented.
+
+**Current implementation:** admission checks vary by path. GLU and GDN discovery use structural
+signatures; GLU also verifies SiLU activation, while GDN discovery and
+installation do not perform a config-identity check. Fused-norm installation
+checks the supported `block_type` values.
+
+Decode attention instead requires an exact class match in
+`SUPPORTED_ATTENTION`: currently `Qwen3_5Attention` and
+`Qwen3_5MoeAttention`, when available in Transformers. Unknown classes,
+including unregistered subclasses, remain native even if their structure
+matches. Registered classes must also pass the validator's projection,
+head-dimension and GQA checks, including `q_out == 2 * o_in` for the gated
+query layout. When both `config.layer_types` and `layer_idx` are present,
+the layer must be declared `full_attention`; their absence does not bypass
+the class or shape checks.
 
 These checks are not a universal semantic-identity guarantee. Same-shaped
 blocks with different semantics are not necessarily rejected.
 
-Design policy: a structural match establishes a candidate, not semantic
+**Admission policy:** a structural match establishes a candidate, not semantic
 equivalence. For each new model family, inspect its segment semantics,
 add an appropriate identity check where needed, and require greedy parity
 (§6) before treating its structural matches as supported.
@@ -277,29 +301,29 @@ answered it differently:
   policies (`model_implementations/<family>/`) instantiate a DeepSpeed-native
   implementation and map checkpoint parameters into it. Model knowledge is
   explicit, one policy directory per family.
-- **segKI**: no model list at all. Injection discovers segments by structural
-  signature, with path-specific admission checks (§3.7), and
-  replaces forwards in place; model knowledge is pushed down to per-segment
-  protocol contracts.
+- **segKI**: replaces forwards in place using per-segment protocols.
+  GLU/GDN discovery is structural; decode attention uses an explicit
+  supported-class registry plus structural validation (§3.7). Model-family
+  knowledge is therefore not entirely absent from admission.
 
 | dimension | V1 | V2 | segKI |
 |---|---|---|---|
-| model→kernel mapping | user dict / hardcoded class tables | per-family policy directory (model rebuilt) | segment structural discovery (model-name-free) |
+| model→kernel mapping | user dict / hardcoded class tables | per-family policy directory (model rebuilt) | segment discovery + explicit attention class registry |
 | intrusion | replaces module classes | no injection: native impl + param mapping | in-place forward swap, modules untouched |
 | weight layout | reshaped to fused layout at inject | checkpoint engine maps into native impl | checkpoint layout preserved; derivation internal (§3.2) |
 | relation to training | inference-only | inference-only | dual train/rollout, no phase switches (§3.8); storage-agnostic + refresh |
 | portability | CUDA-centric builders | torch-op composites, fairly portable | opbuilder contract + executable reference + `hasattr` degradation |
-| cost of a new model | one replacement table / user config | one policy directory | near-zero if segments reused; new segment shape = reference-first kernel (§5) |
+| cost of a new model | one replacement table / user config | one policy directory | segment reuse; attention registration where required; new math = reference-first kernel (§5) |
 
 The essential difference is not the injection mechanism but the problem
 domain: V1/V2 are pure inference engines that load weights once — segKI lives
 in the RL train/rollout alternation, which is why it carries §2.3
 storage-agnosticity, §2.4 refresh, and the arena/reshard handshake at all.
 Conversely, V2's ragged continuous-batch scheduling is what segKI currently
-approximates with graph capture. segKI uses structural discovery with
-path-specific checks rather than V1's user-supplied injection policy;
-config declarations constrain admission only where an installer checks them
-(§3.7).
+approximates with graph capture. segKI uses per-segment discovery and
+admission checks rather than V1's user-supplied injection policy, including
+an explicit class registry for decode attention. Config declarations further
+constrain admission only where an installer checks them (§3.7).
 
 ### Possible evolution: declarative segment manifests (a possibility, not a plan)
 
@@ -315,7 +339,7 @@ types from the closed contract vocabulary, with pinned protocol versions.
 The key property would be a trust inversion: the declaration becomes the
 primary judgement, and structural discovery is demoted to verifying that
 declared segments look like what they claim (mismatch fails loudly). Models
-without a manifest keep the structural-only path unchanged — the manifest is
+without a manifest keep the existing admission checks unchanged — the manifest is
 a layer of determinism on top, not a new admission requirement.
 
 In lineage terms this borrows V2's knowledge management (explicit, curated,
@@ -335,9 +359,11 @@ admission, never correctness.
 ## 5. Agent extension guides
 
 ### Porting to a new accelerator (SYCL/XPU/...)
-1. Read the 7 `kernel_reference.py` functions — that is the entire math contract.
-2. Implement the 10 interface methods behind a builder
-   (`get_accelerator().create_op_builder(...)` discovery).
+1. Read the 7 `kernel_reference.py` functions and the separate executable
+   oracles for `gdn_recurrent_step` and `decode_step_graph` listed in §2.2.
+2. Implement the required methods from the 11-method interface (§2.1) behind
+   a builder, discovered via `get_accelerator().get_op_builder("FusedGLUBuilder")`.
+   The returned builder class is instantiated and loaded with `builder().load()`.
 3. Partial implementations are supported only where the installer or call
    site explicitly checks for the method. Missing methods do not
    universally fall back to eager execution.
@@ -360,15 +386,22 @@ admission, never correctness.
 4. No new `m.def` unless it joins the portable contract.
 
 ### Adding an injection path
-1. Installer sets `_ki_*` attributes on the target module.
-2. Register the path's refresh callback per #9109 (module-level) — the
-   centralized list is the bug class, do not extend it.
-3. Wire the `hasattr` eager fallback (composite path must keep autograd).
+1. Define the forward's segment admission contract and have the installer
+   invoke a corresponding validator before binding (§3.7). Reuse a validator
+   for compatible model classes; keep model-specific adaptation in adapters
+   or registration entries. Do not rely on structural similarity alone.
+2. Installer sets `_ki_*` attributes on the target module.
+3. Until #9109's module-level callback API is implemented, add any new
+   backend-handle attribute to `_INJECTION_MARKERS` and any Python-side
+   derived-weight cache attribute to `segki_refresh()`'s cache-name list.
+   Callback registration is the proposed replacement, not an available API.
+4. Wire the `hasattr` eager fallback (composite path must keep autograd).
 
 ### Adding a new model
-1. Audit its segment composition (§3.7): every segment type needs an
-   existing injection path. If all segments are known types, wiring is
-   config-only — no code.
+1. Audit its segment composition and each installer's admission rules
+   (§3.7). Reusing segment math does not guarantee config-only support:
+   a new decode-attention class requires explicit registration in
+   `SUPPORTED_ATTENTION` with a suitable validator, even if its shapes match.
 2. For each structural hit, verify semantic compatibility and inspect the
    admission checks actually implemented by that installer (§3.7). Do not
    assume a config-identity check exists; add one where needed.
@@ -376,7 +409,7 @@ admission, never correctness.
    linear-attention recurrence), that is a new op family: follow "Adding a
    kernel" above — reference first, kernel second, new `m.def`/opbuilder type
    only if it joins the portable contract.
-4. Gate support on greedy parity (§6) for the new family — structure granted
+4. Gate support on greedy parity (§6) for the new family — admission permits
    injection; parity confirms semantics.
 
 ## 6. Verification pyramid
