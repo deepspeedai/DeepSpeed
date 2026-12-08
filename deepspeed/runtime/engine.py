@@ -626,8 +626,10 @@ class DeepSpeedEngine(Module):
         if requested_tp_size <= 1 and self.mpu is not None and not isinstance(self.mpu, groups.TensorParallelGroups):
             # AutoTP disabled but the caller supplied an mpu with TP > 1; use its TP size so
             # validation compares against the layout the model was built with.
-            requested_tp_size = getattr(self.mpu, 'get_tensor_model_parallel_world_size',
-                                        lambda: self.mpu.get_model_parallel_world_size)()
+            if hasattr(self.mpu, 'get_tensor_model_parallel_world_size'):
+                requested_tp_size = self.mpu.get_tensor_model_parallel_world_size()
+            else:
+                requested_tp_size = self.mpu.get_model_parallel_world_size()
         if requested_tp_size > 1 and (mesh_device is not None or groups.mesh_device is not None):
             # The data parallel getters read groups.mesh_device before any mpu. A data/sequence parallel mesh
             # spans every rank, so its data parallel group would mix ranks that hold different TP shards.
