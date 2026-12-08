@@ -719,6 +719,69 @@ class TestInjectionInvariants:
         torch.testing.assert_close(out_patched.logits.float(), out_native.logits.float(), atol=2e-2, rtol=2e-2)
 
 
+class TestSegkiRefreshDispatcher:
+    """segki_refresh is a pure dispatcher over the refresh_weights opbuilder
+    contract (segki_design.md §2.4): it collects every injected opbuilder
+    handle and calls refresh_weights() on each — once per distinct handle,
+    skipping handles that do not implement the method (stateless backend).
+    It must never name a backend-internal hook."""
+
+    @staticmethod
+    def _model_with_ops(*ops, op_attr="_ki_gdn_op"):
+        root = torch.nn.Sequential(*(torch.nn.Linear(2, 2) for _ in ops))
+        for module, op in zip(root, ops):
+            setattr(module, op_attr, op)
+        return root
+
+    @pytest.mark.parametrize("op_attr",
+                             ["_ki_dual_op", "_ki_gdn_op", "_ki_attn_op", "_ki_qkv_op", "_ki_norm_op", "_ki_gemm_op"])
+    def test_calls_refresh_weights_on_every_distinct_handle(self, op_attr):
+        from deepspeed.module_inject.segment_ki import segki_refresh
+
+        refreshed = []
+
+        class _Op:
+
+            def refresh_weights(self):
+                refreshed.append(self)
+
+        op_a, op_b = _Op(), _Op()
+        # two carriers share op_a (same handle injected on several modules),
+        # one carries op_b — op_a must be called exactly once
+        model = self._model_with_ops(op_a, op_a, op_b, op_attr=op_attr)
+        segki_refresh(model)
+        assert refreshed == [op_a, op_b]
+
+    def test_shared_handle_across_attributes_is_refreshed_once(self):
+        from types import SimpleNamespace
+        from deepspeed.module_inject.segment_ki import segki_refresh
+
+        refreshed = []
+        op = SimpleNamespace(refresh_weights=lambda: refreshed.append(True))
+        model = self._model_with_ops(op, op, op_attr="_ki_attn_op")
+        model[0]._ki_qkv_op = op
+        model[1]._ki_norm_op = op
+        segki_refresh(model)
+        assert refreshed == [True]
+
+    def test_stateless_handle_is_skipped(self):
+        from deepspeed.module_inject.segment_ki import segki_refresh
+
+        class _StatelessOp:
+            pass
+
+        model = self._model_with_ops(_StatelessOp(), _StatelessOp())
+        segki_refresh(model)  # must not raise: no refresh_weights, nothing to refresh
+
+    def test_drops_python_side_caches(self):
+        from deepspeed.module_inject.segment_ki import segki_refresh
+
+        model = torch.nn.Sequential(torch.nn.Linear(2, 2))
+        model[0]._ki_tp_cat_w = torch.zeros(1)
+        segki_refresh(model)
+        assert not hasattr(model[0], "_ki_tp_cat_w")
+
+
 class TestLmHeadSplitsOverTheTensorParallelGroup(DistributedTest):
     """The vocab-parallel lm_head splits over the ranks that share hidden states."""
     world_size = 2
