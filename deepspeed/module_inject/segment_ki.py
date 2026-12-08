@@ -774,15 +774,15 @@ def segki_injected(model: torch.nn.Module) -> bool:
 
 
 def segki_refresh(model: torch.nn.Module) -> None:
-    """Drop every derived-weight cache after an in-place weight write.
+    """Drop or recompute every derived-weight cache after an in-place weight write.
 
     The injected forwards cache tensors derived from the weights (concat
-    groups, sliced conv weights, fp32 gate constants) keyed by weight
-    identity/pointer. An arena or reshard sync that updates weights in
-    place keeps those keys valid while the VALUES change, so the caches
-    would serve stale copies mixed with fresh direct reads. Call this
-    after every in-place weight update; a fresh injection rebuilds the
-    same state automatically.
+    groups, sliced conv weights, fp32 gate constants, fp32 Q/K RMSNorm
+    scales) keyed by weight identity/pointer. An arena or reshard sync that
+    updates weights in place keeps those keys valid while the VALUES change,
+    so the caches would serve stale copies mixed with fresh direct reads.
+    Call this after every in-place weight update; a fresh injection rebuilds
+    the same state automatically.
 
     Two tiers: Python-side ``_ki_*`` module attributes are deleted here;
     backend-side caches are left to each injected opbuilder, reached only
@@ -803,6 +803,12 @@ def segki_refresh(model: torch.nn.Module) -> None:
         for attr in ("_ki_tp_cat_w", "_ki_attn_cat_w", "_ki_conv_w_local", "_ki_gates_cache"):
             if hasattr(module, attr):
                 delattr(module, attr)
+        for cache_attr, norm_attr in (("_ki_q_norm_w", "q_norm"), ("_ki_k_norm_w", "k_norm")):
+            if module.__dict__.get(cache_attr) is not None:
+                norm = getattr(module, norm_attr, None)
+                norm_weight = getattr(norm, "weight", None)
+                if isinstance(norm_weight, torch.Tensor):
+                    setattr(module, cache_attr, (1.0 + norm_weight.detach().float()).contiguous())
         for attr in _INJECTION_MARKERS:
             backend_op = getattr(module, attr, None)
             if backend_op is not None and backend_op not in backend_ops:
