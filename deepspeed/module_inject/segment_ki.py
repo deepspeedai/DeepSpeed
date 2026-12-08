@@ -784,34 +784,42 @@ def segki_refresh(model: torch.nn.Module) -> None:
     Call this after every in-place weight update; a fresh injection rebuilds
     the same state automatically.
 
+    Two tiers: Python-side ``_ki_*`` module attributes are deleted here;
+    backend-side caches are left to each injected opbuilder, reached only
+    through its ``refresh_weights()`` contract method (see segki_design.md
+    §2.4). No backend-internal hook names appear in this file.
+
     NOTE: this explicit-call contract is PROVISIONAL — the final
     weight-sync handshake (automatic detection vs explicit call vs a
     redesigned cache scheme) is still under design; expect this entry
     point to change.
     """
+    global _BACKEND_GENERATION
+
     # Decode graphs that captured the dropped tensors key on this to recapture.
     model._ki_refresh_generation = getattr(model, "_ki_refresh_generation", 0) + 1
-    op = None
+    backend_ops = []
     for module in model.modules():
         for attr in ("_ki_tp_cat_w", "_ki_attn_cat_w", "_ki_conv_w_local", "_ki_gates_cache"):
             if hasattr(module, attr):
                 delattr(module, attr)
-                op = op if op is not None else getattr(module, "_ki_gdn_op", None)
         for cache_attr, norm_attr in (("_ki_q_norm_w", "q_norm"), ("_ki_k_norm_w", "k_norm")):
             if module.__dict__.get(cache_attr) is not None:
                 norm = getattr(module, norm_attr, None)
                 norm_weight = getattr(norm, "weight", None)
                 if isinstance(norm_weight, torch.Tensor):
                     setattr(module, cache_attr, (1.0 + norm_weight.detach().float()).contiguous())
-    # the GLU concat cache is process-wide in the backend; any injected
-    # backend handle reaches it. GLU-only models carry theirs on the MLP
-    # modules as _ki_dual_op (no GDN layers exist to hold _ki_gdn_op).
-    gdn_op = op or next((getattr(m, attr, None) for m in model.modules()
-                         for attr in ("_ki_gdn_op", "_ki_dual_op") if getattr(m, attr, None) is not None), None)
-    if gdn_op is not None and hasattr(gdn_op, "clear_glu_cat_cache"):
-        global _BACKEND_GENERATION
-        _BACKEND_GENERATION += 1
-        gdn_op.clear_glu_cat_cache()
+        for attr in _INJECTION_MARKERS:
+            backend_op = getattr(module, attr, None)
+            if backend_op is not None and backend_op not in backend_ops:
+                backend_ops.append(backend_op)
+    # Backend-side caches are the opbuilder's private state: the dispatcher
+    # only calls the refresh_weights() contract method on every injected
+    # opbuilder (a stateless backend omits it — nothing to refresh).
+    for backend_op in backend_ops:
+        if hasattr(backend_op, "refresh_weights"):
+            _BACKEND_GENERATION += 1
+            backend_op.refresh_weights()
 
 
 def _load_native_op():
@@ -1081,7 +1089,8 @@ def _validate_qwen3_5_decode_attention(module) -> bool:
     - Uses supported head_dim in (64, 128, 256)
     - Has 2x-wide gated query layout: q_out == 2 * o_in
     - Integer head counts matching projection shapes
-    - GQA ratio divides the kernel's 16 warps-per-block split
+    - Integer GQA ratio (any value; the kernel maps warps to KV chunks, not to
+      query heads per KV head)
     - Config layer_types is 'full_attention' if specified
     """
     projections = [getattr(module, name, None) for name in ("q_proj", "k_proj", "v_proj", "o_proj")]
@@ -1105,7 +1114,7 @@ def _validate_qwen3_5_decode_attention(module) -> bool:
     num_kv_heads = kv_out // head_dim
     if num_q_heads * head_dim * 2 != q_out or num_kv_heads * head_dim != kv_out:
         return False
-    if num_kv_heads == 0 or 16 % (num_q_heads // num_kv_heads) != 0:
+    if num_kv_heads == 0 or num_q_heads % num_kv_heads != 0:
         return False
 
     layer_types = getattr(getattr(module, "config", None), "layer_types", None)
