@@ -49,7 +49,8 @@ from deepspeed.runtime.fp16.unfused_optimizer import FP16_UnfusedOptimizer
 from deepspeed.runtime.bf16_optimizer import BF16_Optimizer
 
 from deepspeed.linear.optimized_linear import LoRAOptimizedLinear
-from deepspeed.module_inject.layers import GatherReplacedLayerParams, configure_tensor_parallel_runtime, collect_autotp_universal_checkpoint_info
+from deepspeed.module_inject.layers import (GatherReplacedLayerParams, configure_tensor_parallel_runtime,
+                                            collect_autotp_universal_checkpoint_info)
 from deepspeed.module_inject.auto_ep_folding import (clear_autoep_folding_gradient_corrected,
                                                      is_autoep_folding_gradient_corrected,
                                                      reduce_autoep_folding_gradient)
@@ -598,6 +599,15 @@ class DeepSpeedEngine(Module):
         self.lr_scheduler = None
 
         self._is_gradient_accumulation_boundary = None
+        self._replicated_kv_reducers = []
+        # Deferral is a per-window decision; see _backward_prologue.
+        self._replicated_kv_window = None
+        self._replicated_kv_boundaries = 0
+        self._replicated_kv_window_defer = False
+        # Whether the window stays in param.grad; the fallback uses the same answer.
+        self._replicated_kv_gradient_is_local = True
+        # coalesce_grad_reduction() keeps every backward's gradient on the parameter.
+        self._inside_coalesce_grad_reduction = False
         self.scale_wrt_gas = None
         self.losses = None
         self.mesh_device = mesh_device
@@ -640,6 +650,9 @@ class DeepSpeedEngine(Module):
             # Head counts were recorded against the whole model; the parameters are shards now.
             from deepspeed import resolve_per_head_muon_after_sharding
             resolve_per_head_muon_after_sharding(model)
+            self._replicated_kv_reducers = [
+                p._ds_replicated_kv_reducer for p in model.parameters() if hasattr(p, "_ds_replicated_kv_reducer")
+            ]
         self._configure_quantization(model)
         see_memory_usage("DeepSpeed Engine: After args sanity test", force=self.memory_breakdown())
         self._set_distributed_vars(args)
@@ -3317,11 +3330,44 @@ class DeepSpeedEngine(Module):
                                "have no tensor-parallel gradient all-reduce. Set requires_grad before "
                                "deepspeed.initialize instead of unfreezing them afterwards.")
 
+    def _compute_replicated_kv_gradient_is_local(self):
+        # The fallback and the deferral gate must agree on whether param.grad is cumulative.
+        stage = self.zero_optimization_stage()
+        optimizer = self.optimizer
+        if stage == ZeroStageEnum.disabled:
+            return not isinstance(optimizer, BF16_Optimizer) and not self.zero_use_cpu_optimizer()
+        return (stage == ZeroStageEnum.optimizer_states and isinstance(optimizer, DeepSpeedZeroOptimizer)
+                and not getattr(optimizer, "use_grad_accum_attribute", True) and not self.zero_use_cpu_optimizer()
+                and not self.zenflow)
+
     def _backward_prologue(self):
         if is_functorch_transforming():
             return
         self._start_timers(self.engine_timers.backward_timers)
         self._check_autotp_frozen_replicated_params()
+
+        if self._replicated_kv_reducers:
+            # Deferral is safe only when the whole window stays in param.grad. ZeRO-1 with a
+            # separate accumulation buffer, BF16_Optimizer, CPU/NVMe offload, and ZeRO-2/3
+            # move or reduce each micro-batch's gradient; no_sync and coalesced reduction delay
+            # the engine's own reduction. Latch the decision per actual accumulation boundary:
+            # mixing paths double-counts, and manual windows need not align with the configured
+            # accumulation length. The fallback reuses this signal; tensor identity is not enough.
+            is_boundary = self.is_gradient_accumulation_boundary()
+            window = self._replicated_kv_boundaries
+            if window != self._replicated_kv_window:
+                self._replicated_kv_window = window
+                gradient_is_local = self._compute_replicated_kv_gradient_is_local()
+                self._replicated_kv_window_defer = (gradient_is_local and self.gradient_accumulation_steps() > 1
+                                                    and self.managed_gradient_accumulation()
+                                                    and not self.inside_no_sync_ctxt and not self.pipeline_parallelism)
+                self._replicated_kv_gradient_is_local = gradient_is_local
+            defer_allowed = self._replicated_kv_window_defer and not self._inside_coalesce_grad_reduction
+            gradient_accumulates = (self._replicated_kv_gradient_is_local or self._inside_coalesce_grad_reduction)
+            for reducer in self._replicated_kv_reducers:
+                reducer.set_accumulation_state(is_boundary, defer_allowed, gradient_accumulates)
+            if is_boundary:
+                self._replicated_kv_boundaries += 1
 
         # When necessary internal APIs are not available, we disable direct calls to tensor.backward()
         # and limit to engine.backward(loss) only.
@@ -3477,6 +3523,7 @@ class DeepSpeedEngine(Module):
         # only need to save/restore the engine flag.
         saved_engine_boundary = self._is_gradient_accumulation_boundary
         self.inside_no_sync_ctxt = True
+        self._inside_coalesce_grad_reduction = True
         optimizer._coalesce_grad_reduction = True
         try:
             yield
@@ -3486,6 +3533,7 @@ class DeepSpeedEngine(Module):
             # in process_gradients / reduce_ready_partitions_and_remove_grads.
             optimizer._coalesce_grad_reduction = False
             self.inside_no_sync_ctxt = False
+            self._inside_coalesce_grad_reduction = False
             self._is_gradient_accumulation_boundary = True
             optimizer.set_gradient_accumulation_boundary(True)
             try:
