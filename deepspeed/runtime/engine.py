@@ -593,6 +593,8 @@ class DeepSpeedEngine(Module):
         self._replicated_kv_window_defer = False
         # Whether the window stays in param.grad; the fallback uses the same answer.
         self._replicated_kv_gradient_is_local = True
+        # coalesce_grad_reduction() keeps every backward's gradient on the parameter.
+        self._inside_coalesce_grad_reduction = False
         self.scale_wrt_gas = None
         self.losses = None
         self.mesh_device = mesh_device
@@ -3345,9 +3347,10 @@ class DeepSpeedEngine(Module):
                                                     and self.managed_gradient_accumulation()
                                                     and not self.inside_no_sync_ctxt and not self.pipeline_parallelism)
                 self._replicated_kv_gradient_is_local = gradient_is_local
-            defer_allowed = self._replicated_kv_window_defer
+            defer_allowed = self._replicated_kv_window_defer and not self._inside_coalesce_grad_reduction
+            gradient_accumulates = (self._replicated_kv_gradient_is_local or self._inside_coalesce_grad_reduction)
             for reducer in self._replicated_kv_reducers:
-                reducer.set_accumulation_state(is_boundary, defer_allowed, self._replicated_kv_gradient_is_local)
+                reducer.set_accumulation_state(is_boundary, defer_allowed, gradient_accumulates)
             if is_boundary:
                 self._replicated_kv_boundaries += 1
 
@@ -3505,6 +3508,7 @@ class DeepSpeedEngine(Module):
         # only need to save/restore the engine flag.
         saved_engine_boundary = self._is_gradient_accumulation_boundary
         self.inside_no_sync_ctxt = True
+        self._inside_coalesce_grad_reduction = True
         optimizer._coalesce_grad_reduction = True
         try:
             yield
@@ -3514,6 +3518,7 @@ class DeepSpeedEngine(Module):
             # in process_gradients / reduce_ready_partitions_and_remove_grads.
             optimizer._coalesce_grad_reduction = False
             self.inside_no_sync_ctxt = False
+            self._inside_coalesce_grad_reduction = False
             self._is_gradient_accumulation_boundary = True
             optimizer.set_gradient_accumulation_boundary(True)
             try:

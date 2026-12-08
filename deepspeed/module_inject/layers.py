@@ -1535,21 +1535,27 @@ class _ReplicatedKvGradReducer:
         self._accumulation_boundary = True
         self._defer_allowed = False
         # Pipelines never publish engine state; their param.grad is cumulative.
-        self._gradient_is_local = True
+        self._gradient_accumulates = True
+        self._reduced_in_backward = False
 
-    def set_accumulation_state(self, is_boundary, defer_allowed, gradient_is_local=True):
+    def set_accumulation_state(self, is_boundary, defer_allowed, gradient_accumulates=True):
         """Record the engine's accumulation state for this backward.
 
         State lives on each reducer, so two engines in one process do not overwrite each other.
         Deferred windows drop the snapshot at non-boundary backwards; the fallback keeps it so
-        each row is reduced once. ``gradient_is_local`` is the engine's cumulative-window flag.
+        each row is reduced once. ``gradient_accumulates`` says whether the current context
+        keeps the window in param.grad; it is true for normal cumulative paths and for
+        coalesced reduction.
         """
+        was_accumulating = self._gradient_accumulates
         self._accumulation_boundary = is_boundary
         self._defer_allowed = defer_allowed
-        self._gradient_is_local = gradient_is_local
+        self._gradient_accumulates = gradient_accumulates
         self._tensor_hook_ran = False
-        # A non-local window, like a new deferred window, has no cumulative baseline yet.
-        if not gradient_is_local or (defer_allowed and not is_boundary):
+        self._reduced_in_backward = False
+        # A fresh non-cumulative backward, a new deferred window, or a switch back to a
+        # cumulative window has no reusable baseline yet.
+        if (not gradient_accumulates or not was_accumulating or (defer_allowed and not is_boundary)):
             self._grad = None
             self._kv = None
         # A new backward starts a new boundary sequence; reentrant hooks set it again.
@@ -1562,10 +1568,10 @@ class _ReplicatedKvGradReducer:
         return _sum_replicated_kv_gradient(grad, self.kv_start, self.group)
 
     def _save_snapshot(self, grad, kv_grad):
-        if self._gradient_is_local:
-            # Keep the cumulative baseline; non-local windows start each backward fresh.
-            self._grad = grad
-            self._kv = kv_grad.clone()
+        # Keep this backward's baseline for reentrant hooks; a non-cumulative window clears
+        # it at the next set_accumulation_state.
+        self._grad = grad
+        self._kv = kv_grad.clone()
 
     def _reduce_new_kv_rows(self, grad, kv_grad, use_delta):
         can_delta = use_delta and self._grad is grad and self._kv is not None
@@ -1586,6 +1592,7 @@ class _ReplicatedKvGradReducer:
         grad = self.param.grad
         if grad is None:
             self._tensor_hook_ran = False
+            self._reduced_in_backward = False
             self._grad = None
             self._kv = None
             self._boundary_reduced = False
@@ -1609,10 +1616,12 @@ class _ReplicatedKvGradReducer:
             # Snapshot it so a later fallback micro-batch subtracts only its own rows.
             self._tensor_hook_ran = False
             self._save_snapshot(grad, kv_grad)
+            self._reduced_in_backward = True
         else:
-            # Non-local paths clear or move param.grad every micro-batch; reduce it whole
-            # instead of subtracting a snapshot it no longer contains.
-            self._reduce_new_kv_rows(grad, kv_grad, use_delta=self._gradient_is_local)
+            # Non-cumulative paths clear or move param.grad every micro-batch, so the first
+            # call reduces it whole; reentrant hooks in the same backward reduce the delta.
+            self._reduce_new_kv_rows(grad, kv_grad, use_delta=self._gradient_accumulates or self._reduced_in_backward)
+            self._reduced_in_backward = True
 
 
 class FusedModuleWrapper:
