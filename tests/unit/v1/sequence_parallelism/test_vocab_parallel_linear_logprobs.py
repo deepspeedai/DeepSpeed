@@ -11,7 +11,7 @@ import deepspeed
 import deepspeed.comm as dist
 from deepspeed.accelerator import get_accelerator
 from deepspeed.sequence.linear_logprobs import vocab_parallel_linear_logprobs
-from deepspeed.sequence.vocab_parallel_ops import vocab_parallel_entropy, vocab_parallel_logprobs
+from deepspeed.ops.triton_ops.vocab_parallel_ops import vocab_parallel_entropy, vocab_parallel_logprobs
 from deepspeed.utils import safe_get_full_grad
 from unit.common import DistributedTest
 
