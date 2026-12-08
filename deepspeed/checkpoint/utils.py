@@ -65,7 +65,7 @@ def get_layer_ckpt_name_for_rank(base_folder, layer_id, tp_rank):
 # Tensor cloning helps to avoid this problem because the storage of cloned tensors are closer to the true size.
 # It is expected that the garbage collector will reclaim the cloned tensor storage to avoid memory bloat.
 # See https://pytorch.org/docs/stable/notes/serialization.html#preserve-storage-sharing
-def clone_tensors_for_torch_save(item, device=torch.device('cpu')):
+def clone_tensors_for_torch_save(item, device=torch.device('cpu'), clone_compact_tensors=True):
     """
     Returns a copy of ``item`` with all enclosed tensors replaced by clones on a specified device.
     Works on individual tensors, and tensors contained/nested in lists, tuples, and dicts.
@@ -73,6 +73,9 @@ def clone_tensors_for_torch_save(item, device=torch.device('cpu')):
     Parameters:
         - ``item``: tensor to clone or (possibly nested) container of tensors to clone.
         - ``device``: target device (defaults to 'cpu')
+        - ``clone_compact_tensors``: when False, a tensor that is already on ``device`` and fills its whole storage is
+          returned detached but not cloned, since ``torch.save`` would write the same bytes either way. This avoids
+          duplicating state that is already in host memory, e.g. offloaded optimizer state.
 
     Returns:
         - copy of ``item`` with cloned tensors on target device
@@ -81,15 +84,17 @@ def clone_tensors_for_torch_save(item, device=torch.device('cpu')):
         if type(device) is str:
             device = torch.device(device)
         if device == item.device:
+            if not clone_compact_tensors and item.untyped_storage().nbytes() == item.numel() * item.element_size():
+                return item.detach()
             return item.detach().clone()
         else:
             return item.detach().to(device)
     elif isinstance(item, list):
-        return [clone_tensors_for_torch_save(v, device) for v in item]
+        return [clone_tensors_for_torch_save(v, device, clone_compact_tensors) for v in item]
     elif isinstance(item, tuple):
-        return tuple([clone_tensors_for_torch_save(v, device) for v in item])
+        return tuple([clone_tensors_for_torch_save(v, device, clone_compact_tensors) for v in item])
     elif isinstance(item, dict):
-        return type(item)({k: clone_tensors_for_torch_save(v, device) for k, v in item.items()})
+        return type(item)({k: clone_tensors_for_torch_save(v, device, clone_compact_tensors) for k, v in item.items()})
     else:
         return item
 
@@ -165,3 +170,19 @@ def copy_file(src, dst_dir, num_workers=COPY_WORKERS):
                 # Some file systems do not support direct I/O.
                 pass
     shutil.copy2(src, dst_dir)
+
+
+def copy_ds_ids(source, clone):
+    """Give each tensor in ``clone`` (made from ``source`` by ``clone_tensors_for_torch_save``) its source's ``ds_id``.
+
+    ZeRO-3 NVMe module-only loads find the swap file of each saved fp32 partition by its ``ds_id``.
+    """
+    if torch.is_tensor(source):
+        if hasattr(source, 'ds_id'):
+            clone.ds_id = source.ds_id
+    elif isinstance(source, (list, tuple)):
+        for source_item, clone_item in zip(source, clone):
+            copy_ds_ids(source_item, clone_item)
+    elif isinstance(source, dict):
+        for key, value in source.items():
+            copy_ds_ids(value, clone[key])

@@ -97,7 +97,7 @@ from deepspeed.checkpoint.autoep_zero3_metadata import (
 )
 from deepspeed.checkpoint.affine import AFFINE_MAP_FORMAT_VERSION
 from deepspeed.checkpoint.autoep_affine import autoep_experts_for_rank
-from deepspeed.checkpoint.utils import clone_tensors_for_torch_save
+from deepspeed.checkpoint.utils import clone_tensors_for_torch_save, copy_ds_ids
 from deepspeed.checkpoint.ds_to_universal import dp_index_to_str
 from deepspeed.runtime.sparse_tensor import SparseTensor
 
@@ -5963,7 +5963,13 @@ class DeepSpeedEngine(Module):
                 zero_partition_count=dist.get_world_size(group=self.optimizer.dp_process_group),
                 param_families=self._autoep_zero_optimizer_param_families(),
             )
-        self.checkpoint_engine.save(zero_sd, zero_checkpoint_name)
+        # The fp32 master partitions require grad so that the base optimizer steps them; save them without it.
+        saveable_zero_sd = zero_sd
+        if self.checkpoint_engine.preserves_storage_sharing():
+            # State that already sits in host memory (offloaded optimizer state) is not copied again.
+            saveable_zero_sd = clone_tensors_for_torch_save(zero_sd, clone_compact_tensors=False)
+            copy_ds_ids(zero_sd, saveable_zero_sd)
+        self.checkpoint_engine.save(saveable_zero_sd, zero_checkpoint_name)
 
         if self.global_rank == 0:
             self._copy_recovery_script(save_path)
