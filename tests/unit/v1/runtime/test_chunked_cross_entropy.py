@@ -99,6 +99,36 @@ def test_matches_hugging_face_loss_and_gradient(backend, device, dtype, block_ro
 
 
 @pytest.mark.parametrize("backend, device", BACKEND_DEVICES)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+@pytest.mark.parametrize("masked_tiles", [(0, 4096), (0, 8192), (4096, 8192), (8192, 12288)])
+def test_masked_vocabulary_tiles_match_cross_entropy(backend, device, dtype, masked_tiles):
+    # A masked prefix must not poison later finite tiles, even when their maximum is negative.
+    generator = torch.Generator().manual_seed(41)
+    logits = torch.randn(4, 12291, generator=generator) * 3
+    if masked_tiles == (0, 8192):
+        logits -= 1000
+    logits[:, masked_tiles[0]:masked_tiles[1]] = -float("inf")
+    logits = logits.to(device=device, dtype=dtype)
+    target = torch.tensor([12288, 12289, -100, 12290], device=device)
+
+    for reduction in ("none", "sum", "mean"):
+        reference = logits.clone().requires_grad_(True)
+        actual = logits.clone().requires_grad_(True)
+        expected_loss = torch.nn.functional.cross_entropy(reference.float(), target, reduction=reduction)
+        loss = chunked_cross_entropy(actual, target, reduction=reduction, backend=backend)
+        expected_loss.sum().backward()
+        loss.sum().backward()
+
+        assert torch.isfinite(loss).all()
+        assert torch.isfinite(actual.grad).all()
+        torch.testing.assert_close(loss, expected_loss, rtol=1e-5, atol=2e-4)
+        rtol = 2e-4 if dtype == torch.float32 else 1e-2
+        torch.testing.assert_close(actual.grad, reference.grad, rtol=rtol, atol=2e-7)
+        assert torch.count_nonzero(actual.grad[:, masked_tiles[0]:masked_tiles[1]]) == 0
+        assert torch.count_nonzero(actual.grad[2]) == 0
+
+
+@pytest.mark.parametrize("backend, device", BACKEND_DEVICES)
 def test_normalizes_by_num_items_in_batch_like_hugging_face(backend, device):
     vocab = 64
     logits, labels = _inputs(2, 17, vocab, torch.bfloat16, seed=3, device=device)
@@ -298,10 +328,10 @@ def test_saves_no_full_vocabulary_float32_tensor():
     assert float_sizes and max(float_sizes) <= rows
 
 
-def _tiny_causal_lm(seed):
+def _tiny_causal_lm(seed, vocab_size=97):
     transformers = pytest.importorskip("transformers")
     torch.manual_seed(seed)
-    config = transformers.LlamaConfig(vocab_size=97,
+    config = transformers.LlamaConfig(vocab_size=vocab_size,
                                       hidden_size=32,
                                       intermediate_size=64,
                                       num_hidden_layers=2,
@@ -328,6 +358,40 @@ def test_installed_loss_trains_a_hugging_face_model_like_the_stock_loss():
     torch.testing.assert_close(chunked_loss, stock_loss, rtol=1e-6, atol=1e-6)
     for (name, stock_parameter), chunked_parameter in zip(stock.named_parameters(), chunked.parameters()):
         torch.testing.assert_close(chunked_parameter.grad, stock_parameter.grad, rtol=1e-4, atol=1e-7, msg=name)
+
+
+@pytest.mark.parametrize("backend, device", BACKEND_DEVICES)
+def test_installed_loss_trains_with_a_masked_vocabulary(backend, device):
+    vocab = 8193
+    stock = _tiny_causal_lm(seed=31, vocab_size=vocab).to(device)
+    chunked = _tiny_causal_lm(seed=31, vocab_size=vocab).to(device)
+    install_chunked_causal_lm_loss(chunked, backend=backend)
+
+    def mask_vocabulary(module, inputs, logits):
+        mask = torch.arange(vocab, device=logits.device) < 4096
+        return logits.masked_fill(mask, -float("inf"))
+
+    stock.lm_head.register_forward_hook(mask_vocabulary)
+    chunked.lm_head.register_forward_hook(mask_vocabulary)
+    optimizers = [torch.optim.SGD(model.parameters(), lr=0.01, momentum=0.9) for model in (stock, chunked)]
+    generator = torch.Generator().manual_seed(7)
+    for _ in range(3):
+        input_ids = torch.randint(4096, vocab, (2, 9), generator=generator).to(device)
+        for optimizer in optimizers:
+            optimizer.zero_grad(set_to_none=True)
+        stock_loss = stock(input_ids=input_ids, labels=input_ids).loss
+        chunked_loss = chunked(input_ids=input_ids, labels=input_ids).loss
+        stock_loss.backward()
+        chunked_loss.backward()
+        assert torch.isfinite(chunked_loss)
+        torch.testing.assert_close(chunked_loss, stock_loss, rtol=1e-6, atol=1e-6)
+        for (name, reference), actual in zip(stock.named_parameters(), chunked.parameters()):
+            assert torch.isfinite(actual.grad).all(), name
+            torch.testing.assert_close(actual.grad, reference.grad, rtol=1e-4, atol=1e-7, msg=name)
+        for optimizer in optimizers:
+            optimizer.step()
+        for (name, reference), actual in zip(stock.named_parameters(), chunked.parameters()):
+            torch.testing.assert_close(actual, reference, rtol=1e-5, atol=1e-7, msg=name)
 
 
 @pytest.mark.parametrize("backend, device", BACKEND_DEVICES)

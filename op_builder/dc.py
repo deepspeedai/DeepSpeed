@@ -55,7 +55,8 @@ class DeepCompileBuilder(CUDAOpBuilder):
             if nccl_include:
                 CUDA_INCLUDE.append(nccl_include)
         else:
-            CUDA_INCLUDE = [
-                os.path.join(torch.utils.cpp_extension.ROCM_HOME, "include"),
-            ]
+            # setup.py also hipifies the sources with these paths when DeepSpeed is installed, which needs no ROCm
+            # toolkit; compiling without one fails with MissingROCmException from extra_compile_args().
+            rocm_home = torch.utils.cpp_extension.ROCM_HOME
+            CUDA_INCLUDE = [os.path.join(rocm_home, "include")] if rocm_home is not None else []
         return ['csrc/includes', 'csrc/compile'] + CUDA_INCLUDE

@@ -34,7 +34,9 @@ from deepspeed.runtime.base_optimizer import ZeROOptimizer
 from deepspeed.runtime.zero.stage_1_and_2 import DeepSpeedZeroOptimizer
 from deepspeed.runtime.zenflow.zenflow_stage_1_and_2 import ZenFlowZeroOptimizer
 from deepspeed.runtime.zero.partition_parameters import ZeroParamStatus
-from deepspeed.runtime.zero.utils import is_zero_supported_optimizer, ZeRORuntimeException
+from deepspeed.runtime.zero.weight_quantizer import get_weight_quantizer
+from deepspeed.runtime.zero.utils import (is_zero_supported_optimizer, ZeRORuntimeException, is_quantized_partition,
+                                          QUANT_SCALE_ATTR)
 from deepspeed.runtime.zero.parameter_offload import DeepSpeedZeRoOffload, ZeROOrderedDict, ensure_zero_ordered_dict
 from deepspeed.runtime.zero.config import ZERO_OPTIMIZATION
 from deepspeed.runtime.zenflow.engine import (configure_zenflow, zenflow_step, is_zenflow_update_boundary,
@@ -47,7 +49,8 @@ from deepspeed.runtime.fp16.unfused_optimizer import FP16_UnfusedOptimizer
 from deepspeed.runtime.bf16_optimizer import BF16_Optimizer
 
 from deepspeed.linear.optimized_linear import LoRAOptimizedLinear
-from deepspeed.module_inject.layers import GatherReplacedLayerParams, configure_tensor_parallel_runtime, collect_autotp_universal_checkpoint_info
+from deepspeed.module_inject.layers import (GatherReplacedLayerParams, configure_tensor_parallel_runtime,
+                                            collect_autotp_universal_checkpoint_info)
 from deepspeed.module_inject.auto_ep_folding import (clear_autoep_folding_gradient_corrected,
                                                      is_autoep_folding_gradient_corrected,
                                                      reduce_autoep_folding_gradient)
@@ -109,7 +112,7 @@ from deepspeed.utils.timer import NoopTimer, ThroughputTimer, SynchronizedWallCl
     STEP_GLOBAL_TIMER
 from deepspeed.utils.debug import debug_extract_module_and_param_names, debug_clear_module_and_param_names
 from deepspeed.monitor.monitor import MonitorMaster
-from deepspeed.runtime.utils import clip_grad_norm_, compare_tensors_in_structures, maybe_loss_for_backward, is_optimized_parameter
+from deepspeed.runtime.utils import clip_grad_norm_, compare_tensors_in_structures, maybe_loss_for_backward, is_optimized_parameter, _to_check_payload
 from deepspeed.runtime.data_pipeline.constants import DATA_SAMPLING, \
     DATA_ROUTING, DATA_SAMPLING_ENABLED, CURRICULUM_LEARNING, \
     CURRICULUM_LEARNING_ENABLED, DATA_SAMPLING_NUM_WORKERS, RANDOM_LTD, \
@@ -483,12 +486,23 @@ def _meshes_match(mesh_a, mesh_b):
 def _checkpoint_parallel_metadata(mpu):
     from deepspeed.utils.bwc import bwc_pipeline_parallel_world_size, bwc_tensor_model_parallel_world_size
 
+    # A Ulysses sequence-parallel mpu reports its sequence-parallel group through the model-parallel
+    # accessors, but its ranks hold full parameter replicas.
+    if hasattr(mpu, 'initialize_sequence_parallel'):
+        mpu = None
     return {
         CHECKPOINT_PARALLEL_DIMS: {
             CHECKPOINT_PP_DEGREE: bwc_pipeline_parallel_world_size(mpu),
             CHECKPOINT_TP_DEGREE: bwc_tensor_model_parallel_world_size(mpu),
         }
     }
+
+
+def _default_universal_checkpoint_info(parallel_dims):
+    """Universal-checkpoint info for checkpoints whose parameters need no TP or PP merge patterns."""
+    if parallel_dims[CHECKPOINT_PP_DEGREE] != 1 or parallel_dims[CHECKPOINT_TP_DEGREE] != 1:
+        return None
+    return {UNIVERSAL_CHECKPOINT_VERSION_KEY: UNIVERSAL_CHECKPOINT_VERSION_VALUE}
 
 
 class _EngineBackwardGraphState:
@@ -677,6 +691,15 @@ class DeepSpeedEngine(Module):
         self.lr_scheduler = None
 
         self._is_gradient_accumulation_boundary = None
+        self._replicated_kv_reducers = []
+        # Deferral is a per-window decision; see _backward_prologue.
+        self._replicated_kv_window = None
+        self._replicated_kv_boundaries = 0
+        self._replicated_kv_window_defer = False
+        # Whether the window stays in param.grad; the fallback uses the same answer.
+        self._replicated_kv_gradient_is_local = True
+        # coalesce_grad_reduction() keeps every backward's gradient on the parameter.
+        self._inside_coalesce_grad_reduction = False
         self.scale_wrt_gas = None
         self.losses = None
         self.mesh_device = mesh_device
@@ -720,6 +743,9 @@ class DeepSpeedEngine(Module):
             # Head counts were recorded against the whole model; the parameters are shards now.
             from deepspeed import resolve_per_head_muon_after_sharding
             resolve_per_head_muon_after_sharding(model)
+            self._replicated_kv_reducers = [
+                p._ds_replicated_kv_reducer for p in model.parameters() if hasattr(p, "_ds_replicated_kv_reducer")
+            ]
         elif self.mpu is None and (groups.mpu is not None or groups.mesh_device is not None) \
                 and self.mesh_device is None and not self._sequence_parallel_from_groups_mpu():
             # Without an mpu of its own, this engine would inherit groups.mpu or groups.mesh_device: the layout of
@@ -1177,12 +1203,14 @@ class DeepSpeedEngine(Module):
 
         self.first_dataloader_check = None
 
+        # Send a tensor-free copy: a pickled device tensor is restored on the sender's device.
         def check_dataloader_inputs_same_across_ranks(module, args, kwargs):
 
             def broadcast_and_check(args, bcast_rank, bcast_group):
                 if isinstance(args, tuple):
                     args = list(args)
                 if len(args) > 0:
+                    args = _to_check_payload(args)
                     if self.mpu.get_tensor_model_parallel_rank() == 0:
                         _src_args = [args]
                         dist.broadcast_object_list(object_list=_src_args,
@@ -3575,11 +3603,44 @@ class DeepSpeedEngine(Module):
                                "have no tensor-parallel gradient all-reduce. Set requires_grad before "
                                "deepspeed.initialize instead of unfreezing them afterwards.")
 
+    def _compute_replicated_kv_gradient_is_local(self):
+        # The fallback and the deferral gate must agree on whether param.grad is cumulative.
+        stage = self.zero_optimization_stage()
+        optimizer = self.optimizer
+        if stage == ZeroStageEnum.disabled:
+            return not isinstance(optimizer, BF16_Optimizer) and not self.zero_use_cpu_optimizer()
+        return (stage == ZeroStageEnum.optimizer_states and isinstance(optimizer, DeepSpeedZeroOptimizer)
+                and not getattr(optimizer, "use_grad_accum_attribute", True) and not self.zero_use_cpu_optimizer()
+                and not self.zenflow)
+
     def _backward_prologue(self):
         if is_functorch_transforming():
             return
         self._start_timers(self.engine_timers.backward_timers)
         self._check_autotp_frozen_replicated_params()
+
+        if self._replicated_kv_reducers:
+            # Deferral is safe only when the whole window stays in param.grad. ZeRO-1 with a
+            # separate accumulation buffer, BF16_Optimizer, CPU/NVMe offload, and ZeRO-2/3
+            # move or reduce each micro-batch's gradient; no_sync and coalesced reduction delay
+            # the engine's own reduction. Latch the decision per actual accumulation boundary:
+            # mixing paths double-counts, and manual windows need not align with the configured
+            # accumulation length. The fallback reuses this signal; tensor identity is not enough.
+            is_boundary = self.is_gradient_accumulation_boundary()
+            window = self._replicated_kv_boundaries
+            if window != self._replicated_kv_window:
+                self._replicated_kv_window = window
+                gradient_is_local = self._compute_replicated_kv_gradient_is_local()
+                self._replicated_kv_window_defer = (gradient_is_local and self.gradient_accumulation_steps() > 1
+                                                    and self.managed_gradient_accumulation()
+                                                    and not self.inside_no_sync_ctxt and not self.pipeline_parallelism)
+                self._replicated_kv_gradient_is_local = gradient_is_local
+            defer_allowed = self._replicated_kv_window_defer and not self._inside_coalesce_grad_reduction
+            gradient_accumulates = (self._replicated_kv_gradient_is_local or self._inside_coalesce_grad_reduction)
+            for reducer in self._replicated_kv_reducers:
+                reducer.set_accumulation_state(is_boundary, defer_allowed, gradient_accumulates)
+            if is_boundary:
+                self._replicated_kv_boundaries += 1
 
         # When necessary internal APIs are not available, we disable direct calls to tensor.backward()
         # and limit to engine.backward(loss) only.
@@ -3735,6 +3796,7 @@ class DeepSpeedEngine(Module):
         # only need to save/restore the engine flag.
         saved_engine_boundary = self._is_gradient_accumulation_boundary
         self.inside_no_sync_ctxt = True
+        self._inside_coalesce_grad_reduction = True
         optimizer._coalesce_grad_reduction = True
         try:
             yield
@@ -3744,6 +3806,7 @@ class DeepSpeedEngine(Module):
             # in process_gradients / reduce_ready_partitions_and_remove_grads.
             optimizer._coalesce_grad_reduction = False
             self.inside_no_sync_ctxt = False
+            self._inside_coalesce_grad_reduction = False
             self._is_gradient_accumulation_boundary = True
             optimizer.set_gradient_accumulation_boundary(True)
             try:
@@ -4795,10 +4858,7 @@ class DeepSpeedEngine(Module):
                 if param not in self.param_names:
                     raise ValueError(f"failed to find frozen {param} in named params")
                 name = self.param_names[param]
-                if hasattr(param, 'ds_id'):
-                    param.ds_tensor.data.copy_(saved_frozen_params[name].data)
-                else:
-                    param.data.copy_(saved_frozen_params[name].data)
+                self._restore_frozen_param_fragment(param, saved_frozen_params[name].data)
 
     def _get_zero_ckpt_prefix(self, dp_rank, bf16_mode):
         return f'{"bf16_" if bf16_mode else ""}zero_pp_rank_{dp_rank}'
@@ -5966,6 +6026,8 @@ class DeepSpeedEngine(Module):
 
         state = self._common_checkpoint_state(module, zero_optimizer_state, save_frozen_param)
         autotp_uc_info = getattr(self.module, UNIVERSAL_CHECKPOINT_INFO, None)
+        if autotp_uc_info is None and zero_optimizer_state:
+            autotp_uc_info = _default_universal_checkpoint_info(state[CHECKPOINT_PARALLEL_DIMS])
         if autotp_uc_info is not None:
             state[UNIVERSAL_CHECKPOINT_INFO] = autotp_uc_info
         if CHECKPOINT_PARALLEL_DIMS in client_state:
@@ -6002,7 +6064,34 @@ class DeepSpeedEngine(Module):
         return param.ds_shape if hasattr(param, 'ds_id') else param.shape
 
     def _get_param_fragment_func(self, param):
-        return param.ds_tensor.detach().cpu() if hasattr(param, 'ds_id') else param.detach().cpu()
+        tensor = param.ds_tensor if hasattr(param, 'ds_id') else param
+        if is_quantized_partition(tensor):
+            # Checkpoints store full-precision fragments; raw int8 codes have no scales.
+            tensor = get_weight_quantizer().dequantize(tensor.data,
+                                                       getattr(tensor, QUANT_SCALE_ATTR),
+                                                       dtype=param.dtype)
+        return tensor.detach().cpu()
+
+    def _restore_frozen_param_fragment(self, param, saved):
+        if saved.dtype == torch.int8:
+            raise RuntimeError("This checkpoint stores frozen parameter fragments as int8 codes without their "
+                               "scales, so the frozen weights cannot be restored. Reload the base model "
+                               "weights and save a new checkpoint with this version.")
+
+        if not hasattr(param, 'ds_id'):
+            param.data.copy_(saved.to(param.device))
+            return
+
+        tensor = param.ds_tensor
+        if not is_quantized_partition(tensor):
+            tensor.data.copy_(saved.to(tensor.device))
+            return
+
+        restored = get_weight_quantizer().dequantize(tensor.data, getattr(tensor, QUANT_SCALE_ATTR), dtype=param.dtype)
+        restored.copy_(saved.to(restored.device))
+        quantized, scale = get_weight_quantizer().quantize(restored)
+        tensor.data = quantized
+        setattr(tensor, QUANT_SCALE_ATTR, scale)
 
     def _get_zero_frozen_param_attributes(self, attr_func):
         frozen_param_fragments = OrderedDict()

@@ -547,7 +547,8 @@ def _fla_recurrent_inplace(query, key, value, **kw):
     # the outer (bypassed) wrapper computes this default; the Triton
     # kernel cannot branch on a None host value
     scale = kw.get("scale")
-    if scale is None: scale = K**-0.5
+    if scale is None:
+        scale = K**-0.5
     BV = min(8, triton.next_power_of_2(V))
     NV = triton.cdiv(V, BV)
     fused_recurrent_gated_delta_rule_fwd_kernel[(NV * B * HV, )](
@@ -783,28 +784,36 @@ def segki_refresh(model: torch.nn.Module) -> None:
     after every in-place weight update; a fresh injection rebuilds the
     same state automatically.
 
+    Two tiers: Python-side ``_ki_*`` module attributes are deleted here;
+    backend-side caches are left to each injected opbuilder, reached only
+    through its ``refresh_weights()`` contract method (see segki_design.md
+    §2.4). No backend-internal hook names appear in this file.
+
     NOTE: this explicit-call contract is PROVISIONAL — the final
     weight-sync handshake (automatic detection vs explicit call vs a
     redesigned cache scheme) is still under design; expect this entry
     point to change.
     """
+    global _BACKEND_GENERATION
+
     # Decode graphs that captured the dropped tensors key on this to recapture.
     model._ki_refresh_generation = getattr(model, "_ki_refresh_generation", 0) + 1
-    op = None
+    backend_ops = []
     for module in model.modules():
         for attr in ("_ki_tp_cat_w", "_ki_attn_cat_w", "_ki_conv_w_local", "_ki_gates_cache"):
             if hasattr(module, attr):
                 delattr(module, attr)
-                op = op if op is not None else getattr(module, "_ki_gdn_op", None)
-    # the GLU concat cache is process-wide in the backend; any injected
-    # backend handle reaches it. GLU-only models carry theirs on the MLP
-    # modules as _ki_dual_op (no GDN layers exist to hold _ki_gdn_op).
-    gdn_op = op or next((getattr(m, attr, None) for m in model.modules()
-                         for attr in ("_ki_gdn_op", "_ki_dual_op") if getattr(m, attr, None) is not None), None)
-    if gdn_op is not None and hasattr(gdn_op, "clear_glu_cat_cache"):
-        global _BACKEND_GENERATION
-        _BACKEND_GENERATION += 1
-        gdn_op.clear_glu_cat_cache()
+        for attr in _INJECTION_MARKERS:
+            backend_op = getattr(module, attr, None)
+            if backend_op is not None and backend_op not in backend_ops:
+                backend_ops.append(backend_op)
+    # Backend-side caches are the opbuilder's private state: the dispatcher
+    # only calls the refresh_weights() contract method on every injected
+    # opbuilder (a stateless backend omits it — nothing to refresh).
+    for backend_op in backend_ops:
+        if hasattr(backend_op, "refresh_weights"):
+            _BACKEND_GENERATION += 1
+            backend_op.refresh_weights()
 
 
 def _load_native_op():
@@ -887,6 +896,11 @@ def _decode_attn_forward(self,
     The kernel reads the valid KV length from the same GPU-resident
     write_pos tensor the cache update writes through, keeping the whole
     step CUDA-graph replayable."""
+    # Transformers >= 5.24 passes `cache=` instead of `past_key_values=`;
+    # normalize it up front so both the fused path and the positional fallback
+    # to `_ki_orig_attn_forward` work across Transformers versions without
+    # triggering duplicate `cache` arguments.
+    past_key_values = kwargs.pop("cache", past_key_values)
     if (hidden_states.shape[1] > 1 or hidden_states.dtype is not torch.bfloat16 or not hidden_states.is_contiguous()
             or past_key_values is None or getattr(self, "_ki_attn_op", None) is None
             or getattr(self, "_ki_prompt_padded", False)
@@ -1061,6 +1075,64 @@ def install_lm_head(model: torch.nn.Module, kernel_op) -> int:
     return 1
 
 
+def _validate_qwen3_5_decode_attention(module) -> bool:
+    """Validate that a Qwen3.5 attention module matches the semantic and structural
+    contract required by the segKI decode_attn kernel:
+    - Exposes q_proj, k_proj, v_proj, o_proj with weights
+    - Exposes per-head q_norm, k_norm modules
+    - Uses supported head_dim in (64, 128, 256)
+    - Has 2x-wide gated query layout: q_out == 2 * o_in
+    - Integer head counts matching projection shapes
+    - Integer GQA ratio (any value; the kernel maps warps to KV chunks, not to
+      query heads per KV head)
+    - Config layer_types is 'full_attention' if specified
+    """
+    projections = [getattr(module, name, None) for name in ("q_proj", "k_proj", "v_proj", "o_proj")]
+    # duck-typed projection check: AutoTP replaces nn.Linear with a
+    # LinearLayer wrapper that still exposes .weight
+    if not all(hasattr(p, "weight") and p.weight is not None for p in projections):
+        return False
+    if not all(isinstance(getattr(module, name, None), torch.nn.Module) for name in ("q_norm", "k_norm")):
+        return False
+    head_dim = getattr(module, "head_dim", None)
+    if head_dim not in (64, 128, 256):
+        return False
+
+    q_out = projections[0].weight.shape[0]
+    kv_out = projections[1].weight.shape[0]
+    o_in = projections[3].weight.shape[1]
+    if q_out != 2 * o_in:
+        return False
+
+    num_q_heads = q_out // (2 * head_dim)
+    num_kv_heads = kv_out // head_dim
+    if num_q_heads * head_dim * 2 != q_out or num_kv_heads * head_dim != kv_out:
+        return False
+    if num_kv_heads == 0 or num_q_heads % num_kv_heads != 0:
+        return False
+
+    layer_types = getattr(getattr(module, "config", None), "layer_types", None)
+    layer_idx = getattr(module, "layer_idx", None)
+    if layer_types is not None and layer_idx is not None and layer_types[layer_idx] != "full_attention":
+        return False
+
+    return True
+
+
+SUPPORTED_ATTENTION = {}
+try:
+    from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5Attention
+    SUPPORTED_ATTENTION[Qwen3_5Attention] = _validate_qwen3_5_decode_attention
+except ImportError:
+    pass
+
+try:
+    from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeAttention
+    SUPPORTED_ATTENTION[Qwen3_5MoeAttention] = _validate_qwen3_5_decode_attention
+except ImportError:
+    pass
+
+
 def install_decode_attention(model: torch.nn.Module,
                              write_pos: torch.Tensor,
                              kernel_op,
@@ -1068,43 +1140,38 @@ def install_decode_attention(model: torch.nn.Module,
                              sin_table: torch.Tensor = None) -> int:
     """Patch full-attention layers to use the custom decode_attn kernel.
 
-    Detection mirrors find_glu_segments: structural (q/k/v/o projections
-    plus per-head q_norm/k_norm present, q_proj carrying the 2x-wide
-    query|gate layout), cross-checked against the config's layer_types so
-    linear-attention blocks are never touched. Returns the patched count;
-    layers whose GQA ratio the kernel cannot serve are left native."""
+    Only injects into attention implementations explicitly registered in
+    SUPPORTED_ATTENTION (such as Qwen3.5 dense and MoE gated attention:
+    Qwen3_5Attention, Qwen3_5MoeAttention). Unknown classes (including dense
+    Qwen3 or custom subclasses) remain untouched. For registered classes,
+    validates projection shapes, head dimensions, and kernel requirements
+    before patching. Returns the patched count; layers whose configuration
+    or GQA ratio the kernel cannot serve are left native."""
     if kernel_op is None or not hasattr(kernel_op, "decode_attn"):
         return 0
     try:
         from transformers.models.qwen3_5.modeling_qwen3_5 import apply_rotary_pos_emb
     except ImportError:
-        return 0
+        try:
+            from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import apply_rotary_pos_emb
+        except ImportError:
+            return 0
 
     patched = 0
     for module in model.modules():
-        projections = [getattr(module, name, None) for name in ("q_proj", "k_proj", "v_proj", "o_proj")]
-        # duck-typed projection check: AutoTP replaces nn.Linear with a
-        # LinearLayer wrapper that still exposes .weight
-        if not all(hasattr(p, "weight") and p.weight is not None for p in projections):
+        validator = SUPPORTED_ATTENTION.get(type(module))
+        if validator is None:
             continue
-        if not all(isinstance(getattr(module, name, None), torch.nn.Module) for name in ("q_norm", "k_norm")):
+        if not validator(module):
             continue
+
         head_dim = module.head_dim
-        # per-rank head counts from the actual weight shapes (AutoTP-sharded
-        # weights carry the per-rank output dimension in weight.shape[0])
+        projections = [getattr(module, name, None) for name in ("q_proj", "k_proj", "v_proj", "o_proj")]
         q_out = projections[0].weight.shape[0]
         kv_out = projections[1].weight.shape[0]
         num_q_heads = q_out // (2 * head_dim)
         num_kv_heads = kv_out // head_dim
-        if num_q_heads * head_dim * 2 != q_out:
-            continue  # not the 2x-wide query|gate layout this forward replays
-        layer_types = getattr(getattr(module, "config", None), "layer_types", None)
-        if layer_types is not None and layer_types[module.layer_idx] != "full_attention":
-            continue
-        # Kernel contract: supported head dims and a GQA ratio that divides
-        # its 16 warps-per-block KV split.
-        if head_dim not in (64, 128, 256) or 16 % (num_q_heads // num_kv_heads) != 0:
-            continue
+
         if getattr(module, "_ki_orig_attn_forward", None) is None:
             module._ki_orig_attn_forward = module.forward
         # Fused q-side preprocessing inputs: the (1+w) norm scale and the
