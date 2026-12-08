@@ -338,7 +338,10 @@ decode tensor at a stable address, and masks inactive rows while the scheduler
 refills them. Graph state is reused across rollout calls with the same decode
 batch size, cache length, device and dtype, and is rebuilt when one of these
 changes or when a model parameter or buffer changes address, shape, strides,
-dtype or device. Replays read these tensors in place, so in-place optimizer updates between
+dtype or device. The check repeats after each prefill, because the eager prefill
+can re-allocate such a tensor; the widths captured before it are then captured
+again on their next use.
+Replays read these tensors in place, so in-place optimizer updates between
 rollouts are picked up without recapturing. By default, the cache length is the
 prompt width plus ``max_new_tokens``. Set ``continuous_cache_capacity`` to reuse
 one graph across prompt widths that fit within that capacity.
@@ -354,8 +357,8 @@ the ladder: widths must be positive integers no larger than
 ladder captures and stores fewer graphs but pads more rows into a wider replay,
 and a denser ladder trades captures for less padding.
 Under tensor parallelism the capture forwards hold the model-parallel groups'
-collectives, so the decision to capture a width is agreed over those groups once
-per width, before its first capture, and a failed capture fails the rollout
+collectives, so the decision to capture a width is agreed over those groups
+before each capture, not on every replay, and a failed capture fails the rollout
 rather than falling back on one rank alone, which would leave the groups'
 collectives unpaired and hang them. Without such a group, a width whose capture
 fails runs its forwards eagerly for the rest of the rollout.
