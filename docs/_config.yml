@@ -20,6 +20,7 @@ plugins:
   - jekyll-feed
   - jekyll-include-cache
   - jekyll-paginate
+  - jekyll-redirect-from
 
 #paginate: 10
 #paginate_path: /blog/page:num
@@ -39,7 +40,6 @@ collections:
       - bert-finetuning.md
       - bert-pretraining.md
       - cifar-10.md
-      - curriculum-learning.md
       - data-efficiency.md
       - ds4sci_evoformerattention.md
       - flops-profiler.md
@@ -57,8 +57,6 @@ collections:
       - one-cycle.md
 
       - pipeline.md
-      - progressive_layer_dropping.md
-      - sparse-attention.md
       - transformer_kernel.md
       - zero-offload.md
       - zero.md

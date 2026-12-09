@@ -63,6 +63,7 @@ CURRICULUM_LEARNING_CURRENT_DIFFICULTIES = "current_difficulties"
 CURRICULUM_LEARNING_DATA_CLUSTER_PATHS = "data_cluster_paths"
 CURRICULUM_LEARNING_DATA_CLUSTER_CURRENT_POSITION = "data_cluster_current_position"
 CURRICULUM_LEARNING_NP_RNG_STATE = "np_rng_state"
+CURRICULUM_LEARNING_SAMPLER_RNG_STATE = "sampler_rng_state"
 
 #########################################
 # Data efficiency - Dynamic batching and LR scaling
@@ -81,14 +82,6 @@ DYNAMIC_BATCHING_SEQUENCE_PICKING_ORDER = "sequence_picking_order"  # "random" /
 DYNAMIC_BATCHING_SEQUENCE_PICKING_ORDER_DEFAULT = "dataloader"  # "random" / "seqlen" / "dataloader"
 DYNAMIC_BATCHING_MAX_TOKENS = "max_tokens"
 DYNAMIC_BATCHING_VERBOSE = "verbose"
-
-#########################################
-# Curriculum Learning legacy implementation
-#########################################
-CURRICULUM_LEARNING_LEGACY = "curriculum_learning"
-
-CURRICULUM_ENABLED_LEGACY = "enabled"
-CURRICULUM_ENABLED_DEFAULT_LEGACY = False
 
 #########################################
 # Data efficiency - Data Routing

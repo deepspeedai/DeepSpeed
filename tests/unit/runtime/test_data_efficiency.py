@@ -5,11 +5,15 @@
 
 import torch
 import os
+import numpy as np
 import deepspeed
 from deepspeed.accelerator import get_accelerator
 import pytest
+from deepspeed.runtime.data_pipeline.data_sampling import data_sampler
+from deepspeed.runtime.data_pipeline.data_sampling.data_analyzer import DataAnalyzer
+from deepspeed.runtime.data_pipeline.data_sampling.indexed_dataset import MMapIndexedDataset
 from unit.common import DistributedTest
-from unit.simple_model import Curriculum_SimpleModel, SimpleModel, random_dataloader, random_dataset
+from unit.simple_model import SimpleModel, random_dataset
 from deepspeed.runtime.data_pipeline.curriculum_scheduler import CurriculumScheduler
 
 
@@ -70,10 +74,9 @@ def _curriculum_scheduler(min_difficulty, max_difficulty, difficulty_step, sched
 @pytest.mark.parametrize("min_difficulty, difficulty_step", [(8, 16), (1, 8), (10, 8), (64, 16), (8, 8), (100, 64)])
 def test_curriculum_never_starts_below_min_difficulty(schedule_type, min_difficulty, difficulty_step):
     # Rounding down to a multiple of difficulty_step used to push the first steps under
-    # the configured start: min_difficulty 8 with difficulty_step 16, a pair the tutorial
-    # recommends for INT8 data on a million-scale model, gave a difficulty of 0, which is
-    # a zero-length sequence for the seqlen metric. The step alignment the constructor
-    # warns about has to survive the new floor, so it is asserted alongside.
+    # the configured start: min_difficulty 8 with difficulty_step 16 gave a difficulty
+    # of 0, which is a zero-length sequence for the seqlen metric. The step alignment the
+    # constructor warns about has to survive the new floor, so it is asserted alongside.
     scheduler = _curriculum_scheduler(min_difficulty, 1024, difficulty_step, schedule_type)
     difficulties = [scheduler.get_difficulty(step) for step in range(100)]
     assert min(difficulties) >= min_difficulty
@@ -180,109 +183,210 @@ class TestDataEfficiency(DistributedTest):
                 break
 
 
-@pytest.mark.parametrize('dtype', [torch.bfloat16, torch.float16])
-class TestLegacyCurriculumScheduler(DistributedTest):
-    world_size = 2
+class TestCurriculumCheckpointResume(DistributedTest):
+    world_size = 1
 
-    def test_fixed_discrete(self, dtype):
-        if get_accelerator().device_name() == "cpu":
-            pytest.skip("CPU accelerator does not support this test yet")
-        if not dtype in get_accelerator().supported_dtypes():
-            pytest.skip(f"This test does not support {dtype=}.")
+    def test_resume_sees_the_same_batches(self, tmpdir):
+        # A run that saves and resumes from a checkpoint should train on the same batches,
+        # and so reach the same losses, as a run that never stopped.
+        device = get_accelerator().current_device_name()
+        hidden_dim = 10
+        dataset = random_dataset(20, hidden_dim, torch.device('cpu'), dtype=torch.float32)
 
-        config_dict = {
-            "train_batch_size": 2,
-            "steps_per_print": 1,
-            "optimizer": {
-                "type": "Adam",
-                "params": {
-                    "lr": 0.00015,
-                    "weight_decay": 0.01
+        def new_engine(cluster_path):
+            config_dict = {
+                "train_batch_size": 2,
+                "optimizer": {
+                    "type": "Adam",
+                    "params": {
+                        "lr": 0.00015,
+                        "torch_adam": True
+                    }
+                },
+                "data_efficiency": {
+                    "enabled": True,
+                    "seed": 1234,
+                    "data_sampling": {
+                        "enabled": True,
+                        "num_workers": 0,
+                        "curriculum_learning": {
+                            "enabled": True,
+                            "data_cluster_path": cluster_path,
+                            "curriculum_metrics": {
+                                "dummy_metric": {
+                                    "index_to_sample_path": "dummy",
+                                    "index_to_metric_path": "dummy",
+                                    "difficulty_type": "value",
+                                    "clustering_type": "single_cluster",
+                                    "min_difficulty": 2,
+                                    "max_difficulty": 10,
+                                    "schedule_type": "fixed_root",
+                                    "schedule_config": {
+                                        "total_curriculum_step": 8,
+                                        "difficulty_step": 2,
+                                        "root_degree": 1
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
-            },
-            "gradient_clipping": 1.0,
+            }
+            torch.manual_seed(42)
+            model = SimpleModel(hidden_dim)
+            engine, _, data_loader, _ = deepspeed.initialize(config=config_dict,
+                                                             model=model,
+                                                             training_data=dataset,
+                                                             model_parameters=model.parameters())
+            return engine, data_loader
+
+        def train(engine, data_loader, steps):
+            inputs, losses = [], []
+            for batch in data_loader:
+                x = batch[0].to(device)
+                y = batch[1].to(device)
+                loss = engine(x, y)
+                engine.backward(loss)
+                engine.step()
+                inputs.append(batch[0].clone())
+                losses.append(loss.item())
+                if len(losses) == steps:
+                    break
+            return inputs, losses
+
+        # 16 steps of 2 from 20 samples crosses into the second epoch after the resume,
+        # so the cluster reshuffle happens in the resumed run too.
+        engine, data_loader = new_engine(str(tmpdir.join("straight")))
+        expected_inputs, expected_losses = train(engine, data_loader, 16)
+
+        cluster_path = str(tmpdir.join("resumed"))
+        engine, data_loader = new_engine(cluster_path)
+        inputs, losses = train(engine, data_loader, 8)
+        engine.save_checkpoint(str(tmpdir.join("ckpt")))
+
+        engine, data_loader = new_engine(cluster_path)
+        engine.load_checkpoint(str(tmpdir.join("ckpt")))
+        more_inputs, more_losses = train(engine, data_loader, 8)
+        inputs += more_inputs
+        losses += more_losses
+
+        for step, (got, want) in enumerate(zip(inputs, expected_inputs)):
+            assert torch.equal(got, want), f"step {step} trained on a different batch"
+        assert losses == expected_losses
+
+
+def identity_metric(batch):
+    return batch
+
+
+def test_data_analyzer_runs_only_the_specific_threads(tmp_path):
+    # specific_threads is for rerunning some of the map threads, e.g. the ones that failed.
+    analyzer = DataAnalyzer(torch.arange(20),
+                            num_threads=4,
+                            specific_threads=[2, 3],
+                            batch_size=2,
+                            metric_names=["value"],
+                            metric_functions=[identity_metric],
+                            metric_types=["single_value_per_sample"],
+                            metric_dtypes=[torch.int64],
+                            save_path=str(tmp_path))
+    analyzer.run_map()
+
+    thread_dirs = sorted(d.name for d in (tmp_path / "value").iterdir())
+    assert thread_dirs == ["worker0_thread2", "worker0_thread3"]
+    for thread, expected in [(2, range(10, 15)), (3, range(15, 20))]:
+        fname = tmp_path / "value" / f"worker0_thread{thread}" / "value_sample_to_metric"
+        stored = MMapIndexedDataset(str(fname), skip_warmup=True)
+        assert [int(v[0]) for v in stored] == list(expected)
+
+
+class _SingleRankGroup:
+
+    def size(self):
+        return 1
+
+
+def _curriculum_sampler(cluster_path):
+    config = {
+        "seed": 1234,
+        "data_sampling": {
+            "num_epochs": 3,
             "curriculum_learning": {
                 "enabled": True,
-                "curriculum_type": "seqlen",
-                "min_difficulty": 1,
-                "max_difficulty": 5,
-                "schedule_type": "fixed_discrete",
-                "schedule_config": {
-                    "difficulty": [1, 2, 3, 4, 5],
-                    "max_step": [2, 4, 6, 8]
+                "data_cluster_path": cluster_path,
+                "curriculum_metrics": {
+                    "seqlen": {
+                        "index_to_sample_path": "unused",
+                        "index_to_metric_path": "unused",
+                        "difficulty_type": "value",
+                        "clustering_type": "single_cluster",
+                        "min_difficulty": 2,
+                        "max_difficulty": 10,
+                        "schedule_type": "fixed_root",
+                        "schedule_config": {
+                            "total_curriculum_step": 8,
+                            "difficulty_step": 2,
+                            "root_degree": 1
+                        }
+                    }
                 }
             }
         }
-        if dtype == torch.float16:
-            config_dict["fp16"] = {"enabled": True, "loss_scale": 0, "initial_scale_power": 8}
-        else:
-            config_dict["bf16"] = {"enabled": True}
-        hidden_dim = 10
-        ground_truths = {1: 1, 2: 1, 3: 2, 4: 2, 5: 3, 6: 3, 7: 4, 8: 4}
+    }
+    return data_sampler.DeepSpeedDataSampler(config,
+                                             one_epoch_total_samples=40,
+                                             micro_batch_size=4,
+                                             data_parallel_rank=0,
+                                             data_parallel_size=1,
+                                             data_parallel_group=_SingleRankGroup(),
+                                             gradient_accumulation_steps=1,
+                                             global_rank=0)
 
-        model = Curriculum_SimpleModel(hidden_dim)
-        model, _, _, _ = deepspeed.initialize(config=config_dict, model=model, model_parameters=model.parameters())
-        data_loader = random_dataloader(model=model,
-                                        total_samples=20,
-                                        hidden_dim=hidden_dim,
-                                        device=model.device,
-                                        dtype=dtype)
-        for n, batch in enumerate(data_loader):
-            loss, seqlen = model(batch[0], batch[1])
-            model.backward(loss)
-            model.step()
-            true_seqlen = 5
-            if n + 1 in ground_truths:
-                true_seqlen = ground_truths[n + 1]
-            assert seqlen == true_seqlen, f"Incorrect curriculum schedule {n=}, {seqlen=}, {true_seqlen=}"
 
-    def test_fixed_linear(self, dtype):
-        if get_accelerator().device_name() == "cpu":
-            pytest.skip("CPU accelerator does not support this test yet")
-        if not dtype in get_accelerator().supported_dtypes():
-            pytest.skip(f"This test does not support {dtype=}.")
+def test_data_sampler_resumes_where_it_left_off(tmp_path, monkeypatch):
+    # With one rank, rank 0 already holds every batch, so the collectives have nothing to do.
+    monkeypatch.setattr(data_sampler.dist, "barrier", lambda *args, **kwargs: None)
+    monkeypatch.setattr(data_sampler.dist, "broadcast", lambda *args, **kwargs: None)
 
-        config_dict = {
-            "train_batch_size": 2,
-            "steps_per_print": 1,
-            "optimizer": {
-                "type": "Adam",
-                "params": {
-                    "lr": 0.00015,
-                    "weight_decay": 0.01
-                }
-            },
-            "gradient_clipping": 1.0,
-            "curriculum_learning": {
-                "enabled": True,
-                "curriculum_type": "seqlen",
-                "min_difficulty": 2,
-                "max_difficulty": 10,
-                "schedule_type": "fixed_linear",
-                "schedule_config": {
-                    "total_curriculum_step": 8,
-                    "difficulty_step": 2
-                }
-            }
-        }
-        if dtype == torch.float16:
-            config_dict["fp16"] = {"enabled": True, "loss_scale": 0, "initial_scale_power": 8}
-        else:
-            config_dict["bf16"] = {"enabled": True}
-        hidden_dim = 10
-        ground_truths = {1: 2, 2: 4, 3: 4, 4: 6, 5: 6, 6: 8, 7: 8, 8: 10, 9: 10, 10: 10}
+    straight = iter(_curriculum_sampler(str(tmp_path / "straight")))
+    expected = [next(straight) for _ in range(30)]
 
-        model = Curriculum_SimpleModel(hidden_dim)
-        model, _, _, _ = deepspeed.initialize(config=config_dict, model=model, model_parameters=model.parameters())
-        data_loader = random_dataloader(model=model,
-                                        total_samples=20,
-                                        hidden_dim=hidden_dim,
-                                        device=model.device,
-                                        dtype=dtype)
-        for n, batch in enumerate(data_loader):
-            loss, seqlen = model(batch[0], batch[1])
-            model.backward(loss)
-            model.step()
-            if n + 1 in ground_truths:
-                true_seqlen = ground_truths[n + 1]
-                assert seqlen == true_seqlen, "Incorrect curriculum schedule"
+    # Stop halfway, then resume in a fresh sampler. 30 batches of 4 from 40 samples also
+    # runs the cluster out after the save, so the reshuffle has to continue the same RNG.
+    first = _curriculum_sampler(str(tmp_path / "resumed"))
+    first_iter = iter(first)
+    batches = [next(first_iter) for _ in range(15)]
+    state = first.state_dict()
+    np.random.seed(0)  # other code using numpy's global RNG must not change the result
+
+    resumed = _curriculum_sampler(str(tmp_path / "resumed"))
+    resumed.load_state_dict(state)
+    resumed_iter = iter(resumed)
+    batches += [next(resumed_iter) for _ in range(15)]
+
+    assert batches == expected
+
+
+@pytest.mark.parametrize("bit_generator", [np.random.MT19937, np.random.Philox])
+def test_data_sampler_loads_checkpoints_from_before_the_rng_fix(tmp_path, monkeypatch, bit_generator):
+    # Older checkpoints only hold numpy's global RNG state. With the default MT19937 that is a
+    # tuple, but an application that swapped in another bit generator saved a dict. Either way,
+    # loading must restore the global RNG and leave the sampler's own RNG alone.
+    monkeypatch.setattr(data_sampler.dist, "barrier", lambda *args, **kwargs: None)
+    monkeypatch.setattr(data_sampler.dist, "broadcast", lambda *args, **kwargs: None)
+    original_bit_generator = np.random.get_bit_generator()
+    np.random.set_bit_generator(bit_generator(7))
+    try:
+        state = _curriculum_sampler(str(tmp_path)).state_dict()
+        del state["sampler_rng_state"]
+        expected_global_draw = np.random.random()
+        np.random.random()
+
+        resumed = _curriculum_sampler(str(tmp_path))
+        expected_sampler_draw = _curriculum_sampler(str(tmp_path)).np_rng.random()
+        resumed.load_state_dict(state)
+
+        assert np.random.random() == expected_global_draw
+        assert resumed.np_rng.random() == expected_sampler_draw
+    finally:
+        np.random.set_bit_generator(original_bit_generator)

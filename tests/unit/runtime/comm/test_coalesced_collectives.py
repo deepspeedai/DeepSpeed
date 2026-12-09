@@ -14,6 +14,7 @@ from deepspeed.accelerator import get_accelerator
 import pytest
 
 from unit.common import DistributedTest
+from unit.v1.moe.autoep_test_utils import run_cpu_gloo_test
 
 
 class TestReduceScatterCoalesced(DistributedTest):
@@ -98,64 +99,32 @@ class TestAllToAllQuantReduceFallback(DistributedTest):
             assert torch.allclose(output, torch.zeros_like(output))
 
 
-class TestLocoQuantized(DistributedTest):
+class TestAllToAllQuantReduceAverage:
 
-    world_size = 1
+    def test_matches_reduce_scatter_average(self, tmpdir):
+        run_cpu_gloo_test(self._check_average, tmpdir, world_size=4)
 
-    @pytest.mark.parametrize("num_bits", [4, 8])
-    @pytest.mark.parametrize("tensor_size", [(16, 16), (64, 64)])
-    @pytest.mark.parametrize("devices_per_node", [4, 8])
-    def test_loco_quantized_reduction(self, num_bits, tensor_size, devices_per_node):
-        from deepspeed.ops.op_builder import QuantizerBuilder
-        if not deepspeed.ops.__compatible_ops__[QuantizerBuilder.NAME]:
-            pytest.skip("QuantizerBuilder is not implemented")
+    @staticmethod
+    def _check_average(rank, _world_size, _shared_tmpdir):
+        # Run the two-stage qgZ path as 2 nodes x 2 devices with the pure-torch quantizer.
+        # Rank r holds -(r + 1) everywhere, which int4 represents exactly at every stage,
+        # so the result must be the plain average -2.5, the same as the 1D fallback.
+        from deepspeed.ops.op_builder.npu.quantizer import NPUQuantizer
+        from deepspeed.runtime.comm import coalesced_collectives
+        from deepspeed.utils import groups
 
-        quantizer_module = QuantizerBuilder().load()
+        accelerator = get_accelerator()
+        saved_device_count, saved_module = accelerator.device_count, coalesced_collectives.quantizer_module
+        accelerator.device_count = lambda: 2
+        coalesced_collectives.quantizer_module = NPUQuantizer
+        try:
+            value = -(rank + 1.0)
+            weight = torch.full((8, 16), value, dtype=torch.half)
+            bias = torch.full((16, ), value, dtype=torch.half)
+            outputs = all_to_all_quant_reduce([weight, bias], groups._get_local_all_to_all_group())
+        finally:
+            accelerator.device_count = saved_device_count
+            coalesced_collectives.quantizer_module = saved_module
 
-        tensor = torch.randn(tensor_size, device='cuda', dtype=torch.half)
-
-        num_nodes = 2  # Fake world size
-        total_elements = tensor.numel()
-        total_devices = devices_per_node * num_nodes
-        num_groups = max(tensor.shape[0], tensor.shape[1], total_devices)
-
-        # Initialize error_feedback tensor
-        error_feedback = torch.randn(tensor_size, device=tensor.device, dtype=tensor.dtype)
-        error_feedback_ori = error_feedback.clone()
-        # Swizzle the original tensor
-        tensor_reshaped = tensor.reshape(num_nodes, devices_per_node, total_elements // total_devices)
-        swizzled_tensor = tensor_reshaped.permute(1, 0, 2).reshape(tensor.size())
-
-        # Perform loco_swizzle_quant
-        output, scales = quantizer_module.loco_swizzle_quant(tensor, error_feedback, 0.0, num_groups, num_bits,
-                                                             quantizer_module.Symmetric, 1, num_nodes,
-                                                             devices_per_node)
-
-        # Compare swizzled_tensor with the output of loco_swizzle_quant
-        dequantized = quantizer_module.dequantize(output, scales, scales.numel(), num_bits,
-                                                  quantizer_module.Symmetric).view(tensor.size())
-
-        assert torch.allclose(swizzled_tensor + error_feedback_ori, dequantized + error_feedback)
-
-        # Calculate elements per group and groups per partition
-        elements_per_group = total_elements // num_groups
-        groups_per_partition = num_groups // devices_per_node
-
-        # Reshape dequantized data to match the grouping in loco_quantized_reduction
-        dequantized_reshaped = dequantized.view(devices_per_node, groups_per_partition, elements_per_group)
-
-        # Perform reduction across devices_per_node dimension
-        reduced_dequantized = dequantized_reshaped.cumsum(dim=0)[-1]
-        # Initialize error_feedback tensor
-        error_feedback = torch.randn(reduced_dequantized.shape, device=tensor.device, dtype=dequantized.dtype)
-        error_feedback_ori = error_feedback.clone()
-
-        # perform loco_quantized_reduction
-        output, scales = quantizer_module.loco_quantized_reduction(output, scales, error_feedback, 0.0, num_groups,
-                                                                   num_groups // devices_per_node, num_bits,
-                                                                   quantizer_module.Symmetric, devices_per_node)
-
-        dequantized_reduced = quantizer_module.dequantize(output, scales, scales.numel(), num_bits,
-                                                          quantizer_module.Symmetric).view(error_feedback.size())
-
-        assert torch.allclose(reduced_dequantized + error_feedback_ori, dequantized_reduced + error_feedback)
+        for output in outputs:
+            assert torch.equal(output.float(), torch.full_like(output.float(), -2.5))

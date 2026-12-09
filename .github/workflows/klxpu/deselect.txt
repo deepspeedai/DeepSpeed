@@ -1,0 +1,49 @@
+# KLXPU v1-suite deselect list; one node id per line, blank/# lines ignored.
+
+# torch.compile is intercepted by torch_xmlir and runs eagerly.
+tests/unit/v1/compile/test_compile_zero.py::TestDeepCompile::test[True-1-dtype1]
+tests/unit/v1/compile/test_compile_zero.py::TestDeepCompile::test[True-1-dtype2]
+tests/unit/v1/compile/test_compile_zero.py::TestDeepCompile::test[True-3-dtype1]
+tests/unit/v1/compile/test_compile_zero.py::TestDeepCompile::test[True-3-dtype2]
+tests/unit/v1/compile/test_compile_zero.py::TestDeepCompile::test_fusing_allgather_and_autocast[3-bfloat16]
+tests/unit/v1/compile/test_compile_zero.py::TestDeepCompile::test_fusing_allgather_and_autocast[3-float16]
+tests/unit/v1/compile/test_compile_zero.py::TestDeepCompile::test_zero1_releases_grad_buffers_after_optimizer_step
+tests/unit/v1/compile/test_offload_activation.py::TestOffloadActivation::test_offload_activation_correctness[1-dtype0]
+tests/unit/v1/compile/test_offload_activation.py::TestOffloadActivation::test_offload_activation_correctness[2-dtype0]
+tests/unit/v1/compile/test_offload_opt_states.py::TestOffloadOptStates::test_offload_opt_states_correctness[dtype0]
+tests/unit/v1/moe/test_autoep_unit.py::TestAutoEPRegionalCompile::test_compiles_model_root_with_direct_autoep_child[False]
+tests/unit/v1/moe/test_autoep_unit.py::TestAutoEPRegionalCompile::test_compiles_model_root_with_direct_autoep_child[True]
+tests/unit/v1/moe/test_autoep_unit.py::TestAutoEPRegionalCompile::test_default_compiles_full_model[None]
+tests/unit/v1/moe/test_autoep_unit.py::TestAutoEPRegionalCompile::test_default_compiles_full_model[compile_options1]
+
+# DeepCompile + ZeRO-3 applies empty updates (compile is mocked to a no-op).
+tests/unit/v1/zero/test_zero3_unused_param_grads.py::TestZero3DeepCompileGradients::test[False]
+tests/unit/v1/zero/test_zero3_unused_param_grads.py::TestZero3DeepCompileGradients::test[True]
+
+# bf16 ZeRO-3: torch.tanh returns a non-Proteus tensor, so the guard throws (XMLIR IFX).
+tests/unit/v1/zero/test_zero3_unused_param_grads.py::TestZero3UnusedParamGradient::test[none-1-bf16]
+tests/unit/v1/zero/test_zero3_unused_param_grads.py::TestZero3UnusedParamGradient::test[none-2-bf16]
+tests/unit/v1/zero/test_zero3_unused_param_grads.py::TestZero3UnusedParamGradient::test[cpu-1-bf16]
+tests/unit/v1/zero/test_zero3_unused_param_grads.py::TestZero3UnusedParamGradient::test[cpu-2-bf16]
+tests/unit/v1/zero/test_zero3_unused_param_grads.py::TestZero3UnusedParamGradient::test[nvme-1-bf16]
+tests/unit/v1/zero/test_zero3_unused_param_grads.py::TestZero3UnusedParamGradient::test[nvme-2-bf16]
+
+# float8 narrow dtypes unimplemented on XDNN.
+tests/unit/v1/half_precision/test_mixed_precision_dtype.py::TestMixedPrecisionDtypeEndToEnd::test_narrow_dtypes_preserved[float8_e4m3fn-3]
+tests/unit/v1/half_precision/test_mixed_precision_dtype.py::TestMixedPrecisionDtypeEndToEnd::test_narrow_dtypes_preserved[float8_e4m3fnuz-3]
+tests/unit/v1/half_precision/test_mixed_precision_dtype.py::TestMixedPrecisionDtypeEndToEnd::test_narrow_dtypes_preserved[float8_e5m2-3]
+tests/unit/v1/half_precision/test_mixed_precision_dtype.py::TestMixedPrecisionDtypeEndToEnd::test_narrow_dtypes_preserved[float8_e5m2fnuz-3]
+
+# 'quantizer' op unimplemented on the klxpu backend.
+tests/unit/v1/half_precision/test_keep_in_fp32_modules.py::TestZeroInitKeepsQuantizedParams::test_quantized_frozen_param_stays_quantized
+
+# torch_xmlir loads libbkcl/XCCL at import, breaking the fork-safety assertion.
+tests/unit/v1/runtime/test_chunked_cross_entropy.py::test_collection_leaves_cuda_initialization_fork_safe
+
+# FusedAdamW only supports fp32 optimizer states (bf16 exp_avg read as kfloat32).
+tests/unit/v1/half_precision/test_bf16.py::TestBF16MasterWeightsGradients::test_gradients_match_ddp[zero_stage_1_bf16_opt_states_True]
+tests/unit/v1/half_precision/test_bf16.py::TestBF16MasterWeightsGradients::test_gradients_match_ddp[zero_stage_2_bf16_opt_states_True]
+tests/unit/v1/half_precision/test_bf16.py::TestBF16MasterWeightsGradients::test_gradients_match_ddp[zero_stage_3_bf16_opt_states_True]
+tests/unit/v1/half_precision/test_with_autocast.py::TestTorchAutocastWithPrecisionModes::test_gradients_match_ddp_with_autocast[z1_bf16_full_autocast]
+tests/unit/v1/half_precision/test_with_autocast.py::TestTorchAutocastWithPrecisionModes::test_gradients_match_ddp_with_autocast[z2_bf16_full_autocast]
+tests/unit/v1/half_precision/test_with_autocast.py::TestTorchAutocastWithPrecisionModes::test_gradients_match_ddp_with_autocast[z3_bf16_full_autocast]

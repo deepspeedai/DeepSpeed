@@ -5,13 +5,18 @@
 """Compact critical-path tests for AutoEP."""
 
 import ast
+import copy
+import gc
 import inspect
+import weakref
 from collections import OrderedDict
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
 import torch
 import torch.nn as nn
+from torch.utils.checkpoint import checkpoint
 
 import deepspeed.runtime.engine as ds_engine
 import deepspeed.runtime.zero.stage3 as zero_stage3
@@ -34,6 +39,7 @@ from deepspeed.module_inject.auto_ep_layer import (
     combine_from_routed,
     compute_split_plan,
     compute_split_plan_from_expert_indices,
+    resolve_row_weighting_impl,
     resolve_score_apply_mode,
 )
 from deepspeed.module_inject.auto_ep_preset_adapters import get_preset_adapter
@@ -45,10 +51,17 @@ from deepspeed.moe.layer import MoE
 from deepspeed.moe.ep_experts import GroupedExperts
 from deepspeed.moe.ep_repack import repack_expert_weights
 from deepspeed.moe.ep_router import TokenChoiceTopKRouter
+from deepspeed.moe.routing_replay import RoutingReplay
+from deepspeed.compile.config import CompileConfig
+from deepspeed.runtime.config import DeepSpeedConfig
 from deepspeed.runtime.engine import DeepSpeedEngine
+from deepspeed.runtime.compiler import compile_autoep_non_moe_regions, is_compiling
+from deepspeed.runtime.zero.offload_config import DeepSpeedZeroOffloadOptimizerConfig, DeepSpeedZeroOffloadParamConfig
 from deepspeed.runtime.zero.stage3 import DeepSpeedZeroOptimizer_Stage3
 from deepspeed.utils import groups
+from unit.simple_model import SimpleModel
 from unit.v1.moe.autoep_test_utils import (
+    MockHFConfig,
     MockMoEBlock,
     MockMoETransformer,
     UNSUPPORTED_LOAD_BALANCE_VALUES,
@@ -57,6 +70,7 @@ from unit.v1.moe.autoep_test_utils import (
     replace_autoep_layers,
     skip_unless_transformers_has,
     state_matched_models,
+    tiny_minimax_m3_config,
     tiny_mixtral_config,
 )
 
@@ -103,6 +117,41 @@ def _get_expert_weight_for_test(expert, name):
 def _assert_same_dtype_device(actual, expected):
     assert actual.dtype == expected.dtype
     assert actual.device == expected.device
+
+
+class _CallableMoEDecoderLayer(nn.Module):
+
+    def __init__(self):
+        super().__init__()
+        self.input_layernorm = nn.LayerNorm(64)
+        self.dense = nn.Linear(64, 64, bias=False)
+        self.mlp = MockMoEBlock()
+
+    def forward(self, hidden_states):
+        residual = hidden_states
+        hidden_states = self.input_layernorm(hidden_states)
+        hidden_states = residual + self.dense(hidden_states)
+        return hidden_states + self.mlp(hidden_states)
+
+
+class _CallableMoETransformer(nn.Module):
+
+    def __init__(self, num_layers=2):
+        super().__init__()
+        self.config = MockHFConfig()
+        self.model = nn.Module()
+        self.model.layers = nn.ModuleList([_CallableMoEDecoderLayer() for _ in range(num_layers)])
+
+    def forward(self, hidden_states):
+        for layer in self.model.layers:
+            hidden_states = layer(hidden_states)
+        return hidden_states
+
+
+def _replace_callable_autoep_layers(num_layers=2):
+    model = _CallableMoETransformer(num_layers=num_layers)
+    replace_autoep_layers(model, "mixtral", expected_count=num_layers)
+    return model
 
 
 def _mark_fake_zero_param(param, full_data, partition_data=None, ds_id=0, name="param"):
@@ -207,6 +256,8 @@ class TestAutoEPConfig:
         assert disabled.enabled is False
         assert disabled.autoep_size == 1
         assert disabled.validate_folding_routing is False
+        assert disabled.async_split_plan is False
+        assert disabled.row_weighting_impl == "auto"
         assert disabled.load_balance_coeff is None
         assert disabled._load_balance_coeff_explicit is False
 
@@ -216,17 +267,21 @@ class TestAutoEPConfig:
             "preset_model": "mixtral",
             "load_balance_coeff": None,
             "score_apply": "pre",
+            "row_weighting_impl": "eager",
             "route_scale": 2.0,
             "validate_folding_routing": True,
+            "async_split_plan": True,
         })
 
         assert config.enabled is True
         assert config.autoep_size == 4
         assert config.preset_model == "mixtral"
         assert config.validate_folding_routing is True
+        assert config.async_split_plan is True
         assert config.load_balance_coeff is None
         assert config._load_balance_coeff_explicit is True
         assert config.score_apply == "pre"
+        assert config.row_weighting_impl == "eager"
         assert config.route_scale == 2.0
         validate_autoep_config(config, world_size=4, pp_size=1, tp_size=1, sp_size=1)
 
@@ -238,19 +293,118 @@ class TestAutoEPConfig:
                                    tp_size=1,
                                    sp_size=1)
 
+    def test_async_split_plan_requires_boolean(self):
+        with pytest.raises(ValueError, match="async_split_plan"):
+            validate_autoep_config(AutoEPConfig(enabled=True, async_split_plan="true"),
+                                   world_size=1,
+                                   pp_size=1,
+                                   tp_size=1,
+                                   sp_size=1)
+
+    def test_async_split_plan_rejects_autotp_folding(self):
+        with pytest.raises(ValueError, match="async_split_plan.*AutoEP\\+AutoTP folding"):
+            validate_autoep_config(AutoEPConfig(enabled=True, autoep_size=2, async_split_plan=True),
+                                   world_size=4,
+                                   pp_size=1,
+                                   tp_size=2,
+                                   sp_size=1)
+
     def test_combine_impl_rejects_unknown_value(self):
         config = parse_autoep_config({"enabled": True, "combine_impl": "triton"})
         with pytest.raises(ValueError, match="combine_impl must be one of"):
             validate_autoep_config(config, world_size=1, pp_size=1, tp_size=1, sp_size=1)
 
-    def test_fused_combine_rejects_folded_tensor_parallelism(self):
+    def test_row_weighting_impl_rejects_unknown_value(self):
+        config = parse_autoep_config({"enabled": True, "row_weighting_impl": "triton"})
+        with pytest.raises(ValueError, match="row_weighting_impl must be one of"):
+            validate_autoep_config(config, world_size=1, pp_size=1, tp_size=1, sp_size=1)
+
+    def test_fused_row_weighting_rejects_non_deepep_backend(self):
+        config = parse_autoep_config({
+            "enabled": True,
+            "autoep_size": 2,
+            "row_weighting_impl": "fused",
+        })
+        with pytest.raises(ValueError, match='row_weighting_impl="fused".*comm_backend="comm"'):
+            validate_autoep_config(config, world_size=2, pp_size=1, tp_size=1, sp_size=1)
+
+    def test_fused_row_weighting_rejects_ep_size_one(self):
+        config = parse_autoep_config({
+            "enabled": True,
+            "autoep_size": 1,
+            "row_weighting_impl": "fused",
+            "comm_backend": "deepep",
+            "comm_max_tokens_per_rank": 4096,
+        })
+        with pytest.raises(ValueError, match="autoep_size=1"):
+            validate_autoep_config(config, world_size=1, pp_size=1, tp_size=1, sp_size=1)
+
+    def test_fused_row_weighting_accepts_the_deepep_path(self):
+        config = parse_autoep_config({
+            "enabled": True,
+            "autoep_size": 2,
+            "row_weighting_impl": "fused",
+            "comm_backend": "deepep",
+            "comm_max_tokens_per_rank": 4096,
+        })
+        validate_autoep_config(config, world_size=2, pp_size=1, tp_size=1, sp_size=1)
+
+    def test_skip_recompute_combine_defaults_off_and_requires_the_deepep_route(self):
+        assert parse_autoep_config({}).skip_recompute_combine is False
+        deepep = {"comm_backend": "deepep", "comm_max_tokens_per_rank": 4096}
+        rejected = (
+            ({
+                "autoep_size": 2,
+                "skip_recompute_combine": "true"
+            }, "skip_recompute_combine must be a boolean"),
+            ({
+                "autoep_size": 2,
+                "skip_recompute_combine": True
+            }, 'comm_backend="comm"'),
+            ({
+                "autoep_size": 1,
+                "skip_recompute_combine": True,
+                **deepep
+            }, "autoep_size=1"),
+        )
+        for overrides, match in rejected:
+            config = parse_autoep_config({"enabled": True, **overrides})
+            with pytest.raises(ValueError, match=match):
+                validate_autoep_config(config, world_size=2, pp_size=1, tp_size=1, sp_size=1)
+
+        config = parse_autoep_config({"enabled": True, "autoep_size": 2, "skip_recompute_combine": True, **deepep})
+        assert config.skip_recompute_combine is True
+        validate_autoep_config(config, world_size=2, pp_size=1, tp_size=1, sp_size=1)
+
+    @pytest.mark.parametrize("preset_model", [None, "mixtral"], ids=["automatic-preset", "explicit-preset"])
+    @pytest.mark.parametrize("pattern", [r"custom\.wrapper\.moe", r"model\.layers\.\d+\.block_sparse_moe", ""],
+                             ids=["custom-parent", "preset-pattern", "empty-pattern"])
+    def test_skip_recompute_combine_rejects_pattern_overrides_even_with_supported_presets(self, preset_model, pattern):
+        settings = {
+            "enabled": True,
+            "autoep_size": 2,
+            "comm_backend": "deepep",
+            "comm_max_tokens_per_rank": 4096,
+            "preset_model": preset_model,
+            "moe_layer_pattern": pattern,
+        }
+        config = parse_autoep_config({**settings, "skip_recompute_combine": True})
+        with pytest.raises(ValueError, match="skip_recompute_combine.*moe_layer_pattern"):
+            validate_autoep_config(config, world_size=2, pp_size=1, tp_size=1, sp_size=1)
+
+        config = parse_autoep_config({**settings, "skip_recompute_combine": False})
+        validate_autoep_config(config, world_size=2, pp_size=1, tp_size=1, sp_size=1)
+        config = parse_autoep_config({**settings, "skip_recompute_combine": True, "moe_layer_pattern": None})
+        validate_autoep_config(config, world_size=2, pp_size=1, tp_size=1, sp_size=1)
+
+    def test_fused_combine_accepts_folded_tensor_parallelism(self):
         config = parse_autoep_config({
             "enabled": True,
             "autoep_size": 2,
             "combine_impl": "fused_weighted_sum",
         })
-        with pytest.raises(ValueError, match=r"tensor_parallel\.autotp_size=2"):
-            validate_autoep_config(config, world_size=4, pp_size=1, tp_size=2, sp_size=1)
+        validate_autoep_config(config, world_size=4, pp_size=1, tp_size=2, sp_size=1)
+        assert config.combine_impl == "fused_weighted_sum"
 
     def test_fused_combine_rejects_expert_tensor_parallelism(self):
         config = parse_autoep_config({
@@ -318,6 +472,11 @@ class TestAutoEPConfig:
         with pytest.raises(ValueError, match="exceeds num_experts"):
             validate_autoep_post_detection(AutoEPConfig(enabled=True, autoep_size=16), [_make_spec(num_experts=8)])
 
+    def test_grouped_routing_rejects_top_k_beyond_selected_groups(self):
+        spec = _make_spec(num_experts=8, top_k=3, num_expert_groups=4, num_limited_groups=1)
+        with pytest.raises(ValueError, match="experts available"):
+            validate_autoep_post_detection(AutoEPConfig(enabled=True, autoep_size=1), [spec])
+
     def test_expert_tensor_parallel_size_is_parsed_but_limited_to_one(self):
         config = parse_autoep_config({
             "enabled": True,
@@ -350,12 +509,13 @@ class TestAutoEPConfig:
 
         observed = {}
 
-        def record_validate(config, world_size, pp_size, tp_size, sp_size):
+        def record_validate(config, world_size, pp_size, tp_size, sp_size, zero_stage=None):
             observed["validate"] = {
                 "world_size": world_size,
                 "pp_size": pp_size,
                 "tp_size": tp_size,
                 "sp_size": sp_size,
+                "zero_stage": zero_stage,
             }
 
         def record_create(**kwargs):
@@ -384,6 +544,7 @@ class TestAutoEPConfig:
 
         assert groups.mpu is None
         assert observed["validate"]["sp_size"] == 2
+        assert observed["validate"]["zero_stage"] == 0
         assert observed["create"]["mp_size"] == 2
         assert observed["create"]["mp_mode"] == "sp"
 
@@ -459,7 +620,7 @@ class TestAutoEPConfig:
         with pytest.raises(AssertionError, match="sequence parallelism"):
             engine._validate_zero3_moe_compatibility()
 
-    def test_zero3_compatibility_gate_rejects_active_autotp(self):
+    def test_zero3_compatibility_gate_allows_active_autotp(self):
         model = MockMoETransformer(num_layers=1)
         replace_autoep_layers(model, "mixtral")
         engine = object.__new__(DeepSpeedEngine)
@@ -472,8 +633,7 @@ class TestAutoEPConfig:
             expert_parallel_config=AutoEPConfig(enabled=True, autoep_size=1),
         )
 
-        with pytest.raises(AssertionError, match="AutoTP"):
-            engine._validate_zero3_moe_compatibility()
+        engine._validate_zero3_moe_compatibility()
 
     def test_zero3_compatibility_gate_rejects_quantized_gradients(self):
         model = MockMoETransformer(num_layers=1)
@@ -520,6 +680,209 @@ class TestAutoEPConfig:
         for param in autoep_layer.router.parameters():
             assert param.ds_zero_placement_family == "replicated"
 
+    def test_autoep_layer_emits_uniform_placement_and_param_restore_metadata(self):
+        from deepspeed.checkpoint.constants import (
+            AFFINE_MAP,
+            AUTOEP_EXPERT_PLACEMENT,
+            AUTOEP_PARAM_EP_RANK,
+            AUTOEP_PARAM_LOCAL_EXPERTS,
+            AUTOEP_PARAM_LOGICAL_SHAPE,
+            DS_AUTOEP_UC_META,
+        )
+
+        source = MockMoEBlock(num_experts=4, ffn_hidden=128, hidden_size=64)
+        layer = AutoEPMoELayer(_make_spec(),
+                               source,
+                               ep_size=2,
+                               ep_rank=1,
+                               config=_runtime_config(enabled=True, autoep_size=2))
+        peer_layer = AutoEPMoELayer(_make_spec(),
+                                    source,
+                                    ep_size=2,
+                                    ep_rank=0,
+                                    config=_runtime_config(enabled=True, autoep_size=2))
+        expected_placement = {
+            "version": 1,
+            "num_experts": 4,
+            "ep_size": 2,
+            "ranks": [{
+                "rank": 0,
+                "experts": [0, 1]
+            }, {
+                "rank": 1,
+                "experts": [2, 3]
+            }],
+        }
+
+        assert layer.expert_placement_descriptor == expected_placement
+        assert peer_layer.expert_placement_descriptor == expected_placement
+        for param in layer.experts.parameters():
+            restore_metadata = getattr(param, DS_AUTOEP_UC_META)
+            assert restore_metadata[AUTOEP_EXPERT_PLACEMENT] == expected_placement
+            assert restore_metadata[AUTOEP_PARAM_LOGICAL_SHAPE] == [4, *param.shape[1:]]
+            assert restore_metadata[AUTOEP_PARAM_EP_RANK] == 1
+            assert restore_metadata[AUTOEP_PARAM_LOCAL_EXPERTS] == [2, 3]
+            assert restore_metadata[AFFINE_MAP]["logical_shape"] == [4, *param.shape[1:]]
+
+        for param in layer.router.parameters():
+            assert not hasattr(param, DS_AUTOEP_UC_META)
+
+    def test_live_expert_maps_address_the_packed_runtime_weights(self):
+        source = MockMoEBlock(num_experts=4, ffn_hidden=128, hidden_size=64)
+        spec = _make_spec()
+        # Packing everything onto one rank is the logical tensor, derived without any affine map.
+        full = dict(zip(("w1", "w2", "w3"), repack_expert_weights(source.experts, spec, ep_rank=0, ep_size=1)))
+        layers = [
+            AutoEPMoELayer(spec, source, ep_size=2, ep_rank=rank, config=_runtime_config(enabled=True, autoep_size=2))
+            for rank in range(2)
+        ]
+
+        for name in ("w1", "w2", "w3"):
+            affine_map = layers[0].expert_affine_maps()[name]
+            assert affine_map.logical_shape == tuple(full[name].shape)
+            for rank, layer in enumerate(layers):
+                local_weight = getattr(layer.experts, name).detach()
+                assert affine_map.shard_shapes[rank] == tuple(local_weight.shape)
+                torch.testing.assert_close(affine_map.extract(full[name], rank), local_weight, rtol=0, atol=0)
+
+    def test_plan_expert_transfer_moves_live_shards_into_target_packed_order(self, monkeypatch):
+        from deepspeed.checkpoint.affine import ParamAffineMap
+        from deepspeed.checkpoint.autoep_affine import make_autoep_placement_descriptor
+
+        source = MockMoEBlock(num_experts=4, ffn_hidden=128, hidden_size=64)
+        spec = _make_spec()
+        full = dict(zip(("w1", "w2", "w3"), repack_expert_weights(source.experts, spec, ep_rank=0, ep_size=1)))
+        layers = [
+            AutoEPMoELayer(spec, source, ep_size=2, ep_rank=rank, config=_runtime_config(enabled=True, autoep_size=2))
+            for rank in range(2)
+        ]
+        # A resize to three ranks with reordered, uneven, empty and replicated placements.
+        target_experts = [[3, 0], [], [2, 1, 0]]
+        target_placement = make_autoep_placement_descriptor(4, target_experts)
+
+        def materializes(*args, **kwargs):
+            raise AssertionError("planning must not materialize the logical parameter")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(ParamAffineMap, "rebuild", materializes)
+            patch.setattr(ParamAffineMap, "extract", materializes)
+            plans = layers[0].plan_expert_transfer(target_placement)
+
+        assert set(plans) == {"w1", "w2", "w3"}
+        for name, plan in plans.items():
+            expert_shape = tuple(full[name].shape[1:])
+            targets = {
+                rank: torch.full((len(experts), ) + expert_shape, float("nan"))
+                for rank, experts in enumerate(target_experts)
+            }
+            writes = {rank: torch.zeros(target.shape, dtype=torch.int64) for rank, target in targets.items()}
+            for segment in plan.segments:
+                assert segment.source_rank in (0, 1)
+                local_weight = getattr(layers[segment.source_rank].experts, name).detach()
+                source_view = torch.as_strided(local_weight.reshape(-1), segment.shape, segment.source_strides,
+                                               segment.source_offset)
+                target_view = torch.as_strided(targets[segment.target_rank].view(-1), segment.shape,
+                                               segment.target_strides, segment.target_offset)
+                target_view.copy_(source_view)
+                torch.as_strided(writes[segment.target_rank].view(-1), segment.shape, segment.target_strides,
+                                 segment.target_offset).add_(1)
+
+            for rank, experts in enumerate(target_experts):
+                torch.testing.assert_close(targets[rank], full[name][experts], rtol=0, atol=0)
+                assert torch.all(writes[rank] == 1)
+
+    def test_live_expert_maps_reject_a_placement_the_weights_do_not_have(self):
+        from deepspeed.checkpoint.autoep_affine import make_autoep_placement_descriptor
+
+        layer = AutoEPMoELayer(_make_spec(),
+                               MockMoEBlock(num_experts=4, ffn_hidden=128, hidden_size=64),
+                               ep_size=2,
+                               ep_rank=0,
+                               config=_runtime_config(enabled=True, autoep_size=2))
+        uniform_placement = layer.expert_placement_descriptor
+
+        with pytest.raises(ValueError, match="num_experts"):
+            layer.plan_expert_transfer(make_autoep_placement_descriptor(8, [list(range(8))]))
+
+        layer.expert_placement_descriptor = make_autoep_placement_descriptor(4, [[1, 0], [2, 3]])
+        with pytest.raises(NotImplementedError, match="placement"):
+            layer.expert_affine_maps()
+        with pytest.raises(NotImplementedError, match="placement"):
+            layer.plan_expert_transfer(uniform_placement)
+
+    def test_live_expert_maps_identify_placement_ranks_by_id(self):
+        from deepspeed.checkpoint.constants import AUTOEP_PLACEMENT_RANKS
+
+        layer = AutoEPMoELayer(_make_spec(),
+                               MockMoEBlock(num_experts=4, ffn_hidden=128, hidden_size=64),
+                               ep_size=2,
+                               ep_rank=0,
+                               config=_runtime_config(enabled=True, autoep_size=2))
+        expected = {name: affine_map.to_dict() for name, affine_map in layer.expert_affine_maps().items()}
+        reordered = dict(layer.expert_placement_descriptor)
+        reordered[AUTOEP_PLACEMENT_RANKS] = list(reversed(reordered[AUTOEP_PLACEMENT_RANKS]))
+        layer.expert_placement_descriptor = reordered
+
+        assert {name: affine_map.to_dict() for name, affine_map in layer.expert_affine_maps().items()} == expected
+
+    def test_live_expert_maps_reject_a_published_map_the_placement_does_not_produce(self):
+        from deepspeed.checkpoint.constants import AFFINE_MAP, DS_AUTOEP_UC_META
+
+        layer = AutoEPMoELayer(_make_spec(),
+                               MockMoEBlock(num_experts=4, ffn_hidden=128, hidden_size=64),
+                               ep_size=2,
+                               ep_rank=0,
+                               config=_runtime_config(enabled=True, autoep_size=2))
+        uniform_placement = layer.expert_placement_descriptor
+        published = getattr(layer.experts.w2, DS_AUTOEP_UC_META)
+        published[AFFINE_MAP] = layer.expert_affine_maps()["w1"].to_dict()
+
+        with pytest.raises(ValueError, match="w2"):
+            layer.expert_affine_maps()
+        with pytest.raises(ValueError, match="w2"):
+            layer.plan_expert_transfer(uniform_placement)
+
+    def test_checkpoint_source_placement_does_not_need_to_match_target_topology(self):
+        from deepspeed.checkpoint.autoep_affine import make_autoep_placement_descriptor
+        from deepspeed.checkpoint.constants import (
+            AUTOEP_EXPERT_PLACEMENT,
+            AUTOEP_ZERO3_EXPERT_STATE_FORMAT_KEY,
+            AUTOEP_ZERO3_EXPERT_STATE_FORMAT_VERSION,
+            AUTOEP_ZERO3_EXPERT_STATE_FORMAT_VERSION_KEY,
+            AUTOEP_ZERO3_PARTITIONED_EXPERT_STATE_FORMAT,
+        )
+
+        source = MockMoEBlock(num_experts=4, ffn_hidden=128, hidden_size=64)
+        target_layer = AutoEPMoELayer(_make_spec(),
+                                      source,
+                                      ep_size=4,
+                                      ep_rank=0,
+                                      config=_runtime_config(enabled=True, autoep_size=4))
+        target_model = nn.Sequential(target_layer)
+        source_metadata = [{
+            "moe_layer_id": 0,
+            "module_path": "0",
+            "num_experts": 4,
+            "num_local_experts": 2,
+            "ep_size": 2,
+            AUTOEP_EXPERT_PLACEMENT: make_autoep_placement_descriptor(4, [[0, 1], [2, 3]]),
+            "expert_key_prefix": "0.experts",
+            AUTOEP_ZERO3_EXPERT_STATE_FORMAT_KEY: AUTOEP_ZERO3_PARTITIONED_EXPERT_STATE_FORMAT,
+            AUTOEP_ZERO3_EXPERT_STATE_FORMAT_VERSION_KEY: AUTOEP_ZERO3_EXPERT_STATE_FORMAT_VERSION,
+            "ep_group_name": "ep_size_2",
+            "ep_rank": 0,
+            "expert_data_parallel_rank": 0,
+            "expert_data_parallel_world_size": 1,
+            "global_expert_start": 0,
+            "global_expert_end": 2,
+        }]
+
+        DeepSpeedEngine._validate_autoep_zero3_partitioned_metadata(source_metadata, model=target_model)
+        with pytest.raises(RuntimeError, match="expert order"):
+            DeepSpeedEngine._validate_autoep_zero3_partitioned_metadata(source_metadata,
+                                                                        model=target_model,
+                                                                        validate_runtime_placement=True)
+
     def test_zero3_checkpoint_metadata_includes_partition_group_ranks(self):
         optimizer = object.__new__(DeepSpeedZeroOptimizer_Stage3)
         param = nn.Parameter(torch.empty(1))
@@ -551,6 +914,7 @@ class TestAutoEPConfig:
         param.ds_zero_placement_family = "autoep_expert"
         param.ds_zero_partition_group_name = "ep_size_2"
         optimizer.model_parallel_rank = 0
+        optimizer.model_parallel_group = None
         optimizer.norm_for_param_grads = {7: 3.0}
         optimizer.get_param_id = lambda _: 7
         optimizer._assert_same_partition_group = lambda _: None
@@ -569,6 +933,7 @@ class TestAutoEPConfig:
 
         monkeypatch.setattr(zero_stage3, "get_accelerator", lambda: FakeAccelerator())
         monkeypatch.setattr(zero_stage3.dist, "all_reduce", fake_all_reduce)
+        monkeypatch.setattr(zero_stage3.dist, "get_world_size", lambda group=None: 2)
 
         norm = optimizer.complete_grad_norm_calculation_for_cpu_offload([param])
 
@@ -582,6 +947,7 @@ class TestAutoEPConfig:
         optimizer.gradient_accumulation_dtype = torch.float32
         optimizer.postscale_gradients = True
         optimizer.gradient_predivide_factor = 1.0
+        optimizer.sequence_parallel_size = 1
         optimizer.all2all_process_group = None
         optimizer._assert_same_partition_group = lambda _: None
         optimizer._get_param_partition_group = lambda _: "expert_data_parallel"
@@ -613,6 +979,7 @@ class TestAutoEPConfig:
         optimizer = object.__new__(DeepSpeedZeroOptimizer_Stage3)
         optimizer.dp_process_group = "global_data_parallel"
         optimizer.ipg_buckets = {torch.float32: SimpleNamespace(params=[], process_group="expert_data_parallel")}
+        optimizer.dtype = torch.float32
         optimizer.postscale_gradients = True
         optimizer.gradient_predivide_factor = 1.0
         optimizer.sequence_parallel_size = 1
@@ -745,7 +1112,8 @@ class TestAutoEPConfig:
             "model.layers.0.mlp.experts.w2",
             "model.layers.0.mlp.experts.w3",
         }
-        assert _uses_zero3_partitioned_autoep_metadata(metadata_by_rank[0])
+        # Keyed by (tensor-parallel rank, data-parallel rank), read from zero_pp_rank_{dp}_mp_rank_{tp}.
+        assert _uses_zero3_partitioned_autoep_metadata(metadata_by_rank[(0, 0)])
 
     def test_universal_stage3_extract_accepts_tuple_param_shapes(self, tmp_path):
         from deepspeed.checkpoint.constants import OPTIMIZER_STATE_DICT
@@ -828,14 +1196,20 @@ class TestAutoEPConfig:
             parse_model_states([str(model_file)])
 
     def test_preset_registry_core_contracts(self):
-        assert set(PRESET_MODELS) == {"mixtral", "qwen3_moe", "qwen3_5_moe", "deepseek_v2", "deepseek_v3"}
+        assert set(PRESET_MODELS) == {
+            "mixtral", "qwen3_moe", "qwen3_5_moe", "deepseek_v2", "deepseek_v3", "minimax_m3"
+        }
         assert preset_name_for_hf_model_type("mixtral") == "mixtral"
         assert preset_name_for_hf_model_type("qwen2_moe") == "qwen3_moe"
+        assert preset_name_for_hf_model_type("minimax_m3_vl_text") == "minimax_m3"
         assert preset_name_for_hf_model_type("llama4_text") is None
 
         qwen35 = unsupported_preset_for_hf_model_type("qwen3_5_moe")
         assert qwen35 is not None
         assert "qwen3_5_moe_text" in qwen35[1].unsupported_hf_model_type_notes["qwen3_5_moe"]
+        minimax = unsupported_preset_for_hf_model_type("minimax_m3_vl")
+        assert minimax is not None
+        assert "minimax_m3_vl_text" in minimax[1].unsupported_hf_model_type_notes["minimax_m3_vl"]
         assert PRESET_MODELS["deepseek_v2"].supports_expert_bias is False
         assert PRESET_MODELS["deepseek_v3"].unsupported_router_bias_names == ()
 
@@ -868,7 +1242,426 @@ class TestAutoEPConfig:
             _resolve_route_scale(AutoEPConfig(enabled=True, routed_scaling_factor=value), None)
 
 
+class TestAutoEPRegionalCompile:
+
+    @pytest.mark.parametrize("compile_options, expected", [(None, False), ({}, False),
+                                                           ({
+                                                               "autoep_non_moe": False
+                                                           }, False), ({
+                                                               "autoep_non_moe": True
+                                                           }, True)])
+    def test_compile_config(self, compile_options, expected):
+        config = {"train_batch_size": 1}
+        if compile_options is not None:
+            config["compile"] = compile_options
+        assert CompileConfig(**(compile_options or {})).autoep_non_moe is expected
+        assert DeepSpeedConfig(config).compile_config.autoep_non_moe is expected
+
+    @pytest.mark.parametrize("compile_options", [None, {"autoep_non_moe": False}])
+    def test_default_compiles_full_model(self, compile_options):
+        config = {"train_batch_size": 1}
+        if compile_options is not None:
+            config["compile"] = compile_options
+        engine = object.__new__(DeepSpeedEngine)
+        nn.Module.__init__(engine)
+        engine.module = SimpleModel(4)
+        engine._config = DeepSpeedConfig(config)
+        engine._deepcompile_active = False
+        engine._is_compiled = False
+        engine._compile_mode = None
+        engine._is_compiled_autograd_enabled = False
+        inputs = torch.randn(2, 4)
+        labels = torch.tensor([0, 1])
+        expected = engine.module(inputs, labels)
+        torch._dynamo.reset()
+        torch._dynamo.utils.counters.clear()
+
+        try:
+            engine.compile(backend="eager")
+            engine.compile(backend="eager")
+            torch.testing.assert_close(engine.module(inputs, labels), expected)
+            assert engine.is_compiled
+            assert torch._dynamo.utils.counters["stats"]["unique_graphs"] > 0
+        finally:
+            torch._dynamo.reset()
+            torch._dynamo.utils.counters.clear()
+
+    @pytest.mark.parametrize("checkpoint_enabled", [False, True])
+    def test_compiles_model_root_with_direct_autoep_child(self, checkpoint_enabled):
+        eager_model = _replace_callable_autoep_layers(num_layers=1).model.layers[0]
+        compiled_model = copy.deepcopy(eager_model)
+        compiled_inputs = torch.randn(1, 8, 64, requires_grad=True)
+        eager_inputs = compiled_inputs.detach().clone().requires_grad_(True)
+        eager_calls = []
+
+        def observe_router(_module, _inputs, _output):
+            assert not is_compiling(), "AutoEP router must remain eager"
+            eager_calls.append(True)
+
+        handle = compiled_model.mlp.router.register_forward_hook(observe_router)
+        torch._dynamo.reset()
+        torch._dynamo.utils.counters.clear()
+        try:
+            compile_autoep_non_moe_regions(compiled_model, backend="eager", compile_kwargs={})
+            if checkpoint_enabled:
+                expected = checkpoint(eager_model, eager_inputs, use_reentrant=False)
+                actual = checkpoint(compiled_model, compiled_inputs, use_reentrant=False)
+            else:
+                expected = eager_model(eager_inputs)
+                actual = compiled_model(compiled_inputs)
+            expected.square().mean().backward()
+            actual.square().mean().backward()
+
+            torch.testing.assert_close(actual, expected)
+            torch.testing.assert_close(compiled_inputs.grad, eager_inputs.grad)
+            eager_params = dict(eager_model.named_parameters())
+            for name, param in compiled_model.named_parameters():
+                assert param.grad is not None, f"Missing gradient for {name}"
+                torch.testing.assert_close(param.grad, eager_params[name].grad)
+            assert len(eager_calls) == (2 if checkpoint_enabled else 1)
+            assert torch._dynamo.utils.counters["stats"]["unique_graphs"] > 0
+        finally:
+            handle.remove()
+            torch._dynamo.reset()
+            torch._dynamo.utils.counters.clear()
+
+    def test_rejects_bare_autoep_model_root(self):
+        model = _replace_callable_autoep_layers(num_layers=1).model.layers[0].mlp
+        with pytest.raises(ValueError, match="AutoEPMoELayer at the model root"):
+            compile_autoep_non_moe_regions(model, backend="eager", compile_kwargs={})
+
+    def test_rejects_model_without_autoep_layers(self):
+        with pytest.raises(ValueError, match="requires at least one AutoEPMoELayer"):
+            compile_autoep_non_moe_regions(nn.Linear(4, 4), backend="eager", compile_kwargs={})
+
+    def test_rejects_non_callable_parent_region(self):
+        model = MockMoETransformer(num_layers=1)
+        replace_autoep_layers(model, "mixtral", expected_count=1)
+        with pytest.raises(ValueError, match="has no forward implementation"):
+            compile_autoep_non_moe_regions(model, backend="eager", compile_kwargs={})
+
+    def test_compiles_decoder_parents_and_disables_autoep(self, monkeypatch):
+        model = _replace_callable_autoep_layers()
+        compile_calls = []
+
+        def record_compile(module, **kwargs):
+            compile_calls.append((module, kwargs))
+            module._compiled_call_impl = object()
+
+        monkeypatch.setattr(_CallableMoEDecoderLayer, "compile", record_compile)
+
+        regions = compile_autoep_non_moe_regions(model, backend="eager", compile_kwargs={})
+
+        assert regions == ["model.layers.0", "model.layers.1"]
+        assert [module for module, _ in compile_calls] == list(model.model.layers)
+        assert all(kwargs == {"backend": "eager", "dynamic": False, "fullgraph": False} for _, kwargs in compile_calls)
+        for layer in model.model.layers:
+            assert getattr(layer.mlp.forward, "_torchdynamo_disable", False)
+
+    def test_deduplicates_shared_decoder_parent(self, monkeypatch):
+        model = _replace_callable_autoep_layers(num_layers=1)
+        model.model.layers[0].second_mlp = AutoEPMoELayer(
+            spec=_make_spec(moe_module_name="model.layers.0.second_mlp"),
+            source_module=MockMoEBlock(),
+            ep_size=1,
+            ep_rank=0,
+            config=_runtime_config(),
+        )
+        compile_calls = []
+
+        def record_compile(module, **kwargs):
+            compile_calls.append(module)
+            module._compiled_call_impl = object()
+
+        monkeypatch.setattr(_CallableMoEDecoderLayer, "compile", record_compile)
+
+        regions = compile_autoep_non_moe_regions(model, backend="eager", compile_kwargs={})
+
+        assert regions == ["model.layers.0"]
+        assert compile_calls == [model.model.layers[0]]
+        assert getattr(model.model.layers[0].mlp.forward, "_torchdynamo_disable", False)
+        assert getattr(model.model.layers[0].second_mlp.forward, "_torchdynamo_disable", False)
+
+    @pytest.mark.parametrize(
+        "compile_kwargs, match",
+        [
+            ({
+                "fullgraph": True
+            }, "fullgraph=False"),
+            ({
+                "fullgraph": None
+            }, "fullgraph=False"),
+            ({
+                "dynamic": True
+            }, "dynamic=False"),
+            ({
+                "dynamic": None
+            }, "dynamic=False"),
+        ],
+    )
+    def test_rejects_unsupported_compile_kwargs(self, compile_kwargs, match):
+        model = _replace_callable_autoep_layers(num_layers=1)
+        with pytest.raises(ValueError, match=match):
+            compile_autoep_non_moe_regions(model, backend="eager", compile_kwargs=compile_kwargs)
+
+    def test_rolls_back_partial_compilation(self, monkeypatch):
+        model = _replace_callable_autoep_layers()
+        original_forwards = [layer.mlp.forward for layer in model.model.layers]
+        compile_calls = 0
+
+        def fail_second_compile(module, **kwargs):
+            nonlocal compile_calls
+            compile_calls += 1
+            module._compiled_call_impl = object()
+            if compile_calls == 2:
+                raise RuntimeError("compile failed")
+
+        monkeypatch.setattr(_CallableMoEDecoderLayer, "compile", fail_second_compile)
+
+        with pytest.raises(RuntimeError, match="compile failed"):
+            compile_autoep_non_moe_regions(model, backend="eager", compile_kwargs={})
+
+        for layer, original_forward in zip(model.model.layers, original_forwards):
+            assert "forward" not in layer.mlp.__dict__
+            assert layer.mlp.forward.__func__ is original_forward.__func__
+            assert layer._compiled_call_impl is None
+
+    @pytest.mark.parametrize(
+        "condition, match",
+        [
+            ("deepcompile", "cannot be combined with DeepCompile"),
+            ("deepep", "comm_backend='comm'"),
+            ("autotp", "AutoEP\\+AutoTP folding"),
+            ("sequence_parallel", "sequence parallelism"),
+            ("pipeline_parallel", "pipeline parallelism"),
+            ("zero3", "ZeRO Stage 3"),
+            ("optimizer_offload", "optimizer or parameter offload"),
+            ("param_offload", "optimizer or parameter offload"),
+            ("schedule", "DeepCompile schedules"),
+            ("compiled_autograd", "compiled autograd"),
+        ],
+    )
+    def test_engine_rejects_unsupported_modes(self, monkeypatch, condition, match):
+        model = _replace_callable_autoep_layers(num_layers=1)
+        engine = object.__new__(DeepSpeedEngine)
+        nn.Module.__init__(engine)
+        engine.module = model
+        engine._config = SimpleNamespace(
+            compile_config=CompileConfig(autoep_non_moe=True, deepcompile=condition == "deepcompile"),
+            expert_parallel_config=SimpleNamespace(comm_backend="deepep" if condition == "deepep" else "comm"),
+        )
+        engine._is_compiled = False
+        engine._compile_mode = None
+        engine._compiled_regions = []
+        engine.autotp_size = lambda: 2 if condition == "autotp" else 1
+        engine._autoep_sequence_parallel_world_size = lambda: 2 if condition == "sequence_parallel" else 1
+        engine.pipeline_parallelism = condition == "pipeline_parallel"
+        engine._autoep_folding_spec = None
+        engine.zero_optimization_partition_weights = lambda: condition == "zero3"
+        optimizer_offload = DeepSpeedZeroOffloadOptimizerConfig(device="cpu")
+        param_offload = DeepSpeedZeroOffloadParamConfig(device="cpu")
+        engine.zero_offload_optimizer = lambda: optimizer_offload if condition == "optimizer_offload" else None
+        engine.zero_offload_param = lambda: param_offload if condition == "param_offload" else None
+        monkeypatch.setattr(_CallableMoEDecoderLayer, "compile", lambda module, **kwargs: None)
+
+        with pytest.raises(ValueError, match=match):
+            engine.compile(
+                backend="eager",
+                schedule=[] if condition == "schedule" else None,
+                compiled_autograd_enabled=condition == "compiled_autograd",
+            )
+
+    @pytest.mark.parametrize("offload_config", [None, {}, {"device": "none"}])
+    def test_engine_tracks_regional_compile_mode(self, monkeypatch, offload_config):
+        model = _replace_callable_autoep_layers()
+        engine = object.__new__(DeepSpeedEngine)
+        nn.Module.__init__(engine)
+        engine.module = model
+        engine._config = SimpleNamespace(
+            compile_config=CompileConfig(autoep_non_moe=True),
+            expert_parallel_config=SimpleNamespace(comm_backend="comm"),
+        )
+        engine._is_compiled = False
+        engine._compile_mode = None
+        engine._compiled_regions = []
+        engine._is_compiled_autograd_enabled = False
+        engine.autotp_size = lambda: 1
+        engine._autoep_sequence_parallel_world_size = lambda: 1
+        engine.pipeline_parallelism = False
+        engine._autoep_folding_spec = None
+        engine.zero_optimization_partition_weights = lambda: False
+        optimizer_offload = None if offload_config is None else DeepSpeedZeroOffloadOptimizerConfig(**offload_config)
+        param_offload = None if offload_config is None else DeepSpeedZeroOffloadParamConfig(**offload_config)
+        engine.zero_offload_optimizer = lambda: optimizer_offload
+        engine.zero_offload_param = lambda: param_offload
+        monkeypatch.setattr(_CallableMoEDecoderLayer, "compile",
+                            lambda module, **kwargs: setattr(module, "_compiled_call_impl", object()))
+
+        engine.compile(backend="eager")
+        engine.compile(backend="eager")
+
+        assert engine.is_compiled
+        assert engine._compile_mode == "autoep_non_moe"
+        assert engine._compiled_regions == ["model.layers.0", "model.layers.1"]
+        engine._config.compile_config.autoep_non_moe = False
+        with pytest.raises(RuntimeError, match="already compiled"):
+            engine.compile(backend="eager")
+
+
 class TestRoutingAndLayerSemantics:
+
+    @pytest.mark.parametrize("device", ["cpu", "cuda"])
+    def test_router_replay_keeps_route_ids_and_router_gradients(self, device, monkeypatch):
+        if device == "cuda":
+            from deepspeed.accelerator import get_accelerator
+
+            if get_accelerator().device_name() != "cuda" or not get_accelerator().is_available():
+                pytest.skip("CUDA routing replay requires a CUDA accelerator")
+        router = TokenChoiceTopKRouter(8, 4, None, None, 2, "softmax", True, 1.0, False).to(device)
+        replay = RoutingReplay()
+        router.set_routing_replay(replay, "layer.0")
+        inputs = torch.randn(6, 8, device=device, requires_grad=True)
+
+        with replay.recording():
+            _, recorded_experts, _ = router(inputs)
+
+        with torch.no_grad():
+            router.gate.weight.zero_()
+
+        def unexpected_topk(*args, **kwargs):
+            raise AssertionError("replay should not recompute top-k")
+
+        monkeypatch.setattr(torch, "topk", unexpected_topk)
+        with replay.replaying():
+            replayed_scores, replayed_experts, _ = router(inputs)
+
+        torch.testing.assert_close(replayed_experts, recorded_experts)
+        expected_scores = router.gate(inputs).softmax(dim=-1).gather(1, recorded_experts)
+        expected_scores = expected_scores / expected_scores.sum(dim=-1, keepdim=True)
+        torch.testing.assert_close(replayed_scores, expected_scores)
+        assert replayed_scores.requires_grad
+        replayed_scores[:, 0].sum().backward()
+        assert router.gate.weight.grad is not None
+
+    def test_router_replay_validates_external_routes(self):
+        router = TokenChoiceTopKRouter(8, 4, None, None, 2, "softmax", False, 1.0, False)
+        replay = RoutingReplay()
+        router.set_routing_replay(replay, "layer.0")
+        inputs = torch.randn(3, 8)
+
+        external_routes = torch.tensor([[0, 1], [2, 3], [0, 2]], dtype=torch.int16)
+        replay.set_replay_data("layer.0", external_routes)
+        external_routes[0, 0] = 3
+        with replay.replaying():
+            _, selected, _ = router(inputs)
+        expected = torch.tensor([[0, 1], [2, 3], [0, 2]])
+        torch.testing.assert_close(selected, expected)
+
+        with pytest.raises(TypeError, match="integer dtype"):
+            replay.set_replay_data("layer.0", torch.randn(3, 2))
+
+        replay.set_replay_data("layer.0", torch.tensor([[0, 1], [2, 3]], dtype=torch.int16))
+        with pytest.raises(ValueError, match=r"expected \(3, 2\)"):
+            with replay.replaying():
+                router(inputs)
+        with replay.replaying():
+            _, selected, _ = router(inputs[:2])
+        torch.testing.assert_close(selected, torch.tensor([[0, 1], [2, 3]]))
+
+        replay.set_replay_data("layer.0", torch.tensor([[0, 0], [1, 2], [2, 3]]))
+        with pytest.raises(ValueError, match="duplicate experts"):
+            with replay.replaying():
+                router(inputs)
+
+        replay.set_replay_data("layer.0", torch.tensor([[0, 4], [1, 2], [2, 3]]))
+        with pytest.raises(ValueError, match="outside"):
+            with replay.replaying():
+                router(inputs)
+
+        recorded_replay = RoutingReplay()
+        recorded_router = TokenChoiceTopKRouter(8, 4, None, None, 2, "softmax", False, 1.0, False)
+        recorded_router.set_routing_replay(recorded_replay, "layer.0")
+        recorded_inputs = torch.randn(2, 8)
+        with recorded_replay.recording():
+            _, recorded_routes, _ = recorded_router(recorded_inputs)
+        expected_recorded_routes = recorded_routes.clone()
+        recorded_routes[0, 0] = (recorded_routes[0, 0] + 1) % 4
+        with recorded_replay.replaying():
+            _, selected, _ = recorded_router(recorded_inputs)
+        torch.testing.assert_close(selected, expected_recorded_routes)
+
+    @pytest.mark.parametrize("checkpoint_mode", [False, True])
+    @pytest.mark.parametrize("device", ["cpu", "cuda"])
+    def test_autoep_router_replay_matches_checkpoint_gradients(self, checkpoint_mode, device, monkeypatch):
+        if device == "cuda":
+            from deepspeed.accelerator import get_accelerator
+
+            if get_accelerator().device_name() != "cuda" or not get_accelerator().is_available():
+                pytest.skip("CUDA checkpoint replay requires a CUDA accelerator")
+
+        torch.manual_seed(1234)
+        source = MockMoEBlock(num_experts=4, ffn_hidden=128, hidden_size=64)
+        spec = _make_spec()
+        config = _runtime_config(enabled=True, autoep_size=1)
+        reference = AutoEPMoELayer(spec, copy.deepcopy(source), ep_size=1, ep_rank=0, config=config).to(device)
+        candidate = AutoEPMoELayer(spec, copy.deepcopy(source), ep_size=1, ep_rank=0, config=config).to(device)
+        replay = RoutingReplay()
+        candidate.router.set_routing_replay(replay, "layer.0")
+        inputs = torch.randn(4, 8, 64, device=device)
+
+        reference_inputs = inputs.detach().clone().requires_grad_(True)
+        reference_output = reference(reference_inputs)
+        reference_output.square().mean().backward()
+        assert reference.router.gate.weight.grad is not None
+
+        candidate_inputs = inputs.detach().clone().requires_grad_(True)
+        with replay.recording():
+            candidate_output = checkpoint(candidate, candidate_inputs, use_reentrant=checkpoint_mode)
+
+        def unexpected_topk(*args, **kwargs):
+            raise AssertionError("checkpoint replay must not recompute top-k")
+
+        monkeypatch.setattr(torch, "topk", unexpected_topk)
+        with replay.replaying():
+            candidate_output.square().mean().backward()
+
+        torch.testing.assert_close(candidate_output, reference_output, rtol=1e-5, atol=1e-6)
+        torch.testing.assert_close(candidate_inputs.grad, reference_inputs.grad, rtol=1e-5, atol=1e-6)
+        reference_parameters = dict(reference.named_parameters())
+        for name, parameter in candidate.named_parameters():
+            expected = reference_parameters[name]
+            assert (parameter.grad is None) == (expected.grad is None), name
+            if parameter.grad is not None:
+                torch.testing.assert_close(parameter.grad, expected.grad, rtol=1e-5, atol=1e-6)
+
+    @pytest.mark.parametrize("kwargs, message", [
+        ({
+            "top_k": 0
+        }, "positive integer"),
+        ({
+            "top_k": 9
+        }, "must not exceed"),
+        ({
+            "top_k": 3,
+            "num_expert_groups": 4,
+            "num_limited_groups": 1
+        }, "available"),
+        ({
+            "top_k": 2,
+            "num_limited_groups": 1
+        }, "requires"),
+    ])
+    def test_router_rejects_invalid_grouped_top_k(self, kwargs, message):
+        params = {"num_expert_groups": None, "num_limited_groups": None, "top_k": 2}
+        params.update(kwargs)
+        with pytest.raises(ValueError, match=message):
+            TokenChoiceTopKRouter(64,
+                                  8,
+                                  gate_bias=False,
+                                  score_func="softmax",
+                                  route_norm=True,
+                                  route_scale=1.0,
+                                  **params)
 
     def test_router_route_scale_and_group_limited_routing(self):
         base = TokenChoiceTopKRouter(64, 8, 4, 2, 2, "softmax", False, 1.0, False)
@@ -883,6 +1676,20 @@ class TestRoutingAndLayerSemantics:
         assert torch.allclose(scaled_scores, base_scores * 2.5, atol=1e-5)
         assert torch.equal(scaled_counts, base_counts)
         assert base_counts.shape == (8, )
+
+    def test_router_computes_an_fp32_gate_in_fp32(self):
+        """A model may keep the gate weight in fp32 while the rest trains in bf16 (transformers lists GLM-4-MoE's
+        gate.weight in _keep_in_fp32_modules_strict). The router takes the bf16 hidden states and computes the logits
+        in fp32, as Hugging Face's router does."""
+        router = TokenChoiceTopKRouter(64, 8, None, None, 2, "sigmoid", False, 1.0, False)
+        hidden_states = torch.randn(50, 64).bfloat16()
+
+        scores, experts, counts = router(hidden_states)
+        reference_scores, reference_experts, reference_counts = router(hidden_states.float())
+
+        assert torch.equal(experts, reference_experts)
+        assert torch.equal(scores, reference_scores)
+        assert torch.equal(counts, reference_counts)
 
     def test_grouped_experts(self):
         experts = GroupedExperts(dim=64, hidden_dim=128, num_experts=4, use_grouped_mm=False)
@@ -901,6 +1708,7 @@ class TestRoutingAndLayerSemantics:
 
         spec = _make_spec(score_apply="post")
         assert resolve_score_apply_mode(spec, "auto") == "post"
+        assert resolve_row_weighting_impl("auto") == "eager"
         expert_output = torch.ones(4, 8)
         top_scores = torch.tensor([[0.6, 0.4], [0.7, 0.3]])
         out = combine_from_routed(expert_output, top_scores, torch.arange(4), 2, "post", "weighted_sum", (1, 2, 8))
@@ -926,6 +1734,136 @@ class TestRoutingAndLayerSemantics:
                            ep_size=1,
                            ep_rank=0,
                            config=AutoEPConfig(enabled=True, autoep_size=1, load_balance_coeff=0.02))
+
+    def test_skip_recompute_combine_is_limited_to_checked_presets(self):
+        source = MockMoEBlock(num_experts=4, ffn_hidden=128, hidden_size=64)
+        config = _runtime_config(enabled=True, autoep_size=1, skip_recompute_combine=True)
+        with pytest.raises(ValueError, match="skip_recompute_combine is not supported for preset 'custom_family'"):
+            AutoEPMoELayer(_make_spec(model_family="custom_family"), source, ep_size=1, ep_rank=0, config=config)
+        layer = AutoEPMoELayer(_make_spec(), source, ep_size=1, ep_rank=0, config=config)
+        assert layer.skip_recompute_combine is True
+
+    def test_router_cache_does_not_duplicate_model_level_gate_capture(self):
+        source = MockMoEBlock(num_experts=4, ffn_hidden=128, hidden_size=64)
+        layer = AutoEPMoELayer(_make_spec(router_logits_capture_target="router", router_logits_capture_mode="raw"),
+                               source,
+                               ep_size=1,
+                               ep_rank=0,
+                               config=_runtime_config(enabled=True, autoep_size=1))
+        captured = []
+        hidden_states = torch.randn(2, 8, 64)
+        with layer.router.gate.register_forward_hook(lambda _module, _args, output: captured.append(output.detach())):
+            layer(hidden_states)
+        # HF model-level recording must see one set of logits per MoE layer, not a second cache projection.
+        assert len(captured) == 1
+        expected = nn.functional.linear(hidden_states.reshape(-1, 64), layer.router.gate.weight)
+        torch.testing.assert_close(captured[0], expected)
+
+    @pytest.mark.parametrize("capture_mode,score_func", [("raw", "softmax"), ("post_score", "softmax"),
+                                                         ("post_score", "sigmoid")])
+    def test_router_cache_returned_logits_match_gate(self, capture_mode, score_func):
+        source = MockMoEBlock(num_experts=4, ffn_hidden=128, hidden_size=64)
+        layer = AutoEPMoELayer(_make_spec(return_router_logits=True,
+                                          router_logits_capture_target="router",
+                                          router_logits_capture_mode=capture_mode,
+                                          score_func=score_func),
+                               source,
+                               ep_size=1,
+                               ep_rank=0,
+                               config=_runtime_config(enabled=True, autoep_size=1))
+        inputs = torch.randn(2, 8, 64, requires_grad=True)
+        reference_inputs = inputs.detach().clone().requires_grad_(True)
+
+        _, logits = layer(inputs)
+        expected = source.gate(reference_inputs.reshape(-1, 64))
+        if capture_mode == "post_score":
+            expected = expected.softmax(dim=-1) if score_func == "softmax" else expected.sigmoid()
+
+        torch.testing.assert_close(logits, expected)
+        actual_grads = torch.autograd.grad(logits.square().mean(), (inputs, layer.router.gate.weight))
+        expected_grads = torch.autograd.grad(expected.square().mean(), (reference_inputs, source.gate.weight))
+        for actual_grad, expected_grad in zip(actual_grads, expected_grads):
+            torch.testing.assert_close(actual_grad, expected_grad)
+
+    @pytest.mark.parametrize("return_logits", [False, True])
+    @pytest.mark.parametrize("checkpoint_mode", [None, False, True])
+    @pytest.mark.parametrize("device", ["cpu", "cuda"])
+    def test_router_cache_checkpoint_training(self, return_logits, checkpoint_mode, device):
+        from deepspeed.accelerator import get_accelerator
+
+        if device == "cuda" and (get_accelerator().device_name() != "cuda" or not get_accelerator().is_available()):
+            pytest.skip("CUDA regression case requires a CUDA accelerator")
+        torch.manual_seed(1234)
+        source = MockMoEBlock(num_experts=4, ffn_hidden=128, hidden_size=64)
+        spec = _make_spec(return_router_logits=return_logits,
+                          router_logits_capture_target="router",
+                          router_logits_capture_mode="raw")
+        config = _runtime_config(enabled=True, autoep_size=1)
+        reference = AutoEPMoELayer(spec, copy.deepcopy(source), ep_size=1, ep_rank=0, config=config).to(device)
+        candidate = AutoEPMoELayer(spec, copy.deepcopy(source), ep_size=1, ep_rank=0, config=config).to(device)
+        reference_optimizer = torch.optim.SGD(reference.parameters(), lr=1e-4)
+        candidate_optimizer = torch.optim.SGD(candidate.parameters(), lr=1e-4)
+        gate_tensors = []
+
+        def train_step(layer, optimizer, inputs, mode):
+            optimizer.zero_grad(set_to_none=True)
+            x = inputs.detach().clone().requires_grad_(True)
+            result = layer(x) if mode is None else checkpoint(layer, x, use_reentrant=mode)
+            output, logits = result if return_logits else (result, None)
+            loss = output.square().mean()
+            if logits is not None:
+                # A nonzero auxiliary term verifies that needed router-logit gradients remain connected.
+                loss = loss + 0.01 * logits.square().mean()
+            loss.backward()
+            grads = {name: parameter.grad.detach().clone() for name, parameter in layer.named_parameters()}
+            optimizer.step()
+            values = (output.detach().clone(), None if logits is None else logits.detach().clone(),
+                      loss.detach().clone(), x.grad.detach().clone())
+            return values, grads
+
+        with candidate.router.gate.register_forward_hook(
+                lambda _module, _args, output: gate_tensors.append(weakref.ref(output))):
+            for _step in range(2):
+                inputs = torch.randn(2, 8, 64, device=device)
+                expected_values, expected_grads = train_step(reference, reference_optimizer, inputs, None)
+                actual_values, actual_grads = train_step(candidate, candidate_optimizer, inputs, checkpoint_mode)
+                for actual, expected in zip(actual_values, expected_values):
+                    if expected is None:
+                        assert actual is None
+                    else:
+                        torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-5)
+                assert actual_grads.keys() == expected_grads.keys()
+                for name in expected_grads:
+                    torch.testing.assert_close(actual_grads[name], expected_grads[name], rtol=1e-4, atol=1e-5)
+                for actual, expected in zip(candidate.parameters(), reference.parameters()):
+                    torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-5)
+                gc.collect()
+                # Weak observers do not themselves retain the replay gate tensors or their autograd graph.
+                assert all(tensor_ref() is None for tensor_ref in gate_tensors)
+                gate_tensors.clear()
+
+    def test_router_cache_is_released_after_expert_failure(self, monkeypatch):
+        source = MockMoEBlock(num_experts=4, ffn_hidden=128, hidden_size=64)
+        layer = AutoEPMoELayer(_make_spec(return_router_logits=True,
+                                          router_logits_capture_target="router",
+                                          router_logits_capture_mode="raw"),
+                               source,
+                               ep_size=1,
+                               ep_rank=0,
+                               config=_runtime_config(enabled=True, autoep_size=1))
+
+        def fail_expert(*_args, **_kwargs):
+            raise RuntimeError("expert failure")
+
+        monkeypatch.setattr(layer.experts, "forward", fail_expert)
+        gate_tensors = []
+        with layer.router.gate.register_forward_hook(
+                lambda _module, _args, output: gate_tensors.append(weakref.ref(output))):
+            with pytest.raises(RuntimeError, match="expert failure"):
+                layer(torch.randn(2, 8, 64))
+        gc.collect()
+        assert gate_tensors
+        assert all(tensor_ref() is None for tensor_ref in gate_tensors)
 
 
 SPLIT_PLAN_EP_SIZE = 3
@@ -972,7 +1910,7 @@ def _legacy_split_plan(num_tokens_per_expert):
     auto_ep_layer.dist.all_to_all_single(received_flat, expert_counts, group=None)
     received_counts = received_flat.view(SPLIT_PLAN_EP_SIZE, SPLIT_PLAN_LOCAL_EXPERTS)
 
-    return SplitPlan(input_splits, output_splits, received_counts.sum(dim=0), received_counts)
+    return SplitPlan(input_splits, output_splits, received_counts)
 
 
 class TestSplitPlan:
@@ -1024,7 +1962,6 @@ class TestSplitPlan:
         mine = all_counts[ep_rank].view(SPLIT_PLAN_EP_SIZE, SPLIT_PLAN_LOCAL_EXPERTS)
         assert plan.input_splits == mine.sum(dim=1).tolist()
         assert plan.output_splits == received.sum(dim=1).tolist()
-        assert torch.equal(plan.local_counts, received.sum(dim=0))
         assert torch.equal(plan.local_counts_by_source, received)
         assert sum(plan.output_splits) == int(received.sum())
 
@@ -1049,7 +1986,6 @@ class TestSplitPlan:
         assert len(sent) == 1
         assert plan.input_splits == expected.input_splits
         assert plan.output_splits == expected.output_splits
-        assert torch.equal(plan.local_counts, expected.local_counts)
         assert torch.equal(plan.local_counts_by_source, expected.local_counts_by_source)
 
     @pytest.mark.parametrize("scenario", sorted(SPLIT_PLAN_SCENARIOS))
@@ -1067,7 +2003,6 @@ class TestSplitPlan:
 
         assert derived.input_splits == folded.input_splits
         assert derived.output_splits == folded.output_splits
-        assert torch.equal(derived.local_counts, folded.local_counts)
         assert torch.equal(derived.local_counts_by_source, folded.local_counts_by_source)
 
     def test_ep_size_one_needs_no_exchange(self, monkeypatch):
@@ -1085,8 +2020,270 @@ class TestSplitPlan:
         assert sent == []
         assert plan.input_splits == [9]
         assert plan.output_splits == [9]
-        assert torch.equal(plan.local_counts, counts)
         assert torch.equal(plan.local_counts_by_source, counts.view(1, 4))
+
+
+@pytest.fixture
+def async_split_layer(monkeypatch):
+    source = MockMoEBlock(num_experts=4, ffn_hidden=128, hidden_size=64)
+    layer = AutoEPMoELayer(_make_spec(),
+                           source,
+                           ep_size=2,
+                           ep_rank=0,
+                           config=_runtime_config(enabled=True, autoep_size=2, async_split_plan=True))
+    activity = {"buffers": [], "events": [], "waits": [], "records": [], "timeline": [], "stream": "caller"}
+
+    def synchronize():
+        activity["waits"].append("ready")
+        activity["timeline"].append(("synchronize", activity["stream"]))
+
+    def record(event, stream):
+        stream_name = stream.name if hasattr(stream, "name") else stream
+        event.recorded_stream = stream_name
+        if stream_name == "copy":
+            activity["records"].append("submitted")
+        activity["timeline"].append(("record", stream_name))
+
+    event = SimpleNamespace(synchronize=synchronize)
+
+    def create_event():
+        created = event if not activity["events"] else SimpleNamespace(synchronize=synchronize)
+        created.record = lambda stream: record(created, stream)
+        activity["events"].append(created)
+        return created
+
+    def wait_event(event):
+        assert event.recorded_stream == "caller"
+        activity["timeline"].append(("wait_event", "copy"))
+
+    stream = SimpleNamespace(name="copy", wait_event=wait_event)
+
+    @contextmanager
+    def copy_stream(stream):
+        activity["stream"] = "copy"
+        try:
+            yield
+        finally:
+            activity["stream"] = "caller"
+
+    class CUDADeviceCounts(torch.Tensor):
+
+        @property
+        def device(self):
+            return torch.device("cuda", 0)
+
+        def sum(self, *args, **kwargs):
+            if not any(operation == "payload" for operation, _ in activity["timeline"]):
+                activity["timeline"].append(("reduce", activity["stream"]))
+            return super().sum(*args, **kwargs)
+
+    def pin_memory(tensor):
+        # Pinning can allocate new storage, so preserve its inference-mode behavior.
+        pinned = tensor.clone()
+        activity["buffers"].append(pinned)
+        return pinned
+
+    original_copy = torch.Tensor.copy_
+
+    def copy(tensor, source, *args, **kwargs):
+        if any(tensor is buffer for buffer in activity["buffers"]):
+            activity["timeline"].append(("copy", activity["stream"]))
+            assert kwargs.get("non_blocking") is True
+            assert source.dtype == tensor.dtype
+            # Host storage must not inherit the fake CUDA tensor subclass.
+            source = source.as_subclass(torch.Tensor)
+        return original_copy(tensor, source, *args, **kwargs)
+
+    accelerator = SimpleNamespace(current_device=lambda: 0,
+                                  current_stream=lambda device: activity["stream"],
+                                  Event=create_event,
+                                  Stream=lambda device: stream,
+                                  stream=copy_stream,
+                                  pin_memory=pin_memory)
+
+    def device_counts(_module, _inputs, output):
+        scores, selected, counts = output
+        return scores, selected, counts.as_subclass(CUDADeviceCounts)
+
+    def exchange(output, input_, **kwargs):
+        kind = "payload" if "input_split_sizes" in kwargs else "counts"
+        activity["timeline"].append((kind, activity["stream"]))
+        output.copy_(input_)
+
+    # Counts have CUDA device metadata with host storage so the real planner
+    # can run against deterministic stream/collective protocol doubles.
+    hook = layer.router.register_forward_hook(device_counts)
+    monkeypatch.setattr(auto_ep_layer, "get_accelerator", lambda: accelerator)
+    monkeypatch.setattr(auto_ep_layer.dist, "all_to_all_single", exchange)
+    monkeypatch.setattr(torch.Tensor, "copy_", copy)
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda tensor, stream: None)
+    auto_ep_layer._get_async_split_plan_stream.cache_clear()
+    yield layer, event, activity
+    hook.remove()
+    auto_ep_layer._get_async_split_plan_stream.cache_clear()
+
+
+class TestAsyncSplitPlanLifecycle:
+    """Pin stream ordering and pending-buffer reuse through layer forwards."""
+
+    def test_only_metadata_copy_uses_side_stream(self, monkeypatch, async_split_layer):
+        layer, _, activity = async_split_layer
+        original_argsort = torch.argsort
+
+        def sort(*args, **kwargs):
+            result = original_argsort(*args, **kwargs)
+            activity["timeline"].append(("sort", activity["stream"]))
+            return result
+
+        monkeypatch.setattr(torch, "argsort", sort)
+        layer(torch.randn(1, 8, 64))
+
+        # Keep count exchange/reductions on the caller stream so only the
+        # metadata transfer overlaps sorting and packing, not count kernels.
+        timeline = activity["timeline"]
+        for operation, stream in timeline:
+            if operation in ("counts", "reduce", "sort", "payload", "synchronize"):
+                assert stream == "caller"
+        assert timeline.count(("counts", "caller")) == 1
+        assert timeline.count(("record", "caller")) == 1
+        assert timeline.count(("wait_event", "copy")) == 1
+        assert timeline.count(("copy", "copy")) == 1
+        assert timeline.count(("record", "copy")) == 1
+        operations = [operation for operation, _ in timeline]
+        assert operations.index("counts") < timeline.index(("record", "caller")) < operations.index("wait_event")
+        assert all(index < timeline.index(("record", "caller")) for index, operation in enumerate(operations)
+                   if operation == "reduce")
+        assert operations.index("wait_event") < operations.index("copy") < timeline.index(("record", "copy"))
+        assert timeline.index(("record", "copy")) < operations.index("sort")
+        assert activity["buffers"][0].dtype == torch.int64
+        assert operations.index("sort") < operations.index("synchronize") < operations.index("payload")
+
+    @pytest.mark.parametrize("warmup_mode", [torch.no_grad, torch.inference_mode])
+    def test_warmup_allows_subsequent_training(self, async_split_layer, warmup_mode):
+        layer, _, activity = async_split_layer
+        hidden = torch.randn(1, 8, 64, requires_grad=True)
+        layer.async_split_plan = False
+        expected = layer(hidden)
+        expected.square().mean().backward()
+        expected_input_grad = hidden.grad.clone()
+        hidden.grad = None
+        layer.zero_grad(set_to_none=True)
+
+        layer.async_split_plan = True
+        with warmup_mode():
+            warmup_output = layer(hidden)
+        torch.testing.assert_close(warmup_output, expected)
+
+        actual = layer(hidden)
+        actual.square().mean().backward()
+        torch.testing.assert_close(actual, expected)
+        torch.testing.assert_close(hidden.grad, expected_input_grad)
+        assert len(activity["buffers"]) == 1
+        assert layer._async_split_plan_pending is None
+
+    def test_packing_failure_drains_pending_and_allows_retry(self, monkeypatch, async_split_layer):
+        layer, _, activity = async_split_layer
+        hidden = torch.randn(1, 8, 64)
+        layer.async_split_plan = False
+        expected = layer(hidden)
+        layer.async_split_plan = True
+        packing_error = RuntimeError("token packing failed")
+
+        def fail_packing(*args, **kwargs):
+            raise packing_error
+
+        with monkeypatch.context() as patch:
+            patch.setattr(torch, "argsort", fail_packing)
+            with pytest.raises(RuntimeError) as raised:
+                layer(hidden)
+
+        assert raised.value is packing_error
+        assert activity["waits"] == ["ready"]
+        assert layer._async_split_plan_pending is None
+        actual = layer(hidden)
+        torch.testing.assert_close(actual, expected)
+        assert activity["waits"] == ["ready", "ready"]
+        assert activity["records"] == ["submitted", "submitted"]
+        assert len(activity["buffers"]) == 1
+        # Reuse the dependency event as well as the ready event after draining
+        # a failed forward, without allocating events in the per-layer hot path.
+        assert len(activity["events"]) == 2
+        assert layer._async_split_plan_pending is None
+
+    def test_drain_failure_preserves_original_error_and_pending_buffers(self, monkeypatch, async_split_layer):
+        layer, event, activity = async_split_layer
+        packing_error = RuntimeError("token packing failed")
+
+        def fail_packing(*args, **kwargs):
+            raise packing_error
+
+        def fail_drain():
+            activity["waits"].append("failed")
+            raise RuntimeError("device failed while draining")
+
+        monkeypatch.setattr(torch, "argsort", fail_packing)
+        event.synchronize = fail_drain
+        hidden = torch.randn(1, 8, 64)
+        with pytest.raises(RuntimeError) as raised:
+            layer(hidden)
+        assert raised.value is packing_error
+        pending = layer._async_split_plan_pending
+        assert pending._host_splits is activity["buffers"][0]
+        assert pending._keepalive
+
+        with pytest.raises(RuntimeError, match="already pending"):
+            layer(hidden)
+        assert layer._async_split_plan_pending is pending
+        assert activity["waits"] == ["failed"]
+        assert activity["records"] == ["submitted"]
+
+    @pytest.mark.parametrize("backend, ep_size", [("comm", 1), ("deepep", 1), ("deepep", 2)])
+    def test_unused_async_planner_is_bypassed(self, monkeypatch, backend, ep_size):
+        source = MockMoEBlock(num_experts=4, ffn_hidden=128, hidden_size=64).to(torch.bfloat16)
+        layer = AutoEPMoELayer(_make_spec(),
+                               source,
+                               ep_size=ep_size,
+                               ep_rank=0,
+                               config=_runtime_config(enabled=True,
+                                                      autoep_size=ep_size,
+                                                      comm_backend=backend,
+                                                      comm_max_tokens_per_rank=16))
+        monkeypatch.setattr(auto_ep_layer.dist, "all_to_all_single",
+                            lambda output, input_, **kwargs: output.copy_(input_))
+        # The loopback exchange must not initialize a real EP communicator.
+        monkeypatch.setattr(auto_ep_layer.dist, "barrier", lambda **kwargs: None)
+
+        class LoopbackExchange:
+
+            def __init__(self, *, num_experts, num_max_tokens_per_rank, **kwargs):
+                self.num_local_experts = num_experts // ep_size
+                self.num_max_tokens_per_rank = num_max_tokens_per_rank
+
+            def dispatch(self, tokens, topk_idx, topk_weights):
+                local_experts = topk_idx.flatten() % self.num_local_experts
+                order = torch.argsort(local_experts, stable=True)
+                token_indices = order // topk_idx.shape[1]
+                counts = torch.bincount(local_experts, minlength=self.num_local_experts)
+                self.last_handle = SimpleNamespace(num_expanded_tokens=order.numel(),
+                                                   psum_num_recv_tokens_per_expert=counts.cumsum(0),
+                                                   token_indices=token_indices,
+                                                   num_tokens=tokens.shape[0])
+                return tokens[token_indices], topk_weights.flatten()[order].float(), self.last_handle
+
+            def combine(self, rows, handle):
+                output = rows.new_zeros((handle.num_tokens, rows.shape[1]))
+                return output.index_add_(0, handle.token_indices, rows)
+
+        monkeypatch.setattr(auto_ep_layer, "shared_exchange", LoopbackExchange)
+        hidden = torch.randn(1, 8, 64, dtype=torch.bfloat16)
+        expected = layer(hidden)
+        layer.async_split_plan = True
+        for _ in range(2):
+            torch.testing.assert_close(layer(hidden), expected)
+            assert layer._async_split_plan_pending is None
+        assert layer._async_split_plan_host_splits is None
+        assert layer._async_split_plan_ready_event is None
+        assert layer._async_split_plan_dependency_event is None
 
 
 class TestModelDetectionAndReplacement:
@@ -1101,6 +2298,19 @@ class TestModelDetectionAndReplacement:
         auto_ep.replace_moe_layer(specs[0], ep_size=1, ep_rank=0)
         assert isinstance(model.model.layers[0].mlp, AutoEPMoELayer)
         assert model(torch.randn(1, 4, 64)).shape == (1, 4, 100)
+
+    def test_skip_recompute_combine_attaches_each_layer_to_its_decoder_layer(self):
+        for skip in (False, True):
+            model = MockMoETransformer(num_layers=2, moe_every_n=1)
+            config = _runtime_config(enabled=True, autoep_size=1, preset_model="mixtral", skip_recompute_combine=skip)
+            auto_ep = AutoEP(model, config)
+            for spec in auto_ep.ep_parser():
+                auto_ep.replace_moe_layer(spec, ep_size=1, ep_rank=0)
+            for decoder_layer in model.model.layers:
+                attached = decoder_layer.mlp._decoder_layer
+                # Held weakly, so the decoder layer is not registered as a child of its own MoE layer.
+                assert (attached() if skip else attached) is (decoder_layer if skip else None)
+                assert all(module is not decoder_layer for module in decoder_layer.mlp.modules())
 
     def test_fused_replacement_preserves_frozen_experts_and_trainable_router(self):
         model = MockMoETransformer(num_layers=1, num_experts=4, moe_every_n=1).to(dtype=torch.bfloat16)
@@ -1274,6 +2484,46 @@ class TestModelDetectionAndReplacement:
                                        compare_aux_loss=True,
                                        compare_logits=False)
 
+    def test_hf_minimax_m3_causal_lm_matches_autoep_with_router_logits(self):
+        transformers = pytest.importorskip("transformers")
+        skip_unless_transformers_has(transformers,
+                                     "MiniMaxM3VLTextConfig",
+                                     "MiniMaxM3VLForCausalLM",
+                                     min_version="5.15.0",
+                                     reason="MiniMax-M3 AutoEP router-logit capture")
+
+        torch.manual_seed(1234)
+        config = tiny_minimax_m3_config(transformers)
+        native_model, autoep_model = state_matched_models(transformers.MiniMaxM3VLForCausalLM, config)
+        replace_autoep_layers(autoep_model, "minimax_m3")
+        assert_causal_lm_outputs_close(native_model,
+                                       autoep_model,
+                                       output_router_logits=True,
+                                       compare_router_logits=True,
+                                       compare_aux_loss=True,
+                                       compare_logits=False)
+
+    def test_minimax_m3_adapter_guards(self, monkeypatch):
+        adapter = get_preset_adapter("minimax_m3")
+        model = MockMoETransformer(num_layers=1, num_experts=4, moe_every_n=1)
+        model.config.model_type = "minimax_m3_vl_text"
+
+        monkeypatch.setattr(adapter, "_installed_transformers_version", lambda: "5.15.0")
+        specs = AutoEP(model, _runtime_config(enabled=True, autoep_size=1)).ep_parser()
+        assert len(specs) == 1
+        assert specs[0].model_family == "minimax_m3"
+        assert specs[0].expert_activation == "swiglu_oai"
+
+        # The version gate runs for this preset: the MiniMax-M3 classes appear in 5.15.0.
+        monkeypatch.setattr(adapter, "_installed_transformers_version", lambda: "5.14.0")
+        with pytest.raises(ValueError, match="requires Transformers >= 5.15.0"):
+            AutoEP(model, _runtime_config(enabled=True, autoep_size=1))._resolve_presets()
+
+        monkeypatch.setattr(adapter, "_installed_transformers_version", lambda: "5.15.0")
+        model.config.model_type = "minimax_m3_vl"
+        with pytest.raises(ValueError, match="minimax_m3_vl_text"):
+            AutoEP(model, _runtime_config(enabled=True, autoep_size=1))._resolve_presets()
+
     def test_qwen_adapter_guards(self, monkeypatch):
         monkeypatch.setattr(get_preset_adapter("qwen3_moe"), "_installed_transformers_version", lambda: "5.0.0")
         model = MockMoETransformer(num_layers=1, num_experts=4, moe_every_n=1)
@@ -1403,6 +2653,44 @@ def _eager_pep604_lines(module):
                 if isinstance(sub_node, ast.BinOp) and isinstance(sub_node.op, ast.BitOr):
                     offending_lines.append(sub_node.lineno)
     return sorted(set(offending_lines))
+
+
+class _ModelKeyedRegistry(dict):
+    """Like transformers' newer _CAN_RECORD_REGISTRY: keyed by str(model class), with get() and __setitem__() that
+    take a model."""
+
+    def __setitem__(self, model, can_record_outputs):
+        super().__setitem__(str(model.__class__), can_record_outputs)
+
+    def get(self, model):
+        return super().get(str(model.__class__)) or {}
+
+
+class TestTransformersOutputRecorderRegistry:
+
+    @pytest.mark.parametrize("registry_type", [dict, _ModelKeyedRegistry], ids=["plain_dict", "model_keyed"])
+    def test_install_uses_and_restores_entries_by_class_key(self, registry_type):
+        import deepspeed.module_inject.auto_ep_presets.base as presets_base
+
+        model = nn.Sequential(nn.Linear(2, 2))
+        model_key, layer_key = str(model.__class__), str(model[0].__class__)
+        registry = registry_type()
+        dict.__setitem__(registry, model_key, {"router_logits": "original"})
+        seen_while_installing = {}
+
+        def maybe_install_capturing_hooks(installed_model):
+            seen_while_installing.update(dict(registry))
+
+        output_capturing = SimpleNamespace(_CAN_RECORD_REGISTRY=registry,
+                                           maybe_install_capturing_hooks=maybe_install_capturing_hooks)
+        entries = {model_key: {"router_logits": "retargeted"}, layer_key: {"router_logits": "added"}}
+        installed = presets_base._install_instance_transformers_output_recorders(model, entries, output_capturing,
+                                                                                 lambda module: 0)
+
+        assert installed
+        assert seen_while_installing == entries
+        # The original entry is back under its class key, and the added one is gone.
+        assert dict(registry) == {model_key: {"router_logits": "original"}}
 
 
 class TestPy39AnnotationSafety:
