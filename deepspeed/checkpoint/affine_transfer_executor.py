@@ -128,8 +128,8 @@ class TransferWindow:
     A group whose processes are on more than one host needs an accelerator with a symmetric-memory
     backend: the window is then allocated with torch's symmetric memory under the accelerator's backend,
     which is process-wide, so it must be the first symmetric memory the process allocates. *CCL
-    then reports which windows each process maps, which may span hosts that share
-    an NVLink domain; ``hosts`` names, per process, the first process of its domain. ``direction`` does not
+    then reports which windows each process maps, which may span hosts that share a device-link domain
+    such as NVLink; ``hosts`` names, per process, the first process of its domain. ``direction`` does not
     apply between domains: their operations are staged, unless ``puts`` lets the source put packed regions
     straight into the target's window. A process's puts go out in one *CCL group call, yet staging, which sends
     to all peers at once too, still won when every process sent to every process of the other host;
@@ -218,7 +218,7 @@ class TransferWindow:
             names = [socket.gethostname()]
         # Per process, the first process that can map its window: what every process must agree on to tell
         # a put apart. Hostnames only pick the backend; *CCL then says which windows are mapped, which
-        # also covers hosts that share an NVLink domain.
+        # also covers hosts that share a device-link domain such as NVLink.
         self.hosts = tuple(names.index(name) for name in names)
         backend = None
         effective_puts = puts
@@ -284,7 +284,7 @@ class TransferWindow:
             mapped = [None] * world_size
             dist.all_gather_object(mapped, tuple(dist.symm_mem_mapped_peers(self._handle)), group=group)
             # A process always maps its own buffer, so an empty reach means symmetric memory is not
-            # functional here (e.g. a ROCm build populates no buffer_ptrs); a reach of the process alone
+            # functional here (e.g. a backend that exposes no peer addresses); a reach of the process alone
             # is the legitimate no-cross-host-mapping case, where everything stages. Every rank derives
             # this from the same gathered lists, so they refuse together instead of one indexing an empty
             # reach and its peers waiting.
@@ -726,7 +726,7 @@ def _window_offsets(requests: Sequence[TransferRequest], window: TransferWindow)
 def _registered_locations(requests: Sequence[TransferRequest]) -> Optional[AbstractSet[Tuple[int, bool, int]]]:
     """``(item, source?, location)`` of this process's buffers that lie in any window, or None if none do.
 
-    NCCL leaves a send or receive undefined when one side's buffer is registered with the communicator
+    *CCL leaves a send or receive undefined when one side's buffer is registered with the communicator
     and the other side's is not, and hangs on it between hosts. A peer cannot know whether this process's
     buffer is registered, so a message never starts or ends in window memory: such a region is staged
     through the arena on this side, which is plain memory, whatever the peer does with its own side.

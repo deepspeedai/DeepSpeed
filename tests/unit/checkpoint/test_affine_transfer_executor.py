@@ -188,7 +188,7 @@ class TestB2Transfer(DistributedTest):
             requests.append(TransferRequest(str(index), plan, {rank: source}, {target_location: target}))
             checks.append((target, map_.extract(full, target_location)))
         previous_rounds = 0
-        # The smallest budget spans 48 rounds, crossing the bounded CUDA work retention interval.
+        # The smallest budget spans 48 rounds, crossing the bounded work-handle retention interval.
         for budget in (1024, 32, 16):
             stats = execute_transfers(requests, endpoints, torch.float32, StagingBudget(budget))
             assert stats.rounds > previous_rounds
@@ -276,9 +276,9 @@ class TestB2Schedule(DistributedTest):
         assert any(r.direct for r in every) and any(not r.direct for r in every)
 
     def test_schedule_stages_a_round_that_starts_in_a_registered_window(self):
-        """A buffer in a window the transfer was not told about is registered NCCL memory.
+        """A buffer in a window the transfer was not told about is registered *CCL memory.
 
-        NCCL then leaves a message that ends in it undefined, so the executor stages it through the
+        *CCL then leaves a message that ends in it undefined, so the executor stages it through the
         arena. The schedule must report that arena, or a caller sizing its memory from it is wrong.
         Without the ``window_registered`` input this batch reported the round in place, with no arena.
         """
@@ -814,7 +814,7 @@ class TestWindowTransfer(DistributedTest):
         split = contiguous_split_map((rows, cols), [band] * world_size, 0)
         # Each band goes whole to the next process, so both sides could be sent and received in place. The
         # source sits in a window that is not passed, so the band is a message, and the peer receives it
-        # into plain memory, which NCCL must not pair with registered memory: the source side is staged.
+        # into plain memory, which *CCL must not pair with registered memory: the source side is staged.
         endpoints = TransferEndpoints(source={location: location
                                               for location in range(world_size)},
                                       target={location: (location + 1) % world_size
@@ -866,13 +866,13 @@ class TestWindowAcrossHosts(DistributedTest):
 
     @pytest.mark.parametrize('puts', [True, False, 'auto', 'pack'])
     def test_puts_and_staged_rounds_cross_hosts(self, puts):
-        if get_accelerator().device_name() != 'cuda':
-            pytest.skip('puts between hosts need CUDA')
+        if get_accelerator().symmetric_memory_backend_name() is None:
+            pytest.skip('a window across hosts needs an accelerator with a symmetric-memory backend')
         _join_transfer_group()
         dtype = torch.bfloat16
         rank = dist.get_rank()
-        # Two processes per host; NCCL reaches a peer on the same machine just as it reaches one elsewhere.
-        # NCCL maps every window on one machine, so map only the fake host's.
+        # Two processes per host; *CCL reaches a peer on the same machine just as it reaches one elsewhere.
+        # *CCL maps every window on one machine, so map only the fake host's.
         with mock.patch('deepspeed.checkpoint.affine_transfer_executor.socket.gethostname',
                         return_value=f'host{rank // 2}'), \
                 mock.patch('deepspeed.comm.symm_mem_mapped_peers', return_value=[rank // 2 * 2, rank // 2 * 2 + 1]):
@@ -949,8 +949,8 @@ class TestWindowAcrossHosts(DistributedTest):
     @pytest.mark.parametrize('pack', [False, True])
     @pytest.mark.parametrize('prepared', [False, True])
     def test_a_region_put_or_packed_here_while_it_is_read_is_refused(self, pack, prepared):
-        if get_accelerator().device_name() != 'cuda':
-            pytest.skip('puts between hosts need CUDA')
+        if get_accelerator().symmetric_memory_backend_name() is None:
+            pytest.skip('a window across hosts needs an accelerator with a symmetric-memory backend')
         _join_transfer_group()
         dtype, rank = torch.bfloat16, dist.get_rank()
         with mock.patch('deepspeed.checkpoint.affine_transfer_executor.socket.gethostname',
@@ -1001,12 +1001,12 @@ class TestWindowAcrossHosts(DistributedTest):
         assert torch.equal(shard, before), 'a refused batch must not write'
 
     def test_hosts_that_map_each_other_copy_in_place(self):
-        if get_accelerator().device_name() != 'cuda':
-            pytest.skip('a window across hosts needs CUDA')
+        if get_accelerator().symmetric_memory_backend_name() is None:
+            pytest.skip('a window across hosts needs an accelerator with a symmetric-memory backend')
         _join_transfer_group()
         dtype = torch.bfloat16
         rank = dist.get_rank()
-        # Four hostnames on one machine, as hosts sharing an NVLink domain: NCCL maps every window, so
+        # Four hostnames on one machine, as hosts sharing a device-link domain: *CCL maps every window, so
         # nothing is put or staged.
         with mock.patch('deepspeed.checkpoint.affine_transfer_executor.socket.gethostname',
                         return_value=f'host{rank}'):
@@ -1040,8 +1040,8 @@ class TestWindowAcrossHosts(DistributedTest):
             assert torch.equal(tensor, rows.extract(logical, location))
 
     def test_cross_host_window_without_put_signal_falls_back_for_auto_and_staged(self):
-        if get_accelerator().device_name() != 'cuda':
-            pytest.skip('a window across hosts needs CUDA')
+        if get_accelerator().symmetric_memory_backend_name() is None:
+            pytest.skip('a window across hosts needs an accelerator with a symmetric-memory backend')
         _join_transfer_group()
         dtype, rank = torch.bfloat16, dist.get_rank()
 
@@ -1088,12 +1088,12 @@ class TestWindowAcrossHosts(DistributedTest):
             assert torch.equal(tensor, rows.extract(full, location))
 
     def test_a_window_no_process_maps_refuses_everywhere(self):
-        # A ROCm build (or a CUDA rendezvous that registered nothing) populates no buffer_ptrs, so
-        # symm_mem_mapped_peers returns an empty reach on every rank. The hosts gather must refuse with
-        # a clear error instead of indexing an empty reach, and every rank derives the refusal from the
-        # same gathered lists, so they stop together.
-        if get_accelerator().device_name() != 'cuda':
-            pytest.skip('a window across hosts needs CUDA')
+        # A backend that exposes no peer addresses (or a rendezvous that registered nothing) populates no
+        # buffer_ptrs, so symm_mem_mapped_peers returns an empty reach on every rank. The hosts gather must
+        # refuse with a clear error instead of indexing an empty reach, and every rank derives the refusal
+        # from the same gathered lists, so they stop together.
+        if get_accelerator().symmetric_memory_backend_name() is None:
+            pytest.skip('a window across hosts needs an accelerator with a symmetric-memory backend')
         _join_transfer_group()
         rank = dist.get_rank()
         with mock.patch('deepspeed.checkpoint.affine_transfer_executor.socket.gethostname',
@@ -1103,8 +1103,8 @@ class TestWindowAcrossHosts(DistributedTest):
                 TransferWindow(1 << 20)
 
     def test_a_window_over_a_subgroup_puts_between_its_members(self):
-        if get_accelerator().device_name() != 'cuda':
-            pytest.skip('a window across hosts needs CUDA')
+        if get_accelerator().symmetric_memory_backend_name() is None:
+            pytest.skip('a window across hosts needs an accelerator with a symmetric-memory backend')
         _join_transfer_group()
         dtype, rank = torch.bfloat16, dist.get_rank()
         members = [1, 2, 3]
@@ -1436,7 +1436,7 @@ class TestB2TransferCPU:
         no_puts = schedule_transfers([rows, columns], endpoints, budget, 4, None, everywhere, (0, 1))
         staged = schedule_transfers([rows, columns], endpoints, budget, 4)
         # Each column chunk lands as one packed block, so without a window it is received in place; in a
-        # window it goes through the arena, since NCCL leaves send/recv undefined between registered memory
+        # window it goes through the arena, since *CCL leaves send/recv undefined between registered memory
         # and ordinary memory on the peer.
         assert any(scheduled.direct for schedule in columns_only.values() for rounds in schedule.receives.values()
                    for scheduled in rounds)
