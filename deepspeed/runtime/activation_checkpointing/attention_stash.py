@@ -112,8 +112,9 @@ class _RecordingCheckpoint(partial):
 
     def __call__(self, function, *args, **kwargs):
         stash = self.stash
-        # Input storage does not identify a call: two live forwards can read the same tensor.
-        call = _CheckpointCall()
+        # Input storage does not identify a call: two live forwards can read the same tensor. A call made without
+        # grad, as in generation, builds no graph, so there is no recompute to keep an output for.
+        call = _CheckpointCall() if torch.is_grad_enabled() else None
 
         def run_and_record(*inputs):
             stash.record_layer_input(inputs[0] if inputs else None, call)
@@ -142,7 +143,7 @@ class AttentionStash:
         # The checkpoint call in progress, when its input requires grad.
         self.pending: _CheckpointCall | None = None
 
-    def record_layer_input(self, hidden_states, call: _CheckpointCall) -> None:
+    def record_layer_input(self, hidden_states, call: _CheckpointCall | None) -> None:
         # Only a call whose input requires grad builds a graph for the reentrant recompute to replay.
         requires_grad = isinstance(hidden_states, torch.Tensor) and hidden_states.requires_grad
         self.pending = call if requires_grad else None

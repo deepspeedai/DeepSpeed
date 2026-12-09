@@ -293,13 +293,10 @@ class TestAttentionStashCPU:
         input_ids = _batch(3)
         with torch.no_grad():
             model(input_ids=input_ids, labels=input_ids)
-        # Transformers versions that still checkpoint under no_grad make the embedding output require grad, so the
-        # first layer may keep an output; it is released with that call's graph.
-        assert cpu_cudnn["kept"] <= 1
-        kept_without_grad = cpu_cudnn["kept"]
+        assert cpu_cudnn["kept"] == 0
         model.eval()
         model(input_ids=input_ids, labels=input_ids)
-        assert cpu_cudnn["kept"] == kept_without_grad
+        assert cpu_cudnn["kept"] == 0
         gc.collect()
         assert all(not stash.entries for stash in _stashes(model))
         model.train()
@@ -308,6 +305,22 @@ class TestAttentionStashCPU:
         assert all(len(stash.entries) == 1 for stash in _stashes(model))
         del loss
         gc.collect()
+        assert all(not stash.entries for stash in _stashes(model))
+
+    @pytest.mark.parametrize("grad_mode", ["inference_mode", "no_grad"])
+    def test_generating_in_training_mode_bypasses_the_stash(self, cpu_cudnn, grad_mode):
+        # Generation builds no graph for a recompute, and a one-token prompt cannot use the stashed causal call.
+        prompt = _batch(14)[:, :1]
+        context = torch.inference_mode if grad_mode == "inference_mode" else torch.no_grad
+        settings = dict(use_cache=False, max_new_tokens=1, do_sample=False, pad_token_id=0)
+        reference = _tiny_model()
+        model = _tiny_model()
+        install_attention_stash(model, NUM_LAYERS)
+        with context():
+            expected = reference.generate(prompt, **settings)
+            generated = model.generate(prompt, **settings)
+        assert torch.equal(generated, expected)
+        assert cpu_cudnn == {"kept": 0, "replayed": 0}
         assert all(not stash.entries for stash in _stashes(model))
 
     def test_eval_with_a_grad_enabled_input_does_not_stash(self, cpu_cudnn):

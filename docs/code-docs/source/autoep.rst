@@ -768,10 +768,9 @@ output its own forward kept. This holds whether Transformers checkpoints the
 layer's ``__call__`` or only its ``forward``, and when several live forwards
 read the same input tensor, such as one ``inputs_embeds`` passed twice; their
 backwards may run in any order. The output of a forward whose graph is freed
-without a backward is released with that graph.
-Transformers versions that still checkpoint under ``torch.no_grad()`` make the
-embedding output require grad, so such forwards in training mode may keep the
-first stashed layer's output briefly; it is released the same way.
+without a backward is released with that graph. A checkpoint call made without
+grad, such as generation or a ``torch.no_grad()`` forward in training mode,
+builds no graph and uses the normal attention.
 
 Requirements and limits:
 
