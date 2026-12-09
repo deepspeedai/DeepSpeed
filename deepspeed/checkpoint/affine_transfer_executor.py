@@ -256,6 +256,14 @@ class TransferWindow:
         if backend is not None:
             mapped = [None] * world_size
             dist.all_gather_object(mapped, tuple(dist.symm_mem_mapped_peers(self._handle)), group=group)
+            # A process always maps its own buffer, so an empty reach means symmetric memory is not
+            # functional here (e.g. a ROCm build populates no buffer_ptrs); a reach of the process alone
+            # is the legitimate no-cross-host-mapping case, where everything stages. Every rank derives
+            # this from the same gathered lists, so they refuse together instead of one indexing an empty
+            # reach and its peers waiting.
+            if any(process not in mapped[process] for process in range(world_size)):
+                raise AffineTransferExecutionError(
+                    'a process mapped none of the window, itself included; symmetric memory is not functional here')
             if any(mapped[peer] != reach for reach in mapped for peer in reach):
                 raise AffineTransferExecutionError(
                     f'processes that map each other disagree on whom they map: {mapped}')

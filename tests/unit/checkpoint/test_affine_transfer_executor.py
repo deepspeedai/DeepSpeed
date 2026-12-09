@@ -1078,6 +1078,21 @@ class TestWindowAcrossHosts(DistributedTest):
         for location, tensor in target.items():
             assert torch.equal(tensor, rows.extract(full, location))
 
+    def test_a_window_no_process_maps_refuses_everywhere(self):
+        # A ROCm build (or a CUDA rendezvous that registered nothing) populates no buffer_ptrs, so
+        # symm_mem_mapped_peers returns an empty reach on every rank. The hosts gather must refuse with
+        # a clear error instead of indexing an empty reach, and every rank derives the refusal from the
+        # same gathered lists, so they stop together.
+        if get_accelerator().device_name() != 'cuda':
+            pytest.skip('a window across hosts needs CUDA')
+        _join_transfer_group()
+        rank = dist.get_rank()
+        with mock.patch('deepspeed.checkpoint.affine_transfer_executor.socket.gethostname',
+                        return_value=f'host{rank // 2}'), mock.patch('deepspeed.comm.symm_mem_mapped_peers',
+                                                                     return_value=[]):
+            with pytest.raises(AffineTransferExecutionError, match='symmetric memory is not functional'):
+                TransferWindow(1 << 20)
+
 
 class TestB2DisjointEndpoints(DistributedTest):
     """Every process is either a reader or a writer, never both.
