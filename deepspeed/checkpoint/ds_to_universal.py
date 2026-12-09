@@ -1279,7 +1279,8 @@ def main(args):
         for f in ds_checkpoint.mp_rank_files:
             if autoep_metadata is not None:
                 # Load -> update with AutoEP metadata -> save
-                mp_sd = torch_load_mmap(f, map_location=torch.device('cpu'), weights_only=False)
+                # Not memory-mapped: out_path may be f itself, which torch.save truncates before reading the tensors.
+                mp_sd = torch.load(f, map_location=torch.device('cpu'), weights_only=False)
                 if UNIVERSAL_CHECKPOINT_INFO not in mp_sd:
                     mp_sd[UNIVERSAL_CHECKPOINT_INFO] = {}
                 mp_sd[UNIVERSAL_CHECKPOINT_INFO][EXPERT_PARAMETER_PATTERNS] = [r'\.experts\.w[123]$']
@@ -1372,7 +1373,8 @@ def main(args):
             if _is_expert_model_state_file(f):
                 continue
             if has_zero3_partitioned_autoep:
-                model_state = torch_load_mmap(f, map_location=torch.device('cpu'), weights_only=False)
+                # Not memory-mapped, for the same reason as the ZeRO-1/2 rewrite above.
+                model_state = torch.load(f, map_location=torch.device('cpu'), weights_only=False)
                 autoep_metadata = _get_autoep_metadata(model_state)
                 if UNIVERSAL_CHECKPOINT_INFO not in model_state:
                     model_state[UNIVERSAL_CHECKPOINT_INFO] = {}
