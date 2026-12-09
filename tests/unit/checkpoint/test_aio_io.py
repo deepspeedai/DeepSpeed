@@ -193,12 +193,12 @@ def _write_autoep_zero2_checkpoint(ckpt_dir):
                     for w in WEIGHTS}, os.path.join(ckpt_dir, f"layer_0_expert_{expert}_mp_rank_00_model_states.pt"))
 
 
-def _convert(ckpt_dir, out_dir):
+def _convert(ckpt_dir, out_dir, num_workers=1):
     convert_to_universal(
         SimpleNamespace(input_folder=ckpt_dir,
                         output_folder=out_dir,
-                        num_extract_workers=1,
-                        num_merge_workers=1,
+                        num_extract_workers=num_workers,
+                        num_merge_workers=num_workers,
                         keep_temp_folder=False,
                         strict=True,
                         inject_missing_state=False))
@@ -251,6 +251,16 @@ def test_deepnvme_conversion_of_an_autoep_checkpoint_rebuilds_every_state(deepnv
             saved = deepnvme_conversion[f"zero/layer.experts.{w}/{state}.pt"][PARAM]
             assert saved[:2] == (torch.float32, (EXPERTS, *EXPERT_SHAPE))
             assert saved[2] == experts[(w, state)].numpy().tobytes()
+
+
+@needs_aio
+def test_forked_workers_of_a_process_that_already_converted_a_checkpoint_do_not_hang(
+        autoep_checkpoint, deepnvme_conversion, tmp_path):
+    """The conversion in ``deepnvme_conversion`` left this process with DeepNVMe handles, which the forked merge workers
+    inherit; one of them that replaced its inherited handle hung joining I/O threads that only exist in the parent."""
+    out_dir = str(tmp_path / "universal")
+    _convert(autoep_checkpoint, out_dir, num_workers=2)
+    assert _contents(out_dir) == deepnvme_conversion
 
 
 def _no_o_direct_platform(monkeypatch):

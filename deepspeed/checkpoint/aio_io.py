@@ -514,11 +514,15 @@ class _Io:
 
 
 _io, _io_pid = None, None
+# What a forked child inherited: destroying a handle joins its I/O threads, which only the parent has, and hangs.
+_inherited = []
 
 
 def _io_for_process():
     global _io, _io_pid
     if _io is None or _io_pid != os.getpid():  # a forked child makes its own
+        if _io is not None:
+            _inherited.append(_io)
         _io, _io_pid = _Io(), os.getpid()
     return _io
 
