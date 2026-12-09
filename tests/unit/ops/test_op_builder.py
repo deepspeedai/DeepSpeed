@@ -424,6 +424,73 @@ def test_cuda_only_ops_are_incompatible_on_rocm_and_say_why(builder_name, rocm_s
                 builder.jit_load(verbose=False)
 
 
+@pytest.fixture
+def rocm_machine(tmp_path, monkeypatch):
+    """
+    Makes the op builder see a ROCm torch and a ROCm toolkit at ROCM_HOME, whose rocminfo reports one GPU. Returns a
+    function that sets the reported GPU.
+    """
+    (tmp_path / "include" / "thrust").mkdir(parents=True)
+    (tmp_path / "include" / "thrust" / "complex.h").touch()
+    (tmp_path / ".info").mkdir()
+    (tmp_path / ".info" / "version").write_text("7.0.0\n")
+    (tmp_path / "bin").mkdir()
+    monkeypatch.setattr("torch.utils.cpp_extension.ROCM_HOME", str(tmp_path))
+    monkeypatch.setattr(CUDAOpBuilder, "is_rocm_pytorch", lambda *args: True)
+    monkeypatch.setattr(CUDAOpBuilder, "_rocm_version", None)
+
+    def report_gpu(gpu_arch, wavefront_size):
+        # The lines of rocminfo's output that the op builder reads.
+        lines = [f"  Name:  {gpu_arch}", f"  Wavefront Size:  {wavefront_size}(0x0)"]
+        rocminfo = tmp_path / "bin" / "rocminfo"
+        rocminfo.write_text("#!/bin/sh\n" + "".join(f"echo '{line}'\n" for line in lines))
+        rocminfo.chmod(0o755)
+        CUDAOpBuilder._rocminfo_output.cache_clear()
+
+    yield report_gpu
+    CUDAOpBuilder._rocminfo_output.cache_clear()
+
+
+def test_rocm_torch_without_a_rocm_toolkit_loads_pre_built_ops(monkeypatch):
+    # A ROCm torch on a machine with the ROCm runtime but no toolkit is still ROCm: torch then has no ROCM_HOME,
+    # and treating it as CUDA made loading a pre-built op compare CUDA versions, with torch.version.cuda None.
+    monkeypatch.setattr(builder_module.OpBuilder, "_is_rocm_pytorch", None)
+    monkeypatch.setattr(CUDAOpBuilder, "_rocm_version", None)
+    monkeypatch.setattr(builder_module.torch.version, "hip", "7.0.25314")
+    monkeypatch.setattr(builder_module.torch.version, "cuda", None)
+    monkeypatch.setattr(builder_module.torch, "__version__", "2.9.0+rocm7.0.1")
+    monkeypatch.setattr("torch.utils.cpp_extension.ROCM_HOME", None)
+    monkeypatch.setattr(CUDA_API, "is_available", lambda: True)
+
+    assert CUDAOpBuilder.is_rocm_pytorch()
+    make_builder().validate_torch_op_version({"hip_version": "7.0", "cuda_version": "0.0"})
+    # The unit tests ask for the ROCm version on import, so it must not need the toolkit either.
+    assert CUDAOpBuilder.installed_rocm_version() == (7, 0)
+
+
+def test_deepcompile_gives_its_include_paths_without_a_rocm_toolkit(monkeypatch):
+    # setup.py hipifies every ROCm op with its include paths when DeepSpeed is installed for JIT compilation, which
+    # needs no ROCm toolkit. DeepCompile's include paths failed on a missing ROCM_HOME, failing the install.
+    from deepspeed.ops.op_builder.dc import DeepCompileBuilder
+    monkeypatch.setattr("torch.utils.cpp_extension.ROCM_HOME", None)
+    builder = DeepCompileBuilder()
+    with patch.object(builder, "is_rocm_pytorch", return_value=True):
+        assert all(isinstance(path, str) for path in builder.include_paths())
+
+
+def test_pre_built_rocm_op_targets_requested_archs_instead_of_local_gpu(rocm_machine):
+    # Like TORCH_CUDA_ARCH_LIST, PYTORCH_ROCM_ARCH names the GPUs a pre-built op runs on, which need not include
+    # the one it is built on. Its wavefront size must follow those GPUs too (64 for gfx9, 32 for gfx11).
+    rocm_machine("gfx1100", 32)
+    with patch.dict(os.environ, {"PYTORCH_ROCM_ARCH": "gfx90a;gfx942"}, clear=False):
+        with patch("torch.utils.cpp_extension.CUDAExtension") as cuda_extension:
+            make_builder().builder()
+        assert os.environ["PYTORCH_ROCM_ARCH"] == "gfx90a;gfx942"
+    compile_args = cuda_extension.call_args.kwargs["extra_compile_args"]
+    assert "-DROCM_WAVEFRONT_SIZE=64" in compile_args["nvcc"]
+    assert "-DROCM_WAVEFRONT_SIZE=64" in compile_args["cxx"]
+
+
 def test_forked_child_can_use_cuda_after_importing_deepspeed():
     # Core contract of issue #7918: after the parent process runs
     # ``import deepspeed``, a forked child must still be able to initialize and

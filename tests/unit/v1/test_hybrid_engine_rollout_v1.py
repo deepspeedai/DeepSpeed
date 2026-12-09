@@ -176,6 +176,62 @@ def test_continuous_generation_uses_local_kv_shape(local_heads, use_graph, monke
     assert model.config.num_key_value_heads == 4
 
 
+class TestAutoTPInputCheckPayload(DistributedTest):
+    """The AutoTP input-consistency check must never ship device-resident tensors."""
+    world_size = 2
+
+    def test_kwargs_payload_is_tensor_free(self):
+        from torch.utils._pytree import tree_flatten
+        from transformers import AutoModelForCausalLM, LlamaConfig
+
+        config = LlamaConfig(vocab_size=64,
+                             hidden_size=32,
+                             intermediate_size=64,
+                             num_hidden_layers=1,
+                             num_attention_heads=2,
+                             num_key_value_heads=2,
+                             max_position_embeddings=32)
+        torch.manual_seed(0)
+        model = AutoModelForCausalLM.from_config(config)
+        ds_config = {
+            "train_micro_batch_size_per_gpu": 1,
+            "tensor_parallel": {
+                "autotp_size": 2
+            },
+            "zero_optimization": {
+                "stage": 0
+            },
+        }
+        engine, _, _, _ = deepspeed.initialize(model=model, config=ds_config)
+
+        device = torch.device(get_accelerator().current_device_name())
+        input_ids = torch.randint(0, config.vocab_size, (1, 4), device=device)
+        attention_mask = torch.ones_like(input_ids)
+
+        # Capture what the check actually broadcasts, then let it run normally.
+        broadcast_payloads = []
+        real_broadcast = dist.broadcast_object_list
+
+        def spying_broadcast(object_list, *args, **kwargs):
+            if object_list:
+                broadcast_payloads.append(object_list[0])
+            return real_broadcast(object_list, *args, **kwargs)
+
+        dist.broadcast_object_list = spying_broadcast
+        try:
+            engine(input_ids=input_ids, attention_mask=attention_mask)
+        finally:
+            dist.broadcast_object_list = real_broadcast
+
+        assert broadcast_payloads, "the TP input consistency check did not run"
+        for payload in broadcast_payloads:
+            for leaf in tree_flatten(payload)[0]:
+                assert not torch.is_tensor(leaf) or leaf.device.type == "cpu", (
+                    f"device tensor shipped across ranks: {leaf.device}")
+        # The model itself keeps running on its local device tensors.
+        assert input_ids.device == device
+
+
 class TestAutoTPContinuousRollout(DistributedTest):
     world_size = 2
 
@@ -979,6 +1035,7 @@ def test_continuous_rollout_matches_native_llama_generation_on_accelerator(attn_
 
     monkeypatch.setattr(accelerator, "capture_to_graph", counted_capture_to_graph)
     # Three requests and two slots force refill; the second call also exercises graph reuse.
+    captures_per_call = []
     for rollout_index, rollout in enumerate((eager_rollout, graph_rollout, graph_rollout)):
         if rollout_index == 2:
             rollout.sync_weights(step=1)
@@ -986,7 +1043,10 @@ def test_continuous_rollout_matches_native_llama_generation_on_accelerator(attn_
         assert torch.equal(output.input_ids, reference)
         assert torch.equal(output.attention_mask, expected_attention)
         assert torch.equal(output.response_start_idx, expected_response_start)
-    assert capture_count == 1
+        captures_per_call.append(capture_count)
+    # The ladder captures the width-2 graph for the first wave and the width-1 graph for
+    # the request that refills alone; the second graph call replays both.
+    assert captures_per_call == [0, 2, 2]
 
 
 @pytest.mark.parametrize("align_decode_fronts", [False, True])
@@ -1045,7 +1105,10 @@ def test_bucketed_prefill_refills_fixed_graph_slot_on_accelerator(monkeypatch, a
         profile = rollout.get_last_profile()
         assert profile["generation_strategy"] == "bucketed_graph"
         assert profile["num_prefill_forwards"] == 3
-    assert len(captures) == 1
+    # The ladder captures both widths on the first call: the width-2 graph for the
+    # two-request wave and the width-1 graph for the request left decoding alone; the
+    # second call replays both without capturing again.
+    assert len(captures) == 2
 
 
 def test_continuous_graph_matches_pretrained_model_when_enabled():
@@ -1252,6 +1315,42 @@ def test_static_graph_is_recaptured_after_a_peer_capture_failure(monkeypatch):
     assert output.input_ids.tolist() == expected.tolist()
 
 
+def test_static_graph_stops_once_every_row_has_produced_eos(monkeypatch):
+    accelerator = get_accelerator()
+    if not accelerator.is_available() or accelerator.device_name() != "cuda":
+        pytest.skip("CUDA is required for CUDA graph decode coverage")
+
+    device = torch.device(accelerator.device_name())
+    model = _tiny_llama(device)
+    new_tokens = 48
+    request = _random_request(batch_size=8, prompt_len=8, device=device)
+    sampling = SamplingConfig(max_new_tokens=new_tokens, temperature=0)
+    unstopped = _rollout(model, use_graph_capture=False).generate(request, sampling).input_ids
+    # Every row's third generated token is an EOS id, so all rows finish early.
+    eos_ids = sorted(set(unstopped[:, 8 + 2].tolist()))
+
+    def rollout(use_graph_capture):
+        return HybridEngineRollout(SimpleNamespace(module=model),
+                                   SimpleNamespace(pad_token_id=0, eos_token_id=eos_ids),
+                                   cfg=HybridEngineRolloutConfig(use_graph_capture=use_graph_capture))
+
+    expected = rollout(use_graph_capture=False).generate(request, sampling)
+    replay_count = 0
+    original_replay_graph = accelerator.replay_graph
+
+    def counted_replay_graph(graph):
+        nonlocal replay_count
+        replay_count += 1
+        return original_replay_graph(graph)
+
+    monkeypatch.setattr(accelerator, "replay_graph", counted_replay_graph)
+    output = rollout(use_graph_capture=True).generate(request, sampling)
+
+    assert output.input_ids.tolist() == expected.input_ids.tolist()
+    assert output.attention_mask.tolist() == expected.attention_mask.tolist()
+    assert replay_count < new_tokens - 1
+
+
 @pytest.mark.parametrize("use_graph_capture, continuous_batch_size", [(True, None), (True, 8), (False, 8)])
 @pytest.mark.parametrize("temperature, top_k, top_p", [(1.0, 0, 1.0), (0.7, 5, 1.0), (1.0, 0, 0.8)])
 def test_decode_sampling_matches_hf_generate(temperature, top_k, top_p, use_graph_capture, continuous_batch_size):
@@ -1413,49 +1512,85 @@ def test_continuous_graph_recaptures_only_when_tensor_layout_changes():
     short_prompts = torch.randint(1, 64, (3, 8), generator=generator).to(device)
     long_prompts = torch.randint(1, 64, (3, 12), generator=generator).to(device)
 
-    # The continuous path also calls create_graph() as a support probe, so count captures instead.
-    original_capture_to_graph = accelerator.capture_to_graph
-    capture_count = [0]
-
-    def counted_capture_to_graph(*args, **kwargs):
-        capture_count[0] += 1
-        return original_capture_to_graph(*args, **kwargs)
-
-    accelerator.capture_to_graph = counted_capture_to_graph
-    try:
-        outputs = []
-        for step, prompt_ids in enumerate((short_prompts, short_prompts, long_prompts, short_prompts, short_prompts)):
-            if step == 1:
-                # Apply the same in-place update an optimizer step would make.
-                with torch.no_grad():
-                    for eager_param, graph_param in zip(eager_model.parameters(), graph_model.parameters()):
-                        delta = torch.randn_like(eager_param) * 0.05
-                        eager_param.add_(delta)
-                        graph_param.add_(delta)
-            if step == 3:
-                # Same address, new strides: replay would read the old layout.
-                with torch.no_grad():
-                    eager_model.lm_head.weight.transpose_(0, 1)
-                    graph_model.lm_head.weight.transpose_(0, 1)
-            if step == 4:
-                # A re-registered buffer lives at an address the captured kernels never read.
-                for model in (eager_model, graph_model):
-                    rotary = model.model.rotary_emb
-                    rotary.register_buffer("inv_freq", rotary.inv_freq * 0.5, persistent=False)
-            request = RolloutRequest(prompt_ids, torch.ones_like(prompt_ids))
-            expected = eager_rollout.generate(request, eager_sampling)
-            output = graph_rollout.generate(request, graph_sampling)
-            assert torch.equal(output.input_ids, expected.input_ids)
-            outputs.append(output.input_ids)
-    finally:
-        accelerator.capture_to_graph = original_capture_to_graph
+    graph_captures = []
+    outputs = []
+    for step, prompt_ids in enumerate((short_prompts, short_prompts, long_prompts, short_prompts, short_prompts)):
+        if step == 1:
+            # Apply the same in-place update an optimizer step would make.
+            with torch.no_grad():
+                for eager_param, graph_param in zip(eager_model.parameters(), graph_model.parameters()):
+                    delta = torch.randn_like(eager_param) * 0.05
+                    eager_param.add_(delta)
+                    graph_param.add_(delta)
+        if step == 3:
+            # Same address, new strides: replay would read the old layout.
+            with torch.no_grad():
+                eager_model.lm_head.weight.transpose_(0, 1)
+                graph_model.lm_head.weight.transpose_(0, 1)
+        if step == 4:
+            # A re-registered buffer lives at an address the captured kernels never read.
+            for model in (eager_model, graph_model):
+                rotary = model.model.rotary_emb
+                rotary.register_buffer("inv_freq", rotary.inv_freq * 0.5, persistent=False)
+        request = RolloutRequest(prompt_ids, torch.ones_like(prompt_ids))
+        expected = eager_rollout.generate(request, eager_sampling)
+        output = graph_rollout.generate(request, graph_sampling)
+        assert torch.equal(output.input_ids, expected.input_ids)
+        outputs.append(output.input_ids)
+        graph_captures.append(graph_rollout.get_last_continuous_stats()["graph_captures"])
 
     # The update must change the tokens, otherwise stale weights would also pass.
     assert not torch.equal(outputs[0], outputs[1])
     assert not torch.equal(outputs[3], outputs[4])
-    assert capture_count[0] == 3
+    # Each rebuilt state lazily captures the two ladder widths (2 and 1). The in-place
+    # weight update and the long prompt, which still fits the pinned capacity, reuse the
+    # state; the stride and buffer changes rebuild it.
+    assert graph_captures == [2, 0, 0, 2, 2]
 
     cache_bytes = graph_rollout.get_last_continuous_stats()["cache_memory_bytes"]
     allocated = accelerator.memory_allocated()
     graph_rollout.shutdown()
     assert accelerator.memory_allocated() <= allocated - cache_bytes
+
+
+def test_graph_capture_falls_back_for_zero3_partitioned_weights(monkeypatch):
+    """ZeRO-3 gathers fresh parameter buffers each forward; a replayed graph would read
+    the stale buffers captured earlier. With use_graph_capture on, a partitioned-weights
+    engine must therefore take the eager path (which syncs ZeRO-3) and capture nothing."""
+    accelerator = get_accelerator()
+    device = torch.device(accelerator.device_name())
+
+    prompt_ids = torch.tensor([[1, 3, 4, 2], [3, 4, 5, 1]], device=device)
+    prompt_attn = torch.ones_like(prompt_ids)
+    new_tokens = 4
+
+    # Eager reference: prompt plus one deterministic token per step.
+    expected = torch.cat([prompt_ids, (prompt_ids.sum(dim=1, keepdim=True).remainder(29) + 3).repeat(1, new_tokens)],
+                         dim=1)
+
+    # If the graph path is (wrongly) taken, capture must fail so the test does.
+    def no_capture(*args, **kwargs):
+        raise RuntimeError("graph capture must not run on a ZeRO-3-partitioned engine")
+
+    monkeypatch.setattr(accelerator, "create_graph", no_capture)
+    # Pretend the accelerator is graph-capable so the ZeRO-3 guard below is the
+    # check that decides the fallback, not the accelerator capability check
+    # (which alone would already disable capture on CPU runners).
+    monkeypatch.setattr(accelerator, "is_graph_capture_supported", lambda: True)
+
+    # A ZeRO-3 engine reports partitioned weights; the eager path reads module.generate.
+    eager_calls = []
+
+    def fake_generate(prompt_ids, **kwargs):
+        eager_calls.append(kwargs)
+        return expected
+
+    engine = SimpleNamespace(module=SimpleNamespace(generate=fake_generate, config=object()),
+                             zero_optimization_partition_weights=lambda: True)
+    rollout = HybridEngineRollout(engine,
+                                  SimpleNamespace(pad_token_id=0, eos_token_id=-1),
+                                  cfg=HybridEngineRolloutConfig(use_graph_capture=True))
+    output = rollout.generate(RolloutRequest(prompt_ids, prompt_attn),
+                              SamplingConfig(max_new_tokens=new_tokens, temperature=0))
+    assert eager_calls, "ZeRO-3 engine must fall back to the eager generation path"
+    assert torch.equal(output.input_ids, expected)

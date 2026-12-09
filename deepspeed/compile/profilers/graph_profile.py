@@ -169,7 +169,10 @@ def _get_mem_usage_out_of_torch():
         current_dev_id = accelerator.current_device()
         map_nvml_device = getattr(accelerator, "_get_nvml_gpu_id", None)
         nvml_dev_id = map_nvml_device(current_dev_id) if callable(map_nvml_device) else current_dev_id
-        handle = pynvml.nvmlDeviceGetHandleByIndex(nvml_dev_id)
+        if isinstance(nvml_dev_id, str):
+            handle = pynvml.nvmlDeviceGetHandleByUUID(nvml_dev_id.encode())
+        else:
+            handle = pynvml.nvmlDeviceGetHandleByIndex(nvml_dev_id)
         info = pynvml.nvmlDeviceGetMemoryInfo(handle)
 
         # Reserved, not allocated. This number is meant to be the memory *other* things hold, and
