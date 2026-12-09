@@ -3,8 +3,11 @@
 
 # DeepSpeed Team
 
-import deepspeed
+import socket
 from types import SimpleNamespace
+from unittest.mock import patch
+
+import deepspeed
 from deepspeed.ops.op_builder import CPUAdamBuilder
 from deepspeed.checkpoint.utils import clone_tensors_for_torch_save, get_model_ckpt_name_for_rank
 from deepspeed.accelerator import get_accelerator
@@ -76,20 +79,33 @@ class TestZeROCheckpoint(DistributedTest):
         model = SimpleModel(10, empty_grad=False)
         loaded, _, _, _ = deepspeed.initialize(config=config, model=model, model_parameters=model.parameters())
         if local_size_variable is None:
-            local_device_count = get_accelerator().device_count()
-            monkeypatch.setattr(get_accelerator(), "device_count", lambda: local_device_count)
+            # An MPI-style launch need not expose a local size. One device/NUMA
+            # node does not mean only one worker participates in the restore.
+            monkeypatch.setattr(get_accelerator(), "device_count", lambda: 1)
         # Change launcher metadata after device setup; transport remains on a single host.
         for name in ["LOCAL_WORLD_SIZE", "LOCAL_SIZE", "OMPI_COMM_WORLD_LOCAL_SIZE"]:
             monkeypatch.delenv(name, raising=False)
         if local_size_variable is not None:
             monkeypatch.setenv("LOCAL_RANK", "0")
             monkeypatch.setenv(local_size_variable, "1")
-        loaded.load_checkpoint(tmpdir, tag="serial")
+            hostname = f"node-{dist.get_rank()}"
+            monkeypatch.setattr(socket, "gethostname", lambda: hostname)
+        with patch.object(dist, "send", wraps=dist.send) as send:
+            load_path, _ = loaded.load_checkpoint(tmpdir, tag="serial")
+        assert load_path is not None
+        # Two workers sharing a host need exactly one handoff. Separate hosts
+        # must remain independent even when global ranks are consecutive.
+        if local_size_variable is None and dist.get_rank() == 0:
+            send.assert_called_once()
+            assert send.call_args.kwargs["dst"] == 1
+        else:
+            send.assert_not_called()
         compare_model_states(saved, loaded)
         compare_optimizer_states(saved, loaded, 10)
 
     @pytest.mark.world_size(4)
-    def test_serial_checkpoint_with_nondefault_dp_groups(self, tmpdir):
+    @pytest.mark.parametrize("interleaved_hosts", [False, True])
+    def test_serial_checkpoint_with_nondefault_dp_groups(self, tmpdir, monkeypatch, interleaved_hosts):
         rank = dist.get_rank()
         model_groups = [dist.new_group([0, 1]), dist.new_group([2, 3])]
         data_groups = [dist.new_group([0, 2]), dist.new_group([1, 3])]
@@ -151,8 +167,20 @@ class TestZeROCheckpoint(DistributedTest):
             saved.save_checkpoint(tmpdir, tag="nondefault-dp")
             loaded = build(71)
             step(loaded)
-            load_path, _ = loaded.load_checkpoint(tmpdir, tag="nondefault-dp")
+            if interleaved_hosts:
+                hostname = f"node-{rank % 2}"
+                monkeypatch.delenv("GROUP_RANK", raising=False)
+                monkeypatch.delenv("CROSS_RANK", raising=False)
+                monkeypatch.setattr(socket, "gethostname", lambda: hostname)
+            with patch.object(dist, "send", wraps=dist.send) as send:
+                load_path, _ = loaded.load_checkpoint(tmpdir, tag="nondefault-dp")
             assert load_path is not None
+            if interleaved_hosts:
+                if rank < 2:
+                    send.assert_called_once()
+                    assert send.call_args.kwargs["dst"] == rank + 2
+                else:
+                    send.assert_not_called()
             torch.testing.assert_close(snapshot(loaded), reference, rtol=0, atol=0)
             compare_optimizer_states(saved, loaded, 10)
             expected_loss = step(saved)

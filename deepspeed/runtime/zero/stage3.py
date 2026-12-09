@@ -4064,14 +4064,10 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
     def _notify_next_checkpoint_rank(self, load_serial):
         if load_serial is None:
             return
-        local_world_size = os.environ.get("LOCAL_WORLD_SIZE",
-                                          os.environ.get("LOCAL_SIZE", os.environ.get("OMPI_COMM_WORLD_LOCAL_SIZE")))
-        if local_world_size is None:
-            local_world_size = get_accelerator().device_count()
-        rank = dist.get_rank()
-        if dist.get_local_rank() + 1 < int(local_world_size) and rank + 1 < dist.get_world_size():
-            load_serial += 1
-            dist.send(tensor=load_serial, dst=rank + 1)
+        token, next_rank = load_serial
+        if next_rank is not None:
+            token += 1
+            dist.send(tensor=token, dst=next_rank)
 
     def _load_universal_checkpoint(self, checkpoint_folder, load_optimizer_states, load_from_fp32_weights):
         if load_optimizer_states:
