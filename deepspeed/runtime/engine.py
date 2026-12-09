@@ -4576,12 +4576,17 @@ class DeepSpeedEngine(Module):
 
         if checkpoint.get(FROZEN_PARAM_FRAGMENTS, None) is not None:
             saved_frozen_params = checkpoint[FROZEN_PARAM_FRAGMENTS]
+            restored_experts = DeepSpeedEngine._autoep_expert_parameter_names(None, self.module)
             for param in self.module.parameters():
                 if is_optimized_parameter(param):
                     continue
                 if param not in self.param_names:
                     raise ValueError(f"failed to find frozen {param} in named params")
                 name = self.param_names[param]
+                if not hasattr(param, 'ds_id') and name in restored_experts and name in module_state_dict:
+                    # AutoEP already loaded this rank's expert files above. The
+                    # shared checkpoint's frozen fragments belong to EP rank 0.
+                    continue
                 self._restore_frozen_param_fragment(param, saved_frozen_params[name].data)
 
     def _get_zero_ckpt_prefix(self, dp_rank, bf16_mode):
