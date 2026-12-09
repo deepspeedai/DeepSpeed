@@ -710,18 +710,18 @@ class TorchBackend(Backend):
         """For each ``(source, handle, peer)``, write ``source``, which lies in a rendezvoused buffer, to
         ``peer`` at ``handle``'s offset, then raise one signal at ``peer``; ordered on the current stream.
 
-        The puts are issued as one communicator group, so the backend drives them to all peers at once
-        instead of one after another.
+        The puts are issued in one *CCL group call, so *CCL sends them to all peers at once instead of
+        one after another.
         """
         import torch.distributed._symmetric_memory as symm_mem
         group = group if group is not None else torch.distributed.group.WORLD
-        nccl = group._get_backend(torch.device(get_accelerator().current_device_name()))
-        nccl._group_start()
+        ccl = group._get_backend(torch.device(get_accelerator().current_device_name()))
+        ccl._group_start()
         try:
             for source, handle, peer in puts:
                 symm_mem.put_signal(source, handle, peer)
         finally:
-            nccl._group_end()
+            ccl._group_end()
 
     def symm_mem_wait_signal(self, handle, peer):
         """Hold the current stream until one signal from ``peer`` arrives, and consume it."""

@@ -42,7 +42,7 @@ PCIe, NVLink or Xe Link). Buffers carved from a window are published to the grou
 source or target lies in a window is copied in place by one process -- the target pulls, or the source
 pushes -- with no staging, no peer message and no budget. Everything else keeps the protocol above.
 Processes on different hosts may not map each other's windows. A window whose group spans hosts is
-registered with NCCL instead: processes that map each other still copy in place, and operations between
+registered with *CCL instead: processes that map each other still copy in place, and operations between
 them and the rest are staged -- or, if the window allows puts, an operation whose source and target are
 both packed regions of window shards is a one-sided put from the source, adjacent ones coalesced.
 
@@ -127,11 +127,11 @@ class TransferWindow:
 
     A group whose processes are on more than one host needs an accelerator with a symmetric-memory
     backend: the window is then allocated with torch's symmetric memory under the accelerator's backend,
-    which is process-wide, so it must be the first symmetric memory the process allocates. The backend
+    which is process-wide, so it must be the first symmetric memory the process allocates. *CCL
     then reports which windows each process maps, which may span hosts that share
     an NVLink domain; ``hosts`` names, per process, the first process of its domain. ``direction`` does not
     apply between domains: their operations are staged, unless ``puts`` lets the source put packed regions
-    straight into the target's window. A process's puts go out as one communicator group, yet staging, which sends
+    straight into the target's window. A process's puts go out in one *CCL group call, yet staging, which sends
     to all peers at once too, still won on two 8-GPU hosts when every process sent to all eight of the
     other host; puts won when each process sent to one peer or many small parameters. With ``pack_bytes``
     and ``puts=True``, operations between hosts that cannot be put as they lie -- strided, or outside a
@@ -141,7 +141,7 @@ class TransferWindow:
     puts only from a process whose operations between hosts all go to one peer and carry at least
     ``AUTO_PUT_BYTES`` or ``AUTO_PUT_PARAMETERS`` parameters, and stages the rest. A put is also
     one-sided: an error after one is issued may leave its target shard partly
-    written, and NCCL treats it as fatal to the communicator rather than something a transfer can roll back.
+    written, and *CCL treats it as fatal to the communicator rather than something a transfer can roll back.
     """
     ALIGNMENT = 512
     AUTO_PUT_BYTES = 256 << 20
@@ -217,7 +217,7 @@ class TransferWindow:
         else:
             names = [socket.gethostname()]
         # Per process, the first process that can map its window: what every process must agree on to tell
-        # a put apart. Hostnames only pick the backend; NCCL then says which windows are mapped, which
+        # a put apart. Hostnames only pick the backend; *CCL then says which windows are mapped, which
         # also covers hosts that share an NVLink domain.
         self.hosts = tuple(names.index(name) for name in names)
         backend = None
@@ -257,8 +257,8 @@ class TransferWindow:
             # every process puts one scratch byte into its neighbour's window and waits for its
             # predecessor's, so the probe is symmetric and a torch whose puts are absent or broken
             # refuses (puts=True) or degrades collectively ('auto') instead of failing later, mid-transfer.
-            # The first put is collective inside the backend, so like the rendezvous, a process that fails
-            # before reaching it leaves the others waiting there.
+            # The first put is a collective call in *CCL, so like the rendezvous, a process that fails before
+            # reaching it leaves the others waiting there.
             member = dist.get_rank(group=group)
             probe_error = None
             try:
@@ -345,7 +345,7 @@ class TransferWindow:
 
     def put_all(self, puts: Iterable[Tuple[int, object, torch.Tensor]]) -> None:
         """For each ``(process, target, source)``, write ``source``, which lies in this window, at ``target``
-        of ``process``, which counts one signal; all of them as one communicator group."""
+        of ``process``, which counts one signal; all of them in one *CCL group call."""
         import deepspeed.comm as dist
         dist.symm_mem_put_signals(((source, target, process) for process, target, source in puts), self.group)
 

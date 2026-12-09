@@ -126,8 +126,8 @@ domain -- still copy in place, and the window's ``hosts`` names
 the first process of each such domain. Operations between domains are staged.
 With ``TransferWindow(..., puts=True)``, an operation between domains whose
 source and target are both packed regions of window shards is instead a
-one-sided NCCL put from the source. Chunks adjacent on both sides are coalesced
-into one put, all of a process's puts are issued as one NCCL group so they
+one-sided \*CCL put from the source. Chunks adjacent on both sides are coalesced
+into one put, all of a process's puts are issued in one \*CCL group call so they
 proceed to every peer at once, and the target waits for one signal per put
 before the closing barrier. On two 8-GPU
 H20 hosts over RoCE, every process sending 256 MiB to its one peer on the other
@@ -143,7 +143,7 @@ least ``TransferWindow.AUTO_PUT_BYTES`` (256 MiB) or
 ``TransferWindow.AUTO_PUT_PARAMETERS`` (64) parameters, and stages everything
 else; every process decides from the whole batch, so they agree. A put cannot
 be rolled back: an error after one is issued may leave its target partly
-written, and NCCL treats it as fatal to the communicator.
+written, and \*CCL treats it as fatal to the communicator.
 
 Operations between domains that are not direct puts -- typically a strided
 region such as rows sent to a column split -- can also skip the staged rounds
