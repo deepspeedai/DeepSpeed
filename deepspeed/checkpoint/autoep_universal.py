@@ -15,7 +15,7 @@ import re
 import zipfile
 
 import torch
-from . import aio_io, direct_io
+from . import aio_io
 from .affine import AFFINE_MAP_FORMAT_VERSION
 
 from .constants import (
@@ -323,107 +323,67 @@ def _consolidate_zero12_worker(param_name):
 
 
 def _load_zero12_fragment(path):
-    """One fragment: a raw O_DIRECT file written by the converter, or any ``torch.save`` file."""
-    numel = direct_io.read_header(path)
-    if numel is None:
+    """One fragment: a pointer file of a conversion that uses DeepNVMe, or a ``torch.save`` file."""
+    pointer = aio_io.read_pointer(path)
+    if pointer is None:
         return torch.load(path, map_location='cpu', weights_only=False)
-    buf = direct_io.alloc_aligned(numel * 4)
-    direct_io.read_into(path, buf, 0, numel)
-    return torch.frombuffer(memoryview(buf)[:numel * 4], dtype=torch.float32) if numel else torch.empty(0)
-
-
-_ZERO12_BUFFER = None
-
-
-def _zero12_buffer(nbytes):
-    """This process's reusable page-aligned buffer for one consolidated tensor."""
-    global _ZERO12_BUFFER
-    if _ZERO12_BUFFER is None or len(_ZERO12_BUFFER) < nbytes:
-        _ZERO12_BUFFER = direct_io.alloc_aligned(nbytes)
-    return _ZERO12_BUFFER
+    return aio_io.read_fragments([pointer])[0].clone()  # the next read reuses the buffer
 
 
 def _zero12_state_reads(param_name, state_name, metadata, local_shape, temp_dir, dp_degree,
                         use_data_before_expert_parallel):
     """Where every EP rank's fragments of one state of a weight (without an expert placement map) go in the consolidated
-    tensor: ``([(path, start_numel, numel, shard, offset)], total_numel)``. ``shard`` and ``offset`` name the shard and byte
-    offset of a pointer file (fused extract) and are None for a raw fragment file. Returns None when the layout is not
-    the one the fast paths handle: a fragment is missing, is not a raw float32 file or pointer, or has an unexpected size."""
+    tensor: ``([(shard, file_offset, byte_start, nbytes)], total_numel)``, the rows of ``Zero12.plan_pointer_rows``.
+    Returns None when the layout is not the one the DeepNVMe paths handle: a fragment is missing, is not a pointer file,
+    or has an unexpected size."""
     ep_size, num_experts = metadata['ep_size'], metadata['num_experts']
     if local_shape[0] != metadata['num_local_experts'] or num_experts != ep_size * local_shape[0]:
         return None
     expected_numel = torch.Size(local_shape).numel()
-    reads = []
+    rows = []
     for ep_rank in range(ep_size):
         numel = 0
         for dp_rank in _autoep_zero12_dp_ranks(ep_rank, dp_degree, ep_size, use_data_before_expert_parallel):
             path = _zero12_fragment_path(temp_dir, param_name, state_name, dp_rank)
             if not os.path.isfile(path):
                 continue
-            info = direct_io.read_info(path)
-            if info is None:
+            pointer = aio_io.read_pointer(path)
+            if pointer is None:
                 return None
-            n = info["numel"]
-            reads.append((path, ep_rank * expected_numel + numel, n, info.get("shard"), info.get("offset")))
+            n = pointer["numel"]
+            rows.append((pointer["shard"], pointer["offset"], (ep_rank * expected_numel + numel) * 4, n * 4))
             numel += n
         if numel != expected_numel:
             return None
-    return reads, ep_size * expected_numel
+    return rows, ep_size * expected_numel
 
 
-def _consolidate_zero12_state_raw(param_name, state_name, metadata, local_shape, temp_dir, param_dir, dp_degree,
+def _consolidate_zero12_state_aio(param_name, state_name, metadata, local_shape, temp_dir, param_dir, dp_degree,
                                   use_data_before_expert_parallel):
-    """Fast path for one state of a weight without an expert placement map: read every EP rank's raw fragments straight
-    into its rows of one aligned buffer and save that. Returns False, having written nothing, when any fragment is
-    missing, is not a raw float32 file, or has an unexpected size; the caller then takes the general path."""
-    ep_size, num_experts = metadata['ep_size'], metadata['num_experts']
-    if local_shape[0] != metadata['num_local_experts'] or num_experts != ep_size * local_shape[0]:
+    """DeepNVMe path for one state of a weight without an expert placement map: read every EP rank's fragments from the
+    shards straight into its rows of one page-locked buffer and save that. Returns False, having written nothing, when
+    the conversion does not use DeepNVMe or the fragments are not laid out for it (see ``_zero12_state_reads``); the
+    caller then takes the general path."""
+    if not aio_io.enabled():
         return False
     layout = _zero12_state_reads(param_name, state_name, metadata, local_shape, temp_dir, dp_degree,
                                  use_data_before_expert_parallel)
     if layout is None:
         return False
-    reads, total = layout
-    out_path = os.path.join(param_dir, f"{state_name}.pt")
-    if aio_io.enabled():
-        # DeepNVMe: parallel async reads of every fragment into one page-locked buffer, serialization into a second one,
-        # and an async write that completes while the next state is read (flushed at the end of the weight).
-        try:
-            z12 = aio_io.zero12()
-            z12.ensure(total * 4)
-            z12.read_rows([(path, start * 4, n) for path, start, n, shard, _ in reads if shard is None])
-            z12.read_pointer_rows([(shard, off, start * 4, n * 4) for _, start, n, shard, off in reads
-                                   if shard is not None])
-            z12.save(
-                {
-                    PARAM: z12.tensor(total * 4, (num_experts, *local_shape[1:])),
-                    CAT_DIM: 0,
-                    EP_IS_EXPERT_PARAM: True,
-                    EP_NUM_EXPERTS: num_experts,
-                }, out_path)
-            return True
-        except Exception as e:  # anything unexpected: this state, and the process's later ones, take the older path
-            aio_io.disable(f"{type(e).__name__}: {e}")
-            try:
-                aio_io.flush_zero12()
-            except Exception:
-                pass
-    buf = _zero12_buffer(total * 4)
-    for path, start, n, _, _ in reads:
-        direct_io.read_into(path, buf, start * 4, n)
-    full_tensor = torch.frombuffer(memoryview(buf)[:total * 4],
-                                   dtype=torch.float32).view(num_experts, *local_shape[1:])
-    state = {
-        PARAM: full_tensor,
-        CAT_DIM: 0,
-        EP_IS_EXPERT_PARAM: True,
-        EP_NUM_EXPERTS: num_experts,
-    }
-    writer = direct_io.DirectWriter(out_path)
-    try:
-        torch.save(state, writer)
-    finally:
-        writer.close()
+    rows, total = layout
+    num_experts = metadata['num_experts']
+    # Parallel async reads of every fragment into one page-locked buffer, serialization into a second one, and an
+    # async write that completes while the next state is read (flushed at the end of the weight).
+    z12 = aio_io.zero12()
+    z12.ensure(total * 4)
+    z12.read_pointer_rows(rows)
+    z12.save(
+        {
+            PARAM: z12.tensor(total * 4, (num_experts, *local_shape[1:])),
+            CAT_DIM: 0,
+            EP_IS_EXPERT_PARAM: True,
+            EP_NUM_EXPERTS: num_experts,
+        }, os.path.join(param_dir, f"{state_name}.pt"))
     return True
 
 
@@ -453,7 +413,7 @@ def _consolidate_zero12_param(param_name, metadata, temp_dir, output_dir, slice_
     os.makedirs(param_dir, exist_ok=True)
 
     for state_name in ('fp32', 'exp_avg', 'exp_avg_sq'):
-        if affine_map is None and _consolidate_zero12_state_raw(param_name, state_name, metadata, local_shape,
+        if affine_map is None and _consolidate_zero12_state_aio(param_name, state_name, metadata, local_shape,
                                                                 temp_dir, param_dir, dp_degree,
                                                                 use_data_before_expert_parallel):
             continue
@@ -723,12 +683,11 @@ def _phased_worker(task):
                 name, state = current
                 metadata, local_shape = info[name], tuple(slice_shapes[name])
                 layout = _zero12_state_reads(name, state, metadata, local_shape, temp_dir, dp_degree, use_before)
-                if layout is None or any(shard is None for _, _, _, shard, _ in layout[0]):
+                if layout is None:
                     raise aio_io.Unsupported(f"{name}.{state} is not made of pointer files")
-                reads, total = layout
+                rows, total = layout
                 z12.ensure(total * 4)
-                plan, staged = z12.plan_pointer_rows([(shard, off, start * 4, n * 4)
-                                                      for _, start, n, shard, off in reads])
+                plan, staged = z12.plan_pointer_rows(rows)
                 t0 = time.monotonic()
                 z12.read_planned(plan, staged)
                 t['read'] += time.monotonic() - t0

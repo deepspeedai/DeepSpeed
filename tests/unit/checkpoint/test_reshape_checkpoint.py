@@ -283,7 +283,7 @@ def test_aio_settings_are_chosen_by_the_caller_and_default_to_the_tuned_values()
         aio_io.configure(block_size=4 << 20, queue_depth=32, intra_op_parallelism=3)
         assert (aio_io.block_size(), aio_io.queue_depth()) == (4 << 20, 32)
         assert [aio_io.default_par(n) for n in (8, 16, 32)] == [3, 3, 3]
-        assert aio_io.settings() == dict(block_size=4 << 20, queue_depth=32, intra_op_parallelism=3)
+        assert aio_io.settings() == dict(block_size=4 << 20, queue_depth=32, intra_op_parallelism=3, enabled=False)
         with pytest.raises(ValueError, match="queue_depth must be positive"):
             aio_io.configure(queue_depth=0)
     finally:

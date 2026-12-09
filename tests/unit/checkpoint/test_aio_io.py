@@ -3,9 +3,28 @@
 
 # DeepSpeed Team
 
+import os
+import sys
+from collections import OrderedDict
+from types import SimpleNamespace
+
+import pytest
 import torch
 
+import deepspeed
 from deepspeed.checkpoint import aio_io
+from deepspeed.checkpoint.constants import (AUTOEP_LAYERS_KEY, BASE_OPTIMIZER_STATE, CHECKPOINT_PARALLEL_DIMS,
+                                            CHECKPOINT_PP_DEGREE, CHECKPOINT_TP_DEGREE, GROUP_PADDINGS,
+                                            OPTIMIZER_STATE_DICT, PARAM, PARAM_SHAPES, PARAM_SLICE_MAPPINGS,
+                                            PARTITION_COUNT, SINGLE_PARTITION_OF_FP32_GROUPS,
+                                            UNIVERSAL_CHECKPOINT_INFO, UNIVERSAL_CHECKPOINT_VERSION_KEY,
+                                            UNIVERSAL_CHECKPOINT_VERSION_VALUE, ZERO_STAGE)
+from deepspeed.checkpoint.ds_to_universal import main as convert_to_universal
+from deepspeed.ops.op_builder import AsyncIOBuilder
+from deepspeed.utils.tensor_fragment import fragment_address
+
+needs_aio = pytest.mark.skipif(not deepspeed.ops.__compatible_ops__[AsyncIOBuilder.NAME] or sys.platform != "linux",
+                               reason="needs the async_io op on Linux")
 
 
 class TestLocatingTensorsInAShard:
@@ -26,3 +45,235 @@ class TestLocatingTensorsInAShard:
         with open(path, "rb") as f:
             f.seek(offset)
             assert f.read(16) == tensor[:4].detach().numpy().tobytes()
+
+
+class _Handle:
+    """An ``aio_handle`` (see csrc/aio/py_lib/py_ds_aio.cpp): ``async_pread`` and ``async_pwrite`` return 0 once the
+    transfer is queued and nonzero when it is not, as when the file cannot be opened with O_DIRECT; ``wait()`` returns
+    the number of transfers that completed. ``status`` is returned by every submission without queueing it."""
+
+    def __init__(self, handle, status=0):
+        self._handle, self._status = handle, status
+
+    def __getattr__(self, name):
+        return getattr(self._handle, name)
+
+    def async_pread(self, buffer, filename, file_offset=0):
+        if self._status:
+            return self._status
+        return self._handle.async_pread(buffer, filename, file_offset)
+
+    def async_pwrite(self, buffer, filename, file_offset=0):
+        if self._status:
+            return self._status
+        return self._handle.async_pwrite(buffer, filename, file_offset)
+
+
+def _patch_async_io(monkeypatch, **behaviour):
+    real_load = AsyncIOBuilder.load
+
+    class Op:
+
+        def __init__(self, op):
+            self._op = op
+
+        def aio_handle(self, **kwargs):
+            return _Handle(self._op.aio_handle(**kwargs), **behaviour)
+
+    monkeypatch.setattr(AsyncIOBuilder, "load", lambda self, verbose=True: Op(real_load(self, verbose=verbose)))
+
+
+@pytest.fixture(autouse=True)
+def _reset_aio_settings():
+    yield
+    aio_io.configure()
+
+
+# An AutoEP ZeRO-2 checkpoint, as DeepSpeedEngine.save_checkpoint lays it out, with 4 DP ranks and 2 EP ranks: group 0
+# holds a dense weight partitioned over all DP ranks, group 1 the local experts of the rank's EP rank, partitioned over
+# its 2 expert-DP ranks (DP ranks r and r + 2 for EP rank r).
+DP, EP, EXPERTS, LOCAL_EXPERTS = 4, 2, 4, 2
+DENSE_SHAPE, EXPERT_SHAPE = (8, 64), (16, 32)
+WEIGHTS = ("w1", "w2", "w3")
+STATES = ("fp32", "exp_avg", "exp_avg_sq")
+
+
+def _source_tensors():
+    g = torch.Generator().manual_seed(0)
+    dense = {state: torch.randn(DENSE_SHAPE, generator=g) for state in STATES}
+    experts = {(w, state): torch.randn((EXPERTS, *EXPERT_SHAPE), generator=g) for w in WEIGHTS for state in STATES}
+    return dense, experts
+
+
+def _write_autoep_zero2_checkpoint(ckpt_dir):
+    os.makedirs(ckpt_dir)
+    dense, experts = _source_tensors()
+    dense_part = dense["fp32"].numel() // DP
+    expert_numel = LOCAL_EXPERTS * torch.Size(EXPERT_SHAPE).numel()
+    expert_part = len(WEIGHTS) * expert_numel // (DP // EP)
+    for dp_rank in range(DP):
+        ep_rank, edp_rank = dp_rank % EP, dp_rank // EP
+        local = slice(ep_rank * LOCAL_EXPERTS, (ep_rank + 1) * LOCAL_EXPERTS)
+        flat = {
+            state: [
+                dense[state].flatten()[dp_rank * dense_part:(dp_rank + 1) * dense_part].clone(),
+                torch.cat([experts[(w, state)][local].flatten()
+                           for w in WEIGHTS])[edp_rank * expert_part:(edp_rank + 1) * expert_part].clone(),
+            ]
+            for state in STATES
+        }
+        expert_slices = OrderedDict()
+        for i, w in enumerate(WEIGHTS):
+            lo = max(i * expert_numel, edp_rank * expert_part)
+            hi = min((i + 1) * expert_numel, (edp_rank + 1) * expert_part)
+            if hi > lo:
+                expert_slices[f"layer.experts.{w}"] = fragment_address(numel=hi - lo,
+                                                                       start=lo - edp_rank * expert_part)
+        torch.save(
+            {
+                OPTIMIZER_STATE_DICT: {
+                    ZERO_STAGE:
+                    2,
+                    PARTITION_COUNT: [DP, DP // EP],
+                    GROUP_PADDINGS: [0, 0],
+                    BASE_OPTIMIZER_STATE: {
+                        "state": {
+                            group: {
+                                "step": torch.tensor(5.0),
+                                "exp_avg": flat["exp_avg"][group],
+                                "exp_avg_sq": flat["exp_avg_sq"][group]
+                            }
+                            for group in range(2)
+                        },
+                        "param_groups": [{
+                            "lr": 0.1,
+                            "params": [group]
+                        } for group in range(2)],
+                    },
+                    SINGLE_PARTITION_OF_FP32_GROUPS:
+                    flat["fp32"],
+                    PARAM_SLICE_MAPPINGS:
+                    [OrderedDict({"dense.weight": fragment_address(numel=dense_part, start=0)}), expert_slices],
+                }
+            }, os.path.join(ckpt_dir, f"bf16_zero_pp_rank_{dp_rank}_mp_rank_00_optim_states.pt"))
+    module = {"dense.weight": dense["fp32"].bfloat16()}
+    module.update({f"layer.experts.{w}": experts[(w, "fp32")][:LOCAL_EXPERTS].bfloat16() for w in WEIGHTS})
+    torch.save(
+        {
+            "module":
+            module,
+            PARAM_SHAPES: [
+                OrderedDict({"dense.weight": torch.Size(DENSE_SHAPE)}),
+                OrderedDict({f"layer.experts.{w}": torch.Size((LOCAL_EXPERTS, *EXPERT_SHAPE))
+                             for w in WEIGHTS}),
+            ],
+            "ds_config": {
+                "use_data_before_expert_parallelism": False
+            },
+            AUTOEP_LAYERS_KEY: [{
+                "moe_layer_id": 0,
+                "module_path": "layer",
+                "expert_key_prefix": "layer.experts",
+                "num_experts": EXPERTS,
+                "num_local_experts": LOCAL_EXPERTS,
+                "ep_size": EP,
+            }],
+            UNIVERSAL_CHECKPOINT_INFO: {
+                UNIVERSAL_CHECKPOINT_VERSION_KEY: UNIVERSAL_CHECKPOINT_VERSION_VALUE
+            },
+            CHECKPOINT_PARALLEL_DIMS: {
+                CHECKPOINT_PP_DEGREE: 1,
+                CHECKPOINT_TP_DEGREE: 1
+            },
+            "iteration":
+            5,
+        }, os.path.join(ckpt_dir, "mp_rank_00_model_states.pt"))
+    for expert in range(EXPERTS):
+        torch.save({f"layer.experts.{w}.{expert}": experts[(w, "fp32")][expert].bfloat16()
+                    for w in WEIGHTS}, os.path.join(ckpt_dir, f"layer_0_expert_{expert}_mp_rank_00_model_states.pt"))
+
+
+def _convert(ckpt_dir, out_dir):
+    convert_to_universal(
+        SimpleNamespace(input_folder=ckpt_dir,
+                        output_folder=out_dir,
+                        num_extract_workers=1,
+                        num_merge_workers=1,
+                        keep_temp_folder=False,
+                        strict=True,
+                        inject_missing_state=False))
+
+
+def _contents(out_dir):
+    """Every file of a universal checkpoint, loaded, with tensors as (dtype, shape, bytes): files written by DeepNVMe
+    and by torch.save to a path differ in the names of their zip records, so the bytes of the files are not compared."""
+
+    def canonical(value):
+        if torch.is_tensor(value):
+            return (value.dtype, tuple(value.shape),
+                    value.contiguous().reshape(-1).view(torch.uint8).numpy().tobytes())
+        if isinstance(value, dict):
+            return {k: canonical(v) for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            return type(value)(canonical(v) for v in value)
+        return value
+
+    contents = {}
+    for root, _, files in os.walk(out_dir):
+        for name in files:
+            path = os.path.join(root, name)
+            contents[os.path.relpath(path, out_dir)] = canonical(torch.load(path, weights_only=False))
+    return contents
+
+
+@pytest.fixture(scope="module")
+def autoep_checkpoint(tmp_path_factory):
+    ckpt_dir = str(tmp_path_factory.mktemp("autoep") / "ckpt")
+    _write_autoep_zero2_checkpoint(ckpt_dir)
+    return ckpt_dir
+
+
+@pytest.fixture(scope="module")
+def deepnvme_conversion(autoep_checkpoint, tmp_path_factory):
+    out_dir = str(tmp_path_factory.mktemp("deepnvme") / "universal")
+    _convert(autoep_checkpoint, out_dir)
+    assert aio_io.enabled()
+    aio_io.configure()
+    return _contents(out_dir)
+
+
+@needs_aio
+def test_deepnvme_conversion_of_an_autoep_checkpoint_rebuilds_every_state(deepnvme_conversion):
+    dense, experts = _source_tensors()
+    for state in STATES:
+        assert deepnvme_conversion[f"zero/dense.weight/{state}.pt"][PARAM][2] == dense[state].numpy().tobytes()
+        for w in WEIGHTS:
+            saved = deepnvme_conversion[f"zero/layer.experts.{w}/{state}.pt"][PARAM]
+            assert saved[:2] == (torch.float32, (EXPERTS, *EXPERT_SHAPE))
+            assert saved[2] == experts[(w, state)].numpy().tobytes()
+
+
+def _no_o_direct_platform(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.delattr(os, "O_DIRECT")
+
+
+# Each is a reason the conversion cannot use DeepNVMe, and must then write with torch.save what DeepNVMe would have
+# written: a file system that rejects O_DIRECT (DeepNVMe cannot queue any transfer), no async_io op, or a platform
+# without O_DIRECT, which must not reach code that uses os.O_DIRECT.
+@needs_aio
+@pytest.mark.parametrize("unusable", [
+    lambda monkeypatch: _patch_async_io(monkeypatch, status=-1),
+    lambda monkeypatch: monkeypatch.setattr(AsyncIOBuilder, "load", lambda self, verbose=True: 1 / 0),
+    _no_o_direct_platform,
+],
+                         ids=["file_system_without_o_direct", "no_async_io_op", "platform_without_o_direct"])
+def test_conversion_without_deepnvme_writes_the_same_universal_checkpoint(autoep_checkpoint, deepnvme_conversion,
+                                                                          tmp_path, monkeypatch, unusable):
+    unusable(monkeypatch)
+    out_dir = str(tmp_path / "universal")
+
+    _convert(autoep_checkpoint, out_dir)
+
+    assert not aio_io.enabled()
+    assert _contents(out_dir) == deepnvme_conversion
