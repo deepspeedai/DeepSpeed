@@ -3,6 +3,8 @@
 
 # DeepSpeed Team
 
+import deepspeed
+from deepspeed.pipe import DualPipeVModule, PipelineModule, TiedLayerSpec
 from deepspeed.runtime.checkpoint_engine.torch_checkpoint_engine import TorchCheckpointEngine
 from unit.common import DistributedTest
 from unit.simple_model import *
@@ -102,3 +104,82 @@ class TestPipelineCheckpoint(DistributedTest):
             # Compare layer parameters
             for p0, p1 in zip(A_layer.parameters(), B_layer.parameters()):
                 assert torch.allclose(p0, p1, atol=1e-07), f"Model state {p0} is not equal to {p1}"
+
+
+class TestTiedPipelineCheckpoint(DistributedTest):
+    world_size = 2
+
+    @pytest.mark.parametrize('case', ['wrapped', 'mixed', 'legacy', 'exclude_frozen', 'dualpipe'])
+    def test_checkpoint_round_trip(self, case, tmp_path):
+        dualpipe = case == 'dualpipe'
+        legacy = case == 'legacy'
+        exclude_frozen = case == 'exclude_frozen'
+        module_class = DualPipeVModule if dualpipe else PipelineModule
+        layer_keys = ['tied0', 'tied1', 'tied0', 'tied1'] if dualpipe else ['tied0', 'tied0']
+        config = {'train_batch_size': 4, 'train_micro_batch_size_per_gpu': 1}
+
+        def make_engine():
+            layers = []
+            for idx, key in enumerate(layer_keys):
+                forward_fn = torch.nn.Linear.forward
+                if idx > 0 and (case == 'mixed' or legacy):
+                    forward_fn = None
+                layers.append(TiedLayerSpec(key, torch.nn.Linear, 2, 2, bias=exclude_frozen, forward_fn=forward_fn))
+            model = module_class(layers, num_stages=self.world_size, partition_method='uniform')
+            if exclude_frozen:
+                model.tied_modules['tied0'].bias.requires_grad_(False)
+            engine, _, _, _ = deepspeed.initialize(model=model, config=config)
+            return engine
+
+        engine = make_engine()
+        with torch.no_grad():
+            for key, layer in engine.module.tied_modules.items():
+                layer.weight.fill_(layer_keys.index(key) + 1)
+                if exclude_frozen:
+                    layer.bias.fill_(7)
+        engine.save_checkpoint(tmp_path, tag='tied', exclude_frozen_parameters=exclude_frozen)
+
+        # Simulate a legacy mixed checkpoint in which only the later stage wrote the tied weight.
+        if legacy and dist.get_rank() == 0:
+            (tmp_path / 'tied' / 'layer_00-model_states.pt').unlink(missing_ok=True)
+        dist.barrier()
+
+        fresh = make_engine()
+        with torch.no_grad():
+            for layer in fresh.module.tied_modules.values():
+                layer.weight.zero_()
+                if exclude_frozen:
+                    layer.bias.fill_(9)
+        load_path, _ = fresh.load_checkpoint(tmp_path, tag='tied', load_module_strict=not exclude_frozen)
+
+        assert load_path is not None
+        for key, layer in fresh.module.tied_modules.items():
+            assert torch.equal(layer.weight, torch.full_like(layer.weight, layer_keys.index(key) + 1))
+            if exclude_frozen:
+                assert torch.equal(layer.bias, torch.full_like(layer.bias, 9))
+        for idx in range(int(legacy), len(layer_keys)):
+            assert (tmp_path / 'tied' / f'layer_{idx:02d}-model_states.pt').is_file()
+
+    @pytest.mark.parametrize('checkpointable_layers', [None, ['Linear']])
+    def test_tied_layer_activation_checkpointing(self, checkpointable_layers):
+        checkpointed = []
+
+        def checkpoint(function, *inputs):
+            checkpointed.append(True)
+            return function(*inputs)
+
+        layers = [
+            TiedLayerSpec('tied', torch.nn.Linear, 2, 2, forward_fn=torch.nn.Linear.forward)
+            for _ in range(self.world_size)
+        ]
+        model = PipelineModule(layers,
+                               num_stages=self.world_size,
+                               partition_method='uniform',
+                               activation_checkpoint_func=checkpoint,
+                               checkpointable_layers=checkpointable_layers)
+        if checkpointable_layers is not None:
+            model.compile(backend='eager')
+        model.set_checkpoint_interval(1)
+        model(torch.ones(1, 2, device=get_accelerator().current_device_name()))
+
+        assert checkpointed == [True]
