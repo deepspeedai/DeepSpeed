@@ -218,6 +218,27 @@ def test_save_from_device_memory(tmp_path):
     assert (tmp_path / "ckpt.pt").read_bytes() == _reference(obj)
 
 
+@pytest.mark.sequential
+@pytest.mark.skipif(get_accelerator().device_name() != "cuda", reason="needs a GPU")
+def test_save_waits_for_the_callers_stream(tmp_path):
+    # Two pieces of one window are copied by pool threads, which run on the default stream, while the tensors are
+    # still being written on a side stream: the file must hold the values the side stream wrote, as torch.save does.
+    side = get_accelerator().Stream()
+    obj = {}
+    with get_accelerator().stream(side):
+        busy = torch.randn(8192, 8192, device="cuda")
+        for _ in range(30):  # keeps the side stream busy so the tensors below are not ready when save starts
+            busy = busy @ busy / 8192
+        for name in "ab":
+            obj[name] = torch.full((200_000, ), 7.0, device="cuda")
+        aio = _handle()
+        writer, _ = _writer(tmp_path / "ckpt.pt", aio, 2048 * aio.get_alignment(), num_threads=4)
+        writer.save(obj)
+        writer.close()
+    side.synchronize()
+    assert (tmp_path / "ckpt.pt").read_bytes() == _reference(obj)
+
+
 class _DataParallel:
     rank, world_size, global_rank = 0, 1, 0
 

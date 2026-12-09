@@ -27,6 +27,8 @@ import zlib
 import numpy as np
 import torch
 
+from deepspeed.accelerator import get_accelerator
+
 _M64 = (1 << 64) - 1
 _ID_RECORD = ".data/serialization_id"
 PIECE_BYTES = 64 << 20  # default size of the pieces a tensor record is filled in, so a thread pool can share them out
@@ -395,7 +397,15 @@ class Plan:
             return zlib.crc32(dst)
 
         jobs = list(zip(pieces, arrays))
-        crcs = list(pool.map(one, jobs)) if pool is not None and len(jobs) > 1 else [one(j) for j in jobs]
+        if pool is not None and len(jobs) > 1:
+            # Pool threads copy on the default stream, but the producer of a device tensor may still be running on the
+            # stream the caller is in, as it is for the copies ``torch.save`` makes on the caller's thread.
+            devices = {a.device for a in arrays if isinstance(a, torch.Tensor) and a.device.type != "cpu"}
+            for device in devices:
+                get_accelerator().current_stream(device.index).synchronize()
+            crcs = list(pool.map(one, jobs))
+        else:
+            crcs = [one(j) for j in jobs]
         for (r, a, b), c in zip(pieces, crcs):
             if a != r.pos:
                 raise ValueError("record pieces filled out of order")
