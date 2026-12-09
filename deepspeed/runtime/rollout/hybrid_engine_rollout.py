@@ -32,7 +32,8 @@ import torch
 
 import deepspeed.comm as dist
 from deepspeed.accelerator import get_accelerator
-from deepspeed.runtime.rollout.base import RolloutBatch, RolloutEngine, RolloutRequest, SamplingConfig
+from deepspeed.runtime.rollout.base import (RolloutBatch, RolloutEngine, RolloutRequest, SamplingConfig,
+                                            response_eos_token_ids)
 from deepspeed.runtime.rollout.continuous_batching import (ContinuousBatchRequest, ContinuousBatchScheduler,
                                                            plan_prefill_buckets)
 from deepspeed.runtime.zero.linear import _get_autocast_dtype, _is_autocast_enabled
@@ -1994,17 +1995,7 @@ class HybridEngineRollout(RolloutEngine):
         return position_ids.masked_fill(attention_mask == 0, 1)
 
     def _eos_token_ids(self):
-        """Every id that ends a response: the tokenizer's EOS id, then those in the model's generation config.
-
-        A negative id is no token, and generate() would stop on none of the ids if the list held one.
-        """
-        generation_config = getattr(self.engine.module, "generation_config", None)
-        eos_token_ids = []
-        for eos in (self.tokenizer.eos_token_id, getattr(generation_config, "eos_token_id", None)):
-            for token in eos if isinstance(eos, (list, tuple)) else [eos]:
-                if isinstance(token, int) and token >= 0 and token not in eos_token_ids:
-                    eos_token_ids.append(token)
-        return eos_token_ids
+        return response_eos_token_ids(self.tokenizer, self.engine.module)
 
     def _is_eos(self, token):
         eos_token_ids = self._eos_token_ids()

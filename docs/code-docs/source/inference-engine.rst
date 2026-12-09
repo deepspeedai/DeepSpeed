@@ -423,3 +423,86 @@ teacher inputs, including any privileged context, separately and align the
 teacher logits with the student causal-logit shape before calling the loss.
 ``loss_sum`` and ``valid_token_count`` are available for callers that need
 explicit distributed loss normalization.
+
+Colocated vLLM Rollout
+----------------------
+
+``VLLMRollout`` runs one vLLM worker inside every DeepSpeed rank
+(``distributed_executor_backend="external_launcher"``) on the GPU the rank
+trains on, and time-shares that GPU: trainer states move to host memory while
+vLLM generates, and vLLM sleeps while the trainer steps. Launch the job as any
+DeepSpeed job, one process per GPU. It needs vLLM 0.34 or later: sleep mode,
+the weight transfer engine API (``vllm.distributed.weight_transfer``) and the
+``start_reload`` and ``finish_reload`` hooks of
+``vllm.model_executor.model_loader.reload``. Sleep mode does not work with
+``PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True``.
+
+.. code-block:: python
+
+    from deepspeed.runtime.rollout import (ResponseTokenBatch, RolloutRequest, SamplingConfig, VLLMRolloutConfig,
+                                           build_rollout, rollout_importance_weights, shifted_rollout_log_probs,
+                                           token_log_probs)
+
+    cfg = VLLMRolloutConfig(model=model_path, gpu_memory_utilization=0.45)
+    rollout = build_rollout(cfg, student_engine=engine, tokenizer=tokenizer)
+
+    with rollout.rollout_phase(step):  # sync weights, generate, release
+        batch = rollout.generate(RolloutRequest(prompt_ids, prompt_mask),  # left-padded prompts
+                                 SamplingConfig(max_new_tokens=512, temperature=1.0))
+
+    response = ResponseTokenBatch.from_rollout(batch)
+    logits = engine(input_ids=batch.input_ids, attention_mask=batch.attention_mask).logits
+    log_probs = token_log_probs(response.select_causal_logits(logits), response.target_ids, temperature=1.0)
+    weights = rollout_importance_weights(log_probs, shifted_rollout_log_probs(batch), response.response_mask,
+                                         upper=2.0).weights
+    loss = -(weights * advantages * log_probs * response.response_mask).sum() / response.response_mask.sum()
+
+``sync_weights``, ``generate`` and ``release`` (or ``rollout_phase``) must be
+called on every rank. Responses end at the same ids as with ``hybrid_engine``:
+the tokenizer's ``eos_token_id`` and the model's
+``generation_config.eos_token_id``.
+
+**Weights.** By default vLLM starts with ``load_format="dummy"`` and the first
+``sync_weights`` supplies the weights. Each sync reads the module's parameters,
+gathering ZeRO-3 partitions a bucket at a time (``weight_sync_bucket_bytes``),
+renames them as ``save_pretrained`` would, and hands them to the vLLM worker in
+the same process. Use ``param_name_map`` for names vLLM does not expect. Models
+whose parameters DeepSpeed shards for tensor parallelism are not supported.
+
+**Memory.** ``gpu_memory_utilization`` is vLLM's budget as a fraction of the
+GPU's memory, and it must fit beside the trainer's model weights. The other
+trainer states are offloaded while vLLM is built. During a rollout the trainer
+keeps its model weights on the GPU and, with ``offload_trainer_states``, moves
+optimizer states, fp32 master weights and gradient buffers to host memory
+(under ZeRO-3 only with DeepSpeed ``FusedAdam``; otherwise optimizer states and
+fp32 weights stay on the GPU).
+vLLM runs inside the training process: building the engine keeps the trainer's
+RNG states, torch CPU thread count and float32 matmul precision, and
+``generate`` runs with the thread count vLLM picks. vLLM's extensible KV cache
+is turned off, because it caps what torch may reserve in the process, also
+while vLLM sleeps. vLLM's Transformers modeling backend replaces ``__call__``
+on the Transformers classes it compiles; modules of those classes that vLLM
+does not compile, the trainer's included, keep the original one.
+``sleep_level=2`` (default) discards vLLM's weights while it sleeps;
+``sleep_level=1`` keeps them in host memory, so ``generate`` can run again
+without a sync; ``0`` never sleeps.
+
+**Parallelism.** ``tensor_parallel_size`` consecutive ranks form one vLLM
+replica, which generates for the prompts of all its ranks and returns each rank
+its own. Replicas are independent unless ``engine_kwargs`` enables vLLM's
+expert parallelism.
+
+**Log-probabilities.** ``RolloutBatch.rollout_log_probs`` is aligned with
+``input_ids``. With the default ``logprobs_mode="processed_logprobs"`` vLLM
+reports the distribution each token was drawn from, after temperature, top-k
+and top-p, while ``token_log_probs`` applies temperature only. Keep
+``top_p=1`` and ``top_k=-1`` when correcting with importance weights.
+``rollout_importance_weights`` offers truncated (TIS) and masked (MIS) weights
+per token or per sequence.
+
+**MoE routing.** With ``return_routed_experts=True`` the batch carries the
+experts vLLM chose for each token. For a model trained with AutoEP,
+``deepspeed.runtime.rollout.routed_experts.replay_routes_from_rollout`` feeds
+them to a ``RoutingReplay`` (see the AutoEP documentation).
+
+Maintenance contact: ``@00z5a``.
