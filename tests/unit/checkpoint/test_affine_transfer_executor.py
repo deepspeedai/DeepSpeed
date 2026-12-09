@@ -1102,6 +1102,42 @@ class TestWindowAcrossHosts(DistributedTest):
             with pytest.raises(AffineTransferExecutionError, match='symmetric memory is not functional'):
                 TransferWindow(1 << 20)
 
+    def test_a_window_over_a_subgroup_puts_between_its_members(self):
+        if get_accelerator().device_name() != 'cuda':
+            pytest.skip('a window across hosts needs CUDA')
+        _join_transfer_group()
+        dtype, rank = torch.bfloat16, dist.get_rank()
+        members = [1, 2, 3]
+        subgroup = dist.new_group(members)
+        if rank not in members:
+            return
+        # Group ranks differ from global ranks here: global 1 is alone on host0, globals 2 and 3 share host1.
+        member = members.index(rank)
+        with mock.patch('deepspeed.checkpoint.affine_transfer_executor.socket.gethostname',
+                        return_value=f'host{rank // 2}'), \
+                mock.patch('deepspeed.comm.symm_mem_mapped_peers', return_value=[0] if member == 0 else [1, 2]):
+            window = TransferWindow(1 << 20, group=subgroup, puts=True)
+        assert window.puts is True and window.puts_degraded_reason is None
+        assert window.hosts == (0, 1, 1)
+        # Each member sends its rows to the next: 0 -> 1 and 2 -> 0 are put between hosts, 1 -> 2 is copied.
+        rows = contiguous_split_map((12, 16), [4] * 3, 0)
+        shifted = TransferEndpoints({location: location
+                                     for location in range(3)},
+                                    {location: (location + 1) % 3
+                                     for location in range(3)})
+        full = _full(12, 16, dtype)
+        source = {member: window.tensor((4, 16), dtype)}
+        source[member].copy_(rows.extract(full, member))
+        target = {(member - 1) % 3: window.tensor((4, 16), dtype).fill_(UNWRITTEN)}
+        stats = execute_transfers([TransferRequest('rows', plan_transfer(rows, rows, PlanBudget()), source, target)],
+                                  shifted,
+                                  dtype,
+                                  StagingBudget(16),
+                                  group=subgroup,
+                                  window=window)
+        assert stats.sent_bytes == 0
+        _assert_matches(target, rows, full)
+
 
 class TestB2DisjointEndpoints(DistributedTest):
     """Every process is either a reader or a writer, never both.

@@ -116,11 +116,13 @@ copied. ``schedule_transfers`` cannot see buffers, so pass the window's
 locations per plan as ``window_locations`` to leave those operations out of the
 rounds it reports.
 
-A window whose group spans hosts needs CUDA; it is registered with torch's NCCL
-symmetric-memory backend, which is process-wide, so create it before any other
-symmetric memory in the process. NCCL then reports which windows each process
-has mapped: processes that map each other -- on one host, or on hosts that
-share an NVLink domain -- still copy in place, and the window's ``hosts`` names
+A window whose group spans hosts needs an accelerator whose
+``symmetric_memory_backend_name()`` names a symmetric-memory backend (NCCL on
+CUDA); the window is registered with it, and since that backend is
+process-wide, create the window before any other symmetric memory in the
+process. The backend then reports which windows each process has mapped:
+processes that map each other -- on one host, or on hosts that share an NVLink
+domain -- still copy in place, and the window's ``hosts`` names
 the first process of each such domain. Operations between domains are staged.
 With ``TransferWindow(..., puts=True)``, an operation between domains whose
 source and target are both packed regions of window shards is instead a

@@ -122,8 +122,8 @@ class TransferWindow:
 
     Pass the same window on every process or on none. Windows that disagree, a window passed on some
     processes only, bad window options on any process, and a process that cannot allocate its memory are
-    refused on every process. A failure inside the rendezvous itself is not, and leaves the other
-    processes waiting.
+    refused on every process. A failure inside the rendezvous itself, or before the first put of a
+    window across hosts, is not, and leaves the other processes waiting.
 
     A group whose processes are on more than one host needs an accelerator with a symmetric-memory
     backend: the window is then allocated with torch's symmetric memory under the accelerator's backend,
@@ -257,24 +257,28 @@ class TransferWindow:
             # every process puts one scratch byte into its neighbour's window and waits for its
             # predecessor's, so the probe is symmetric and a torch whose puts are absent or broken
             # refuses (puts=True) or degrades collectively ('auto') instead of failing later, mid-transfer.
+            # The first put is collective inside the backend, so like the rendezvous, a process that fails
+            # before reaching it leaves the others waiting there.
+            member = dist.get_rank(group=group)
             probe_error = None
             try:
                 scratch = pool[0:1]
                 landing = dist.symm_mem_handle_at(pool, 0, 1, group)
-                dist.symm_mem_put_signals([(scratch, landing, (rank + 1) % world_size)])
-                dist.symm_mem_wait_signal(landing, (rank - 1) % world_size)
+                dist.symm_mem_put_signals([(scratch, landing, (member + 1) % world_size)], group)
+                dist.symm_mem_wait_signal(landing, (member - 1) % world_size)
             except Exception as caught:
                 probe_error = caught
             if initialized and world_size > 1:
                 failed = torch.tensor([int(probe_error is not None)], dtype=torch.int64, device=device)
                 everyone = torch.empty((world_size, 1), dtype=torch.int64, device=device)
                 dist.all_gather(list(everyone.unbind(0)), failed, group=group)
-                if not everyone.all().item():
+                if everyone.any().item():
                     if puts is True:
                         raise AffineTransferExecutionError(
                             'symmetric-memory puts do not work with this torch; no window was built') from probe_error
                     effective_puts = False
-                    self.puts_degraded_reason = str(probe_error)
+                    self.puts_degraded_reason = (str(probe_error) if probe_error is not None else
+                                                 'symmetric-memory puts failed on another process')
         self.puts = effective_puts
         if backend is not None:
             mapped = [None] * world_size
