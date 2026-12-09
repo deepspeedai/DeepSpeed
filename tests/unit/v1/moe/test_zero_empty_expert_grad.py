@@ -16,7 +16,10 @@ import torch
 from deepspeed.accelerator import get_accelerator
 from deepspeed.moe.ep_experts import _ZeroEmptyExpertGrad
 
-_DEVICES = ["cpu"] + (["cuda"] if get_accelerator().is_available() else [])
+# "cuda" is only a runnable device when the active accelerator IS CUDA; on other
+# backends (XPU, ...) is_available() is true but a "cuda" tensor cannot allocate.
+_HAS_CUDA = get_accelerator().device_name() == "cuda" and get_accelerator().is_available()
+_DEVICES = ["cpu"] + (["cuda"] if _HAS_CUDA else [])
 
 E, H, D = 4, 6, 5
 
