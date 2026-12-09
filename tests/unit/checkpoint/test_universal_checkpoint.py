@@ -360,6 +360,8 @@ class TestUniversalCheckpointFusedTorchAdamW(DistributedTest):
 @pytest.mark.parametrize("zero_stage", [1, 3])
 class TestUniversalCheckpointClientState(DistributedTest):
     world_size = 1
+    # A regression kills the worker with SIGBUS, which a process pool would wait out until the hang timeout.
+    non_daemonic_procs = True
 
     def test_client_state_survives_save_to_loaded_tag(self, tmpdir, zero_stage):
         # The client state a universal load returns must not depend on the loaded files: saving it back to the
