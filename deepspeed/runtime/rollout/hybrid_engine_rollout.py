@@ -146,10 +146,10 @@ class _TokenSelector:
         else:
             self.seen[rows] = seen
 
-    def first(self, logits, prompt_ids, prompt_mask=None, rows=None):
-        """Start the history of ``rows`` from their prompts, then pick their first tokens."""
+    def first(self, logits, prompt_ids, prompt_mask=None, rows=None, tokens=None):
+        """Start the history of ``rows`` from their prompts, then pick their first tokens, or take ``tokens``."""
         self.start(prompt_ids, prompt_mask, rows, vocab_size=logits.shape[-1])
-        return self(logits, rows)
+        return self(logits, rows, tokens)
 
     def record(self, tokens, rows=None):
         """Add tokens picked elsewhere to the history of ``rows``."""
@@ -165,7 +165,8 @@ class _TokenSelector:
         if self.seen is not None and keep_rows.numel():
             self.seen[:keep_rows.numel()] = self.seen[keep_rows]
 
-    def __call__(self, logits, rows=None):
+    def __call__(self, logits, rows=None, tokens=None):
+        """Pick the next tokens of ``rows`` from ``logits``, or take ``tokens`` already picked from them."""
         if self.seen is not None:
             seen = self.seen[:logits.shape[0]] if rows is None else self.seen[rows]
             # generate() penalizes in float32, before any warper.
@@ -174,14 +175,16 @@ class _TokenSelector:
             logits = torch.where(seen, torch.where(logits < 0, logits * penalty, logits / penalty), logits)
         if self.temperature <= 0.0:
             scores = logits
-            tokens = scores.argmax(dim=-1, keepdim=True)
+            if tokens is None:
+                tokens = scores.argmax(dim=-1, keepdim=True)
         else:
             # generate() also warps and samples in float32.
             scores = logits.float() / self.temperature
             for warper in self.warpers:
                 # The warpers read only the scores, not the generated ids.
                 scores = warper(None, scores)
-            tokens = torch.multinomial(torch.softmax(scores, dim=-1), num_samples=1)
+            if tokens is None:
+                tokens = torch.multinomial(torch.softmax(scores, dim=-1), num_samples=1)
         log_probs = torch.log_softmax(scores.float(), dim=-1).gather(1, tokens) if self.return_log_probs else None
         self.record(tokens, rows)
         return tokens, log_probs
@@ -2135,7 +2138,11 @@ class HybridEngineRollout(RolloutEngine):
             if not select_from_logits:
                 return prefill_output.sequences[:, -1:], None, prefill_cache
             logits = prefill_output.logits[-1]
+            # generate() has sampled each first token, with its own penalty over the untrimmed prompt; taking it keeps
+            # the random stream generate()'s. Adaptive prefill may trim the prompt, but decodes greedily.
+            picked = None if self.adaptive_prefill else prefill_output.sequences[:, -1:]
         else:
+            picked = None
             prompt_len = prompt_ids.shape[1]
             prefill_cache = self._create_prefill_cache(static_cache_type, module.config, prompt_ids.shape[0],
                                                        prompt_len, device, model_dtype)
@@ -2150,7 +2157,7 @@ class HybridEngineRollout(RolloutEngine):
                 **self._last_logits_kwargs(module),
             )
             logits = prefill_output.logits[:, -1, :]
-        next_tokens, log_probs = selector.first(logits, history_ids, history_mask, rows)
+        next_tokens, log_probs = selector.first(logits, history_ids, history_mask, rows, picked)
         return next_tokens, log_probs, prefill_cache
 
     @staticmethod

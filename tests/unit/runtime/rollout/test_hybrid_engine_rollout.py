@@ -2105,6 +2105,73 @@ class TestZero3SynchronizedEarlyStop(DistributedTest):
         assert result.input_ids[0, 1 + target_eos_step].item() == 2
 
 
+class TestZero3SynchronizedRowBudgets(DistributedTest):
+    world_size = 2
+
+    def test(self):
+        """A rank with a smaller limit, given as a list or an int, decodes as far as its peer and keeps its own."""
+        from transformers import Qwen2Config, Qwen2ForCausalLM
+
+        rank = dist.get_rank()
+        device = torch.device(get_accelerator().current_device_name())
+        model = Qwen2ForCausalLM(
+            Qwen2Config(vocab_size=32,
+                        max_position_embeddings=16,
+                        hidden_size=32,
+                        intermediate_size=64,
+                        num_hidden_layers=2,
+                        num_attention_heads=4,
+                        num_key_value_heads=4,
+                        bos_token_id=1,
+                        eos_token_id=2,
+                        pad_token_id=0))
+        ds_config = {
+            "train_micro_batch_size_per_gpu": 1,
+            "optimizer": {
+                "type": "AdamW",
+                "params": {
+                    "lr": 1e-5,
+                    "torch_adam": True
+                }
+            },
+            "zero_optimization": {
+                "stage": 3
+            },
+            "hybrid_engine": {
+                "enabled": True,
+                "inference_tp_size": 1,
+                "pin_parameters": True
+            },
+        }
+        engine, _, _, _ = deepspeed.initialize(model=model, model_parameters=model.parameters(), config=ds_config)
+        engine.eval()
+        forward_count = 0
+        original_forward = engine.module.forward
+
+        def scripted_forward(_module, *args, **kwargs):
+            # Never EOS, so only the limits end the rows.
+            nonlocal forward_count
+            output = original_forward(*args, **kwargs)
+            forward_count += 1
+            logits = torch.full_like(output.logits, torch.finfo(output.logits.dtype).min)
+            logits[:, -1, 3] = 0
+            output.logits = logits
+            return output
+
+        engine.module.forward = MethodType(scripted_forward, engine.module)
+        rollout = HybridEngineRollout(engine, SimpleNamespace(pad_token_id=0, eos_token_id=2))
+        request = RolloutRequest(prompt_ids=torch.tensor([[5, 6]], device=device),
+                                 prompt_attention_mask=torch.ones(1, 2, dtype=torch.long, device=device))
+        limit = [3] if rank == 0 else 6
+        result = rollout.generate(request, SamplingConfig(max_new_tokens=limit, temperature=0))
+
+        counts = [torch.zeros(1, dtype=torch.int32, device=device) for _ in range(2)]
+        dist.all_gather(counts, torch.tensor([forward_count], dtype=torch.int32, device=device))
+        assert [count.item() for count in counts] == [6, 6]
+        assert result.response_lengths.tolist() == [3 if rank == 0 else 6]
+        assert result.finish_reasons.tolist() == [FinishState.TRUNCATED]
+
+
 def _init_gloo_topology(ranks):
     """Initialize a CPU/Gloo topology and return the requested subgroup.
 

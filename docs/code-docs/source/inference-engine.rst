@@ -49,8 +49,8 @@ static path decodes the whole batch up to the largest limit, as
 and the response is cut to it. A row may therefore still be forwarded past its
 limit within the call. Like ``generate()``, the static graph path only warns
 when the padded prompt plus the largest limit passes
-``max_position_embeddings``; continuous batching checks each row's prompt plus
-its own limit.
+``max_position_embeddings``; continuous batching checks each row's attended
+prompt tokens plus its own limit, since positions come from the attention mask.
 
 HybridEngine Rollout Response Lengths
 -------------------------------------
