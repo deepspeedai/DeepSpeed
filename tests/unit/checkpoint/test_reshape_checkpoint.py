@@ -3,6 +3,7 @@
 
 # DeepSpeed Team
 
+import errno
 import os
 import shutil
 from types import SimpleNamespace
@@ -133,6 +134,7 @@ def _random_file(path, size):
     return data
 
 
+@pytest.mark.skipif(not (hasattr(os, "O_DIRECT") and hasattr(os, "preadv")), reason="no direct I/O on this platform")
 @pytest.mark.parametrize("size", [0, 1, 4096, 10 * 4096 + 7])
 def test_direct_file_copy_is_byte_identical(tmpdir, monkeypatch, size):
     # Interleaved chunks and the unaligned tail must neither drop nor repeat bytes, whatever the file size.
@@ -142,6 +144,9 @@ def test_direct_file_copy_is_byte_identical(tmpdir, monkeypatch, size):
     try:
         checkpoint_utils._direct_copy(src, dst, size, num_workers=3)
     except OSError as e:
+        # A file system without direct I/O fails with EINVAL; a short read or write is a copy bug.
+        if e.errno != errno.EINVAL:
+            raise
         pytest.skip(f"no direct I/O in {tmpdir}: {e}")
     with open(dst, "rb") as f:
         assert f.read() == data
