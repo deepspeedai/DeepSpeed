@@ -220,6 +220,14 @@ def build_engine(tp_size, mpu=None, mesh_param=None, model=None, optimizer=None,
     return engine
 
 
+def train_step(engine):
+    inputs = torch.ones(1, 8, device=engine.device)
+    labels = torch.zeros(1, dtype=torch.long, device=engine.device)
+    loss = engine(inputs, labels)
+    engine.backward(loss)
+    engine.step()
+
+
 class TestAutoTPEnginesWithDifferentLayouts(DistributedTest):
     """The process-wide TP/DP groups belong to the first engine; an engine with another layout gets its own (#9081)."""
     world_size = 4
@@ -371,10 +379,7 @@ class TestAutoTPEnginesWithDifferentLayouts(DistributedTest):
     def test_tp_model_init_group_must_match_the_engines(self, monkeypatch, matching_ranks):
         # The layers sharded over the tp_model_init group while the engine broadcast over its own DP group.
         from deepspeed.runtime.tensor_parallel import init_utils
-        from deepspeed.runtime.config import DeepSpeedConfig
         monkeypatch.setattr(init_utils, "_TP_MODEL_INIT_ARGS", None)
-        # Printing the config fails on the process group it holds, independently of this test.
-        monkeypatch.setattr(DeepSpeedConfig, "print_user_config", lambda self: None)
         build_engine(tp_size=2)
         engine_layout = [dist.new_group(ranks=[0, 1]), dist.new_group(ranks=[2, 3])]
         other_layout = [dist.new_group(ranks=[0, 2]), dist.new_group(ranks=[1, 3])]
@@ -477,16 +482,17 @@ class TestAutoTPEnginesWithDifferentLayouts(DistributedTest):
         assert second.seq_dp_world_size == dist.get_world_size()
 
     @pytest.mark.parametrize("earlier", ["autotp", "explicit_mpu"])
-    def test_sequence_parallel_config_without_a_sequence_parallel_mpu(self, earlier):
-        # Without a sequence parallel mpu to inherit, the engine still gets groups of its own: it crashed after an
-        # AutoTP engine, and took the explicit mpu's data parallel group over half of the ranks.
+    def test_sequence_parallel_config_without_a_sequence_parallel_mpu_raises(self, earlier):
+        # Without a sequence parallel mpu to inherit, the engine would run plain data parallelism on a batch size
+        # the config divided by the sequence parallel size. The earlier engine keeps training.
+        sgd = lambda params: torch.optim.SGD(params, lr=0.1)
         if earlier == "autotp":
-            build_engine(tp_size=2)
+            first = build_engine(tp_size=2, optimizer=sgd)
         else:
-            build_engine(tp_size=1, mpu=HalvesMPU())
-        second = build_engine(tp_size=1, extra_config={"sequence_parallel_size": 2})
-        assert second.mpu.get_tensor_model_parallel_world_size() == 1
-        assert second.dp_world_size == dist.get_world_size()
+            first = build_engine(tp_size=1, mpu=HalvesMPU(), optimizer=sgd)
+        with pytest.raises(RuntimeError, match="sequence_parallel_size > 1"):
+            build_engine(tp_size=1, extra_config={"sequence_parallel_size": 2})
+        train_step(first)
 
     def test_engine_without_mpu_after_autotp_and_explicit_mpu(self):
         build_engine(tp_size=2)
@@ -559,10 +565,15 @@ class TestAutoTPEnginesWithDifferentLayouts(DistributedTest):
             def get_sequence_parallel_group(self):
                 return self.data_parallel_group
 
-        build_engine(tp_size=1, mpu=CombinedTPSPMPU())
-        second = build_engine(tp_size=1, extra_config={"sequence_parallel_size": 2})
+        first = build_engine(tp_size=1,
+                             mpu=CombinedTPSPMPU(),
+                             optimizer=lambda params: torch.optim.SGD(params, lr=0.1))
+        with pytest.raises(RuntimeError, match="sequence_parallel_size > 1"):
+            build_engine(tp_size=1, extra_config={"sequence_parallel_size": 2})
+        second = build_engine(tp_size=1)
         assert isinstance(second.mpu, groups.TensorParallelGroups)
         assert second.dp_world_size == dist.get_world_size()
+        train_step(first)
 
     def test_explicit_mpu_engine_keeps_its_dp_group_after_another_explicit_mpu(self):
         # Building a second explicit-mpu engine replaces groups.mpu; the first engine's rank getters and
@@ -663,6 +674,8 @@ class TestAutoTPEnginesWithDifferentLayouts(DistributedTest):
 
     def test_hybrid_engine_after_an_autotp_engine_builds_inference_groups(self):
         # The engine's own TP1 groups must not stand in for the inference tensor parallel groups.
+        if not deepspeed.ops.__compatible_ops__.get("transformer_inference", False):
+            pytest.skip("HybridEngine needs the inference op, which is not implemented on this system")
         from deepspeed.ops.op_builder.builder import CUDAOpBuilder
         if CUDAOpBuilder.installed_rocm_version() != (0, 0):
             pytest.skip("HybridEngine is not supported on ROCm")
@@ -993,6 +1006,140 @@ class TestAutoTPEnginesWithDifferentLayouts(DistributedTest):
         # Rank 0 holds 32 elements of 1.0 (sum sq = 32), rank 1 holds 32 elements of 2.0 (sum sq = 128).
         expected = (weight.numel() * (1.0**2 + 2.0**2))**0.5
         assert norm == pytest.approx(expected, rel=1e-5)
+
+    def test_autotp_engine_after_a_tp1_moe_engine_does_not_publish_its_groups(self):
+        # The MoE engine reads groups.mpu in its forward. TP2 groups published there made it drop and gather tokens
+        # as if its ranks, which train on different inputs, were tensor parallel replicas.
+        build_engine(tp_size=1,
+                     model=SimpleMoEModel(hidden_dim=8),
+                     optimizer=lambda params: torch.optim.SGD(params, lr=0.1))
+        second = build_engine(tp_size=2)
+        assert groups.mpu is None
+        assert not second.mpu.process_wide
+
+    @pytest.mark.parametrize("tp_ranks", [[[0, 1], [2, 3]], [[0, 2], [1, 3]]], ids=["sharded_ranks", "other_ranks"])
+    def test_explicit_mpu_without_autotp_must_have_the_sharded_groups(self, tp_ranks):
+        # Without AutoTP, only the shard size was checked: the broadcast over the mpu's data parallel group then
+        # copied rank 0's shard onto rank 1.
+        first = build_engine(tp_size=2, shard=True)
+        rank = dist.get_rank()
+        tp_group = [dist.new_group(ranks=ranks) for ranks in tp_ranks][[rank in ranks
+                                                                        for ranks in tp_ranks].index(True)]
+        dp_ranks = [[ranks[0] for ranks in tp_ranks], [ranks[1] for ranks in tp_ranks]]
+        dp_group = [dist.new_group(ranks=ranks) for ranks in dp_ranks][[rank in ranks
+                                                                        for ranks in dp_ranks].index(True)]
+        shard = first.module.linears[0].weight.detach().clone()
+        if tp_ranks == [[0, 1], [2, 3]]:
+            build_engine(tp_size=1, mpu=ExplicitLayoutMPU(tp_group, dp_group), model=first.module)
+        else:
+            with pytest.raises(ValueError, match="tensor parallel group"):
+                build_engine(tp_size=1, mpu=ExplicitLayoutMPU(tp_group, dp_group), model=first.module)
+        assert torch.equal(first.module.linears[0].weight, shard)
+
+    def test_submodules_sharded_over_different_groups_on_some_ranks_raise_on_all(self):
+        # Only ranks 2 and 3 see two different groups. They raised alone, and ranks 0 and 1 waited for them.
+        from deepspeed.module_inject.layers import LinearLayer
+        first = build_engine(tp_size=2, shard=True)
+        rank = dist.get_rank()
+        other_groups = [dist.new_group(ranks=[1, 2]), dist.new_group(ranks=[0, 3])]
+        group = first.mpu.get_tensor_model_parallel_group() if rank < 2 else other_groups[rank - 2]
+        layer = LinearLayer(torch.nn.Linear(8, 8), group)
+        with pytest.raises(ValueError, match="tensor parallel group"):
+            build_engine(tp_size=2, model=torch.nn.Sequential(first.module, layer))
+
+    def test_tp_model_init_records_of_submodules_must_agree(self):
+        # The first record found was used, so the TP4 submodule was sharded at TP2.
+        model = torch.nn.Sequential(SimpleModel(hidden_dim=8), SimpleModel(hidden_dim=8))
+        deepspeed.tp_model_init(model[0], tp_size=2, dtype=torch.float32)
+        deepspeed.tp_model_init(model[1], tp_size=4, dtype=torch.float32)
+        with pytest.raises(ValueError, match="conflicting tp_model_init"):
+            build_engine(tp_size=1, model=model)
+
+    def test_tp_model_init_on_some_ranks_raises_on_all(self):
+        # The ranks with a record waited in a collective for the ranks without one.
+        model = SimpleModel(hidden_dim=8)
+        if dist.get_rank() < 2:
+            deepspeed.tp_model_init(model, tp_size=2, dtype=torch.float32)
+        with pytest.raises(ValueError, match="some ranks"):
+            build_engine(tp_size=1, model=model)
+
+    def test_independent_replicas_cannot_save_to_the_same_files(self, tmpdir):
+        # With single-rank data parallel groups, ranks 0 and 2 are both data parallel rank 0 of tensor parallel
+        # rank 0, and both wrote mp_rank_00_model_states.pt.
+        first = build_engine(tp_size=2, shard=True)
+        single_dp = [dist.new_group(ranks=[r]) for r in range(dist.get_world_size())][dist.get_rank()]
+        second = build_engine(tp_size=2,
+                              mpu=ExplicitLayoutMPU(first.mpu.get_tensor_model_parallel_group(), single_dp),
+                              model=first.module)
+        with pytest.raises(RuntimeError, match="overwrite"):
+            second.save_checkpoint(str(tmpdir))
+        assert not os.path.exists(os.path.join(str(tmpdir), "global_step0"))
+
+    def test_tp_model_init_settings_stay_out_of_the_callers_config(self):
+        # The merged settings were written into the caller's dict, so a later model built from it was sharded too.
+        model = SimpleModel(hidden_dim=8)
+        deepspeed.tp_model_init(model, tp_size=2, dtype=torch.float32)
+        config = {"train_micro_batch_size_per_gpu": 1, "tensor_parallel": {"partition_config": PARTITION_CONFIG}}
+        deepspeed.initialize(model=model, model_parameters=model.parameters(), config=config)
+        plain_model = SimpleModel(hidden_dim=8)
+        plain, _, _, _ = deepspeed.initialize(model=plain_model,
+                                              model_parameters=plain_model.parameters(),
+                                              config=config)
+        assert plain.autotp_size() == 0
+        assert config == {
+            "train_micro_batch_size_per_gpu": 1,
+            "tensor_parallel": {
+                "partition_config": PARTITION_CONFIG
+            }
+        }
+
+    def test_unsharded_tensor_parallel_layer_follows_the_partition_rules(self):
+        # A TP1 layer, such as LinearLayer.from_weights builds, holds the full weight; it was left whole in the
+        # TP2 model.
+        from deepspeed.module_inject.layers import LinearLayer
+        model = SimpleModel(hidden_dim=8)
+        full = model.linears[0]
+        model.linears[0] = LinearLayer.from_weights(weight=full.weight.data, bias=full.bias.data)
+        engine = build_engine(tp_size=2, model=model, shard=True)
+        assert engine.module.linears[0].weight.shape == (4, 8)
+
+    def test_model_of_a_plain_data_parallel_engine_can_be_deep_copied(self):
+        # The engine kept a process group on the model, which deepcopy (an EMA copy, for example) cannot copy.
+        engine = build_engine(tp_size=1)
+        copied = copy.deepcopy(engine.module)
+        for actual, expected in zip(copied.parameters(), engine.module.parameters()):
+            assert torch.equal(actual, expected)
+
+    def test_storage_maps_use_the_given_data_parallel_group(self):
+        # ZeRO-1 recorded its data parallel group on the parameters, which took precedence over the given one.
+        from deepspeed.checkpoint.zero_affine import autotp_storage_affine_maps
+        engine = build_engine(tp_size=1,
+                              optimizer=lambda params: torch.optim.SGD(params, lr=0.1),
+                              extra_config={
+                                  "zero_allow_untested_optimizer": True,
+                                  "zero_optimization": {
+                                      "stage": 1
+                                  }
+                              })
+        half = dist.get_world_size() // 2
+        halves = [list(range(0, half)), list(range(half, dist.get_world_size()))]
+        half_group = [dist.new_group(ranks=ranks) for ranks in halves][dist.get_rank() // half]
+        maps = autotp_storage_affine_maps(engine.module, dp_group=half_group)
+        for param_map in maps.values():
+            holders = {rank for rank, pieces in param_map.pieces_by_rank.items() if pieces}
+            assert holders == set(halves[dist.get_rank() // half])
+
+    def test_rejected_engine_restores_the_init_context_and_autotp_mode(self):
+        # initialize suspended zero.Init and switched AutoTP to training mode before rejecting the engine.
+        from deepspeed.module_inject.layers import is_autotp_training_mode
+        build_engine(tp_size=1, mpu=HalvesMPU())
+        moe_model = SimpleMoEModel(hidden_dim=8)
+        with deepspeed.zero.Init():
+            with pytest.raises(ValueError, match="MoE.*9081"):
+                build_engine(tp_size=2, model=moe_model)
+            created_after = torch.nn.Linear(4, 4)
+        assert hasattr(created_after.weight, "ds_id")
+        assert not is_autotp_training_mode()
 
 
 class MLP(torch.nn.Module):

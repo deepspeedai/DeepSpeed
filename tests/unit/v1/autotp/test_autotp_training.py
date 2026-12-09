@@ -112,12 +112,18 @@ class DummyMPU:
         self.rank = dist.get_rank()
         self.world_size = dist.get_world_size()
         self.tp_world_size = tp_world_size
-        # Create real TP/DP groups so validation in _will_hold_other_groups accepts
-        # the mpu instead of rejecting the world group as a TP group.
-        tp_ranks = [r for r in range(self.world_size) if r % tp_world_size == self.rank % tp_world_size]
-        dp_ranks = [r for r in range(self.world_size) if r // tp_world_size == self.rank // tp_world_size]
-        self.tp_group = dist.new_group(ranks=tp_ranks)
-        self.dp_group = dist.new_group(ranks=dp_ranks)
+        # Real TP/DP groups, so that an AutoTP engine accepts the mpu instead of rejecting the world group as a TP
+        # group. new_group is collective, so every rank creates every group in the same order.
+        for start in range(0, self.world_size, tp_world_size):
+            tp_ranks = list(range(start, start + tp_world_size))
+            tp_group = dist.new_group(ranks=tp_ranks)
+            if self.rank in tp_ranks:
+                self.tp_group = tp_group
+        for tp_rank in range(tp_world_size):
+            dp_ranks = list(range(tp_rank, self.world_size, tp_world_size))
+            dp_group = dist.new_group(ranks=dp_ranks)
+            if self.rank in dp_ranks:
+                self.dp_group = dp_group
 
     def get_model_parallel_rank(self):
         return self.rank % self.tp_world_size
@@ -1162,14 +1168,16 @@ def run_tp_layer_fwd_bwd(tp_size,
                         dtype=preferred_dtype(),
                         requires_grad=True,
                         device=get_accelerator().current_device_name())
-    dist.broadcast(input, groups.get_tensor_model_parallel_src_rank(), group=groups.get_tensor_model_parallel_group())
+    dist.broadcast(input,
+                   model.mpu.get_tensor_model_parallel_src_rank(),
+                   group=model.mpu.get_tensor_model_parallel_group())
 
     # Note: correctness checks below use standalone TP wrappers and do not
     # rely on the model's AutoTP-partitioned parameters.
     torch_linear, torch_out = process_linear_layer(hidden_dim, input, output_dim=output_dim)
     if column_parallel:
         linear = LinearLayer(deepcopy(torch_linear),
-                             groups.get_tensor_model_parallel_group(),
+                             model.mpu.get_tensor_model_parallel_group(),
                              gather_output=gather_output)
         out = linear(input.to(get_accelerator().current_device_name()))
         loss = out.sum()
@@ -1177,7 +1185,7 @@ def run_tp_layer_fwd_bwd(tp_size,
 
         expected_out = torch_out
         output_partition_sizes = list(linear._partition_sizes)
-        tp_rank = groups.get_tensor_model_parallel_rank()
+        tp_rank = model.mpu.get_tensor_model_parallel_rank()
         if not gather_output:
             shard_offset = sum(output_partition_sizes[:tp_rank])
             expected_out = torch_out.narrow(-1, shard_offset, output_partition_sizes[tp_rank])
@@ -1197,13 +1205,13 @@ def run_tp_layer_fwd_bwd(tp_size,
                                    atol=1e-2,
                                    rtol=1e-2)
     else:
-        linear = LinearAllreduce(deepcopy(torch_linear), groups.get_tensor_model_parallel_group())
-        input_ = torch.chunk(input, tp_size, dim=-1)[groups.get_tensor_model_parallel_rank()]
+        linear = LinearAllreduce(deepcopy(torch_linear), model.mpu.get_tensor_model_parallel_group())
+        input_ = torch.chunk(input, tp_size, dim=-1)[model.mpu.get_tensor_model_parallel_rank()]
         out = linear(input_.to(get_accelerator().current_device_name()))
         loss = out.sum()
         loss.backward()
 
-        torch_grad = torch.chunk(torch_linear.weight.grad, tp_size, dim=1)[groups.get_tensor_model_parallel_rank()]
+        torch_grad = torch.chunk(torch_linear.weight.grad, tp_size, dim=1)[model.mpu.get_tensor_model_parallel_rank()]
         torch_bias_grad = torch_linear.bias.grad
         torch.testing.assert_close(linear.bias.grad,
                                    torch_bias_grad.to(get_accelerator().current_device_name()),

@@ -1828,6 +1828,78 @@ class TestZero3UniversalCheckpointOnOwnTpGroups(DistributedTest):
         engine.destroy()
         first.destroy()
 
+    def test_restores_onto_the_groups_of_an_explicit_mpu(self, zero3_no_tp_checkpoint, tmpdir, tp_sizes):
+        # A model sharded over the tensor parallel groups of a caller's mpu took its shard with the process-wide
+        # groups, which have another size.
+        from deepspeed.module_inject.layers import LinearAllreduce, LinearLayer
+        first_tp_size, tp_size = tp_sizes
+        expected = torch.load(os.path.join(tmpdir, "zero3_saved_state.pt"), weights_only=False)
+        first = _affine_resume_engine(first_tp_size)
+        mpu = ConsecutiveTensorParallelMPU(tp_size)
+        torch.manual_seed(1234)
+        model = AffineResumeModel()
+        model.fc1 = LinearLayer(model.fc1, mpu.get_tensor_model_parallel_group(), name="fc1")
+        model.fc2 = LinearAllreduce(model.fc2, mpu.get_tensor_model_parallel_group(), name="fc2")
+        optimizer = torch.optim.Adam(model.parameters(), lr=1e-3, betas=(0.8, 0.95), eps=1e-6)
+        config = {
+            "train_micro_batch_size_per_gpu": 2,
+            "zero_optimization": {
+                "stage": 3
+            },
+            "zero_allow_untested_optimizer": True,
+            "checkpoint": {
+                "load_universal": True
+            },
+        }
+        engine, _, _, _ = deepspeed.initialize(model=model, optimizer=optimizer, config=config, mpu=mpu)
+        engine.load_checkpoint(tmpdir, tag="zero3_universal", load_optimizer_states=True)
+        restored = _affine_resume_state(engine, tp_size)
+        assert restored.keys() == expected.keys()
+        for name in expected:
+            assert torch.equal(torch.as_tensor(restored[name]), torch.as_tensor(expected[name])), name
+        engine.destroy()
+        first.destroy()
+
+
+class ConsecutiveTensorParallelMPU:
+    """A caller's mpu whose tensor parallel groups are consecutive ranks."""
+
+    def __init__(self, tp_size):
+        rank = dist.get_rank()
+        world_size = dist.get_world_size()
+        # new_group is collective, so every rank creates every group in the same order.
+        for start in range(0, world_size, tp_size):
+            ranks = list(range(start, start + tp_size))
+            group = dist.new_group(ranks=ranks)
+            if rank in ranks:
+                self.tp_group = group
+        for tp_rank in range(tp_size):
+            ranks = list(range(tp_rank, world_size, tp_size))
+            group = dist.new_group(ranks=ranks)
+            if rank in ranks:
+                self.dp_group = group
+
+    def get_tensor_model_parallel_group(self):
+        return self.tp_group
+
+    def get_model_parallel_group(self):
+        return self.tp_group
+
+    def get_model_parallel_world_size(self):
+        return dist.get_world_size(group=self.tp_group)
+
+    def get_model_parallel_rank(self):
+        return dist.get_rank(group=self.tp_group)
+
+    def get_data_parallel_group(self):
+        return self.dp_group
+
+    def get_data_parallel_world_size(self):
+        return dist.get_world_size(group=self.dp_group)
+
+    def get_data_parallel_rank(self):
+        return dist.get_rank(group=self.dp_group)
+
 
 class TestAffineMapProducer(DistributedTest):
     """The producer must emit the layout that `affine_resume_checkpoint` supplies by hand.

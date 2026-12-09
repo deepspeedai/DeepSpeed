@@ -417,6 +417,18 @@ class TestGlobalNormIterable(DistributedTest):
                 assert not norm.requires_grad
 
 
+class TestWeightNormLayout(DistributedTest):
+    world_size = 1
+
+    def test_non_contiguous_tensors(self):
+        # The FP16 optimizers pass gradients as they are, and a gradient need not be contiguous.
+        grad = torch.arange(24, dtype=torch.float16, device=get_accelerator().current_device_name())
+        grad = grad.view(2, 3, 4).permute(1, 0, 2)
+        assert not grad.is_contiguous()
+        expected = torch.linalg.vector_norm(grad.float()).item()
+        assert ds_utils.get_weight_norm([grad]) == pytest.approx(expected)
+
+
 class TestBF16EmptyNormRank(DistributedTest):
     world_size = 2
 

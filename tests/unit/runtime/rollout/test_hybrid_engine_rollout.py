@@ -373,8 +373,7 @@ def test_rollout_uses_the_engines_own_tp_groups_for_rng_and_capture(monkeypatch)
     assert rollout._tensor_parallel_size() == 4
     rollout._sync_rng_across_tp()
     assert broadcasts == [(2, own_tp)]
-
-    rollout.engine = SimpleNamespace(autotp_size=lambda: 4, mpu=engine_groups)
+    # Capture is agreed over the group the random state is shared over, or a rank could capture alone.
     assert rollout._capture_groups() == [own_tp]
 
     # Wrappers exposing only .module (either the engine or its sharded nn.Module) still use the engine's TP group.
