@@ -132,8 +132,8 @@ class TransferWindow:
     an NVLink domain; ``hosts`` names, per process, the first process of its domain. ``direction`` does not
     apply between domains: their operations are staged, unless ``puts`` lets the source put packed regions
     straight into the target's window. A process's puts go out in one *CCL group call, yet staging, which sends
-    to all peers at once too, still won on two 8-GPU hosts when every process sent to all eight of the
-    other host; puts won when each process sent to one peer or many small parameters. With ``pack_bytes``
+    to all peers at once too, still won when every process sent to every process of the other host;
+    puts won when each process sent to one peer or many small parameters. With ``pack_bytes``
     and ``puts=True``, operations between hosts that cannot be put as they lie -- strided, or outside a
     window -- are packed, per pair of processes, into that many bytes reserved at the end of every window,
     put as one run into the target's reserved bytes, and unpacked there; a pair that does not fit in
@@ -800,7 +800,7 @@ def _put_senders(indexed, window_locations: Optional[_WindowLocations], hosts: O
                  puts: Union[bool, str]) -> Union[bool, FrozenSet[int]]:
     """A window's ``puts`` with ``'auto'`` resolved, from the whole batch, so identically on every process.
 
-    On two 8-GPU H20 hosts over RoCE, a put beat staging when a process sent to one peer on the other host
+    Between two hosts, a put beat staging when a process sent to one peer on the other host
     either at least 256 MiB or many small parameters, which one put covers when they lie next to each other
     in both windows while staging packs each; to two or more peers, or one peer with fewer and smaller
     parameters, staging was as fast or faster, and its closing barrier is cheaper.
@@ -1492,7 +1492,7 @@ def _put_share(indexed, window_locations: _WindowLocations, window: TransferWind
 
     Chunks that sit next to each other on both sides, of one parameter or of neighbouring ones, become one
     put: every put pays a fixed cost, and chunking only follows the staging budget, which a put does not use.
-    On two 8-GPU H20 hosts, capping a put at a staging chunk was no faster. The target computes the same runs as the
+    Capping a put at a staging chunk was no faster. The target computes the same runs as the
     source, so it knows how many signals to wait for.
     """
     runs: Dict[Tuple[int, int], List[Tuple[int, int, int]]] = {}
