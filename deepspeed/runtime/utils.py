@@ -49,6 +49,28 @@ class DummyOptim():
         self.param_groups.append({'params': params})
 
 
+def flatten_dense_tensors(tensors):
+    # Plain aliases keep per-parameter dispatch recipes out of collective buffers.
+    tensors = [
+        tensor.as_subclass(torch.Tensor) if hasattr(tensor, "__tensor_flatten__") else tensor for tensor in tensors
+    ]
+    return torch._utils._flatten_dense_tensors(tensors)
+
+
+def set_tensor_data(tensor, data):
+    if hasattr(data, "__tensor_flatten__"):
+        data = data.as_subclass(torch.Tensor)
+    if hasattr(tensor, "__tensor_flatten__"):
+        if data.storage_offset():
+            # PyTorch cannot serialize storage-less wrappers with a nonzero offset.
+            storage = data.untyped_storage()[data.storage_offset() * data.element_size():]
+            data = torch.empty(0, dtype=data.dtype, device=data.device).set_(storage, 0, data.shape, data.stride())
+        # Dispatch the rebind so wrapper subclasses update their inner storage too.
+        with torch.no_grad():
+            tensor.set_(data)
+    tensor.data = data
+
+
 def view_as_uint8(tensor):
     # PyTorch cannot reinterpret a scalar as a dtype with a different element size.
     if tensor.ndim == 0:
