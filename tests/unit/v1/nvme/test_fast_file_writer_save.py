@@ -120,6 +120,20 @@ def test_save_is_byte_identical(tmp_path, name, pinned_units, parallelism):
 
 
 @pytest.mark.sequential
+@pytest.mark.parametrize("pinned_units", [1, 2, 6, 64])
+@pytest.mark.parametrize("name", list(_objects()))
+def test_single_buffer_save_is_byte_identical(tmp_path, name, pinned_units):
+    """``double_buffer=False`` uses the whole pinned buffer as one window, so a buffer of one alignment is enough."""
+    obj = _objects()[name]
+    aio = _handle()
+    writer, pinned = _writer(tmp_path / "ckpt.pt", aio, pinned_units * aio.get_alignment(), double_buffer=False)
+    writer.save(obj)
+    writer.close()
+    assert (tmp_path / "ckpt.pt").read_bytes() == _reference(obj)
+    del pinned
+
+
+@pytest.mark.sequential
 def test_save_truncates_a_longer_file(tmp_path):
     path = tmp_path / "ckpt.pt"
     path.write_bytes(b"x" * (1 << 20))
