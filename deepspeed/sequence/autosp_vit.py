@@ -40,9 +40,9 @@ from dummy tokens.
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 import deepspeed.comm as dist
+from deepspeed.sequence._autosp_gather import _gather_sequence
 
 
 class UlyssesSPViTAttention(nn.Module):
@@ -90,8 +90,6 @@ class UlyssesSPViTAttention(nn.Module):
         Same shape as input (or a tuple whose first element matches the input
         shape, preserving whatever the wrapped module returns).
         """
-        bs, local_seq_len, hidden_dim = hidden_states.shape
-
         if self.has_cls_token:
             # CLS token is replicated on every rank — not part of the sharded seq
             cls_token = hidden_states[:, :1, :]
@@ -110,30 +108,18 @@ class UlyssesSPViTAttention(nn.Module):
         #   (b) strip the padding per rank *before* calling attention, so that
         #       the wrapped module never sees dummy tokens (which would corrupt
         #       the softmax normalisation).
-        len_bufs = [torch.zeros(1, dtype=torch.long, device=local_patches.device) for _ in range(self.world_size)]
-        dist.all_gather(len_bufs,
-                        torch.tensor([local_patch_len], dtype=torch.long, device=local_patches.device),
-                        group=self.process_group)
-        all_lens = [int(t.item()) for t in len_bufs]
-        max_local_len = max(all_lens)
-
-        pad_len = max_local_len - local_patch_len
-        if pad_len > 0:
-            # Append zero rows so this rank's buffer matches the largest shard.
-            local_patches_padded = F.pad(local_patches, (0, 0, 0, pad_len))
+        if self.world_size > 1:
+            len_bufs = [torch.zeros(1, dtype=torch.long, device=local_patches.device) for _ in range(self.world_size)]
+            dist.all_gather(len_bufs,
+                            torch.tensor([local_patch_len], dtype=torch.long, device=local_patches.device),
+                            group=self.process_group)
+            all_lens = [int(t.item()) for t in len_bufs]
+            rank = dist.get_rank(self.process_group)
+            start = sum(all_lens[:rank])
         else:
-            local_patches_padded = local_patches
-
-        gathered = [
-            torch.zeros(bs, max_local_len, hidden_dim, dtype=local_patches.dtype, device=local_patches.device)
-            for _ in range(self.world_size)
-        ]
-        dist.all_gather(gathered, local_patches_padded.contiguous(), group=self.process_group)
-
-        # Strip per-rank padding before concatenation so attention only sees
-        # the true num_patches tokens, identical to single-device execution.
-        real_parts = [gathered[r][:, :all_lens[r], :] for r in range(self.world_size)]
-        full_patches = torch.cat(real_parts, dim=1)  # [bs, total_real_patches, hidden_dim]
+            all_lens = [local_patch_len]
+            start = 0
+        full_patches = _gather_sequence(local_patches, self.process_group, all_lens, start)
 
         # -------------------------------------------------------------------
         # 2. Build the full input (prepend CLS if needed) and call attention
@@ -163,8 +149,6 @@ class UlyssesSPViTAttention(nn.Module):
         else:
             patch_out = full_out
 
-        rank = dist.get_rank(self.process_group)
-        start = sum(all_lens[:rank])
         local_out = patch_out[:, start:start + local_patch_len, :].contiguous()
 
         if self.has_cls_token:
