@@ -52,6 +52,17 @@ when the padded prompt plus the largest limit passes
 ``max_position_embeddings``; continuous batching checks each row's prompt plus
 its own limit.
 
+HybridEngine Rollout Response Lengths
+-------------------------------------
+
+``RolloutBatch.response_lengths`` counts the tokens each row generated; they
+are the first ``response_lengths[i]`` positions after ``response_start_idx``,
+and ``attention_mask`` is 1 on exactly those. A generated token equal to the
+pad id therefore stays in the response. ``RolloutBatch.finish_reasons`` holds
+each row's ``FinishState``: ``EXIT`` when the row emitted an EOS id, which
+stays in the response, and ``TRUNCATED`` when it reached its ``max_new_tokens``.
+The EOS ids are the tokenizer's and those in the model's generation config.
+
 HybridEngine Rollout Log-Probabilities
 --------------------------------------
 

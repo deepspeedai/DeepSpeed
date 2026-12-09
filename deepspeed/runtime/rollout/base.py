@@ -10,6 +10,7 @@ ABC. This keeps engine-specific concerns out of the trainer loop.
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from enum import IntEnum
 from typing import List, Optional, Union
 
 import torch
@@ -70,6 +71,13 @@ class RolloutRequest:
                              f"does not match prompt_ids {tuple(self.prompt_ids.shape)}")
 
 
+class FinishState(IntEnum):
+    """Why a response ended, as held in ``RolloutBatch.finish_reasons``."""
+
+    EXIT = 0  # finished with EOS
+    TRUNCATED = 1  # reached max_new_tokens
+
+
 @dataclass
 class RolloutBatch:
     """Output of ``RolloutEngine.generate``.
@@ -78,13 +86,18 @@ class RolloutBatch:
     response, right-padded to the longest sequence in the batch.
     ``rollout_log_probs``, filled when the engine records log-probs, holds the
     log-probability of each response token, aligned with
-    ``input_ids[:, T_p:]`` and 0 at padding.
+    ``input_ids[:, T_p:]`` and 0 at padding. ``response_lengths`` counts each
+    row's generated tokens, which are the first ``response_lengths[i]``
+    positions of its response, including a generated token equal to the pad
+    id; ``finish_reasons`` holds each row's :class:`FinishState`.
     """
 
     input_ids: torch.Tensor  # [B', T_p + T_r]; B' = B * n_samples_per_prompt
     attention_mask: torch.Tensor  # [B', T_p + T_r]
     response_start_idx: torch.Tensor  # [B'] int
     rollout_log_probs: Optional[torch.Tensor] = None  # [B', T_r] float
+    response_lengths: Optional[torch.Tensor] = None  # [B'] int
+    finish_reasons: Optional[torch.Tensor] = None  # [B'] int, FinishState values
 
     def __post_init__(self) -> None:
         if self.input_ids.dim() != 2:
@@ -100,6 +113,10 @@ class RolloutBatch:
                                                    or self.rollout_log_probs.shape[0] != B):
             raise ValueError(f"rollout_log_probs must be 2-D with {B} rows; got "
                              f"{tuple(self.rollout_log_probs.shape)}")
+        for name in ("response_lengths", "finish_reasons"):
+            value = getattr(self, name)
+            if value is not None and value.shape != (B, ):
+                raise ValueError(f"{name} must be 1-D of length {B}; got {tuple(value.shape)}")
 
     @property
     def batch_size(self) -> int:

@@ -6,6 +6,7 @@
 Provides:
   - :class:`RolloutEngine` — abstract base class
   - :class:`RolloutRequest`, :class:`RolloutBatch`, :class:`SamplingConfig` — dataclasses
+  - :class:`FinishState` — why each response ended
   - :class:`ResponseTokenBatch` — response-only causal training targets
   - :class:`HybridEngineRollout`, :class:`HybridEngineRolloutConfig` — concrete implementation using DeepSpeed hybrid engine
   - :func:`build_rollout` — factory that selects the engine from config
@@ -14,6 +15,7 @@ Provides:
 import warnings
 
 from deepspeed.runtime.rollout.base import (
+    FinishState,
     RolloutBatch,
     RolloutConfig,
     RolloutEngine,
@@ -24,6 +26,7 @@ from deepspeed.runtime.rollout.hybrid_engine_rollout import HybridEngineRollout,
 from deepspeed.runtime.rollout.opsd import JSDLossOutput, ResponseTokenBatch, generalized_jsd_loss
 
 __all__ = [
+    "FinishState",
     "HybridEngineRollout",
     "HybridEngineRolloutConfig",
     "JSDLossOutput",

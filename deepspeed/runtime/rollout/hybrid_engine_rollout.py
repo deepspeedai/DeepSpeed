@@ -32,7 +32,8 @@ import torch
 
 import deepspeed.comm as dist
 from deepspeed.accelerator import get_accelerator
-from deepspeed.runtime.rollout.base import RolloutBatch, RolloutConfig, RolloutEngine, RolloutRequest, SamplingConfig
+from deepspeed.runtime.rollout.base import (FinishState, RolloutBatch, RolloutConfig, RolloutEngine, RolloutRequest,
+                                            SamplingConfig)
 from deepspeed.runtime.rollout.continuous_batching import (ContinuousBatchRequest, ContinuousBatchScheduler,
                                                            plan_prefill_buckets)
 from deepspeed.runtime.zero.linear import _get_autocast_dtype, _is_autocast_enabled
@@ -630,7 +631,7 @@ class HybridEngineRollout(RolloutEngine):
                 kwargs["use_model_defaults"] = False
         return kwargs
 
-    def _generate_batched(self, request, sampling, mask_padding=True, row_budgets=None):
+    def _generate_batched(self, request, sampling, row_budgets=None):
         device = request.prompt_ids.device
         B = request.prompt_ids.shape[0]
         n = sampling.n_samples_per_prompt
@@ -741,24 +742,15 @@ class HybridEngineRollout(RolloutEngine):
             accelerator.synchronize()
             generation_end = time.perf_counter()
 
-        # ZeRO-3 generation ignores EOS in the decode loop so every rank runs the same
-        # number of parameter-gather collectives. Restore the usual generation semantics
-        # before returning: retain the first EOS in each response and replace every later
-        # token with padding.
-        output_ids, response_attn = self._pad_after_eos(
+        # The batch decodes to its largest budget, and ZeRO-3 generation ignores EOS so every rank runs the same
+        # number of parameter-gather collectives: end each row at its first EOS or its own budget.
+        output_ids, response_attn, response_lengths, finish_reasons = self._finish_responses(
             output_ids,
             response_start=prompt_len,
             eos_token_id=self._eos_token_ids() or None,
             pad_token_id=pad_token_id,
-            mask_padding=mask_padding,
+            max_new_tokens=row_budgets if row_budgets is not None else max_new_tokens,
         )
-        if row_budgets is not None:
-            # The batch decodes to its largest budget; each row keeps only its own.
-            beyond_budget = (torch.arange(output_ids.shape[1] - prompt_len, device=output_ids.device).unsqueeze(0)
-                             >= row_budgets.to(output_ids.device).unsqueeze(1))
-            if bool(beyond_budget.any()):
-                output_ids[:, prompt_len:].masked_fill_(beyond_budget, pad_token_id)
-                response_attn = response_attn.masked_fill(beyond_budget, 0)
 
         # Build attention mask: pad positions (both left padding from prompt
         # and right padding from EOS / shorter sequences) are 0.
@@ -778,6 +770,8 @@ class HybridEngineRollout(RolloutEngine):
             attention_mask=attention_mask,
             response_start_idx=torch.full((total, ), response_start, dtype=torch.long, device=device),
             rollout_log_probs=rollout_log_probs,
+            response_lengths=response_lengths,
+            finish_reasons=finish_reasons,
         )
 
         if self.enable_profiling:
@@ -797,7 +791,7 @@ class HybridEngineRollout(RolloutEngine):
                 generation_overhead_ms -= prefill_forward_ms + decode_forward_ms
                 generation_overhead_ms = max(0.0, generation_overhead_ms)
             response_length = int(output_ids.shape[1] - prompt_len)
-            num_generated_tokens = int(output_ids.shape[0] * response_length)
+            num_generated_tokens = int(response_lengths.sum().item())
             tokens_per_second = 0.0
             if total_ms > 0.0:
                 tokens_per_second = num_generated_tokens / (total_ms / 1000.0)
@@ -969,7 +963,7 @@ class HybridEngineRollout(RolloutEngine):
                     use_batched = batched_cost <= bucket_cost + decode_cost
         if use_batched:
             # A bounded rollout with no pending rows can use the existing batch path.
-            output = self._generate_batched(request, sampling, mask_padding=False, row_budgets=row_budgets)
+            output = self._generate_batched(request, sampling, row_budgets=row_budgets)
             self._last_continuous_stats = None
             if self.enable_profiling:
                 total_ms = (self._profile_start(profile) - profile["start"]) * 1000
@@ -2311,6 +2305,18 @@ class HybridEngineRollout(RolloutEngine):
         input_ids = torch.cat(input_rows, dim=0)
         attention_mask = torch.cat(attention_rows, dim=0)
         response_start = request.prompt_ids.shape[1]
+        response_lengths = torch.tensor([response.shape[1] for response in response_ids],
+                                        dtype=torch.long,
+                                        device=input_ids.device)
+        # A row retires on its first EOS id or at its budget, so only a row that ends in an EOS id stopped.
+        eos_token_ids = set(self._eos_token_ids())
+        finish_reasons = torch.tensor([
+            int(FinishState.EXIT)
+            if response.shape[1] and int(response[0, -1]) in eos_token_ids else int(FinishState.TRUNCATED)
+            for response in response_ids
+        ],
+                                      dtype=torch.long,
+                                      device=input_ids.device)
         rollout_log_probs = None
         if self.return_log_probs:
             rollout_log_probs = torch.zeros((len(response_ids), max_response_len), device=input_ids.device)
@@ -2326,6 +2332,8 @@ class HybridEngineRollout(RolloutEngine):
                                           dtype=torch.long,
                                           device=input_ids.device),
             rollout_log_probs=rollout_log_probs,
+            response_lengths=response_lengths,
+            finish_reasons=finish_reasons,
         )
 
     def _zero3_work_remaining(self):
@@ -2388,28 +2396,31 @@ class HybridEngineRollout(RolloutEngine):
         return pre_handle, post_handle
 
     @staticmethod
-    def _pad_after_eos(output_ids, response_start, eos_token_id, pad_token_id, mask_padding=True):
-        """Retain the first response EOS and pad every subsequent position."""
+    def _finish_responses(output_ids, response_start, eos_token_id, pad_token_id, max_new_tokens):
+        """End each response at its first EOS id, which it keeps, or after ``max_new_tokens`` tokens.
+
+        ``max_new_tokens`` is one limit or a ``[rows]`` tensor of limits. Returns ``output_ids`` with every position
+        past a row's end padded, the response attention mask, and each row's length and :class:`FinishState`. A row's
+        tokens are counted, not compared with the pad id, so a generated token equal to the pad id stays.
+        """
         response_ids = output_ids[:, response_start:]
-        response_attn = (response_ids != pad_token_id) if mask_padding else torch.ones_like(response_ids,
-                                                                                            dtype=torch.bool)
-
-        if eos_token_id is None or response_ids.shape[1] == 0:
-            return output_ids, response_attn.long()
-
-        eos_ids = torch.as_tensor(eos_token_id, device=response_ids.device, dtype=response_ids.dtype).flatten()
-        is_eos = (response_ids.unsqueeze(-1) == eos_ids).any(dim=-1)
-        has_eos = is_eos.any(dim=-1)
-        first_eos_idx = is_eos.long().argmax(dim=-1)
-        positions = torch.arange(response_ids.shape[1], device=response_ids.device).unsqueeze(0)
-        after_first_eos = has_eos.unsqueeze(1) & (positions > first_eos_idx.unsqueeze(1))
-        first_eos = has_eos.unsqueeze(1) & (positions == first_eos_idx.unsqueeze(1))
-
+        rows, width = response_ids.shape
+        device = response_ids.device
+        limits = torch.as_tensor(max_new_tokens, dtype=torch.long, device=device).expand(rows).clamp(max=width)
+        stopped = torch.zeros(rows, dtype=torch.bool, device=device)
+        lengths = limits.clone()
+        if eos_token_id is not None and width:
+            eos_ids = torch.as_tensor(eos_token_id, device=device, dtype=response_ids.dtype).flatten()
+            is_eos = (response_ids.unsqueeze(-1) == eos_ids).any(dim=-1)
+            eos_length = is_eos.long().argmax(dim=-1) + 1
+            stopped = is_eos.any(dim=-1) & (eos_length <= limits)
+            lengths = torch.where(stopped, eos_length, limits)
+        response_attn = (torch.arange(width, device=device).unsqueeze(0) < lengths.unsqueeze(1)).long()
         output_ids = output_ids.clone()
-        output_ids[:, response_start:].masked_fill_(after_first_eos, pad_token_id)
-        # EOS is a valid generated token even when pad_token_id == eos_token_id.
-        response_attn = (response_attn | first_eos) & ~after_first_eos
-        return output_ids, response_attn.long()
+        output_ids[:, response_start:].masked_fill_(response_attn == 0, pad_token_id)
+        finish_reasons = torch.full_like(lengths,
+                                         int(FinishState.TRUNCATED)).masked_fill_(stopped, int(FinishState.EXIT))
+        return output_ids, response_attn, lengths, finish_reasons
 
     # ------------------------------------------------------------------
     # Graph capture decode loop (greedy only)
@@ -2606,7 +2617,7 @@ class HybridEngineRollout(RolloutEngine):
                 # check every eos_check_every steps and break with a bulk pad.
                 # Tokens generated after a row's EOS (at most
                 # eos_check_every - 1 of them) are padded away by
-                # _pad_after_eos, so the output is identical.
+                # _finish_responses, so the output is identical.
                 if eos_ids is None:
                     continue
                 eos_mask |= torch.isin(next_token.view(batch_size), eos_ids)

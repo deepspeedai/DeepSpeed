@@ -23,7 +23,7 @@ import deepspeed.comm as dist
 from deepspeed.accelerator import get_accelerator
 from deepspeed.ops.transformer.inference.op_binding.workspace import WorkspaceOp
 from deepspeed.runtime.hybrid_engine import DeepSpeedHybridEngine
-from deepspeed.runtime.rollout.base import RolloutRequest, SamplingConfig
+from deepspeed.runtime.rollout.base import FinishState, RolloutRequest, SamplingConfig
 from deepspeed.runtime.zero.linear import _get_autocast_dtype, _is_autocast_enabled
 from deepspeed.runtime.rollout.hybrid_engine_rollout import (
     GlobalWorkRemaining,
@@ -2374,12 +2374,14 @@ def test_profiling_does_not_change_rollout_output():
 
 def test_generate_preserves_zero_pad_token_id():
     engine = _make_engine()
-    engine.module.generate.return_value = torch.tensor([[0, 1, 2, 0], [0, 3, 4, 0]])
+    # Row 0 ends on EOS (2) and is padded after it; row 1 generates the pad id 0 as a real token.
+    engine.module.generate.return_value = torch.tensor([[0, 1, 2, 2, 9], [0, 3, 4, 0, 5]])
     rollout = HybridEngineRollout(engine, _make_tokenizer())
 
     output = rollout.generate(_make_request(), _make_sampling())
 
-    assert output.attention_mask[:, -1].tolist() == [0, 0]
+    assert output.input_ids[:, 3:].tolist() == [[2, 0], [0, 5]]
+    assert output.attention_mask[:, 3:].tolist() == [[1, 0], [1, 1]]
 
 
 def test_native_repeat_kv_cache_fp16_reverse_copy():
@@ -2807,14 +2809,18 @@ def test_generate_disables_top_k_for_sampling(top_k):
     assert engine.module.generate.call_args.kwargs["top_k"] == 0
 
 
-def test_pad_after_eos_handles_different_lengths_and_missing_eos():
+def test_finish_responses_handles_different_lengths_and_missing_eos():
     output_ids = torch.tensor([
         [10, 11, 2, 7, 8, 9],
         [10, 11, 5, 6, 2, 9],
         [10, 11, 5, 6, 7, 8],
     ])
 
-    padded, response_attn = HybridEngineRollout._pad_after_eos(output_ids, 2, eos_token_id=2, pad_token_id=0)
+    padded, response_attn, lengths, reasons = HybridEngineRollout._finish_responses(output_ids,
+                                                                                    2,
+                                                                                    eos_token_id=2,
+                                                                                    pad_token_id=0,
+                                                                                    max_new_tokens=4)
 
     assert padded.tolist() == [
         [10, 11, 2, 0, 0, 0],
@@ -2826,24 +2832,98 @@ def test_pad_after_eos_handles_different_lengths_and_missing_eos():
         [1, 1, 1, 0],
         [1, 1, 1, 1],
     ]
+    assert lengths.tolist() == [1, 3, 4]
+    assert reasons.tolist() == [FinishState.EXIT, FinishState.EXIT, FinishState.TRUNCATED]
 
 
-def test_pad_after_eos_keeps_eos_attended_when_eos_is_pad():
+def test_finish_responses_keeps_eos_attended_when_eos_is_pad():
     output_ids = torch.tensor([[10, 11, 5, 2, 7, 8]])
 
-    padded, response_attn = HybridEngineRollout._pad_after_eos(output_ids, 2, eos_token_id=2, pad_token_id=2)
+    padded, response_attn, lengths, reasons = HybridEngineRollout._finish_responses(output_ids,
+                                                                                    2,
+                                                                                    eos_token_id=2,
+                                                                                    pad_token_id=2,
+                                                                                    max_new_tokens=4)
 
     assert padded.tolist() == [[10, 11, 5, 2, 2, 2]]
     assert response_attn.tolist() == [[1, 1, 0, 0]]
+    assert lengths.tolist() == [2]
+    assert reasons.tolist() == [FinishState.EXIT]
 
 
-def test_pad_after_eos_supports_multiple_eos_ids():
+def test_finish_responses_supports_multiple_eos_ids():
     output_ids = torch.tensor([[10, 11, 5, 3, 7, 2]])
 
-    padded, response_attn = HybridEngineRollout._pad_after_eos(output_ids, 2, eos_token_id=[2, 3], pad_token_id=0)
+    padded, response_attn, lengths, _ = HybridEngineRollout._finish_responses(output_ids,
+                                                                              2,
+                                                                              eos_token_id=[2, 3],
+                                                                              pad_token_id=0,
+                                                                              max_new_tokens=4)
 
     assert padded.tolist() == [[10, 11, 5, 3, 0, 0]]
     assert response_attn.tolist() == [[1, 1, 0, 0]]
+    assert lengths.tolist() == [2]
+
+
+def test_finish_responses_keeps_a_generated_pad_id():
+    # Row 0 generates the pad id before its EOS; row 1 generates it as its last token.
+    output_ids = torch.tensor([[10, 0, 5, 2], [10, 5, 6, 0]])
+
+    padded, response_attn, lengths, reasons = HybridEngineRollout._finish_responses(output_ids,
+                                                                                    1,
+                                                                                    eos_token_id=2,
+                                                                                    pad_token_id=0,
+                                                                                    max_new_tokens=3)
+
+    assert torch.equal(padded, output_ids)
+    assert response_attn.tolist() == [[1, 1, 1], [1, 1, 1]]
+    assert lengths.tolist() == [3, 3]
+    assert reasons.tolist() == [FinishState.EXIT, FinishState.TRUNCATED]
+
+
+def test_finish_responses_ends_each_row_at_its_budget():
+    # Row 0 emits EOS after its budget, so it ends at the budget, TRUNCATED; row 1 emits it within.
+    output_ids = torch.tensor([[10, 5, 6, 2, 7], [10, 5, 2, 8, 9]])
+
+    padded, response_attn, lengths, reasons = HybridEngineRollout._finish_responses(output_ids,
+                                                                                    1,
+                                                                                    eos_token_id=2,
+                                                                                    pad_token_id=0,
+                                                                                    max_new_tokens=torch.tensor([2,
+                                                                                                                 4]))
+
+    assert padded.tolist() == [[10, 5, 6, 0, 0], [10, 5, 2, 0, 0]]
+    assert lengths.tolist() == [2, 2]
+    assert reasons.tolist() == [FinishState.TRUNCATED, FinishState.EXIT]
+
+
+@patch("deepspeed.runtime.rollout.hybrid_engine_rollout.get_accelerator")
+def test_static_profile_counts_each_rows_generated_tokens(_mock_get_accelerator):
+    engine = _make_engine()
+    engine.zero_optimization_partition_weights.return_value = False
+    rollout = HybridEngineRollout(engine, _make_tokenizer(), cfg=HybridEngineRolloutConfig(enable_profiling=True))
+    # Row 0 stops on EOS (2) after one token, and HF pads it; row 1 runs two.
+    engine.module.generate.return_value = torch.tensor([[0, 1, 2, 2, 0], [0, 3, 4, 7, 8]])
+
+    output = rollout.generate(_make_request(), _make_sampling())
+
+    assert output.response_lengths.tolist() == [1, 2]
+    assert output.finish_reasons.tolist() == [FinishState.EXIT, FinishState.TRUNCATED]
+    assert rollout.get_last_profile()["num_generated_tokens"] == 3
+
+
+def test_continuous_batch_reports_lengths_and_finish_reasons():
+    rollout = HybridEngineRollout(_make_engine(), _make_tokenizer())
+    prompt = torch.tensor([[0, 1, 5], [0, 3, 4]])
+    request = RolloutRequest(prompt, prompt.ne(0).long())
+    # Row 0 ends on EOS (2) after generating the pad id; row 1 reaches its budget.
+    responses = {0: [torch.tensor([[0]]), torch.tensor([[2]])], 1: [torch.tensor([[6]])]}
+
+    output = rollout._build_continuous_batch(request, responses)
+
+    assert output.response_lengths.tolist() == [2, 1]
+    assert output.finish_reasons.tolist() == [FinishState.EXIT, FinishState.TRUNCATED]
+    assert output.attention_mask[:, 3:].tolist() == [[1, 1], [1, 0]]
 
 
 def test_generate_accepts_zero_pad_token_id():
@@ -3550,6 +3630,9 @@ def test_each_row_generates_its_own_budget(continuous_batch_size, adaptive_prefi
                                       pad_token_id=pad)[0, -budget:]
         assert result.input_ids[row, prompt_len:prompt_len + budget].tolist() == expected.tolist()
     assert torch.equal(result.input_ids[:, :prompt_len], prompt)
+    # Without EOS ids every row runs to its budget.
+    assert result.response_lengths.tolist() == budgets
+    assert result.finish_reasons.tolist() == [FinishState.TRUNCATED] * len(budgets)
 
 
 @pytest.mark.parametrize("align_decode_fronts", [False, True])
