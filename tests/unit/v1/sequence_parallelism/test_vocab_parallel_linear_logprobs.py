@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # DeepSpeed Team
 
+import math
 from copy import deepcopy
 
 import pytest
@@ -162,6 +163,10 @@ def test_bias_free_and_all_undefined_rows():
     ({
         "vocab_start_index": 0
     }, ValueError),
+    ({
+        "vocab_start_index": 0.0,
+        "vocab_end_index": 19.0
+    }, TypeError),
 ])
 def test_invalid_scoring_options_fail_explicitly(kwargs, error):
     hidden, weight, _, targets, _ = _inputs()
@@ -185,6 +190,48 @@ def test_autocast_scores_and_gradients():
     expected.sum().backward()
     for got, want in zip(args, refs):
         torch.testing.assert_close(got.grad, want.grad, atol=2e-2, rtol=2e-2)
+
+
+def test_backward_under_another_autocast_context_matches_dense():
+    # Forward runs without autocast; backward must recompute the same fp32 projection even when it is
+    # called inside a bf16 autocast region, or the recomputed logits disagree with the saved normalizer.
+    hidden = _leaf(torch.ones(1, 1))
+    weight = _leaf(torch.tensor([[10000.0], [10001.0]]))
+    target = torch.tensor([1])
+    actual, _ = vocab_parallel_linear_logprobs(hidden, weight, target)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        actual.sum().backward()
+    ref_weight = _leaf(weight.detach())
+    F.log_softmax(F.linear(hidden.detach(), ref_weight), -1)[0, 1].backward()
+    torch.testing.assert_close(weight.grad, ref_weight.grad)
+
+
+def test_scaled_fp16_gradients_do_not_overflow_in_intermediate_tiles():
+    # The target column's scaled logit gradient (98304) exceeds fp16, while both input gradients fit.
+    hidden = _leaf(torch.full((1, 1), 1 / 128, dtype=torch.float16))
+    weight = _leaf(torch.zeros(4, 1, dtype=torch.float16))
+    target = torch.tensor([0])
+    logprobs, _ = vocab_parallel_linear_logprobs(hidden, weight, target, temperature=0.5)
+    (logprobs * 65536).sum().backward()
+    ref_hidden, ref_weight = _leaf(hidden.detach().float()), _leaf(weight.detach().float())
+    (F.log_softmax(F.linear(ref_hidden, ref_weight) / 0.5, -1)[0, 0] * 65536).backward()
+    torch.testing.assert_close(hidden.grad.float(), ref_hidden.grad)
+    torch.testing.assert_close(weight.grad.float(), ref_weight.grad)
+
+
+def test_fp16_products_beyond_fp16_range_score_finitely():
+    # Each product is 65536, past fp16's range, yet both logits are equal and finite in fp32.
+    hidden = torch.full((1, 1), 256.0, dtype=torch.float16)
+    weight = torch.full((2, 1), 256.0, dtype=torch.float16)
+    logprobs, entropy = vocab_parallel_linear_logprobs(hidden, weight, torch.tensor([0]), return_entropy=True)
+    torch.testing.assert_close(logprobs, torch.tensor([-math.log(2)]))
+    torch.testing.assert_close(entropy, torch.tensor([math.log(2)]))
+
+
+def test_differentiable_temperature_is_rejected():
+    hidden, weight, _, targets, _ = _inputs()
+    with pytest.raises(ValueError, match="temperature must not require grad"):
+        vocab_parallel_linear_logprobs(hidden, weight, targets, temperature=torch.tensor(2.0, requires_grad=True))
 
 
 class _ScoringModel(torch.nn.Module):
@@ -542,3 +589,27 @@ class TestStreamedScoringTP(DistributedTest):
                                            position_mask=mask,
                                            tp_group=dist.get_world_group(),
                                            **bounds)
+
+    @pytest.mark.parametrize("disagreement", ["temperature", "hidden_width", "float_bounds", "huge_temperature"])
+    def test_disagreeing_peers_fail_on_all_peers(self, disagreement):
+        hidden, weight, _, targets, mask = _inputs(get_accelerator().current_device_name())
+        rank = dist.get_rank()
+        start, end = (0, 7) if rank == 0 else (7, 19)
+        kwargs = {"vocab_start_index": start, "vocab_end_index": end, "temperature": 1.0}
+        if rank == 1:
+            if disagreement == "temperature":
+                # Distinct doubles that round to the same float32.
+                kwargs["temperature"] = 1.0 + 1e-12
+            elif disagreement == "huge_temperature":
+                kwargs["temperature"] = 1e40
+            elif disagreement == "hidden_width":
+                hidden, weight = hidden[..., :7], weight[:, :7]
+            else:
+                kwargs["vocab_start_index"], kwargs["vocab_end_index"] = float(start), float(end)
+        with pytest.raises((ValueError, TypeError)):
+            vocab_parallel_linear_logprobs(hidden,
+                                           weight[start:end],
+                                           targets,
+                                           position_mask=mask,
+                                           tp_group=dist.get_world_group(),
+                                           **kwargs)
