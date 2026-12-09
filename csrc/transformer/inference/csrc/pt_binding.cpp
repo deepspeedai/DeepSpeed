@@ -715,6 +715,21 @@ at::Tensor ds_layer_norm(at::Tensor& input, at::Tensor& gamma, at::Tensor& beta,
         .to(gamma.scalar_type());
 }
 
+// launch_rms_norm moves whole 16-byte vectors, so each row must be a whole number of them.
+static bool rms_norm_vectorizable(const at::Tensor& input, int elems_per_row)
+{
+    return elems_per_row * input.element_size() % 16 == 0;
+}
+
+static at::Tensor rms_norm_reference(const at::Tensor& input,
+                                     const at::Tensor& gamma,
+                                     float epsilon)
+{
+    const auto input_f = input.to(at::kFloat);
+    const auto variance = input_f.pow(2).mean(-1, true);
+    return (input_f * at::rsqrt(variance + epsilon)).to(gamma.scalar_type()) * gamma;
+}
+
 #define DISPATCH_RMS_NORM(T_TYPE, C_TYPE)                                 \
     if (input.options().dtype() == torch::T_TYPE) {                       \
         launch_rms_norm((C_TYPE*)output.data_ptr(),                       \
@@ -734,6 +749,10 @@ at::Tensor ds_rms_norm(at::Tensor& input, at::Tensor& gamma, float epsilon)
     int num_dims = input.dim();
     const int rows = (num_dims == 2) ? input.size(0) : input.size(0) * input.size(1);
     const int elems_per_row = (num_dims == 2) ? input.size(1) : input.size(2);
+
+    if (!rms_norm_vectorizable(input, elems_per_row)) {
+        return rms_norm_reference(input, gamma, epsilon);
+    }
 
     auto output = at::empty_like(input);
 
@@ -768,6 +787,11 @@ std::vector<at::Tensor> ds_pre_rms_norm(at::Tensor& input,
     int num_dims = input.dim();
     const int rows = (num_dims == 2) ? input.size(0) : input.size(0) * input.size(1);
     const int elems_per_row = (num_dims == 2) ? input.size(1) : input.size(2);
+
+    if (!rms_norm_vectorizable(input, elems_per_row)) {
+        const auto res_sum = input.to(at::kFloat) + residual.to(at::kFloat);
+        return {rms_norm_reference(res_sum, gamma, epsilon), res_sum.to(residual.scalar_type())};
+    }
 
     auto output = at::empty_like(input);
     auto res_out = at::empty_like(residual);
