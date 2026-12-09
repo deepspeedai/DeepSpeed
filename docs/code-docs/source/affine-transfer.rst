@@ -121,23 +121,22 @@ A window whose group spans hosts needs an accelerator whose
 CUDA); the window is registered with it, and since that backend is
 process-wide, create the window before any other symmetric memory in the
 process. The backend then reports which windows each process has mapped:
-processes that map each other -- on one host, or on hosts that share an NVLink
-domain -- still copy in place, and the window's ``hosts`` names
+processes that map each other -- on one host, or on hosts that share a
+device-link domain such as NVLink -- still copy in place, and the window's ``hosts`` names
 the first process of each such domain. Operations between domains are staged.
 With ``TransferWindow(..., puts=True)``, an operation between domains whose
 source and target are both packed regions of window shards is instead a
 one-sided \*CCL put from the source. Chunks adjacent on both sides are coalesced
 into one put, all of a process's puts are issued in one \*CCL group call so they
 proceed to every peer at once, and the target waits for one signal per put
-before the closing barrier. On two 8-GPU
-H20 hosts over RoCE, every process sending 256 MiB to its one peer on the other
-host took about 12 ms put against 15.3 ms staged, and as 2048 parameters of
-128 KiB 13.7-14.2 ms against 24.7 ms; sending the same 256 MiB spread over all
-eight peers there took 15.4-15.8 ms put against 13.3 ms staged, which is why
-puts are opt-in. Issuing the puts one by one instead of as a group made that
-last case 35 ms. Below 128 MiB per peer, staging one large parameter was
-faster (2.0 ms against 2.8 ms at 32 MiB), since a run with puts pays the group
-barriers that a staged run does not. ``puts='auto'`` therefore puts only from
+before the closing barrier. Puts are faster than staging when a process sends
+a large volume, or many small parameters, to one peer on another domain, since
+one put covers parameters that lie next to each other in both windows while
+staging packs each. When every process sends to many peers, or sends little,
+staging is as fast or faster, because a run with puts pays group barriers that
+a staged run does not; this is why puts are opt-in. Issuing the puts in one
+group call rather than one by one matters most when a process puts to many
+peers. ``puts='auto'`` therefore puts only from
 a process whose operations between domains all go to one peer and carry at
 least ``TransferWindow.AUTO_PUT_BYTES`` (256 MiB) or
 ``TransferWindow.AUTO_PUT_PARAMETERS`` (64) parameters, and stages everything
@@ -152,10 +151,9 @@ an ``N``-byte reserve after its shard at the same offset. Each pair of
 processes on different domains gets one slot in both reserves while they fit:
 the sender packs all its operations to that peer into its slot, puts the slot
 in one piece into the receiver's slot, and the receiver unpacks it after the
-signal. Pairs that do not fit are staged. On the same H20 hosts, sending rows
-to columns of 128 MiB per process took 4.0 ms packed against 4.9-5.2 ms
-staged, and 512 MiB 15.3 ms against 15.6-16.4 ms, where putting only the
-packed pieces and staging the rest took 18.6 ms. Pass the window's ``hosts``,
+signal. Pairs that do not fit are staged. Packing a strided transfer into one
+put per pair is usually faster than staging it, and faster than putting only
+the packed pieces and staging the rest. Pass the window's ``hosts``,
 ``puts`` and ``pack_bytes`` to ``schedule_transfers`` as ``window_hosts``,
 ``window_puts`` and ``window_pack_bytes``.
 
