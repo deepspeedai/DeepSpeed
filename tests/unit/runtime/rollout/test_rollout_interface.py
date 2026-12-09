@@ -64,6 +64,7 @@ def test_sampling_config_defaults():
     assert cfg.top_p == 1.0
     assert cfg.top_k == -1
     assert cfg.n_samples_per_prompt == 1
+    assert cfg.continuous_batch_size is None
 
 
 def test_continuous_batching_details_are_not_public_exports():
@@ -247,12 +248,12 @@ def test_engine_factory_builds_from_a_hybrid_engine_rollout_config():
     from deepspeed.runtime.rollout import HybridEngineRollout, HybridEngineRolloutConfig
 
     engine = SimpleNamespace(module=torch.nn.Linear(1, 1))
-    rollout = build_rollout(HybridEngineRolloutConfig(continuous_batch_size=2),
+    rollout = build_rollout(HybridEngineRolloutConfig(use_graph_capture=True),
                             generation_engine=engine,
                             tokenizer=SimpleNamespace(pad_token_id=0, eos_token_id=None))
     assert isinstance(rollout, HybridEngineRollout)
     assert rollout.engine is engine
-    assert rollout.continuous_batch_size == 2
+    assert rollout.use_graph_capture is True
 
 
 def test_engine_factory_accepts_the_deprecated_student_engine_keyword():

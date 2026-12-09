@@ -11,7 +11,7 @@ Two generation paths:
      decode forward pass into a graph, and replays it for each decode
      step.  Eliminates kernel launch overhead.
   3. **continuous batching (experimental)**: an opt-in bounded path
-     selected through ``HybridEngineRolloutConfig.continuous_batch_size``; greedy or
+     selected through ``SamplingConfig.continuous_batch_size``; greedy or
      sampled like the graph path, with or without graph capture. The captured
      path dispatches each step to the smallest captured width covering its
      highest occupied row. Bucket views start at row 0, so a row retired below
@@ -297,15 +297,10 @@ class _GlobalEosStoppingCriteria:
 class HybridEngineRolloutConfig(RolloutConfig):
     """Configuration for HybridEngineRollout.
 
-    ``continuous_batch_size`` selects continuous batching with that many decode
-    rows; ``None`` (the default) decodes each ``generate()`` call as one static
-    batch. It sizes the cache and the captured graphs, so it is set per rollout,
-    not per call.
-
     ``return_log_probs`` records the log-probability of every generated token,
     after temperature, in ``RolloutBatch.rollout_log_probs``. It selects the
     decode graph (the batch-of-one step kernel picks tokens inside the graph and
-    returns no logits), so it is also set per rollout. Sampling with it requires
+    returns no logits), so it is set per rollout, not per call. Sampling with it requires
     ``top_p=1`` and ``top_k<=0``, since a training forward cannot reproduce the
     truncated distribution.
 
@@ -354,7 +349,6 @@ class HybridEngineRolloutConfig(RolloutConfig):
     # positional constructor contract (#8786's test) keeps holding
     use_segki: bool = False
     graph_capture_batch_sizes: Optional[Tuple[int, ...]] = None
-    continuous_batch_size: Optional[int] = None
     return_log_probs: bool = False
 
 
@@ -448,11 +442,6 @@ class HybridEngineRollout(RolloutEngine):
                 raise ValueError("prefill_max_tokens must be a positive integer or None")
         self.enable_cache_trimming = getattr(cfg, 'enable_cache_trimming', False) if cfg else False
         self.continuous_cache_capacity = getattr(cfg, 'continuous_cache_capacity', None) if cfg else None
-        self.continuous_batch_size = getattr(cfg, 'continuous_batch_size', None) if cfg else None
-        if self.continuous_batch_size is not None and (isinstance(self.continuous_batch_size, bool)
-                                                       or not isinstance(self.continuous_batch_size, int)
-                                                       or self.continuous_batch_size <= 0):
-            raise ValueError("continuous_batch_size must be a positive integer or None")
         self.return_log_probs = bool(getattr(cfg, 'return_log_probs', False)) if cfg else False
         self._last_profile = None
         self._continuous_graph_state = None
@@ -532,8 +521,8 @@ class HybridEngineRollout(RolloutEngine):
         # Once per call is enough: the ranks then run the same forwards and draw the same samples.
         self._sync_rng_across_tp()
         with _full_vocabulary_logits(self.engine.module):
-            if self.continuous_batch_size is not None:
-                return self._generate_continuous(request, sampling, self.continuous_batch_size, row_budgets)
+            if sampling.continuous_batch_size is not None:
+                return self._generate_continuous(request, sampling, sampling.continuous_batch_size, row_budgets)
             return self._generate_batched(request, sampling, row_budgets=row_budgets)
 
     def _get_row_budgets(self, request, sampling):
@@ -547,7 +536,7 @@ class HybridEngineRollout(RolloutEngine):
                 raise ValueError(f"max_new_tokens has {len(max_new_tokens)} entries for {batch_size} prompt rows")
             row_budgets = torch.tensor(max_new_tokens, dtype=torch.long)
             max_new_tokens = int(row_budgets.max().item())
-        zero3_sync = self._zero3_work_remaining() if self.continuous_batch_size is None else None
+        zero3_sync = self._zero3_work_remaining() if sampling.continuous_batch_size is None else None
         if (zero3_sync is not None and dist.is_initialized()
                 and dist.get_world_size(group=zero3_sync.process_group) > 1):
             # ZeRO-3 ranks run the same forwards, so they decode up to the same length, whether a rank passed one

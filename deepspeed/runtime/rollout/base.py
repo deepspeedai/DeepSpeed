@@ -40,8 +40,13 @@ class SamplingConfig:
     top_p: float = 1.0
     top_k: int = -1
     n_samples_per_prompt: int = 1
+    continuous_batch_size: Optional[int] = None
 
     def __post_init__(self) -> None:
+        if self.continuous_batch_size is not None and (isinstance(self.continuous_batch_size, bool)
+                                                       or not isinstance(self.continuous_batch_size, int)
+                                                       or self.continuous_batch_size <= 0):
+            raise ValueError("continuous_batch_size must be a positive integer or None")
         if isinstance(self.max_new_tokens, (list, tuple)):
             if not self.max_new_tokens:
                 raise ValueError("max_new_tokens must not be an empty list")
