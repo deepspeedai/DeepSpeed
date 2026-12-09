@@ -818,9 +818,14 @@ def consolidate_autoep_zero12_expert_states(temp_dir,
     if not (aio_io.enabled() and num_workers > 1 and _phased_eligible(work, slice_shapes)):
         _stop_prestarted()
     if num_workers == 1:
-        aio_io.set_par(aio_par)
-        for param_name, metadata in work:
-            _consolidate_zero12_param(param_name, metadata, *args)
+        # This runs in the caller's process, so the override must not outlive the call: a later conversion in the
+        # same process would otherwise size its handles for one worker.
+        previous_par = aio_io.set_par(aio_par)
+        try:
+            for param_name, metadata in work:
+                _consolidate_zero12_param(param_name, metadata, *args)
+        finally:
+            aio_io.set_par(previous_par)
         return
     if aio_io.enabled() and _phased_eligible(work, slice_shapes):
         try:

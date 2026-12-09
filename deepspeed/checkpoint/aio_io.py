@@ -110,8 +110,10 @@ def default_par(num_workers):
 
 
 def set_par(par):
+    """Make ``default_par`` return ``par`` in this process (``None``: the heuristic); returns the previous value."""
     global _par_override
-    _par_override = par
+    previous, _par_override = _par_override, par
+    return previous
 
 
 def write_pointers(shard, items):
