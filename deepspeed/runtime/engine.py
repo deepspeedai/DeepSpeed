@@ -3,6 +3,7 @@
 
 # DeepSpeed Team
 
+import copy
 import os
 import re
 import stat
@@ -4929,6 +4930,10 @@ class DeepSpeedEngine(Module):
                                         allowed_missing_keys=allowed_missing_keys)
         else:
             self._load_universal_checkpoint_buffers(checkpoint)
+            # The model-states file may be memory-mapped. Tensors outside the module weights outlive this load, in
+            # the lr scheduler or in the returned client state, and must not depend on the file, which a later save
+            # to the same tag truncates.
+            checkpoint = {key: value if key == 'module' else copy.deepcopy(value) for key, value in checkpoint.items()}
 
         self.loaded_checkpoint_dp_world_size = checkpoint['dp_world_size']
 
