@@ -117,6 +117,8 @@ def _find_tp_model_init_args(model, dist_module):
 
 
 def merge_tp_model_init_into_config(config_dict: dict, mpu, mesh_param, dist_module, model=None, args=None):
+    """Return the config with the tp_model_init settings of ``model`` merged into a copy, and the recorded
+    ``tp_group``, which is kept out of the config because the config is printed and saved with checkpoints."""
     recorded_args, record_error = _find_tp_model_init_args(model, dist_module)
     size_mismatch = False
     if recorded_args is not None:
@@ -145,7 +147,7 @@ def merge_tp_model_init_into_config(config_dict: dict, mpu, mesh_param, dist_mod
     elif record_error is not None:
         raise ValueError(record_error)
     if recorded_args is None:
-        return
+        return config_dict, None
 
     tp_size = recorded_args["tp_size"]
     dtype = recorded_args["dtype"]
@@ -160,9 +162,8 @@ def merge_tp_model_init_into_config(config_dict: dict, mpu, mesh_param, dist_mod
         # an earlier engine, the engine creates its own groups, which may differ from an earlier engine's (#9081).
         groups._init_tp_mesh_device(tensor_model_parallel_size=tp_size)
 
-    # Copy the nested TP dicts so that merging tp_model_init settings does not mutate the
-    # caller's dict: two models sharing one config would otherwise leak the first model's
-    # TP settings into the second.
+    # Merge into copies, so that the caller's dict, which may configure other models, keeps its settings.
+    config_dict = dict(config_dict)
     existing_tp = config_dict.get("tensor_parallel")
     if existing_tp is not None:
         tp_section = dict(existing_tp)
@@ -197,7 +198,6 @@ def merge_tp_model_init_into_config(config_dict: dict, mpu, mesh_param, dist_mod
         config_tp_group = tp_config.get("tp_group")
         if config_tp_group is not None and config_tp_group is not tp_group:
             raise ValueError("Conflicting tensor_parallel.tp.tp_group in config and tp_model_init.")
-        tp_config["tp_group"] = tp_group
 
     if size_mismatch:
         raise ValueError(f"tp_model_init tp_size ({tp_size}) does not match tp_group size ({tp_group_size}).")
@@ -221,3 +221,4 @@ def merge_tp_model_init_into_config(config_dict: dict, mpu, mesh_param, dist_mod
             tp_dtype_value = tp_dtype
         if tp_dtype_value is not None and tp_dtype_value != dtype:
             raise ValueError(f"Conflicting tensor_parallel.dtype in config ({tp_dtype}) and tp_model_init ({dtype}).")
+    return config_dict, tp_group

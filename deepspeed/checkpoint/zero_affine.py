@@ -271,6 +271,8 @@ def autotp_storage_affine_maps(model, optimizer_states=False, tp_group=None, dp_
     over the tensor-parallel group, unless it kept the partition over the whole world that
     ``zero.Init`` gave it, which describes it on its own. The experts of an AutoEP layer are
     described by its ``expert_storage_affine_maps``; their optimizer states are not supported.
+    Without ``optimizer_states``, a given ``dp_group`` is the group the non-expert parameters outside ZeRO-3
+    are replicated over.
 
     Collective: the tensor-parallel ranks exchange their shards' storage maps in one all-gather
     over ``tp_group`` (the AutoTP group by default), and every rank must call this with the same
@@ -338,11 +340,17 @@ def autotp_storage_affine_maps(model, optimizer_states=False, tp_group=None, dp_
                     default_dp_group = getattr(module, '_ds_autotp_dp_group', None)
                     if default_dp_group is not None:
                         break
-            storage_maps = [
-                zero_param_storage_affine_map(param,
-                                              replica_group=getattr(param, '_dp_group', None) or default_dp_group)
-                for param in params
-            ]
+            if default_dp_group is None and tp_group is None and tp_world_size == 1:
+                # The model of a plain data parallel engine, which replicates it over every rank.
+                default_dp_group = dist.get_world_group()
+            from deepspeed.moe.utils import is_moe_param
+            storage_maps = []
+            for param in params:
+                replica_group = getattr(param, '_dp_group', None) or default_dp_group
+                if dp_group is not None and not is_moe_param(param):
+                    # The caller's group, rather than one an earlier engine's optimizer recorded on the parameter.
+                    replica_group = dp_group
+                storage_maps.append(zero_param_storage_affine_map(param, replica_group=replica_group))
         local = [None if storage_map is None else storage_map.to_dict() for storage_map in storage_maps]
     if tp_group is None:
         gathered = [local]

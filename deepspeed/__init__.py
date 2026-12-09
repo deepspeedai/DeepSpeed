@@ -508,7 +508,22 @@ def initialize(
 
     # Disable zero.Init context if it's currently enabled
     zero.partition_parameters.shutdown_init_context()
+    from deepspeed.module_inject.layers import is_autotp_training_mode
+    autotp_training_mode = is_autotp_training_mode()
+    try:
+        return _initialize(args, model, optimizer, model_parameters, training_data, lr_scheduler, distributed_port,
+                           mpu, dist_init_required, collate_fn, config, mesh_param, config_params)
+    except Exception:
+        # A rejected engine leaves the process-wide AutoTP mode as it found it.
+        set_autotp_mode(training=autotp_training_mode)
+        raise
+    finally:
+        # Restore zero.Init context if necessary
+        zero.partition_parameters.restore_init_context()
 
+
+def _initialize(args, model, optimizer, model_parameters, training_data, lr_scheduler, distributed_port, mpu,
+                dist_init_required, collate_fn, config, mesh_param, config_params):
     assert model is not None, "deepspeed.initialize requires a model"
 
     global dist
@@ -575,13 +590,15 @@ def initialize(
             mesh_device = dist.initialize_mesh_device((dist.get_world_size() // sp_size, sp_size),
                                                       ("data_parallel", "sequence_parallel"))
 
-    merge_tp_model_init_into_config(config, mpu, mesh_param, dist, model=model, args=args)
+    config, init_tp_group = merge_tp_model_init_into_config(config, mpu, mesh_param, dist, model=model, args=args)
 
     autotp_size = config.get("tensor_parallel", {}).get("autotp_size", 0)
     if autotp_size and autotp_size > 0:
         set_autotp_mode(training=True)
     if not isinstance(model, PipelineModule):
         config_class = DeepSpeedConfig(config, mpu, mesh_device=mesh_device)
+        if init_tp_group is not None:
+            config_class.tensor_parallel_config.tensor_parallel.tp_group = init_tp_group
         set_optimizer_flags(config_class, model)
         if config_class.hybrid_engine.enabled:
             engine = DeepSpeedHybridEngine(args=args,
@@ -613,6 +630,8 @@ def initialize(
         assert mpu is None, "mpu must be None with pipeline parallelism"
         mpu = model.mpu()
         config_class = DeepSpeedConfig(config, mpu)
+        if init_tp_group is not None:
+            config_class.tensor_parallel_config.tensor_parallel.tp_group = init_tp_group
         set_optimizer_flags(config_class, model)
         engine_cls = DualPipeVEngine if isinstance(model, DualPipeVModule) else PipelineEngine
         engine = engine_cls(args=args,
@@ -626,9 +645,6 @@ def initialize(
                             collate_fn=collate_fn,
                             config=config,
                             config_class=config_class)
-
-    # Restore zero.Init context if necessary
-    zero.partition_parameters.restore_init_context()
 
     engine._configure_python_gc()
 

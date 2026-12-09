@@ -2664,7 +2664,8 @@ class DeepSpeedEngine(Module):
             self.seq_dp_world_size = groups._get_sequence_data_parallel_world_size()
             self.mp_world_size = groups._get_model_parallel_world_size()
             if self.mpu is None and self.mesh_device is None and self.mp_world_size == 1:
-                setattr(self.module, "_ds_autotp_dp_group", self.data_parallel_group)
+                # Plain data parallelism over every rank. A marker rather than the group keeps the model
+                # deep-copyable, which a process group is not.
                 setattr(self.module, "_ds_autotp_tp_world_size", 1)
         self.checkpoint_mp_rank = 0
         if self.mp_world_size > 1:
@@ -5553,6 +5554,14 @@ class DeepSpeedEngine(Module):
         """
         if not save_dir:
             raise ValueError(f"save_dir must be a non-empty string, got {save_dir!r}")
+        if self._owns_parallel_groups() and self.dp_world_size * self.mp_world_size < dist.get_world_size():
+            # Each independent replica has a data parallel rank 0 for every tensor parallel rank, and they would
+            # write the same files.
+            raise RuntimeError(
+                f"Cannot save a checkpoint of an engine whose tensor and data parallel groups span "
+                f"{self.dp_world_size * self.mp_world_size} of {dist.get_world_size()} ranks yet: its independent "
+                "replicas would overwrite each other's files (see https://github.com/deepspeedai/DeepSpeed/issues/9081)."
+            )
 
         if self._optimizer_has_ckpt_event_prologue():
             # Custom preparation for checkpoint save, if applicable
