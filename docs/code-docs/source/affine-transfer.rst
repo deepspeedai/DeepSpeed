@@ -116,11 +116,11 @@ copied. ``schedule_transfers`` cannot see buffers, so pass the window's
 locations per plan as ``window_locations`` to leave those operations out of the
 rounds it reports.
 
-A window whose group spans hosts needs an accelerator whose
-``symmetric_memory_backend_name()`` names a symmetric-memory backend (NCCL on
-CUDA); the window is registered with it, and since that backend is
-process-wide, create the window before any other symmetric memory in the
-process. The backend then reports which windows each process has mapped:
+A window whose group spans hosts needs torch symmetric memory from the
+accelerator's communication backend (NCCL on CUDA), since its puts go through
+the group's communicator; elsewhere such a window is refused on every process.
+That backend is process-wide, so create the window before any other symmetric
+memory in the process. The backend then reports which windows each process has mapped:
 processes that map each other -- on one host, or on hosts that share a
 device-link domain such as NVLink -- still copy in place, and the window's ``hosts`` names
 the first process of each such domain. Operations between domains are staged.
@@ -132,9 +132,9 @@ proceed to every peer at once, and the target waits for one signal per put
 before the closing barrier. Puts are faster than staging when a process sends
 a large volume, or many small parameters, to one peer on another domain, since
 one put covers parameters that lie next to each other in both windows while
-staging packs each. When every process sends to many peers, or sends little,
-staging is as fast or faster, because a run with puts pays group barriers that
-a staged run does not; this is why puts are opt-in. Issuing the puts in one
+staging packs each. Sending little to one peer, staging is faster, because a
+run with puts pays group barriers that a staged run does not; when every process
+sends to many peers, neither wins consistently. This is why puts are opt-in. Issuing the puts in one
 group call rather than one by one matters most when a process puts to many
 peers. ``puts='auto'`` therefore puts only from
 a process whose operations between domains all go to one peer and carry at

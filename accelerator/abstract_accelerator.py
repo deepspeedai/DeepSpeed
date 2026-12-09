@@ -203,17 +203,6 @@ class DeepSpeedAccelerator(ABC):
     def communication_backend_name(self):
         ...
 
-    def symmetric_memory_backend_name(self):
-        """The symmetric-memory backend a window across hosts allocates under, or None where this
-        accelerator has none.
-
-        Torch's symmetric memory is process-wide, so the backend is fixed by the first allocation in
-        the process; a window across hosts needs one that reaches another host. Vendors that implement
-        cross-host symmetric memory override this; the rest keep windows single-host, where processes
-        that map each other copy in place.
-        """
-        return None
-
     @abc.abstractmethod
     def is_triton_supported(self):
         ...

@@ -125,9 +125,9 @@ class TransferWindow:
     refused on every process. A failure inside the rendezvous itself, or before the first put of a
     window across hosts, is not, and leaves the other processes waiting.
 
-    A group whose processes are on more than one host needs an accelerator with a symmetric-memory
-    backend: the window is then allocated with torch's symmetric memory under the accelerator's backend,
-    which is process-wide, so it must be the first symmetric memory the process allocates. *CCL
+    A group whose processes are on more than one host needs torch symmetric memory from the accelerator's
+    communication backend: the window is then allocated under that backend, which is process-wide, so it
+    must be the first symmetric memory the process allocates. *CCL
     then reports which windows each process maps, which may span hosts that share a device-link domain
     such as NVLink; ``hosts`` names, per process, the first process of its domain. ``direction`` does not
     apply between domains: their operations are staged, unless ``puts`` lets the source put packed regions
@@ -227,13 +227,10 @@ class TransferWindow:
         pool, failure = None, None
         try:
             if len(set(self.hosts)) > 1:
-                # The accelerator names the backend (and whether it has one); DeepSpeed does not guess
-                # from the device name, so another accelerator that implements cross-host symmetric
-                # memory needs no gate change here.
-                backend = get_accelerator().symmetric_memory_backend_name()
-                if backend is None:
-                    raise AffineTransferExecutionError(
-                        'a window across hosts needs a symmetric-memory backend this accelerator does not provide')
+                # Puts go through the group's communicator, so the window's symmetric memory must come from
+                # the same library. Torch refuses a name it has no symmetric memory for, and every process
+                # then refuses the window below.
+                backend = get_accelerator().communication_backend_name().upper()
             pool = (dist.symm_mem_empty(self.nbytes, torch.uint8) if backend is None else dist.symm_mem_empty(
                 self.nbytes, torch.uint8, backend))
         except Exception as caught:

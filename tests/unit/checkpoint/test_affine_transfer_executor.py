@@ -35,6 +35,13 @@ def _join_transfer_group():
         dist.init_distributed(dist_backend=get_accelerator().communication_backend_name(), init_method='env://')
 
 
+def _skip_without_cross_host_windows():
+    # A window across hosts takes torch symmetric memory from the communication backend, which torch has
+    # only for NCCL; elsewhere the window is refused, which these tests do not exercise.
+    if get_accelerator().communication_backend_name() != 'nccl':
+        pytest.skip('a window across hosts needs torch symmetric memory from the communication backend')
+
+
 def _device():
     local_rank = int(os.environ.get('LOCAL_RANK', dist.get_rank()))
     get_accelerator().set_device(local_rank)
@@ -866,8 +873,7 @@ class TestWindowAcrossHosts(DistributedTest):
 
     @pytest.mark.parametrize('puts', [True, False, 'auto', 'pack'])
     def test_puts_and_staged_rounds_cross_hosts(self, puts):
-        if get_accelerator().symmetric_memory_backend_name() is None:
-            pytest.skip('a window across hosts needs an accelerator with a symmetric-memory backend')
+        _skip_without_cross_host_windows()
         _join_transfer_group()
         dtype = torch.bfloat16
         rank = dist.get_rank()
@@ -949,8 +955,7 @@ class TestWindowAcrossHosts(DistributedTest):
     @pytest.mark.parametrize('pack', [False, True])
     @pytest.mark.parametrize('prepared', [False, True])
     def test_a_region_put_or_packed_here_while_it_is_read_is_refused(self, pack, prepared):
-        if get_accelerator().symmetric_memory_backend_name() is None:
-            pytest.skip('a window across hosts needs an accelerator with a symmetric-memory backend')
+        _skip_without_cross_host_windows()
         _join_transfer_group()
         dtype, rank = torch.bfloat16, dist.get_rank()
         with mock.patch('deepspeed.checkpoint.affine_transfer_executor.socket.gethostname',
@@ -1001,8 +1006,7 @@ class TestWindowAcrossHosts(DistributedTest):
         assert torch.equal(shard, before), 'a refused batch must not write'
 
     def test_hosts_that_map_each_other_copy_in_place(self):
-        if get_accelerator().symmetric_memory_backend_name() is None:
-            pytest.skip('a window across hosts needs an accelerator with a symmetric-memory backend')
+        _skip_without_cross_host_windows()
         _join_transfer_group()
         dtype = torch.bfloat16
         rank = dist.get_rank()
@@ -1040,8 +1044,7 @@ class TestWindowAcrossHosts(DistributedTest):
             assert torch.equal(tensor, rows.extract(logical, location))
 
     def test_cross_host_window_without_put_signal_falls_back_for_auto_and_staged(self):
-        if get_accelerator().symmetric_memory_backend_name() is None:
-            pytest.skip('a window across hosts needs an accelerator with a symmetric-memory backend')
+        _skip_without_cross_host_windows()
         _join_transfer_group()
         dtype, rank = torch.bfloat16, dist.get_rank()
 
@@ -1092,8 +1095,7 @@ class TestWindowAcrossHosts(DistributedTest):
         # buffer_ptrs, so symm_mem_mapped_peers returns an empty reach on every rank. The hosts gather must
         # refuse with a clear error instead of indexing an empty reach, and every rank derives the refusal
         # from the same gathered lists, so they stop together.
-        if get_accelerator().symmetric_memory_backend_name() is None:
-            pytest.skip('a window across hosts needs an accelerator with a symmetric-memory backend')
+        _skip_without_cross_host_windows()
         _join_transfer_group()
         rank = dist.get_rank()
         with mock.patch('deepspeed.checkpoint.affine_transfer_executor.socket.gethostname',
@@ -1102,9 +1104,21 @@ class TestWindowAcrossHosts(DistributedTest):
             with pytest.raises(AffineTransferExecutionError, match='symmetric memory is not functional'):
                 TransferWindow(1 << 20)
 
+    def test_a_backend_without_symmetric_memory_refuses_everywhere(self):
+        _skip_without_cross_host_windows()
+        _join_transfer_group()
+        rank = dist.get_rank()
+        # A communication backend torch has no symmetric memory for: every process fails to allocate, and
+        # all of them refuse instead of one raising alone.
+        with mock.patch('deepspeed.checkpoint.affine_transfer_executor.socket.gethostname',
+                        return_value=f'host{rank // 2}'), \
+                mock.patch.object(type(get_accelerator()), 'communication_backend_name', return_value='ccl'):
+            with pytest.raises(AffineTransferExecutionError, match='could not allocate the window') as refused:
+                TransferWindow(1 << 20)
+        assert refused.value.__cause__ is not None
+
     def test_a_window_over_a_subgroup_puts_between_its_members(self):
-        if get_accelerator().symmetric_memory_backend_name() is None:
-            pytest.skip('a window across hosts needs an accelerator with a symmetric-memory backend')
+        _skip_without_cross_host_windows()
         _join_transfer_group()
         dtype, rank = torch.bfloat16, dist.get_rank()
         members = [1, 2, 3]
