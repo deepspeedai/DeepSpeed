@@ -2808,7 +2808,8 @@ class DeepSpeedEngine(Module):
                                    timers=timers,
                                    grad_acc_dtype=self.get_data_types()[1],
                                    has_moe_layers=self.has_moe_layers,
-                                   torch_autocast_enabled=self.torch_autocast_enabled())
+                                   torch_autocast_enabled=self.torch_autocast_enabled(),
+                                   communication_data_type=self.communication_data_type)
 
         return optimizer
 

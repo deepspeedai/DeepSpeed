@@ -50,9 +50,11 @@ class BF16_Optimizer(ZeROOptimizer):
                  timers=None,
                  grad_acc_dtype=None,
                  has_moe_layers=False,
-                 torch_autocast_enabled=False):
+                 torch_autocast_enabled=False,
+                 communication_data_type=None):
         super().__init__()
         self.torch_autocast_enabled = torch_autocast_enabled
+        self.communication_data_type = communication_data_type
         see_memory_usage('begin bf16_optimizer', force=True)
         self.timers = timers
         self.optimizer = init_optimizer

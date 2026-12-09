@@ -287,3 +287,41 @@ class TestTorchAutocastBF16Optimizer(DistributedTest):
                 assert engine.optimizer.get_param_comm_dtype(p) == torch.bfloat16
         finally:
             engine.destroy()
+
+    @pytest.mark.parametrize("enabled_first", [True, False])
+    def test_disabled_peer_keeps_its_comm_dtype(self, enabled_first):
+        # Two BF16_Optimizer engines, autocast on one only: the other must answer with its own
+        # communication dtype, in either creation order.
+        if not get_accelerator().is_bf16_supported():
+            pytest.skip("bf16 is not supported on this accelerator")
+
+        def config(autocast):
+            return {
+                "zero_optimization": {
+                    "stage": 1
+                },
+                "bf16": {
+                    "enabled": True
+                },
+                "data_types": {
+                    "grad_accum_dtype": "fp32"
+                },
+                # Differs from the bf16 parameters, so a leaked per-parameter dtype cannot pass.
+                "communication_data_type": "fp32",
+                "torch_autocast": {
+                    "enabled": autocast,
+                    "dtype": "bfloat16"
+                },
+            }
+
+        order = [True, False] if enabled_first else [False, True]
+        engines = {autocast: _make_engine(config(autocast)) for autocast in order}
+        try:
+            for autocast, engine in engines.items():
+                assert type(engine.optimizer).__name__ == "BF16_Optimizer"
+                expected = torch.bfloat16 if autocast else torch.float32
+                for p in engine.module.parameters():
+                    assert engine.optimizer.get_param_comm_dtype(p) == expected
+        finally:
+            for engine in engines.values():
+                engine.destroy()
