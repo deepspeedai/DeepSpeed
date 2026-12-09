@@ -49,7 +49,8 @@ from deepspeed.runtime.fp16.unfused_optimizer import FP16_UnfusedOptimizer
 from deepspeed.runtime.bf16_optimizer import BF16_Optimizer
 
 from deepspeed.linear.optimized_linear import LoRAOptimizedLinear
-from deepspeed.module_inject.layers import GatherReplacedLayerParams, configure_tensor_parallel_runtime, collect_autotp_universal_checkpoint_info
+from deepspeed.module_inject.layers import (GatherReplacedLayerParams, configure_tensor_parallel_runtime,
+                                            collect_autotp_universal_checkpoint_info)
 from deepspeed.module_inject.auto_ep_folding import (clear_autoep_folding_gradient_corrected,
                                                      is_autoep_folding_gradient_corrected,
                                                      reduce_autoep_folding_gradient)
@@ -95,7 +96,7 @@ from deepspeed.checkpoint.autoep_zero3_metadata import (
 )
 from deepspeed.checkpoint.affine import AFFINE_MAP_FORMAT_VERSION
 from deepspeed.checkpoint.autoep_affine import autoep_experts_for_rank
-from deepspeed.checkpoint.utils import clone_tensors_for_torch_save
+from deepspeed.checkpoint.utils import clone_tensors_for_torch_save, copy_state_except, detach_tensors
 from deepspeed.checkpoint.ds_to_universal import dp_index_to_str
 from deepspeed.runtime.sparse_tensor import SparseTensor
 
@@ -598,6 +599,15 @@ class DeepSpeedEngine(Module):
         self.lr_scheduler = None
 
         self._is_gradient_accumulation_boundary = None
+        self._replicated_kv_reducers = []
+        # Deferral is a per-window decision; see _backward_prologue.
+        self._replicated_kv_window = None
+        self._replicated_kv_boundaries = 0
+        self._replicated_kv_window_defer = False
+        # Whether the window stays in param.grad; the fallback uses the same answer.
+        self._replicated_kv_gradient_is_local = True
+        # coalesce_grad_reduction() keeps every backward's gradient on the parameter.
+        self._inside_coalesce_grad_reduction = False
         self.scale_wrt_gas = None
         self.losses = None
         self.mesh_device = mesh_device
@@ -645,6 +655,9 @@ class DeepSpeedEngine(Module):
             # Head counts were recorded against the whole model; the parameters are shards now.
             from deepspeed import resolve_per_head_muon_after_sharding
             resolve_per_head_muon_after_sharding(model)
+            self._replicated_kv_reducers = [
+                p._ds_replicated_kv_reducer for p in model.parameters() if hasattr(p, "_ds_replicated_kv_reducer")
+            ]
         if training_quantizer is not None and not training_quantizer.convert_after_device_placement:
             training_quantizer.convert(self, model)
         see_memory_usage("DeepSpeed Engine: After args sanity test", force=self.memory_breakdown())
@@ -2809,7 +2822,9 @@ class DeepSpeedEngine(Module):
                                    dp_process_group=self.seq_data_parallel_group,
                                    timers=timers,
                                    grad_acc_dtype=self.get_data_types()[1],
-                                   has_moe_layers=self.has_moe_layers)
+                                   has_moe_layers=self.has_moe_layers,
+                                   torch_autocast_enabled=self.torch_autocast_enabled(),
+                                   communication_data_type=self.communication_data_type)
 
         return optimizer
 
@@ -2885,6 +2900,8 @@ class DeepSpeedEngine(Module):
                 bf16_optimizer_states=self.bf16_optimizer_states(),
                 gradient_accumulation_dtype=gradient_accumulation_dtype,
                 communication_data_type=self.communication_data_type,
+                torch_autocast_enabled=self.torch_autocast_enabled(),
+                torch_autocast_dtype=self.torch_autocast_dtype(),
                 elastic_checkpoint=self.zero_elastic_checkpoint(),
                 check_grad_overflow=check_grad_overflow,
                 compute_grad_norm=self.zero_compute_grad_norm(),
@@ -2970,6 +2987,8 @@ class DeepSpeedEngine(Module):
                     gradient_accumulation_dtype=gradient_accumulation_dtype,
                     model_dtype=model_dtype,
                     communication_data_type=self.communication_data_type,
+                    torch_autocast_enabled=self.torch_autocast_enabled(),
+                    torch_autocast_dtype=self.torch_autocast_dtype(),
                     fp16_master_weights_and_gradients=self.fp16_master_weights_and_gradients(),
                     bf16_master_weights_and_gradients=self.bf16_master_weights_and_gradients(),
                     bf16_optimizer_states=self.bf16_optimizer_states(),
@@ -3319,11 +3338,44 @@ class DeepSpeedEngine(Module):
                                "have no tensor-parallel gradient all-reduce. Set requires_grad before "
                                "deepspeed.initialize instead of unfreezing them afterwards.")
 
+    def _compute_replicated_kv_gradient_is_local(self):
+        # The fallback and the deferral gate must agree on whether param.grad is cumulative.
+        stage = self.zero_optimization_stage()
+        optimizer = self.optimizer
+        if stage == ZeroStageEnum.disabled:
+            return not isinstance(optimizer, BF16_Optimizer) and not self.zero_use_cpu_optimizer()
+        return (stage == ZeroStageEnum.optimizer_states and isinstance(optimizer, DeepSpeedZeroOptimizer)
+                and not getattr(optimizer, "use_grad_accum_attribute", True) and not self.zero_use_cpu_optimizer()
+                and not self.zenflow)
+
     def _backward_prologue(self):
         if is_functorch_transforming():
             return
         self._start_timers(self.engine_timers.backward_timers)
         self._check_autotp_frozen_replicated_params()
+
+        if self._replicated_kv_reducers:
+            # Deferral is safe only when the whole window stays in param.grad. ZeRO-1 with a
+            # separate accumulation buffer, BF16_Optimizer, CPU/NVMe offload, and ZeRO-2/3
+            # move or reduce each micro-batch's gradient; no_sync and coalesced reduction delay
+            # the engine's own reduction. Latch the decision per actual accumulation boundary:
+            # mixing paths double-counts, and manual windows need not align with the configured
+            # accumulation length. The fallback reuses this signal; tensor identity is not enough.
+            is_boundary = self.is_gradient_accumulation_boundary()
+            window = self._replicated_kv_boundaries
+            if window != self._replicated_kv_window:
+                self._replicated_kv_window = window
+                gradient_is_local = self._compute_replicated_kv_gradient_is_local()
+                self._replicated_kv_window_defer = (gradient_is_local and self.gradient_accumulation_steps() > 1
+                                                    and self.managed_gradient_accumulation()
+                                                    and not self.inside_no_sync_ctxt and not self.pipeline_parallelism)
+                self._replicated_kv_gradient_is_local = gradient_is_local
+            defer_allowed = self._replicated_kv_window_defer and not self._inside_coalesce_grad_reduction
+            gradient_accumulates = (self._replicated_kv_gradient_is_local or self._inside_coalesce_grad_reduction)
+            for reducer in self._replicated_kv_reducers:
+                reducer.set_accumulation_state(is_boundary, defer_allowed, gradient_accumulates)
+            if is_boundary:
+                self._replicated_kv_boundaries += 1
 
         # When necessary internal APIs are not available, we disable direct calls to tensor.backward()
         # and limit to engine.backward(loss) only.
@@ -3479,6 +3531,7 @@ class DeepSpeedEngine(Module):
         # only need to save/restore the engine flag.
         saved_engine_boundary = self._is_gradient_accumulation_boundary
         self.inside_no_sync_ctxt = True
+        self._inside_coalesce_grad_reduction = True
         optimizer._coalesce_grad_reduction = True
         try:
             yield
@@ -3488,6 +3541,7 @@ class DeepSpeedEngine(Module):
             # in process_gradients / reduce_ready_partitions_and_remove_grads.
             optimizer._coalesce_grad_reduction = False
             self.inside_no_sync_ctxt = False
+            self._inside_coalesce_grad_reduction = False
             self._is_gradient_accumulation_boundary = True
             optimizer.set_gradient_accumulation_boundary(True)
             try:
@@ -4846,7 +4900,12 @@ class DeepSpeedEngine(Module):
         from deepspeed.runtime.state_dict_factory import SDLoaderFactory
 
         ckpt_list = self._get_all_ckpt_names(load_dir, tag)
-        sd_loader = SDLoaderFactory.get_sd_loader(ckpt_list, checkpoint_engine=self.checkpoint_engine)
+        checkpoint_engine = self.checkpoint_engine
+        if self.load_universal_checkpoint() and type(checkpoint_engine) is TorchCheckpointEngine:
+            # Universal restore takes the weights from zero/ and reads only metadata from the model-states file,
+            # which every rank would otherwise unpickle in full, twice.
+            checkpoint_engine = TorchCheckpointEngine(mmap=True)
+        sd_loader = SDLoaderFactory.get_sd_loader(ckpt_list, checkpoint_engine=checkpoint_engine)
 
         is_pipe_parallel = isinstance(self.module, PipelineModule)
 
@@ -4943,6 +5002,10 @@ class DeepSpeedEngine(Module):
                                         allowed_missing_keys=allowed_missing_keys)
         else:
             self._load_universal_checkpoint_buffers(checkpoint)
+            # The model-states file may be memory-mapped. Tensors outside the module weights outlive this load, in
+            # the lr scheduler or in the returned client state, and must not depend on the file, which a later save
+            # to the same tag truncates.
+            checkpoint = copy_state_except(checkpoint, 'module')
 
         self.loaded_checkpoint_dp_world_size = checkpoint['dp_world_size']
 
@@ -5901,7 +5964,9 @@ class DeepSpeedEngine(Module):
                 zero_partition_count=dist.get_world_size(group=self.optimizer.dp_process_group),
                 param_families=self._autoep_zero_optimizer_param_families(),
             )
-        self.checkpoint_engine.save(zero_sd, zero_checkpoint_name)
+        # The fp32 master partitions require grad so that the base optimizer steps them; save them without it, from the
+        # device they are on, as every checkpoint engine saved them before.
+        self.checkpoint_engine.save(detach_tensors(zero_sd), zero_checkpoint_name)
 
         if self.global_rank == 0:
             self._copy_recovery_script(save_path)

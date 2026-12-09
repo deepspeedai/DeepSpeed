@@ -8,7 +8,11 @@
 // [N, 2k]; out is contiguous [N, k]. Activation math runs in fp32 with a
 // single rounding to the storage dtype (torch opmath convention).
 
+#include <ATen/core/grad_mode.h>
 #include <ATen/cuda/CUDAContext.h>
+#include <ATen/cuda/CUDAEvent.h>
+#include <c10/cuda/CUDACachingAllocator.h>
+#include <c10/cuda/CUDAGraphsC10Utils.h>
 #include <cooperative_groups.h>
 #include <cuda_bf16.h>
 #include <cuda_pipeline.h>
@@ -1528,19 +1532,134 @@ at::Tensor silu_mul(at::Tensor gu, int64_t n)
     return out;
 }
 
-// Pointer-keyed cache of concatenated GLU weights (see grouped_linear).
-// In-place weight writes (arena/reshard syncs) keep their addresses, so
-// the sync path calls clear_glu_cat_cache() to drop stale concats.
+// A data pointer can be recycled. Weak storage identities distinguish allocations
+// without pinning the weights or missing on temporary views of the same arena.
 struct PairKey {
-    uint64_t a, b;
-    bool operator==(const PairKey& o) const { return a == o.a && b == o.b; }
+    const void *a, *b;
+    int64_t rows, cols;
+    c10::weak_intrusive_ptr<c10::StorageImpl> gate, up;
+
+    bool operator==(const PairKey& o) const
+    {
+        return a == o.a && b == o.b && rows == o.rows && cols == o.cols && gate == o.gate &&
+               up == o.up;
+    }
 };
 struct PairHash {
-    size_t operator()(const PairKey& k) const { return std::hash<uint64_t>()(k.a ^ (k.b << 1)); }
+    size_t operator()(const PairKey& k) const
+    {
+        return std::hash<const void*>()(k.a) ^ (std::hash<const void*>()(k.b) << 1);
+    }
 };
-static std::unordered_map<PairKey, at::Tensor, PairHash> g_glu_cat_cache;
+struct GluCacheEntry {
+    at::Tensor cat;
+    c10::cuda::CUDAStream producer;
+    at::cuda::CUDAEvent ready;
+    bool complete = false;
+};
+static std::unordered_map<PairKey, GluCacheEntry, PairHash> g_glu_cat_cache;
 
-void clear_glu_cat_cache() { g_glu_cat_cache.clear(); }
+// Sweep a bounded number of entries per miss. Scanning the entire map on
+// every insert makes rebuilding all layers after a refresh quadratic.
+static auto next_glu_entry = g_glu_cat_cache.end();
+static void prune_glu_cache()
+{
+    const size_t count = std::min<size_t>(2, g_glu_cat_cache.size());
+    for (size_t i = 0; i < count; ++i) {
+        if (next_glu_entry == g_glu_cat_cache.end()) next_glu_entry = g_glu_cat_cache.begin();
+        const auto& key = next_glu_entry->first;
+        if (key.gate.expired() || key.up.expired())
+            next_glu_entry = g_glu_cat_cache.erase(next_glu_entry);
+        else
+            ++next_glu_entry;
+    }
+}
+
+// Keep the synchronization objects, never the weights, across refreshes.
+// A submitted wait observes the record current at submission. New records
+// on the same device cannot change those waits.
+static std::unordered_map<int, std::vector<at::cuda::CUDAEvent>> glu_events;
+
+static bool is_glu_capturing(c10::cuda::CUDAStream stream)
+{
+    cudaStreamCaptureStatus status;
+    C10_CUDA_CHECK(cudaStreamIsCapturing(stream.stream(), &status));
+    return status != cudaStreamCaptureStatusNone;
+}
+
+static at::Tensor glu_weights(const at::Tensor& gate, const at::Tensor& up)
+{
+    // The fast path accepts dense BF16 projections. A different view can
+    // describe different values at the very same address and shape.
+    if (!gate.is_contiguous() || !up.is_contiguous() || gate.is_neg() || up.is_neg())
+        return at::cat({gate, up}, 0);
+
+    const PairKey key{gate.data_ptr(),
+                      up.data_ptr(),
+                      gate.size(0),
+                      gate.size(1),
+                      gate.storage().getWeakStorageImpl(),
+                      up.storage().getWeakStorageImpl()};
+    auto stream = at::cuda::getCurrentCUDAStream();
+    auto it = g_glu_cat_cache.find(key);
+    if (it != g_glu_cat_cache.end()) {
+        auto& entry = it->second;
+        if (!entry.complete) {
+            // A graph can replay on a different stream, even when captured on
+            // the producer. Only reuse a completed eager concat in a capture.
+            if (is_glu_capturing(stream)) {
+                {
+                    c10::cuda::CUDAStreamCaptureModeGuard guard(cudaStreamCaptureModeRelaxed);
+                    entry.complete = entry.ready.query();
+                }
+                if (!entry.complete) return at::cat({gate, up}, 0);
+            } else {
+                entry.complete = entry.ready.query();
+                if (!entry.complete && stream != entry.producer) entry.ready.block(stream);
+            }
+        }
+        if (stream != entry.producer)
+            c10::cuda::CUDACachingAllocator::recordStream(entry.cat.storage().data_ptr(), stream);
+        return entry.cat;
+    }
+
+    // A cold capture records the concat for replay, it does not execute it now.
+    // Never publish that graph-private buffer to other streams or eager calls.
+    if (is_glu_capturing(stream)) return at::cat({gate, up}, 0);
+
+    prune_glu_cache();
+    // The custom backward uses the original projections. A cached CatBackward
+    // would keep their storage alive even after the model is released.
+    at::NoGradGuard no_grad;
+    GluCacheEntry entry{at::cat({gate, up}, 0), stream, {}};
+    auto& events = glu_events[stream.device_index()];
+    if (!events.empty()) {
+        entry.ready = std::move(events.back());
+        events.pop_back();
+        C10_CUDA_CHECK(cudaEventRecord(entry.ready.event(), stream.stream()));
+    } else {
+        entry.ready.record(stream);
+    }
+    const auto buckets = g_glu_cat_cache.bucket_count();
+    auto inserted = g_glu_cat_cache.emplace(key, std::move(entry)).first;
+    if (g_glu_cat_cache.bucket_count() != buckets) next_glu_entry = g_glu_cat_cache.end();
+    return inserted->second.cat;
+}
+
+static void clear_glu_cat_cache()
+{
+    for (auto& kv : g_glu_cat_cache) {
+        auto& entry = kv.second;
+        glu_events[entry.producer.device_index()].push_back(std::move(entry.ready));
+    }
+    g_glu_cat_cache.clear();
+    next_glu_entry = g_glu_cat_cache.end();
+}
+
+// segKI opbuilder contract: segki_refresh() calls refresh_weights() on every
+// op handle it injected. This backend owns the concat cache, so its refresh
+// drops it; a stateless backend simply does not expose the method.
+void refresh_weights() { clear_glu_cat_cache(); }
 
 // Arch-adaptive batch routing threshold: on Ada the WMMA grouped kernel
 // beats cuBLAS for M<=32 (launch overhead dominates); on Ampere cuBLAS
@@ -1628,18 +1747,8 @@ std::vector<at::Tensor> grouped_linear(at::Tensor x,
                 return {out};
             }
         } else {
-            // Ampere: weights are static across the rollout — cache the
-            // concatenated [gate; up] matrix keyed by the weight pointers
-            // (g_glu_cat_cache; cleared by clear_glu_cat_cache() when an
-            // arena/reshard sync writes weights in place)
-            const PairKey key{(uint64_t)(uintptr_t)weights[0].data_ptr(),
-                              (uint64_t)(uintptr_t)weights[1].data_ptr()};
-            auto it = g_glu_cat_cache.find(key);
-            if (it == g_glu_cat_cache.end()) {
-                auto cat = at::cat({weights[0], weights[1]}, 0).contiguous();
-                it = g_glu_cat_cache.emplace(key, cat).first;
-            }
-            auto gu = at::matmul(x2, it->second.t());
+            // In-place arena/reshard updates still require refresh_weights().
+            auto gu = at::matmul(x2, glu_weights(weights[0], weights[1]).t());
             return {silu_mul(gu, weights[0].size(0))};
         }
     }
@@ -1779,9 +1888,16 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
           py::arg("glu_epilogue") = false);
     m.def("repeat_qk", &repeat_qk, "fused q/k head-repeat for the scan (one launch)");
     m.def("silu_mul", &silu_mul, "native GLU epilogue: silu(g)*u from a [M,2N] buffer");
-    m.def("clear_glu_cat_cache",
-          &clear_glu_cat_cache,
-          "drop stale concat caches after in-place weight writes");
+    m.def("refresh_weights",
+          &refresh_weights,
+          "segKI refresh contract: drop backend-owned derived-state caches after in-place weight "
+          "writes");
+    // Release recorded streams and events before the CUDA runtime shuts down.
+    py::module_::import("atexit").attr("register")(py::cpp_function([]() {
+        g_glu_cat_cache.clear();
+        glu_events.clear();
+        next_glu_entry = g_glu_cat_cache.end();
+    }));
     m.def("capabilities", &segki_capabilities, "segKI backend capability report");
     m.def("gdn_recurrent_step",
           &gdn_recurrent_step,
