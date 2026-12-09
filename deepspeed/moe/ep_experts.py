@@ -238,6 +238,10 @@ def apply_expert_activation(gate: torch.Tensor,
     entry = get_expert_activation(activation)
     if row_weights is not None:
         _validate_row_weights(row_weights, gate)
+        # A broadcasting up would add rows that no weight belongs to.
+        if up.shape != gate.shape:
+            raise ValueError(f"row_weights need gate and up of one shape, got {tuple(gate.shape)} and "
+                             f"{tuple(up.shape)}")
         if fused and entry.weighted_fused_fn is not None:
             return entry.weighted_fused_fn(gate, up, row_weights, alpha, limit)
         return (entry.fn(gate.float(), up.float(), alpha, limit) * row_weights.reshape(-1, 1)).to(gate.dtype)

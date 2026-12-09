@@ -398,6 +398,10 @@ class TestGroupedExpertsActivation:
                                     row_weights=weights)
         with pytest.raises(ValueError, match="odd width"):
             apply_packed_expert_activation(torch.ones(2, 7), activation, fused=fused, row_weights=weights)
+        # An up that broadcasts against a 2-D gate would also add rows: [2, 4] with [2, 1, 4] gave [2, 2, 4].
+        for up in (torch.ones(2, 1, 4), torch.ones(1, 4)):
+            with pytest.raises(ValueError, match="gate and up of one shape"):
+                apply_expert_activation(torch.ones(2, 4), up, activation, fused=fused, row_weights=weights)
 
     def test_row_weights_reject_a_replaced_grouped_mm(self):
         # Quantized GEMMs replace the expert GEMMs; weighting rows ahead of them has not been validated.
