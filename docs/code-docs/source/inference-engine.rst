@@ -63,17 +63,40 @@ forward. Results remain in the user-requested matrix order.
 HybridEngine Rollout CUDA Graph Decode
 --------------------------------------
 
-``HybridEngineRolloutConfig(use_graph_capture=True)`` captures the decode
-forward pass in a CUDA graph and replays it for every generated token. Only the
-model forward is captured; the next token is chosen from the graph's output
-logits after each replay. Greedy decoding (``temperature <= 0``) takes the
-argmax. Sampling applies the ``temperature``, ``top_k`` and ``top_p`` settings
-of ``SamplingConfig`` with Hugging Face's logits warpers, in the order
-``generate()`` applies them, so both paths sample from the same distribution.
+``HybridEngineRolloutConfig(use_graph_capture=True)`` captures one decode step
+in a CUDA graph and replays it for every generated token. The step is the model
+forward followed by the choice of the next token and the update of the decode
+position, attention mask and output buffer, so replay performs the complete decode
+step without host token processing. Cache backends may optionally perform fixed
+metadata planning immediately before replay. The host checks EOS every 16 steps
+and stops once every row has produced it.
+Greedy decoding (``temperature <= 0``) takes the argmax. Sampling applies the
+``temperature``, ``top_k`` and ``top_p`` settings of ``SamplingConfig`` with
+Hugging Face's logits warpers, in the order ``generate()`` applies them, so both
+paths sample from the same distribution.
 Both greedy decoding and sampling first apply the repetition penalty from the
 model's ``generation_config``, as ``generate()`` does. Other
 ``generation_config`` settings are not applied on the graph path. Continuous
-batching, with or without graph capture, picks tokens the same way.
+batching, with or without graph capture, picks tokens the same way; with
+continuous batching the captured decode uses a ladder of batch widths instead
+of one wide graph, and ``graph_capture_batch_sizes`` overrides the ladder
+described in the continuous batching section below.
+
+Every path ends a response at the tokenizer's ``eos_token_id`` or at any id in
+the model's ``generation_config.eos_token_id``.
+
+The captured graph and its static cache are reused by later ``generate()``
+calls with the same batch size, prompt width plus ``max_new_tokens``, device,
+dtype, parameter layout, training mode and autocast setting. The prompt is still
+prefilled eagerly on every call, so one graph serves all prompt widths with the
+same total length. In-place weight updates, such as an optimizer step, are
+replayed without recapturing. The graph and cache stay allocated between
+rollouts until the shape changes or ``rollout.shutdown()`` releases them. Because
+captured replays also select the tokens, changing the sampling settings, the
+repetition penalty or the EOS ids captures the graph again. When segment kernels
+are installed on the model, by this rollout's ``use_segki=True`` or by another
+rollout over the same model, ``sync_weights()`` and ``refresh_weights()`` also
+release them, because the injected kernels cache tensors derived from the weights.
 
 Shared Prompt Prefill
 ---------------------
@@ -89,6 +112,47 @@ one token. It cannot be combined with CUDA graph capture,
 ``release_inference_cache``, or continuous batching
 (``SamplingConfig.continuous_batch_size``). Sampling still happens independently
 for every response branch after the shared prompt forward.
+
+Segment-Based Kernel Injection (experimental)
+---------------------------------------------
+
+``HybridEngineRolloutConfig(use_segki=True)`` accelerates greedy decode by
+injecting native CUDA kernels into comm-free segments of the model at rollout
+construction. Segments are detected structurally, by attribute names, so any
+HF family whose gated MLP uses ``gate_proj``/``up_proj``/``down_proj`` with a
+SiLU activation (LLaMA, Qwen, Mistral, DeepSeek, ...) or whose GatedDeltaNet
+block uses the ``in_proj_{qkv,z,b,a}`` set is picked up without per-model code.
+GELU-gated variants (e.g. Gemma) and other unsupported architectures pass
+through silently. The option is disabled by default and
+combines with ``use_graph_capture=True`` for the fastest path.
+
+Scope and semantics
+~~~~~~~~~~~~~~~~~~
+
+- **Throughput numbers** count executed decode steps (all rows step together);
+  tokens produced after a row's EOS are padded, so valid-token rates can be
+  lower at early EOS. Graph warm-up + capture (~1–1.5 s on a 4B model) runs
+  on the first ``generate()`` call for a decode shape and is excluded from
+  decode-rate measurements.
+- **Graph reuse**: later calls with the same decode shape replay the captured
+  graph. ``sync_weights()`` / ``refresh_weights()`` drop the derived weight
+  caches and release the graph, so the next call recaptures with the trained
+  weights. Updating weights without calling either of them is not supported
+  while segment kernels are installed on the model.
+- **Packed (varlen) sequences**: the GDN conv/scan wrappers forward the
+  packed-sequence boundary markers (``seq_idx`` / ``cu_seqlens``) exactly as
+  the native forward does; packed *training* (gradients through the packed
+  path) is not exercised by the test suite and not guaranteed.
+
+Injected replacements read the original weight ``Parameter`` objects directly
+with exact backward, so training and generation share one forward path: no
+weight copies and no inject/eject switching between rollout and training
+steps.
+
+Segment injection requires a CUDA accelerator and currently targets
+single-GPU (batch-size 1 gets a fully fused decode step inside the captured
+graph; larger batches keep batched argmax in Python). Fused projections are
+never applied to layers carrying tensor-parallel collectives.
 
 Continuous batching (experimental)
 -----------------------------------
@@ -110,10 +174,12 @@ transitions, ``cache_management_overhead_ms`` for cache compaction, trimming,
 reset, and admitted-row copies, and separate ``prefill_forward_ms`` and
 ``decode_forward_ms`` totals. ``num_prefill_forwards`` counts each admitted
 prompt batch, while ``num_decode_forwards`` counts decode steps that had
-surviving rows. ``num_generated_tokens`` counts tokens actually produced by
-all requests (padding is excluded), and ``active_batch_size`` is the maximum
-number of simultaneously active rows; ``continuous_batch_size`` is the
-configured capacity.
+surviving rows. Graph captures are timed outside ``decode_forward_ms`` as
+``graph_capture_ms``, and the captures that produced a graph are counted by
+``num_graph_captures``. ``num_generated_tokens``
+counts tokens actually produced by all requests (padding is excluded), and
+``active_batch_size`` is the maximum number of simultaneously active rows;
+``continuous_batch_size`` is the configured capacity.
 
 The experimental path intentionally does not implement paged attention or change the
 default generation semantics. It currently requires one padded prompt width for
@@ -277,10 +343,34 @@ decode tensor at a stable address, and masks inactive rows while the scheduler
 refills them. Graph state is reused across rollout calls with the same decode
 batch size, cache length, device and dtype, and is rebuilt when one of these
 changes or when a model parameter or buffer changes address, shape, strides,
-dtype or device. Replays read these tensors in place, so in-place optimizer updates between
+dtype or device. The check repeats after each prefill, because the eager prefill
+can re-allocate such a tensor; the widths captured before it are then captured
+again on their next use.
+Replays read these tensors in place, so in-place optimizer updates between
 rollouts are picked up without recapturing. By default, the cache length is the
 prompt width plus ``max_new_tokens``. Set ``continuous_cache_capacity`` to reuse
 one graph across prompt widths that fit within that capacity.
+Each decode step replays the smallest captured batch width that covers its
+highest occupied row. Bucket views start at row 0, so a row retired below a
+live one still rides the wider replay; the vacant slots below the highest row
+are reported as ``decode_hole_rows``. By default the captured widths are the
+powers of two up to ``continuous_batch_size`` plus that full batch size itself,
+and each width is captured lazily on first use. Set
+``HybridEngineRolloutConfig(graph_capture_batch_sizes=(1, 4, 8))`` to override
+the ladder: widths must be positive integers no larger than
+``continuous_batch_size``, and the full batch size is always captured. A sparser
+ladder captures and stores fewer graphs but pads more rows into a wider replay,
+and a denser ladder trades captures for less padding.
+Under tensor parallelism the capture forwards hold the model-parallel groups'
+collectives, so the decision to capture a width is agreed over those groups
+before each capture, not on every replay, and a failed capture fails the rollout
+rather than falling back on one rank alone, which would leave the groups'
+collectives unpaired and hang them. Without such a group, a width whose capture
+fails runs its forwards eagerly for the rest of the rollout.
+``get_last_continuous_stats()`` reports the ladder as ``graph_capture_ladder``,
+the steps per width as ``decode_bucket_widths``, the rows padded into a wider
+replay as ``decode_padded_rows``, and the captures performed by the call as
+``graph_captures``.
 Call ``rollout.shutdown()`` to release the graph and its
 static cache. The rollout stays usable and captures again on its next graph
 call. Under tensor parallelism the graph holds captured collectives, so call

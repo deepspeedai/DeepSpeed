@@ -386,16 +386,109 @@ def test_jit_load_rejects_only_gpus_below_the_minimum_and_says_why(builder_name)
     builder = getattr(importlib.import_module(f"deepspeed.ops.op_builder.{module_name}"), class_name)()
     with patch.dict(os.environ, {}, clear=False):
         os.environ.pop("DS_IGNORE_CUDA_DETECTION", None)
-        # The real builders use deepspeed.ops.op_builder.builder, not this file's copy of that module.
+        # The real builders use deepspeed.ops.op_builder.builder, not this file's copy of that module. The
+        # deepspeed-kernels package is stubbed as installed, so only the GPU can make the op incompatible.
         with patch("deepspeed.ops.op_builder.builder.installed_cuda_version", return_value=(12, 8)), \
                 patch.object(CUDA_API, "is_available", return_value=True), \
-                patch.object(builder, "is_rocm_pytorch", return_value=False):
+                patch.object(builder, "is_rocm_pytorch", return_value=False), \
+                patch.dict(sys.modules, {"dskernels": MagicMock()}):
             with patch.object(builder, "cuda_capability_major", return_value=8):
                 assert builder.is_compatible() is True
             with patch.object(builder, "cuda_capability_major", return_value=7):
                 assert builder.is_compatible() is False
                 with pytest.raises(RuntimeError, match=r"compute capability 8\.0"):
                     builder.jit_load(verbose=False)
+
+
+@pytest.mark.parametrize(
+    "builder_name, rocm_supported",
+    [
+        ("evoformer_attn.EvoformerAttnBuilder", False),
+        ("gds.GDSBuilder", False),
+        ("inference_core_ops.InferenceCoreBuilder", False),
+        ("inference_cutlass_builder.InferenceCutlassBuilder", False),
+        ("ragged_ops.RaggedOpsBuilder", False),
+        # An op that builds with ROCm must stay compatible there.
+        ("fused_adam.FusedAdamBuilder", True),
+    ])
+def test_cuda_only_ops_are_incompatible_on_rocm_and_say_why(builder_name, rocm_supported):
+    # These ops only build with CUDA (CUTLASS, cuFile, CUDA libraries from deepspeed-kernels, or sources that do not
+    # hipify), so with a ROCm torch is_compatible() must reject them, keeping DS_BUILD_OPS=1 from trying to build
+    # them. The JIT-load error must name ROCm as the reason, not a dependency whose install would not help.
+    module_name, class_name = builder_name.split(".")
+    builder = getattr(importlib.import_module(f"deepspeed.ops.op_builder.{module_name}"), class_name)()
+    with patch.object(builder, "is_rocm_pytorch", return_value=True):
+        assert builder.is_compatible() is rocm_supported
+        if not rocm_supported:
+            with pytest.raises(RuntimeError, match="not supported on ROCm"):
+                builder.jit_load(verbose=False)
+
+
+@pytest.fixture
+def rocm_machine(tmp_path, monkeypatch):
+    """
+    Makes the op builder see a ROCm torch and a ROCm toolkit at ROCM_HOME, whose rocminfo reports one GPU. Returns a
+    function that sets the reported GPU.
+    """
+    (tmp_path / "include" / "thrust").mkdir(parents=True)
+    (tmp_path / "include" / "thrust" / "complex.h").touch()
+    (tmp_path / ".info").mkdir()
+    (tmp_path / ".info" / "version").write_text("7.0.0\n")
+    (tmp_path / "bin").mkdir()
+    monkeypatch.setattr("torch.utils.cpp_extension.ROCM_HOME", str(tmp_path))
+    monkeypatch.setattr(CUDAOpBuilder, "is_rocm_pytorch", lambda *args: True)
+    monkeypatch.setattr(CUDAOpBuilder, "_rocm_version", None)
+
+    def report_gpu(gpu_arch, wavefront_size):
+        # The lines of rocminfo's output that the op builder reads.
+        lines = [f"  Name:  {gpu_arch}", f"  Wavefront Size:  {wavefront_size}(0x0)"]
+        rocminfo = tmp_path / "bin" / "rocminfo"
+        rocminfo.write_text("#!/bin/sh\n" + "".join(f"echo '{line}'\n" for line in lines))
+        rocminfo.chmod(0o755)
+        CUDAOpBuilder._rocminfo_output.cache_clear()
+
+    yield report_gpu
+    CUDAOpBuilder._rocminfo_output.cache_clear()
+
+
+def test_rocm_torch_without_a_rocm_toolkit_loads_pre_built_ops(monkeypatch):
+    # A ROCm torch on a machine with the ROCm runtime but no toolkit is still ROCm: torch then has no ROCM_HOME,
+    # and treating it as CUDA made loading a pre-built op compare CUDA versions, with torch.version.cuda None.
+    monkeypatch.setattr(builder_module.OpBuilder, "_is_rocm_pytorch", None)
+    monkeypatch.setattr(CUDAOpBuilder, "_rocm_version", None)
+    monkeypatch.setattr(builder_module.torch.version, "hip", "7.0.25314")
+    monkeypatch.setattr(builder_module.torch.version, "cuda", None)
+    monkeypatch.setattr(builder_module.torch, "__version__", "2.9.0+rocm7.0.1")
+    monkeypatch.setattr("torch.utils.cpp_extension.ROCM_HOME", None)
+    monkeypatch.setattr(CUDA_API, "is_available", lambda: True)
+
+    assert CUDAOpBuilder.is_rocm_pytorch()
+    make_builder().validate_torch_op_version({"hip_version": "7.0", "cuda_version": "0.0"})
+    # The unit tests ask for the ROCm version on import, so it must not need the toolkit either.
+    assert CUDAOpBuilder.installed_rocm_version() == (7, 0)
+
+
+def test_deepcompile_gives_its_include_paths_without_a_rocm_toolkit(monkeypatch):
+    # setup.py hipifies every ROCm op with its include paths when DeepSpeed is installed for JIT compilation, which
+    # needs no ROCm toolkit. DeepCompile's include paths failed on a missing ROCM_HOME, failing the install.
+    from deepspeed.ops.op_builder.dc import DeepCompileBuilder
+    monkeypatch.setattr("torch.utils.cpp_extension.ROCM_HOME", None)
+    builder = DeepCompileBuilder()
+    with patch.object(builder, "is_rocm_pytorch", return_value=True):
+        assert all(isinstance(path, str) for path in builder.include_paths())
+
+
+def test_pre_built_rocm_op_targets_requested_archs_instead_of_local_gpu(rocm_machine):
+    # Like TORCH_CUDA_ARCH_LIST, PYTORCH_ROCM_ARCH names the GPUs a pre-built op runs on, which need not include
+    # the one it is built on. Its wavefront size must follow those GPUs too (64 for gfx9, 32 for gfx11).
+    rocm_machine("gfx1100", 32)
+    with patch.dict(os.environ, {"PYTORCH_ROCM_ARCH": "gfx90a;gfx942"}, clear=False):
+        with patch("torch.utils.cpp_extension.CUDAExtension") as cuda_extension:
+            make_builder().builder()
+        assert os.environ["PYTORCH_ROCM_ARCH"] == "gfx90a;gfx942"
+    compile_args = cuda_extension.call_args.kwargs["extra_compile_args"]
+    assert "-DROCM_WAVEFRONT_SIZE=64" in compile_args["nvcc"]
+    assert "-DROCM_WAVEFRONT_SIZE=64" in compile_args["cxx"]
 
 
 def test_forked_child_can_use_cuda_after_importing_deepspeed():

@@ -72,6 +72,14 @@ class TPTrainingConfig(DeepSpeedConfigModel):
     """Optional Liger CE acceleration, or ``fused_linear`` to fuse the LM-head projection into the loss;
     the PyTorch reference remains the default."""
 
+    vocab_parallel_embedding: bool = False
+    """
+    Shard an input embedding that is not tied to the output layer along the vocabulary: each rank keeps 1/tp of the
+    rows, looks up the tokens in its part and the partial results are summed over the tensor-parallel group. A tied
+    embedding is sharded with its output head instead (vocab_parallel_lm_head or a row-parallel head), and raises an
+    error when that head stays replicated.
+    """
+
     tensor_parallel: TPConfig = Field({}, alias="tp")
     """
     Configuration for tensor parallelism used to split the model across several
@@ -192,5 +200,9 @@ def _get_hf_tp_plan(model):
                 continue
             merged_plan[pattern] = style
             canonical_patterns.add(canonical_pattern)
+
+    if merged_plan:
+        from deepspeed.module_inject.tp_plan_converter import TPPlanConverter
+        TPPlanConverter.supplement_replicated_qk_norm(merged_plan, model)
 
     return merged_plan or None

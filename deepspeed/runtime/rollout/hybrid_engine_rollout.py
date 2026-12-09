@@ -12,17 +12,21 @@ Two generation paths:
      step.  Eliminates kernel launch overhead.
   3. **continuous batching (experimental)**: an opt-in bounded path
      selected through ``SamplingConfig.continuous_batch_size``; greedy or
-     sampled like the graph path, with or without graph capture.
+     sampled like the graph path, with or without graph capture. The captured
+     path dispatches each step to the smallest captured width covering its
+     highest occupied row. Bucket views start at row 0, so a row retired below
+     a live one still rides the wider replay.
 """
 
 import itertools
 import math
 import time
+from contextlib import contextmanager
 from copy import copy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from inspect import signature
-from typing import Optional
+from typing import Dict, Optional, Set, Tuple
 
 import torch
 
@@ -31,7 +35,41 @@ from deepspeed.accelerator import get_accelerator
 from deepspeed.runtime.rollout.base import RolloutBatch, RolloutEngine, RolloutRequest, SamplingConfig
 from deepspeed.runtime.rollout.continuous_batching import (ContinuousBatchRequest, ContinuousBatchScheduler,
                                                            plan_prefill_buckets)
+from deepspeed.runtime.zero.linear import _get_autocast_dtype, _is_autocast_enabled
 from deepspeed.utils import logger
+
+
+@contextmanager
+def _full_vocabulary_logits(module):
+    """Have AutoTP's vocabulary-parallel output heads gather their logits while the rollout decodes."""
+    modules = getattr(module, "modules", None)
+    heads = [m for m in modules() if getattr(m, "is_vocab_parallel_lm_head", False)] if callable(modules) else []
+    previous = [getattr(head, "gather_output", False) for head in heads]
+    for head in heads:
+        head.gather_output = True
+    try:
+        yield
+    finally:
+        for head, gather_output in zip(heads, previous):
+            head.gather_output = gather_output
+
+
+@contextmanager
+def _disable_autocast_weight_cache():
+    cache_enabled = getattr(torch, "is_autocast_cache_enabled", None)
+    cache_setter = getattr(torch, "set_autocast_cache_enabled", None)
+    previous = cache_enabled() if cache_enabled is not None else None
+    if cache_setter is not None and previous:
+        cache_setter(False)
+    try:
+        yield
+    finally:
+        if cache_setter is not None and previous is not None:
+            cache_setter(previous)
+
+
+class _GraphCaptureFailed(Exception):
+    """Wraps an error raised while a decode forward is recorded into a graph."""
 
 
 class _ForwardProfiler:
@@ -128,11 +166,28 @@ class HybridEngineRolloutConfig:
     Cache trimming is opt-in because it copies the live cache columns after
     each reclaim. Without it, the rollout trims only when the cache would
     otherwise exhaust and a dead prefix can be reclaimed.
+
+    ``graph_capture_batch_sizes`` controls the captured-batch ladder of the
+    continuous graph path. The loop dispatches each step to the smallest
+    captured width covering the highest occupied row, so a request arriving on
+    its own replays a one-row graph instead of the full batch. That width also
+    covers the vacant rows below the highest one, so a retired middle slot keeps
+    the step on the wider graph. Defaults to the powers of two up to
+    ``max_batch_size`` plus ``max_batch_size`` itself. Capture is lazy: a bucket
+    is captured the first time the loop needs it, and the decision is agreed
+    over the model-parallel groups before each capture, not per replay, as the
+    capture runs forwards that hold their collectives. A bucket whose capture
+    fails runs that forward eagerly instead only when no such group shares it;
+    under tensor parallelism the rollout fails rather than desynchronizing the
+    groups.
     """
     use_graph_capture: bool = False
     enable_profiling: bool = False
     use_shared_prefill: bool = False
     align_decode_fronts: bool = False
+    # Apply segment-KI kernel injection to the engine's module at rollout
+    # construction. Fuses comm-free projection+activation segments into
+    # single GEMM+custom-kernel calls (MLP gate|up and GDN input projections).
     enable_cache_trimming: bool = False
     continuous_cache_capacity: Optional[int] = None
     adaptive_prefill: bool = False
@@ -142,11 +197,40 @@ class HybridEngineRolloutConfig:
     prefill_kv_cost_ms: float = 0.04
     continuous_decode_cost_ms: float = 10.0
     prefill_max_tokens: Optional[int] = 65536
+    # PR-local switches; kept after every upstream field so the legacy
+    # positional constructor contract (#8786's test) keeps holding
+    use_segki: bool = False
+    graph_capture_batch_sizes: Optional[Tuple[int, ...]] = None
+
+
+@dataclass
+class _DecodeBucket:
+    """Captured decode forward for one batch width.
+
+    The buffers are views of the rollout's master buffers, so the per-row state the
+    scheduler writes (tokens, positions, validity, write positions) is visible to every
+    bucket that covers those rows. The views always start at row 0: a bucket covers every
+    row below ``width``, including vacant slots, because a replayed forward cannot skip
+    the rows in between. ``logits`` is the tensor the captured forward returns and the
+    graph overwrites in place on every replay.
+    """
+
+    width: int
+    input_ids: torch.Tensor
+    causal_attention: torch.Tensor
+    position_ids: torch.Tensor
+    write_positions: torch.Tensor
+    graph: object = None
+    logits: Optional[torch.Tensor] = None
+    disabled: bool = False
 
 
 @dataclass
 class _ContinuousGraphState:
+    """Captured graphs and static buffers shared by rollouts with the same shapes."""
+
     signature: tuple
+    ladder: Tuple[int, ...]
     cache: object
     static_input: torch.Tensor
     static_attention: torch.Tensor
@@ -154,8 +238,33 @@ class _ContinuousGraphState:
     static_position_ids: torch.Tensor
     static_write_positions: torch.Tensor
     static_cache_position: torch.Tensor
-    graph: object
-    static_logits: torch.Tensor
+    decode: Dict[int, _DecodeBucket] = field(default_factory=dict)
+    captures: int = 0
+    # Widths whose capture decision the model-parallel groups already took. Every rank
+    # updates it after the same consensus, and the width the loop is using comes from the
+    # shared schedule, so the rendezvous condition below is shared rather than rank-local.
+    capture_agreed: Set[int] = field(default_factory=set)
+
+
+@dataclass
+class _StaticGraphState:
+    signature: tuple
+    cache: object
+    # Hybrid models only: the HF prefill cache whose linear-attention slots the
+    # decode cache binds. Each call prefills into it, so the graph's GDN reads
+    # keep their captured addresses.
+    prefill_cache: object
+    write_position: torch.Tensor
+    static_input: torch.Tensor
+    static_attention: torch.Tensor
+    token_buffer: torch.Tensor
+    # Token positions the repetition penalty counts.
+    penalized_tokens: torch.Tensor
+    # Rows that have produced EOS.
+    finished: torch.Tensor
+    # The EOS ids the captured step reads; the state keeps them alive for the graph.
+    eos_ids: torch.Tensor = None
+    graph: object = None
 
 
 class HybridEngineRollout(RolloutEngine):
@@ -166,6 +275,9 @@ class HybridEngineRollout(RolloutEngine):
         tokenizer: HuggingFace tokenizer (must have pad_token_id or eos_token_id).
         cfg: Optional HybridEngineRolloutConfig.
     """
+
+    # Decode steps between the graph path's EOS checks, each of which waits for the device.
+    _EOS_CHECK_INTERVAL = 16
 
     def __init__(self, engine, tokenizer, cfg=None):
         self.engine = engine
@@ -190,26 +302,122 @@ class HybridEngineRollout(RolloutEngine):
         self.continuous_cache_capacity = getattr(cfg, 'continuous_cache_capacity', None) if cfg else None
         self._last_profile = None
         self._continuous_graph_state = None
+        self._static_graph_state = None
         self._last_continuous_stats = None
         self._generation_defaults = None
 
+        self.graph_capture_batch_sizes = getattr(cfg, 'graph_capture_batch_sizes', None) if cfg else None
+        self.use_segki = cfg is not None and getattr(cfg, 'use_segki', False)
+        if self.use_segki:
+            self._segki_report = self._apply_segki()
+        else:
+            self._segki_report = None
+
+    def refresh_weights(self) -> None:
+        """Handshake for in-place weight updates (arena / reshard syncs).
+
+        Drops the injected forwards' derived-weight caches. The weights
+        themselves are read live, so only the derived tensors go stale.
+        With segKI, the retained decode graphs capture those tensors'
+        addresses, so they are released here too (re-captured on the next
+        rollout) -- replays would otherwise read freed memory. Interim
+        cost: that rollout re-captures each ladder bucket it uses, so up
+        to one capture per width in ``graph_capture_batch_sizes``; remove
+        when refresh refills the derived tensors in place and graphs
+        survive by construction. When no segment kernels run in the model
+        (this rollout and every other rollout sharing it run without
+        segKI), the graphs read only the parameters, which an in-place
+        update keeps at their captured addresses, so they are kept.
+
+        PROVISIONAL contract — see segki_refresh; the final weight-sync
+        handshake is still under design.
+        """
+        from deepspeed.module_inject.segment_ki import segki_injected, segki_refresh
+        # Resolve through the engine like every other module access; unit
+        # tests hand us SimpleNamespace(module=...) engines.
+        module = getattr(self.engine, "module", None) or getattr(self, "module", None)
+        # Another rollout over the same model may have installed the kernels.
+        if not self.use_segki and (module is None or not segki_injected(module)):
+            return
+
+        if self._continuous_graph_state is not None or self._static_graph_state is not None:
+            get_accelerator().synchronize()
+            self._continuous_graph_state = None
+            self._static_graph_state = None
+        if module is None:
+            return
+        segki_refresh(module)
+
+    def _apply_segki(self):
+        """Apply segment-KI kernel injection to the wrapped module.
+
+        Returns the injection report dict, or None if the module is not
+        supported (unsupported architectures pass through silently).
+        """
+        try:
+            from deepspeed.module_inject.segment_ki import apply_segment_ki
+        except ImportError:
+            return None
+        report = apply_segment_ki(self.engine.module)
+        if isinstance(report, dict) and report.get('segments_replaced', 0) == 0 \
+                and report.get('segments_found', 0) == 0:
+            # No segments found: model architecture not supported, not an error
+            return report
+        return report
+
     @torch.no_grad()
     def generate(self, request: RolloutRequest, sampling: SamplingConfig) -> RolloutBatch:
-        if sampling.continuous_batch_size is not None:
-            return self._generate_continuous(request, sampling, sampling.continuous_batch_size)
-        return self._generate_batched(request, sampling)
+        # Once per call is enough: the ranks then run the same forwards and draw the same samples.
+        self._sync_rng_across_tp()
+        with _full_vocabulary_logits(self.engine.module):
+            if sampling.continuous_batch_size is not None:
+                return self._generate_continuous(request, sampling, sampling.continuous_batch_size)
+            return self._generate_batched(request, sampling)
+
+    def _tensor_parallel_size(self):
+        """Return the AutoTP size from the engine, or from DeepSpeed's tensor-parallel group for wrapped engines."""
+        autotp_size = getattr(self.engine, "autotp_size", None)
+        if callable(autotp_size):
+            size = autotp_size()
+            if isinstance(size, int):
+                return size
+        if not dist.is_initialized():
+            return 1
+        from deepspeed.utils import groups
+        try:
+            size = groups.get_tensor_model_parallel_world_size()
+        except AssertionError:
+            return 1
+        logger.warning_once("HybridEngineRollout: the engine does not report autotp_size(); using the size of "
+                            f"DeepSpeed's tensor-parallel group ({size}) to share the random state.")
+        return size
+
+    def _sync_rng_across_tp(self):
+        """Share the random state across each AutoTP group, so that its ranks sample the same tokens."""
+        if self._tensor_parallel_size() <= 1:
+            return
+        from deepspeed.utils import groups
+
+        accelerator = get_accelerator()
+        state = accelerator.get_rng_state().to(accelerator.current_device_name())
+        dist.broadcast(state,
+                       groups.get_tensor_model_parallel_src_rank(),
+                       group=groups.get_tensor_model_parallel_group())
+        accelerator.set_rng_state(state.cpu())
 
     def _generation_kwargs(self, sampling, attention_mask, pad_token_id, module=None):
         zero3_sync = self._zero3_work_remaining()
+        eos_token_ids = self._eos_token_ids()
+        # A single id stays a scalar, as generate() and generation-config preparers received it before.
+        eos_token_ids = eos_token_ids[0] if len(eos_token_ids) == 1 else (eos_token_ids or None)
         stopping_criteria = None
-        if zero3_sync is not None and self.tokenizer.eos_token_id is not None:
-            stopping_criteria = [
-                _GlobalEosStoppingCriteria(attention_mask.shape[1], self.tokenizer.eos_token_id, zero3_sync)
-            ]
+        if zero3_sync is not None and eos_token_ids is not None:
+            stopping_criteria = [_GlobalEosStoppingCriteria(attention_mask.shape[1], eos_token_ids, zero3_sync)]
         kwargs = {
             "attention_mask": attention_mask,
             "max_new_tokens": sampling.max_new_tokens,
-            "eos_token_id": None if zero3_sync is not None else self.tokenizer.eos_token_id,
+            # generate() takes this in place of generation_config.eos_token_id, so pass every EOS id.
+            "eos_token_id": None if zero3_sync is not None else eos_token_ids,
             "stopping_criteria": stopping_criteria,
             # The group-aware criterion already synchronizes ZeRO-3 parameter gathers.
             "synced_gpus": False if zero3_sync is not None else None,
@@ -250,10 +458,22 @@ class HybridEngineRollout(RolloutEngine):
             prompt_ids = request.prompt_ids
             prompt_attn = request.prompt_attention_mask
 
+        # The injected decode-attention kernel attends every cached slot up
+        # to write_pos unconditionally, so padded prompts must ride the SDPA
+        # path (which masks pad positions natively). One host sync per
+        # generate call; the decode loop itself stays sync-free.
+        module._ki_prompt_padded = bool((prompt_attn == 0).any().item())
+
         if self.enable_profiling:
             accelerator.synchronize()
             expansion_end = time.perf_counter()
 
+        is_greedy = sampling.temperature <= 0.0
+
+        # Master's graph-capture gating (#8980 + #8939): the local variable
+        # is the config value narrowed by the accelerator capability check.
+        # No is_greedy gate — #8939 added sampling to the graph path; the
+        # token selector runs outside the captured graph (~0.9% decode cost).
         use_graph_capture = self.use_graph_capture
         if use_graph_capture and not get_accelerator().is_graph_capture_supported():
             # Same opt-in as the HybridEngine graph cache and the continuous
@@ -261,6 +481,13 @@ class HybridEngineRollout(RolloutEngine):
             # graph API on the eager path.
             logger.warning_once("HybridEngineRollout: graph capture is not supported on the current accelerator; "
                                 "falling back to eager generation.")
+            use_graph_capture = False
+        if use_graph_capture and self._zero3_partitioned():
+            # ZeRO-3 gathers fresh parameter buffers per forward, so a replayed graph
+            # would read the weights gathered at capture time. The eager path below
+            # handles ZeRO-3 synchronization instead.
+            logger.warning_once("HybridEngineRollout: graph capture is not supported with ZeRO-3 partitioned "
+                                "weights; falling back to eager generation.")
             use_graph_capture = False
 
         forward_profiler = None
@@ -276,7 +503,18 @@ class HybridEngineRollout(RolloutEngine):
                     raise RuntimeError("Shared prefill does not support graph capture")
                 self.engine.prepare_shared_prefill(B, n, prompt_len)
                 shared_prefill_handles = self._register_shared_prefill_hooks(module, B, n)
-            if use_graph_capture:
+            # Padded prompts fall back to module.generate ONLY when our
+            # kernels cannot honor the mask: hybrid prefill feeds GDN a
+            # None mask (pad positions corrupt conv-state init), and the
+            # injected segKI decode kernels attend every cached slot
+            # unconditionally. Standard graph users keep master's padded
+            # behavior — the mask flows through prefill and the decode
+            # static_attn buffer.
+            # mock modules in tests carry no config — default to standard
+            _cfg = getattr(module, "config", None)
+            layer_types = getattr(getattr(_cfg, "text_config", _cfg), "layer_types", None) or []
+            needs_pad_fallback = module._ki_prompt_padded and ("linear_attention" in layer_types or self.use_segki)
+            if use_graph_capture and not needs_pad_fallback:
                 output_ids = self._generate_graph(prompt_ids, prompt_attn, max_new_tokens, pad_token_id, module,
                                                   device, sampling)
             else:
@@ -300,7 +538,7 @@ class HybridEngineRollout(RolloutEngine):
         output_ids, response_attn = self._pad_after_eos(
             output_ids,
             response_start=prompt_len,
-            eos_token_id=self.tokenizer.eos_token_id,
+            eos_token_id=self._eos_token_ids() or None,
             pad_token_id=pad_token_id,
             mask_padding=mask_padding,
         )
@@ -362,13 +600,14 @@ class HybridEngineRollout(RolloutEngine):
 
     @torch.no_grad()
     def _generate_continuous(self, request, sampling, max_batch_size):
-        """Generate independent requests in an experimental continuous batch.
+        """Generate independent greedy requests in an experimental continuous batch.
 
-        Continuous batching currently requires one prompt row per request.
-        Completed rows retire immediately and pending prompts prefill into the
-        released rows before the next decode step.
+        Continuous batching currently requires one prompt row per request and
+        greedy decoding. Completed rows retire immediately and pending prompts
+        prefill into the released rows before the next decode step.
         """
-        profile = self._start_continuous_profile() if self.adaptive_prefill and self.enable_profiling else None
+        select_next_tokens = self._token_selector(sampling)
+        profile = self._start_continuous_profile() if self.enable_profiling else None
         original_request = request
         batch_size = request.prompt_ids.shape[0]
         effective_lengths = self._validate_continuous_inputs(request, sampling, max_batch_size)
@@ -379,8 +618,13 @@ class HybridEngineRollout(RolloutEngine):
             logger.warning_once("HybridEngineRollout: graph capture is not supported on the current accelerator; "
                                 "falling back to eager continuous batching.")
             use_graph_capture = False
+        if use_graph_capture and self._zero3_partitioned():
+            # ZeRO-3 gathers fresh parameter buffers per forward, so a replayed graph
+            # would read the weights gathered at capture time, and the eager continuous
+            # loop retires rows on rank-local EOS, which would leave peers waiting in
+            # later parameter gathers.
+            raise ValueError("continuous graph capture does not support ZeRO-3 partitioned weights")
         module = self.engine.module
-        select_next_tokens = self._token_selector(sampling)
         prepared_generation_config = None
         if self.adaptive_prefill and dist.is_initialized() and dist.get_world_size() > 1:
             raise ValueError("adaptive prefill currently supports single-process rollouts only")
@@ -538,6 +782,8 @@ class HybridEngineRollout(RolloutEngine):
             for index in range(batch_size))
         device = requests[0].prompt_ids.device
         model_dtype = next(module.parameters()).dtype
+        select_next_tokens = self._token_selector(sampling)
+        repetition_penalty = self._repetition_penalty(module)
 
         scheduler_start = self._profile_start(profile)
         scheduler = ContinuousBatchScheduler(max_batch_size, sampling.max_new_tokens)
@@ -755,7 +1001,6 @@ class HybridEngineRollout(RolloutEngine):
         static tensor addresses.
         """
         module = self.engine.module
-        select_next_tokens = self._token_selector(sampling)
         prompt_len = requests[0].prompt_ids.shape[1]
         self._validate_continuous_graph_options(prompt_len, sampling)
         if getattr(module, "_supports_cache_class", None) is False:
@@ -764,6 +1009,8 @@ class HybridEngineRollout(RolloutEngine):
         if getattr(module.config, "_attn_implementation", None) == "flash_attention_2":
             raise ValueError("continuous graph capture does not support flash_attention_2")
         device = requests[0].prompt_ids.device
+        if get_accelerator().create_graph() is None:
+            raise ValueError("continuous graph capture is not supported on the current accelerator")
 
         from transformers import StaticCache
         from deepspeed.utils.static_cache import DeepSpeedStaticCache
@@ -779,6 +1026,8 @@ class HybridEngineRollout(RolloutEngine):
         if max_positions is not None and max_cache_len > max_positions:
             raise ValueError("continuous batching cache exceeds the model maximum position embeddings")
         model_dtype = next(module.parameters()).dtype
+        select_next_tokens = self._token_selector(sampling)
+        repetition_penalty = self._repetition_penalty(module)
         scheduler = ContinuousBatchScheduler(max_batch_size, sampling.max_new_tokens)
         request_by_id = {}
         responses = {}
@@ -795,17 +1044,21 @@ class HybridEngineRollout(RolloutEngine):
         static_causal_attention = state.static_causal_attention
         static_position_ids = state.static_position_ids
         static_write_positions = state.static_write_positions
-        graph = state.graph
-        static_logits = state.static_logits
+        captures_before = state.captures
         stats = {
             "cache_capacity": max_cache_len,
             "peak_cache_length": prompt_len,
-            "cache_memory_bytes": self._continuous_cache_memory_bytes(cache, static_attention, static_write_positions),
             "trim_count": 0,
             "trimmed_columns": 0,
             "trim_latency_ms": 0.0,
             "trim_bytes_moved": 0,
             "decode_steps": 0,
+            "graph_capture_ladder": list(state.ladder),
+            "graph_captures": 0,
+            "decode_bucket_steps": 0,
+            "decode_padded_rows": 0,
+            "decode_hole_rows": 0,
+            "decode_bucket_widths": {},
         }
 
         slot_by_request = {}
@@ -855,6 +1108,25 @@ class HybridEngineRollout(RolloutEngine):
                     generation_config=generation_config,
                 )
                 next_tokens.update(admitted_tokens)
+                # The eager prefill can re-allocate a parameter or buffer that the captured
+                # buckets still read, so a changed signature drops their graphs on every rank.
+                post_prefill_signature = self._graph_signature(module,
+                                                               max_batch_size,
+                                                               max_cache_len,
+                                                               device,
+                                                               model_dtype,
+                                                               extra=(state.ladder, ))
+                if self._group_needs_capture(state.signature != post_prefill_signature, module, device):
+                    if any(bucket.graph is not None for bucket in state.decode.values()):
+                        # A replay of the old graphs may still be in flight.
+                        get_accelerator().synchronize()
+                    state.signature = post_prefill_signature
+                    # Each width is agreed and captured again on its next use; the cache keeps
+                    # the KV this prefill wrote.
+                    for bucket in state.decode.values():
+                        bucket.graph = None
+                        bucket.logits = None
+                    state.capture_agreed.clear()
 
             decode_ids = tuple(request_id for request_id in update.active_ids if request_id not in admitted_ids)
             static_input.zero_()
@@ -873,11 +1145,20 @@ class HybridEngineRollout(RolloutEngine):
             decoded_tokens = {}
             if decode_ids:
                 self._update_static_causal_attention(static_attention, static_causal_attention)
+                highest_row = max(slot_by_request[request_id] for request_id in decode_ids) + 1
+                bucket = self._decode_bucket(highest_row)
+                self._capture_bucket_if_needed(module,
+                                               cache,
+                                               bucket,
+                                               state.static_cache_position,
+                                               bucket.write_positions,
+                                               profile=profile)
                 decode_start = self._profile_start(profile)
-                get_accelerator().replay_graph(graph)
+                decode_logits_all = self._run_bucket(module, cache, bucket, state.static_cache_position,
+                                                     bucket.write_positions)
                 self._profile_end(profile, "decode_forward_ms", decode_start, count="num_decode_forwards")
                 decode_logits = torch.cat(
-                    [static_logits[slot_by_request[request_id], -1, :].unsqueeze(0) for request_id in decode_ids],
+                    [decode_logits_all[slot_by_request[request_id], -1, :].unsqueeze(0) for request_id in decode_ids],
                     dim=0)
                 decoded = self._continuous_next_tokens(
                     decode_logits,
@@ -891,7 +1172,14 @@ class HybridEngineRollout(RolloutEngine):
                 for request_id, token in zip(decode_ids, decoded.split(1, dim=0)):
                     decoded_tokens[request_id] = token
                     write_positions[request_id] += 1
+                live_rows = len(decode_ids)
                 stats["decode_steps"] += 1
+                stats["decode_bucket_steps"] += 1
+                stats["decode_padded_rows"] += bucket.width - live_rows
+                # Slots retired below the highest occupied row pad the replay like ladder rounding
+                # does; this reports them separately because only they could be compacted away.
+                stats["decode_hole_rows"] += highest_row - live_rows
+                stats["decode_bucket_widths"][bucket.width] = stats["decode_bucket_widths"].get(bucket.width, 0) + 1
                 next_tokens.update(decoded_tokens)
 
             finished_ids = []
@@ -907,6 +1195,9 @@ class HybridEngineRollout(RolloutEngine):
             if write_positions:
                 stats["peak_cache_length"] = max(stats["peak_cache_length"], max(write_positions.values()))
 
+        # Measured after decoding, like the eager path: the KV layers are sized lazily by the first prefill.
+        stats["cache_memory_bytes"] = self._continuous_cache_memory_bytes(cache, static_attention,
+                                                                          static_write_positions)
         generation_end = self._profile_start(profile)
         output = self._build_continuous_batch(original_request, responses)
         post_processing_end = self._profile_end(profile, None, generation_end)
@@ -920,6 +1211,11 @@ class HybridEngineRollout(RolloutEngine):
             stats["end_to_end_ms"] = None
             stats["tokens_per_second"] = None
         stats["trim_frequency"] = 0.0
+        stats["graph_captures"] = state.captures - captures_before
+        # The cache layers are allocated lazily from the first forward, so the footprint is
+        # measured after the loop, as on the eager path.
+        stats["cache_memory_bytes"] = self._continuous_cache_memory_bytes(cache, static_attention,
+                                                                          static_write_positions)
         self._last_continuous_stats = stats
         if profile is not None:
             self._finish_continuous_profile(profile, original_request, responses, max_batch_size, prompt_len,
@@ -936,12 +1232,53 @@ class HybridEngineRollout(RolloutEngine):
         if (self.continuous_cache_capacity is not None
                 and self.continuous_cache_capacity < prompt_len + sampling.max_new_tokens):
             raise ValueError("continuous_cache_capacity must fit the prompt and all generated tokens")
+        self._graph_capture_ladder(sampling.continuous_batch_size, self.graph_capture_batch_sizes)
+
+    @staticmethod
+    def _graph_capture_ladder(max_batch_size, configured=None):
+        """Return the batch widths the graph path captures, smallest first.
+
+        The loop buckets every step up to the nearest width in the ladder, so a sparse
+        ladder means fewer captures and more padded rows, and a dense one means the
+        opposite. ``max_batch_size`` is always included: a full physical batch has to be
+        replayable for the step that drains every slot.
+        """
+        widths = {max_batch_size}
+        if configured:
+            for width in configured:
+                if isinstance(width, bool) or not isinstance(width, int) or width <= 0:
+                    raise ValueError("graph_capture_batch_sizes must be positive integers")
+                if width > max_batch_size:
+                    raise ValueError("graph_capture_batch_sizes cannot exceed continuous_batch_size")
+                widths.add(width)
+        else:
+            width = 1
+            while width < max_batch_size:
+                widths.add(width)
+                width *= 2
+        return tuple(sorted(widths))
+
+    @staticmethod
+    def _bucket_width(ladder, highest_row):
+        """Smallest captured width that covers every row up to ``highest_row``.
+
+        Vacant slots below ``highest_row`` are covered too, because bucket views start at
+        row 0 and a replayed forward runs the rows in between.
+        """
+        for width in ladder:
+            if width >= highest_row:
+                return width
+        raise ValueError(f"captured batch ladder {ladder} does not cover {highest_row} rows")
 
     def _get_continuous_graph_state(self, module, max_batch_size, max_cache_len, device, model_dtype, cache_type):
-        signature = self._continuous_graph_signature(module, max_batch_size, max_cache_len, device, model_dtype)
+        ladder = self._graph_capture_ladder(max_batch_size, self.graph_capture_batch_sizes)
+        signature = self._graph_signature(module, max_batch_size, max_cache_len, device, model_dtype, extra=(ladder, ))
         state = self._continuous_graph_state
-        if state is None or state.signature != signature:
-            # Free the stale cache and graph pool before allocating replacements.
+        if self._group_needs_capture(state is None or state.signature != signature, module, device):
+            # Free the stale cache and graph pool before allocating replacements. Every
+            # capture group rebuilds when any of its ranks does, so the buckets the loop
+            # captures below stay in step: a rank that kept its graphs while a peer
+            # re-captured would replay a different number of collective forwards.
             self._continuous_graph_state = None
             state = None
             # Capture sizes the layers from the model's local KV tensors.
@@ -958,17 +1295,10 @@ class HybridEngineRollout(RolloutEngine):
             # validity is represented by static_attention, so a fixed upper bound
             # lets one captured graph serve requests at different decode lengths.
             static_cache_position = torch.tensor([max_cache_len - 1], dtype=torch.long, device=device)
-            graph, static_logits = self._capture_continuous_graph(
-                module,
-                cache,
-                static_input,
-                static_causal_attention,
-                static_write_positions,
-                static_cache_position,
-                static_position_ids,
-            )
+
             state = _ContinuousGraphState(
                 signature,
+                ladder,
                 cache,
                 static_input,
                 static_attention,
@@ -976,8 +1306,6 @@ class HybridEngineRollout(RolloutEngine):
                 static_position_ids,
                 static_write_positions,
                 static_cache_position,
-                graph,
-                static_logits,
             )
             self._continuous_graph_state = state
 
@@ -989,19 +1317,194 @@ class HybridEngineRollout(RolloutEngine):
         state.static_write_positions.zero_()
         return state
 
-    @staticmethod
-    def _continuous_graph_signature(module, max_batch_size, max_cache_len, device, model_dtype):
+    def _decode_bucket(self, highest_row):
+        """Return the decode bucket covering the rows that are decoding, allocating it if new.
+
+        ``highest_row`` counts the rows up to the highest occupied slot, so the bucket's
+        row-0 view also covers any vacant slot below it. Buckets are captured by the caller
+        once its buffers hold the step it is about to run, so a capture is never asked to
+        warm up on stale rows.
+        """
+        state = self._continuous_graph_state
+        width = self._bucket_width(state.ladder, highest_row)
+        bucket = state.decode.get(width)
+        if bucket is None:
+            bucket = _DecodeBucket(width, state.static_input[:width], state.static_causal_attention[:width],
+                                   state.static_position_ids[:width], state.static_write_positions[:width])
+            state.decode[width] = bucket
+        return bucket
+
+    def _capture_bucket_if_needed(self, module, cache, bucket, cache_position, write_position, profile=None):
+        """Capture a bucket the first time the group needs its width, or after a prefill drops its graph.
+
+        The decision is agreed over the capture groups because the capture's forwards hold
+        their collectives. Both the set of widths already decided and the width the loop is
+        using are the same on every rank, so no rank enters the rendezvous alone, and every
+        rank applies the same answer -- including a rank that already holds the bucket's
+        graph, whose redundant capture keeps the collective counts equal. Replays of an
+        agreed width never rendezvous; the agreement is taken again only after a prefill
+        re-allocates a tensor the graphs read and drops them.
+        """
+        capture_agreed = self._continuous_graph_state.capture_agreed
+        if bucket.width in capture_agreed:
+            return bucket
+        capture_agreed.add(bucket.width)
+        needs_capture = bucket.graph is None and not bucket.disabled
+        if not self._group_needs_capture(needs_capture, module, bucket.input_ids.device):
+            return bucket
+        capture_start = self._profile_start(profile)
+        captured = self._capture_bucket(module, cache, bucket, cache_position, write_position)
+        self._profile_end(profile, "graph_capture_ms", capture_start, count="num_graph_captures" if captured else None)
+        return bucket
+
+    def _capture_bucket(self, module, cache, bucket, cache_position, write_position):
+        """Capture one bucket's forward, falling back to eager forwards if capture fails.
+
+        The capture runs the model for real during its warmup, with the buffers the next
+        replay will use, so it must be called only once the caller has filled them. Returns
+        whether a graph was produced; an attempt that fails inside a capture group raises
+        instead, and without one it marks the bucket for eager forwards.
+        """
+        try:
+            cache.set_write_position(write_position)
+            bucket.graph, bucket.logits = self._capture_on_all_ranks(
+                module,
+                lambda: self._capture_continuous_graph(module, cache, bucket.input_ids, bucket.causal_attention,
+                                                       write_position, cache_position, bucket.position_ids,
+                                                       self._last_logits_kwargs(module)),
+                bucket.input_ids.device,
+            )
+            self._continuous_graph_state.captures += 1
+            return True
+        except Exception as error:
+            if self._capture_groups(module):
+                # The capture already ran some of its collective forwards here, so its peers
+                # are mid-capture too and an eager fallback would leave the groups'
+                # collectives unpaired. Failing the rollout is the only safe exit.
+                raise RuntimeError(
+                    f"graph capture failed for batch width {bucket.width} on a rank inside a tensor-parallel "
+                    f"group ({error}); running this forward eagerly would desynchronize the group. Disable graph "
+                    f"capture (use_graph_capture=False) to run without it.") from error
+            # A graph is an optimization: where no capture group shares the forward, a
+            # failed capture must not fail the rollout.
+            bucket.graph = None
+            bucket.disabled = True
+            logger.warning(
+                "Rollout graph capture failed for batch width %s (%s); this bucket will run eagerly "
+                "for the rest of the rollout.", bucket.width, error)
+            return False
+
+    def _run_bucket(self, module, cache, bucket, cache_position, write_position):
+        """Replay a bucket's captured forward, or run the same buffers eagerly without a graph."""
+        if bucket.graph is not None:
+            get_accelerator().replay_graph(bucket.graph)
+            return bucket.logits
+        # The eager fallback reads the same static buffers, so it stays token-identical
+        # to a replay; only the launch overhead differs.
+        cache.set_write_position(write_position)
+        output = self._call_model(
+            module,
+            bucket.input_ids,
+            attention_mask=bucket.causal_attention,
+            past_key_values=cache,
+            use_cache=True,
+            cache_position=cache_position,
+            position_ids=bucket.position_ids,
+            **self._last_logits_kwargs(module),
+        )
+        return output.logits
+
+    def _graph_signature(self, module, max_batch_size, max_cache_len, device, model_dtype, extra=()):
         # Replay reads parameters and buffers through the address and layout fixed
         # at capture, so in-place value updates need no recapture, but a moved or
         # re-laid-out tensor does. Prefill runs eagerly, so the prompt width only
         # matters through max_cache_len.
         tensor_signature = tuple((tensor.data_ptr(), tensor.device, tensor.dtype, tuple(tensor.shape), tensor.stride())
                                  for tensor in itertools.chain(module.parameters(), module.buffers()))
+        module_modes = tuple(child.training for child in module.modules())
         device_index = device.index
         if device_index is None and device.type == get_accelerator().device_name():
             # torch.device("cuda") and torch.device("cuda", 0) name the same device.
             device_index = get_accelerator().current_device()
-        return (id(module), device.type, device_index, model_dtype, max_batch_size, max_cache_len, tensor_signature)
+        # Replay keeps the kernels of the mode it was captured in, e.g. dropout,
+        # and of the autocast precision active at capture.
+        autocast_enabled = _is_autocast_enabled(device.type)
+        autocast_dtype = _get_autocast_dtype(device.type) if autocast_enabled else None
+        # segki_refresh frees the injected kernels' derived-weight tensors, which
+        # a graph captured before it would still read, and also empties the
+        # backend's process-wide GLU cache that other models' graphs read. The
+        # kernels may have been installed by another rollout sharing the model.
+        from deepspeed.module_inject.segment_ki import segki_backend_generation, segki_injected
+        segki_generation = 0
+        if self.use_segki or segki_injected(module):
+            segki_generation = (getattr(module, "_ki_refresh_generation", 0), segki_backend_generation())
+        # Persistent buffers made under inference mode cannot be updated in place outside it, and
+        # decode replays the attention implementation (and its mask format) chosen at capture.
+        inference_mode = torch.is_inference_mode_enabled()
+        attn_implementation = getattr(getattr(module, "config", None), "_attn_implementation", None)
+        return (id(module), module.training, autocast_enabled, autocast_dtype, device.type, device_index, model_dtype,
+                max_batch_size, max_cache_len, segki_generation, inference_mode, attn_implementation, module_modes,
+                tensor_signature) + tuple(extra)
+
+    def _capture_groups(self, module=None):
+        """The tensor-parallel groups whose collectives a decode forward runs."""
+        capture_groups = []
+        autotp_size = getattr(self.engine, "autotp_size", None)
+        if callable(autotp_size):
+            autotp_size = autotp_size()
+        if isinstance(autotp_size, int) and autotp_size > 1:
+            from deepspeed.utils import groups
+            capture_groups.append(groups.get_tensor_model_parallel_group())
+        # DeepSpeedHybridEngine with inference_tp_size > 1 shards the inference
+        # containers over its own mp_group, separate from the AutoTP group.
+        from deepspeed.runtime.hybrid_engine import DeepSpeedHybridEngine
+        mp_group = getattr(self.engine, "mp_group", None) if isinstance(self.engine, DeepSpeedHybridEngine) else None
+        if mp_group is not None and mp_group not in capture_groups and dist.get_world_size(group=mp_group) > 1:
+            capture_groups.append(mp_group)
+        # segKI's lm_head all-gathers its vocabulary slices over the model's own
+        # tensor-parallel group, which AutoTP need not have created.
+        lm_head_group = getattr(getattr(module, "lm_head", None), "_ki_tp_group", None)
+        if lm_head_group is not None and lm_head_group not in capture_groups:
+            capture_groups.append(lm_head_group)
+        return capture_groups
+
+    def _group_needs_capture(self, local_needs_capture, module=None, device=None):
+        """Return whether any rank of the decode forward's process groups must capture again.
+
+        Capture runs forwards that hold collectives, so a rank whose own state changed must
+        not capture while its peers replay, and the group's maximum puts every rank on the
+        same path. ``device`` is the device the rendezvous flag is reduced on; it must match
+        the groups' backend, so the capture path passes the model device.
+        """
+        capture_groups = self._capture_groups(module)
+        if not capture_groups:
+            return local_needs_capture
+        if device is None:
+            device = get_accelerator().current_device_name()
+        flag = torch.tensor(int(local_needs_capture), dtype=torch.int32, device=device)
+        for group in capture_groups:
+            dist.all_reduce(flag, op=dist.ReduceOp.MAX, group=group)
+        return bool(flag.item())
+
+    def _capture_on_all_ranks(self, module, capture, device=None):
+        """Run ``capture``, failing it on every rank of the capture groups if it failed on any.
+
+        Capture records collectives instead of running them, so a rank whose
+        capture raised still meets its peers here; otherwise the peers would keep
+        a graph whose replay waits on a rank that has none. A failure in the eager
+        warmup is not caught, because its peers are then blocked in its collectives.
+        """
+        error = result = None
+        try:
+            result = capture()
+        except _GraphCaptureFailed as e:
+            error = e.__cause__
+        failed_anywhere = self._group_needs_capture(error is not None, module, device)
+        if error is not None:
+            raise error
+        if failed_anywhere:
+            raise RuntimeError("decode graph capture failed on a peer rank; see that rank's error")
+        return result
 
     @staticmethod
     def _update_static_causal_attention(static_attention, static_causal_attention):
@@ -1009,9 +1512,16 @@ class HybridEngineRollout(RolloutEngine):
         static_causal_attention.neg_().add_(1).mul_(torch.finfo(static_causal_attention.dtype).min)
 
     @staticmethod
-    def _capture_continuous_graph(module, cache, static_input, static_attention, static_write_positions,
-                                  static_cache_position, static_position_ids):
-        """Capture one fixed-capacity decode forward and return its static logits."""
+    def _capture_continuous_graph(module,
+                                  cache,
+                                  static_input,
+                                  static_attention,
+                                  static_write_positions,
+                                  static_cache_position,
+                                  static_position_ids,
+                                  logits_kwargs=None):
+        """Capture one fixed-capacity decode forward and return its graph and static logits."""
+        logits_kwargs = logits_kwargs or {}
         accelerator = get_accelerator()
         saved_pre = dict(module._forward_pre_hooks)
         saved_post = dict(module._forward_hooks)
@@ -1028,29 +1538,35 @@ class HybridEngineRollout(RolloutEngine):
                     cache_position=static_cache_position,
                     position_ids=static_position_ids,
                 )
-            warmup_stream = accelerator.Stream()
-            warmup_stream.wait_stream(accelerator.current_stream())
-            with accelerator.stream(warmup_stream):
-                for _ in range(3):
-                    module(
-                        static_input,
-                        attention_mask=static_attention,
-                        past_key_values=cache,
-                        use_cache=True,
-                        cache_position=static_cache_position,
-                        position_ids=static_position_ids,
-                    )
-            accelerator.current_stream().wait_stream(warmup_stream)
-            graph = accelerator.create_graph()
-            with accelerator.capture_to_graph(graph):
-                output = module(
-                    static_input,
-                    attention_mask=static_attention,
-                    past_key_values=cache,
-                    use_cache=True,
-                    cache_position=static_cache_position,
-                    position_ids=static_position_ids,
-                )
+            with _disable_autocast_weight_cache():
+                warmup_stream = accelerator.Stream()
+                warmup_stream.wait_stream(accelerator.current_stream())
+                with accelerator.stream(warmup_stream):
+                    for _ in range(3):
+                        module(
+                            static_input,
+                            attention_mask=static_attention,
+                            past_key_values=cache,
+                            use_cache=True,
+                            cache_position=static_cache_position,
+                            position_ids=static_position_ids,
+                            **logits_kwargs,
+                        )
+                accelerator.current_stream().wait_stream(warmup_stream)
+                try:
+                    graph = accelerator.create_graph()
+                    with accelerator.capture_to_graph(graph):
+                        output = module(
+                            static_input,
+                            attention_mask=static_attention,
+                            past_key_values=cache,
+                            use_cache=True,
+                            cache_position=static_cache_position,
+                            position_ids=static_position_ids,
+                            **logits_kwargs,
+                        )
+                except Exception as e:
+                    raise _GraphCaptureFailed() from e
         finally:
             module._forward_pre_hooks.update(saved_pre)
             module._forward_hooks.update(saved_post)
@@ -1105,6 +1621,14 @@ class HybridEngineRollout(RolloutEngine):
             raise ValueError("max_batch_size must be positive")
         if self.use_shared_prefill:
             raise ValueError("continuous batching does not support shared prompt prefill")
+        # Hybrid models: GDN layers keep per-row conv/recurrent state that
+        # the continuous-batching cache does not yet scatter or compact, so
+        # a run would crash on an unbound pass-through slot mid-decode. Fail
+        # with a clear message up front instead.
+        config = getattr(self.engine.module, "config", None)
+        text_config = getattr(config, "text_config", config)
+        if "linear_attention" in (getattr(text_config, "layer_types", None) or []):
+            raise ValueError("continuous batching does not yet support hybrid models with linear-attention layers")
 
         if sampling.max_new_tokens <= 0:
             raise ValueError("max_new_tokens must be positive")
@@ -1281,10 +1805,12 @@ class HybridEngineRollout(RolloutEngine):
             "start": time.perf_counter(),
             "prefill_forward_ms": 0.0,
             "decode_forward_ms": 0.0,
+            "graph_capture_ms": 0.0,
             "scheduler_overhead_ms": 0.0,
             "cache_management_overhead_ms": 0.0,
             "num_prefill_forwards": 0,
             "num_decode_forwards": 0,
+            "num_graph_captures": 0,
             "active_batch_sizes": [],
         }
 
@@ -1323,6 +1849,8 @@ class HybridEngineRollout(RolloutEngine):
             "generation_overhead_ms": max(0.0, generation_ms - prefill_ms - decode_ms),
             "num_prefill_forwards": profile["num_prefill_forwards"],
             "num_decode_forwards": profile["num_decode_forwards"],
+            "graph_capture_ms": profile["graph_capture_ms"],
+            "num_graph_captures": profile["num_graph_captures"],
             "scheduler_overhead_ms": profile["scheduler_overhead_ms"],
             "cache_management_overhead_ms": profile["cache_management_overhead_ms"],
             "post_processing_ms": (post_processing_end - generation_end) * 1000.0,
@@ -1371,8 +1899,8 @@ class HybridEngineRollout(RolloutEngine):
             logits = prefill_output.logits[-1]
         else:
             prompt_len = prompt_ids.shape[1]
-            prefill_cache = self._create_static_cache(static_cache_type, module.config, prompt_ids.shape[0],
-                                                      prompt_len, device, model_dtype)
+            prefill_cache = self._create_prefill_cache(static_cache_type, module.config, prompt_ids.shape[0],
+                                                       prompt_len, device, model_dtype)
             prefill_output = self._call_model(
                 module,
                 prompt_ids,
@@ -1461,69 +1989,40 @@ class HybridEngineRollout(RolloutEngine):
         return select_next_tokens(logits)
 
     @staticmethod
-    def _hf_sampling_kwargs(sampling):
-        """Hugging Face ``generate()`` arguments for ``sampling``; ``temperature <= 0`` is greedy."""
-        if sampling.temperature <= 0.0:
-            return {"do_sample": False, "temperature": 1.0, "top_p": 1.0}
-        return {
-            "do_sample": True,
-            "temperature": sampling.temperature,
-            "top_p": sampling.top_p,
-            "top_k": max(sampling.top_k, 0),
-        }
-
-    @staticmethod
-    def _token_selector(sampling):
-        """Return a function that picks the next tokens ``[B, 1]`` from last-position logits ``[B, V]``.
-
-        Tokens are picked after each forward or graph replay, outside any
-        captured graph. Sampling applies Hugging Face's temperature, top-k and
-        top-p warpers in the order ``generate()`` applies them, so every path
-        draws from the same distribution as ``generate()``.
-        """
-        if sampling.temperature <= 0.0:
-            return lambda logits: logits.argmax(dim=-1, keepdim=True)
-
-        from transformers.generation.logits_process import (TemperatureLogitsWarper, TopKLogitsWarper,
-                                                            TopPLogitsWarper)
-
-        warpers = []
-        if sampling.temperature != 1.0:
-            warpers.append(TemperatureLogitsWarper(sampling.temperature))
-        if sampling.top_k > 0:
-            warpers.append(TopKLogitsWarper(top_k=sampling.top_k))
-        if sampling.top_p < 1.0:
-            warpers.append(TopPLogitsWarper(top_p=sampling.top_p))
-
-        def sample(logits):
-            # generate() also warps and samples in float32.
-            scores = logits.float()
-            for warper in warpers:
-                # The warpers read only the scores, not the generated ids.
-                scores = warper(None, scores)
-            return torch.multinomial(torch.softmax(scores, dim=-1), num_samples=1)
-
-        return sample
-
-    @staticmethod
     def _prefill_position_ids(attention_mask):
         position_ids = attention_mask.long().cumsum(dim=-1) - 1
         return position_ids.masked_fill(attention_mask == 0, 1)
 
+    def _eos_token_ids(self):
+        """Every id that ends a response: the tokenizer's EOS id, then those in the model's generation config.
+
+        A negative id is no token, and generate() would stop on none of the ids if the list held one.
+        """
+        generation_config = getattr(self.engine.module, "generation_config", None)
+        eos_token_ids = []
+        for eos in (self.tokenizer.eos_token_id, getattr(generation_config, "eos_token_id", None)):
+            for token in eos if isinstance(eos, (list, tuple)) else [eos]:
+                if isinstance(token, int) and token >= 0 and token not in eos_token_ids:
+                    eos_token_ids.append(token)
+        return eos_token_ids
+
     def _is_eos(self, token):
-        eos_token_id = self.tokenizer.eos_token_id
-        if eos_token_id is None:
+        eos_token_ids = self._eos_token_ids()
+        if not eos_token_ids:
             return False
-        eos_ids = torch.as_tensor(eos_token_id, dtype=token.dtype, device=token.device).flatten()
-        return bool((token == eos_ids).any().item())
+        eos_ids = torch.tensor(eos_token_ids, dtype=token.dtype, device=token.device)
+        return bool(torch.isin(token, eos_ids).any().item())
 
     @staticmethod
     def _last_logits_kwargs(module):
         """Ask models that support it for last-position logits only, since prefill samples just one token."""
         # Without this the prefill materializes [batch, prompt_len, vocab] logits, the largest activation of the
         # rollout. Models that do not declare the argument may forward unknown kwargs to submodules, so skip them.
-        if "logits_to_keep" in signature(module.forward).parameters:
-            return {"logits_to_keep": 1}
+        # Transformers 4.45-4.48 name the argument num_logits_to_keep.
+        parameters = signature(module.forward).parameters
+        for name in ("logits_to_keep", "num_logits_to_keep"):
+            if name in parameters:
+                return {name: 1}
         return {}
 
     @staticmethod
@@ -1535,13 +2034,34 @@ class HybridEngineRollout(RolloutEngine):
             kwargs = {name: value for name, value in kwargs.items() if name in parameters}
         return module(input_ids, **kwargs)
 
+    @classmethod
+    def _create_prefill_cache(cls, static_cache_type, config, batch_size, max_cache_len, device, dtype):
+        """Cache for a single prefill forward whose KV is then copied into the decode cache.
+
+        Under autocast, keys and values can come out in different dtypes (rotary embeddings promote
+        bf16 key projections to fp32), which HF StaticCache rejects. DeepSpeedStaticCache accepts them,
+        but models every layer as full attention, so sliding-window and linear-attention models keep
+        HF StaticCache.
+        """
+        text_config = getattr(config, "text_config", config)
+        layer_types = getattr(text_config, "layer_types", None) or []
+        full_attention_only = (getattr(text_config, "sliding_window", None) is None
+                               and all(layer_type == "full_attention" for layer_type in layer_types))
+        if not full_attention_only:
+            return cls._create_static_cache(static_cache_type, config, batch_size, max_cache_len, device, dtype)
+
+        from deepspeed.utils.static_cache import DeepSpeedStaticCache
+
+        # Sized lazily from the prefill keys, as AutoTP shards KV heads.
+        return DeepSpeedStaticCache(config, max_cache_len=max_cache_len)
+
     @staticmethod
     def _create_static_cache(static_cache_type, config, batch_size, max_cache_len, device, dtype):
         """Construct StaticCache across Transformers' batch-size API variants."""
         cache_config = config
         if not hasattr(config, "num_key_value_heads") or config.num_key_value_heads is None:
             cache_config = copy(config)
-            cache_config.num_key_value_heads = config.num_attention_heads
+            cache_config.num_key_value_heads = getattr(config, "num_attention_heads", 1)
         common_kwargs = {
             "config": cache_config,
             "max_cache_len": max_cache_len,
@@ -1609,6 +2129,17 @@ class HybridEngineRollout(RolloutEngine):
                                           dtype=torch.long,
                                           device=input_ids.device),
         )
+
+    def _zero3_partitioned(self):
+        """Whether this engine partitions weights across ranks (ZeRO-3).
+
+        A captured graph keeps the parameter buffers that were gathered at
+        capture time, while ZeRO-3 gathers fresh buffers per forward, so replaying
+        it reads stale weights. The eager batched path synchronizes ZeRO-3 via
+        ``_zero3_work_remaining()``, so it is the fallback for batched generation.
+        """
+        is_zero3 = getattr(self.engine, "zero_optimization_partition_weights", None)
+        return bool(callable(is_zero3) and is_zero3())
 
     def _zero3_work_remaining(self):
         """Return a rendezvous over the group used for ZeRO-3 parameter gathers."""
@@ -1694,13 +2225,63 @@ class HybridEngineRollout(RolloutEngine):
         return output_ids, response_attn.long()
 
     # ------------------------------------------------------------------
-    # Graph capture decode loop
+    # Graph capture decode loop (greedy only)
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _token_selector(sampling):
+        """Return a function that picks the next tokens ``[B, 1]`` from last-position logits ``[B, V]``.
+
+        The eager paths call it after each forward; the graph path captures it
+        inside the graph, so one replay picks the token along with the forward.
+        Sampling applies Hugging Face's temperature, top-k and top-p warpers in
+        the order ``generate()`` applies them, so every path draws from the same
+        distribution as ``generate()``.
+        """
+        if sampling.temperature <= 0.0:
+            return lambda logits: logits.argmax(dim=-1, keepdim=True)
+
+        from transformers.generation.logits_process import (TemperatureLogitsWarper, TopKLogitsWarper,
+                                                            TopPLogitsWarper)
+
+        warpers = []
+        if sampling.temperature != 1.0:
+            warpers.append(TemperatureLogitsWarper(sampling.temperature))
+        if sampling.top_k > 0:
+            warpers.append(TopKLogitsWarper(top_k=sampling.top_k))
+        if sampling.top_p < 1.0:
+            warpers.append(TopPLogitsWarper(top_p=sampling.top_p))
+
+        def sample(logits):
+            # generate() also warps and samples in float32.
+            scores = logits.float()
+            for warper in warpers:
+                # The warpers read only the scores, not the generated ids.
+                scores = warper(None, scores)
+            return torch.multinomial(torch.softmax(scores, dim=-1), num_samples=1)
+
+        return sample
+
+    @staticmethod
+    def _hf_sampling_kwargs(sampling):
+        """Hugging Face ``generate()`` arguments for ``sampling``; ``temperature <= 0`` is greedy."""
+        if sampling.temperature <= 0.0:
+            return {"do_sample": False, "temperature": 1.0, "top_p": 1.0}
+        return {
+            "do_sample": True,
+            "temperature": sampling.temperature,
+            "top_p": sampling.top_p,
+            "top_k": max(sampling.top_k, 0),
+        }
+
     def _generate_graph(self, prompt_ids, prompt_attn, max_new_tokens, pad_token_id, module, device, sampling):
-        """Decode with DeepSpeedStaticCache + graph capture, greedy or sampled per ``sampling``."""
+        """Decode with DeepSpeedStaticCache + graph capture, greedy or sampled per ``sampling``.
+
+        One replay runs a whole decode step: the forward, the choice of the next
+        token, and the update of the position, attention mask and output buffer.
+        """
         from transformers import StaticCache
-        from deepspeed.utils.static_cache import DeepSpeedStaticCache
+        from deepspeed.utils.static_cache import DSStaticGDNSlot
 
         if getattr(module.config, "_attn_implementation", None) == "flash_attention_2":
             raise ValueError("graph capture does not support flash_attention_2")
@@ -1708,138 +2289,484 @@ class HybridEngineRollout(RolloutEngine):
         batch_size = prompt_ids.shape[0]
         prompt_len = prompt_ids.shape[1]
         max_len = prompt_len + max_new_tokens
-        eos_token_id = self.tokenizer.eos_token_id
+        eos_token_ids = self._eos_token_ids()
+        eos_ids = torch.tensor(eos_token_ids, dtype=torch.long, device=device) if eos_token_ids else None
         model_dtype = next(module.parameters()).dtype
         select_next_tokens = self._token_selector(sampling)
         repetition_penalty = self._repetition_penalty(module)
-        output_ids = [prompt_ids]
 
-        def next_tokens(logits):
-            if repetition_penalty != 1.0:
-                logits = self._apply_repetition_penalty(logits, torch.cat(output_ids, dim=1), repetition_penalty,
+        # Hybrid models take a per-type mask dict (GDN must see None; a 2D
+        # mask corrupts its conv-state init); standard models take a tensor.
+        is_hybrid = "linear_attention" in (getattr(getattr(module.config, "text_config", module.config), "layer_types",
+                                                   None) or [])
+        # The b=1 step kernel picks the greedy token without a repetition penalty;
+        # every other decode setup picks it with PyTorch ops inside the graph.
+        use_step_kernel = batch_size == 1 and sampling.temperature <= 0.0 and repetition_penalty == 1.0
+        state = self._get_static_graph_state(module, batch_size, max_len, device, model_dtype, is_hybrid,
+                                             use_step_kernel, sampling, repetition_penalty, eos_ids)
+        use_step_kernel = self._normalize_use_step_kernel(use_step_kernel, state.cache)
+
+        def run_prefill(cache):
+            prefill_mask = {"full_attention": None, "linear_attention": None} if is_hybrid else prompt_attn
+            return module(
+                prompt_ids,
+                attention_mask=prefill_mask,
+                past_key_values=cache,
+                use_cache=True,
+                # explicit position tensors: HF derives them from the cache
+                # otherwise, which D2H-syncs and aborts stream capture on some
+                # model/cache combinations (reproduced with LLaMA + StaticCache)
+                cache_position=torch.arange(prompt_len, device=device),
+                **self._last_logits_kwargs(module),
+            )
+
+        # --- Prefill with a static cache (correct attention semantics) ---
+        prefill_cache = state.prefill_cache
+        if prefill_cache is None:
+            prefill_cache = self._create_prefill_cache(StaticCache, module.config, batch_size, max_len, device,
+                                                       model_dtype)
+        prefill_out = run_prefill(prefill_cache)
+        post_prefill_signature = self._static_graph_signature(module,
+                                                              batch_size,
+                                                              max_len,
+                                                              device,
+                                                              model_dtype,
+                                                              use_step_kernel,
+                                                              sampling,
+                                                              repetition_penalty,
+                                                              eos_ids,
+                                                              cache=state.cache)
+        if self._group_needs_capture(state.signature != post_prefill_signature, module):
+            # Drop every reference to the stale state, including the prefill
+            # output and cache, before _get_static_graph_state allocates the
+            # replacement; otherwise both caches and graph pools stay resident.
+            self._static_graph_state = None
+            prefill_out = None
+            prefill_cache = None
+            state = None
+            state = self._get_static_graph_state(module, batch_size, max_len, device, model_dtype, is_hybrid,
+                                                 use_step_kernel, sampling, repetition_penalty, eos_ids)
+            prefill_cache = state.prefill_cache
+            if prefill_cache is None:
+                prefill_cache = self._create_prefill_cache(StaticCache, module.config, batch_size, max_len, device,
+                                                           model_dtype)
+            prefill_out = run_prefill(prefill_cache)
+        prefill_logits = self._apply_repetition_penalty(prefill_out.logits[:, -1, :], prompt_ids, repetition_penalty,
                                                         prompt_attn)
-            return select_next_tokens(logits)
+        next_token = select_next_tokens(prefill_logits)
+        if max_new_tokens == 1:
+            return torch.cat([prompt_ids, next_token], dim=1)
 
-        # --- Prefill with HF StaticCache (correct attention semantics) ---
-        prefill_cache = self._create_static_cache(StaticCache, module.config, batch_size, max_len, device, model_dtype)
-        prefill_attn = torch.ones(batch_size, prompt_len, dtype=torch.long, device=device)
-        prefill_attn[:, :prompt_len] = prompt_attn
-        prefill_out = module(
-            prompt_ids,
-            attention_mask=prefill_attn,
-            past_key_values=prefill_cache,
-            use_cache=True,
-            cache_position=torch.arange(prompt_len, device=device),
-            **self._last_logits_kwargs(module),
-        )
-        next_token = next_tokens(prefill_out.logits[:, -1, :])
-        output_ids.append(next_token)
-
-        # --- Copy prefill KV into DeepSpeedStaticCache ---
-        write_pos = torch.tensor(prompt_len - 1, dtype=torch.long, device=device)
-        ds_cache = DeepSpeedStaticCache(module.config, max_cache_len=max_len)
-        ds_cache.set_write_position(write_pos)
-        # Infer each layer's local KV shape from prefill before graph capture.
+        # --- Copy prefill KV into the decode cache ---
+        # Linear-attention (GDN) slots are bound to the retained prefill cache's
+        # HF slot objects, whose state management is already cudagraph-safe by
+        # construction, so the prefill above already wrote their state.
+        ds_cache = state.cache
         for layer_idx in range(self._cache_layer_count(ds_cache)):
             ds_layer = ds_cache.layers[layer_idx]
+            if isinstance(ds_layer, DSStaticGDNSlot):
+                continue
             hf_keys, hf_values = self._cache_layer_tensors(prefill_cache, layer_idx)
             if not ds_layer.is_initialized:
+                # Size each layer from the model's local (e.g. AutoTP-sharded) KV tensors.
                 ds_layer.lazy_initialization(hf_keys, hf_values)
             ds_layer.keys[:, :, :prompt_len, :].copy_(hf_keys[:, :, :prompt_len, :])
             ds_layer.values[:, :, :prompt_len, :].copy_(hf_values[:, :, :prompt_len, :])
 
-        # --- Static buffers for graph capture ---
-        static_token = torch.zeros(batch_size, 1, dtype=torch.long, device=device)
-        static_attn = torch.zeros(batch_size, max_len, dtype=torch.long, device=device)
-        static_attn[:, :prompt_len] = prompt_attn
-        static_attn[:, prompt_len] = 1  # first decode position
-        # Transformers builds its SDPA mask from a 2-D attention_mask with host-side checks
-        # (``padding_mask.all()`` in ``_ignore_causal_mask_sdpa``). Those synchronize the stream and
-        # invalidate CUDA graph capture, so the captured forward receives a pre-built 4-D additive
-        # mask instead, as the continuous graph path does; each decode step unmasks one more column.
-        static_causal_attn = torch.zeros((batch_size, 1, 1, max_len), dtype=model_dtype, device=device)
-        self._update_static_causal_attention(static_attn, static_causal_attn)
-        static_pos = torch.tensor(prompt_len, dtype=torch.long, device=device)
-        static_cache_pos = static_pos.unsqueeze(0)  # [1] for cache_position
-        static_pos_ids = static_pos.reshape(1, 1).expand(batch_size, 1)  # [batch, 1]
+        # Prompt tokens the repetition penalty counts, as _apply_repetition_penalty does.
+        penalized_prompt = prompt_attn.bool() if self._repetition_penalty_ignores_padding() else True
 
-        write_pos.fill_(prompt_len)
+        def load_decode_inputs():
+            state.write_position.fill_(prompt_len)
+            state.static_input.copy_(next_token)
+            static_attn = state.static_attention
+            static_attn.zero_()
+            static_attn[:, :, :, :prompt_len] = prompt_attn.unsqueeze(1).unsqueeze(1).bool()
+            static_attn[:, :, :, prompt_len] = True
+            token_buffer = state.token_buffer
+            token_buffer.zero_()
+            token_buffer[:, :prompt_len] = prompt_ids
+            token_buffer[:, prompt_len] = next_token.view(-1)  # first generated token per row
+            penalized = state.penalized_tokens
+            penalized.zero_()
+            penalized[:, :prompt_len] = penalized_prompt
+            penalized[:, prompt_len] = True
+            if eos_ids is None:
+                state.finished.zero_()
+            else:
+                state.finished.copy_(torch.isin(next_token, eos_ids).reshape(batch_size))
+
+        load_decode_inputs()
+        if state.graph is None:
+            decode_step = self._static_decode_step(module, state, model_dtype, device, is_hybrid, use_step_kernel,
+                                                   select_next_tokens, repetition_penalty, eos_ids)
+            try:
+                self._capture_on_all_ranks(
+                    module,
+                    lambda: self._capture_static_graph(module, state, decode_step, max_len, device, model_dtype,
+                                                       use_step_kernel, sampling, repetition_penalty, eos_ids))
+            except Exception:
+                # A rank whose own capture succeeded already holds a graph its
+                # peers lack; drop the state everywhere so all ranks recapture.
+                self._static_graph_state = None
+                raise
+            # Warmup and capture may have advanced the decode inputs.
+            load_decode_inputs()
+
+        # --- Decode loop: each replay picks the next token and advances the static state on the device ---
+        generated_len = prompt_len + 1
+        for step in range(max_new_tokens - 1):
+            # Checking for EOS synchronizes with the device, so poll only periodically.
+            if eos_ids is not None and step % self._EOS_CHECK_INTERVAL == 0 and bool(state.finished.all()):
+                break
+            self._prepare_decode_replay(state)
+            get_accelerator().replay_graph(state.graph)
+            generated_len += 1
+
+        output_len = generated_len
+        if eos_ids is not None and generated_len > prompt_len + 1 and bool(state.finished.all()):
+            # Like generate(), end at the step where the last row produced EOS; the
+            # periodic check may have replayed a few steps past it. The caller pads
+            # each row after its own first EOS.
+            response = state.token_buffer[:, prompt_len:generated_len]
+            first_eos = torch.isin(response, eos_ids).int().argmax(dim=1)
+            output_len = prompt_len + int(first_eos.max()) + 1
+        return state.token_buffer[:, :output_len].clone()
+
+    @staticmethod
+    def _prepare_decode_replay(state):
+        """Run optional cache/backend planning immediately before Graph replay."""
+        if getattr(state.cache, "supports_prepare_decode_replay", False):
+            prepare_replay = getattr(state.cache, "prepare_decode_replay", None)
+            if prepare_replay is not None:
+                prepare_replay(state)
+
+    @staticmethod
+    def _graph_repetition_penalty(logits, token_ids, penalized, repetition_penalty):
+        """Penalize the tokens of ``token_ids`` marked in ``penalized``, as ``_apply_repetition_penalty`` does.
+
+        Columns not marked map to an extra vocabulary slot that is dropped, so the
+        ops keep fixed shapes and need no host synchronization.
+        """
+        logits = logits.float()
+        vocab_size = logits.shape[-1]
+        present = torch.zeros((logits.shape[0], vocab_size + 1), dtype=torch.bool, device=logits.device)
+        present.scatter_(1, torch.where(penalized, token_ids, vocab_size), True)
+        scores = torch.where(logits < 0, logits * repetition_penalty, logits / repetition_penalty)
+        return torch.where(present[:, :vocab_size], scores, logits)
+
+    def _get_static_graph_state(self, module, batch_size, max_len, device, model_dtype, is_hybrid, use_step_kernel,
+                                sampling, repetition_penalty, eos_ids):
+        """Return the fixed-batch decode state for this shape and decoding setup, reset for a new prompt.
+
+        A new state, allocated when the signature changes, has no graph yet: the
+        caller prefills, loads the prompt and then captures. A caller replacing a
+        state it still holds must drop its own references to it (and to anything
+        holding its cache) first, or the old cache and graph pool are not freed.
+        """
+        from transformers import StaticCache
+        from deepspeed.utils.static_cache import DeepSpeedStaticCache, DSStaticGDNSlot
+
+        state = self._static_graph_state
+        state_cache = state.cache if state is not None else None
+        use_step_kernel = self._normalize_use_step_kernel(use_step_kernel, state_cache)
+        signature = self._static_graph_signature(module,
+                                                 batch_size,
+                                                 max_len,
+                                                 device,
+                                                 model_dtype,
+                                                 use_step_kernel,
+                                                 sampling,
+                                                 repetition_penalty,
+                                                 eos_ids,
+                                                 cache=state_cache)
+        if self._group_needs_capture(state is None or state.signature != signature, module):
+            # Free the stale cache and graph pool before allocating replacements.
+            self._static_graph_state = None
+            state = None
+            # The KV layers are sized from the prefill's local KV tensors on first use.
+            cache = DeepSpeedStaticCache(module.config, max_cache_len=max_len)
+            prefill_cache = None
+            if is_hybrid:
+                prefill_cache = self._create_static_cache(StaticCache, module.config, batch_size, max_len, device,
+                                                          model_dtype)
+                for layer_idx, ds_layer in enumerate(cache.layers):
+                    if isinstance(ds_layer, DSStaticGDNSlot):
+                        ds_layer.bind(prefill_cache.layers[layer_idx])
+            # per-row positions: the batched step and decode-attention kernels
+            # advance one entry per sequence (a shared scalar would race)
+            write_pos = torch.zeros(batch_size, dtype=torch.long, device=device)
+            cache.set_write_position(write_pos)
+            use_step_kernel = self._normalize_use_step_kernel(use_step_kernel, cache)
+            signature = self._static_graph_signature(module,
+                                                     batch_size,
+                                                     max_len,
+                                                     device,
+                                                     model_dtype,
+                                                     use_step_kernel,
+                                                     sampling,
+                                                     repetition_penalty,
+                                                     eos_ids,
+                                                     cache=cache)
+            state = _StaticGraphState(
+                signature,
+                cache,
+                prefill_cache,
+                write_pos,
+                static_input=torch.zeros(batch_size, 1, dtype=torch.long, device=device),
+                # Full-width causal mask for the full-attention layers; each step
+                # reveals the position of its output token in place (graph-replay safe).
+                static_attention=torch.zeros(batch_size, 1, 1, max_len, dtype=torch.bool, device=device),
+                # Prompt and generated tokens; each step writes its output token one position ahead.
+                token_buffer=torch.zeros(batch_size, max_len, dtype=torch.long, device=device),
+                penalized_tokens=torch.zeros(batch_size, max_len, dtype=torch.bool, device=device),
+                finished=torch.zeros(batch_size, dtype=torch.bool, device=device),
+                eos_ids=eos_ids,
+            )
+            self._static_graph_state = state
+
+        # Resetting the GDN slots also resets the prefill cache they are bound to.
+        state.cache.reset()
+        if state.prefill_cache is not None:
+            state.prefill_cache.reset()
+        return state
+
+    @staticmethod
+    def _normalize_use_step_kernel(use_step_kernel, cache):
+        """Apply cache capability constraints once for the full static decode path."""
+        if cache is None:
+            return use_step_kernel
+        return use_step_kernel and getattr(cache, "supports_fused_decode_step", True)
+
+    def _static_graph_signature(self,
+                                module,
+                                batch_size,
+                                max_len,
+                                device,
+                                model_dtype,
+                                use_step_kernel,
+                                sampling,
+                                repetition_penalty,
+                                eos_ids,
+                                cache=None):
+        # Token selection is captured with the forward, so the decoding settings are part of the graph.
+        use_step_kernel = self._normalize_use_step_kernel(use_step_kernel, cache)
+        decode_signature = (use_step_kernel, sampling.temperature, sampling.top_k, sampling.top_p, repetition_penalty,
+                            None if eos_ids is None else tuple(eos_ids.tolist()))
+        cache_signature = cache.graph_signature_extra() if cache is not None else ()
+        return self._graph_signature(module, batch_size, max_len, device, model_dtype,
+                                     extra=cache_signature) + (decode_signature, )
+
+    def _static_decode_step(self, module, state, model_dtype, device, is_hybrid, use_step_kernel, select_next_tokens,
+                            repetition_penalty, eos_ids):
+        """Return the decode step that ``_capture_static_graph`` captures for ``state``."""
+        batch_size = state.static_input.shape[0]
+        ds_cache = state.cache
+        write_pos = state.write_position
+        static_token = state.static_input
+        static_attn = state.static_attention
+        token_buffer = state.token_buffer
+        penalized = state.penalized_tokens
+        # Persistent decode position tensors as VIEWS of write_pos: the
+        # captured forwards read this memory, and the step advances write_pos
+        # itself — so replays see the new position with no host-side updates.
+        static_cache_pos = write_pos[:1]
+        static_pos_ids = write_pos.unsqueeze(1)
+        # Eager attention adds the mask to the scores, so it needs an additive
+        # mask. It is built inside the graph from the boolean one.
+        additive_mask = getattr(module.config, "_attn_implementation", None) == "eager"
+
+        use_step_kernel = self._normalize_use_step_kernel(use_step_kernel, ds_cache)
+        step_op = None
+        if use_step_kernel:
+            try:
+                from deepspeed.ops.module_inject import get_fused_glu_op
+                candidate = get_fused_glu_op()
+                if hasattr(candidate, "decode_step_graph"):
+                    step_op = candidate
+            except Exception:
+                step_op = None
+
+        def decode_step():
+            if getattr(ds_cache, "supports_graph_metadata_hook", False):
+                update_graph_metadata = getattr(ds_cache, "update_graph_metadata", None)
+                if update_graph_metadata is not None:
+                    update_graph_metadata(write_pos)
+
+            causal_mask = static_attn
+            if additive_mask:
+                causal_mask = torch.zeros(static_attn.shape, dtype=model_dtype,
+                                          device=device).masked_fill_(~static_attn,
+                                                                      torch.finfo(model_dtype).min)
+            # Decode-step mask argument: the per-type dict for hybrid models,
+            # the plain 4-D tensor for standard full-attention ones.
+            decode_mask = {"full_attention": causal_mask, "linear_attention": None} if is_hybrid else causal_mask
+            logits = module(
+                static_token,
+                attention_mask=decode_mask,
+                past_key_values=ds_cache,
+                use_cache=True,
+                cache_position=static_cache_pos,
+                position_ids=static_pos_ids,
+            ).logits[:, -1, :]
+            # The fused kernel takes only CUDA bf16 logits; other dtypes keep the PyTorch step.
+            if (step_op is not None and logits.dtype is torch.bfloat16 and get_accelerator().on_accelerator(logits)):
+                # argmax -> next input token -> advance write_pos -> reveal mask -> output buffer
+                step_op.decode_step_graph(logits.contiguous(), static_token.view(batch_size, 1), write_pos,
+                                          static_attn, token_buffer)
+                next_token = static_token
+            else:
+                if repetition_penalty != 1.0:
+                    logits = self._graph_repetition_penalty(logits, token_buffer, penalized, repetition_penalty)
+                next_token = select_next_tokens(logits)
+                static_token.copy_(next_token)
+                write_pos.add_(1)
+                # The output token is the next step's input, at the advanced position.
+                next_pos = write_pos.unsqueeze(1)
+                token_buffer.scatter_(1, next_pos, next_token)
+                penalized.scatter_(1, next_pos, True)
+                static_attn.view(batch_size, -1).scatter_(1, next_pos, True)
+            if state.eos_ids is not None:
+                state.finished.logical_or_(torch.isin(next_token, state.eos_ids).reshape(batch_size))
+
+        return decode_step
+
+    def _capture_static_graph(self, module, state, decode_step, max_len, device, model_dtype, use_step_kernel,
+                              sampling, repetition_penalty, eos_ids):
+        """Capture ``decode_step`` for ``state`` from its loaded prompt."""
+        batch_size = state.static_input.shape[0]
+        ds_cache = state.cache
+        write_pos = state.write_position
+
+        # Replace SDPA in the full-attention layers with the custom
+        # decode_attn kernel for the b=1 decode steps (prefill and any
+        # non-graph path keep the original forward). Must happen before the
+        # warmup forwards so the captured graph records the kernel.
+        module._ki_fused_norm_patched = 0
+        if self.use_segki:
+            # Installing replaces model-owned tensors (RoPE tables, norm scales) that
+            # another rollout's graph over this model may read, so advance the model's
+            # generation and keep this state's signature current, even after a partial install.
+            module._ki_refresh_generation = getattr(module, "_ki_refresh_generation", 0) + 1
+            try:
+                from deepspeed.module_inject.segment_ki import install_decode_attention, install_fused_norm, install_lm_head
+                from deepspeed.ops.module_inject import get_fused_glu_op
+                attn_op = get_fused_glu_op()
+                # Full-length RoPE tables for the fused q-side path; positions
+                # are indexed on-device at replay time, so the addresses stay
+                # fixed for the captured graph.
+                cos_t = sin_t = None
+                rotary = getattr(getattr(module, "model", module), "rotary_emb", None)
+                if rotary is not None:
+                    with torch.no_grad():
+                        positions = torch.arange(max_len, device=device)[None, :]
+                        if hasattr(rotary, "mrope_section"):
+                            # MRoPE rotary expects [3, batch, seq] positions; text-only
+                            # rows use the same positions for all three sections
+                            positions = positions[None].expand(3, 1, -1)
+                        cos_t, sin_t = rotary(torch.zeros(1, max_len, dtype=model_dtype, device=device), positions)
+                        cos_t = cos_t[0].float().contiguous()
+                        sin_t = sin_t[0].float().contiguous()
+                if hasattr(attn_op, "decode_attn"):
+                    install_decode_attention(module, write_pos, attn_op, cos_table=cos_t, sin_table=sin_t)
+                module._ki_fused_norm_patched = install_fused_norm(module, attn_op)
+                install_lm_head(module, attn_op)
+            except Exception as e:
+                # The install chain shares one try: a failure in any part (rope
+                # tables, decode attention, fused norm, lm head) skips the
+                # installs after it, while those before it stay active. Both
+                # forwards are numerically correct, but the skipped kernel gains
+                # are lost; make that visible instead of looking like slow decoding.
+                logger.warning_once(f"segKI decode install failed ({type(e).__name__}: {e}); kernels installed "
+                                    f"before the failure stay active, the rest of decode runs the HF forward.")
+                module._ki_fused_norm_patched = 0
+            state.signature = self._static_graph_signature(module,
+                                                           batch_size,
+                                                           max_len,
+                                                           device,
+                                                           model_dtype,
+                                                           use_step_kernel,
+                                                           sampling,
+                                                           repetition_penalty,
+                                                           eos_ids,
+                                                           cache=ds_cache)
+
+        # Snapshot the GDN states right after prefill: the warmup forwards
+        # advance conv/recurrent states by extra steps, so they must be
+        # restored before capture or every replay starts from corrupted state.
+        gdn_snapshot = []
+        for ds_layer in ds_cache.layers:
+            if type(ds_layer).__name__ == "DSStaticGDNSlot":
+                cs, rs = ds_layer.conv_states[0], ds_layer.recurrent_states[0]
+                gdn_snapshot.append((cs, rs, cs.clone(), rs.clone()))
+
+        def restore_gdn_states():
+            for cs, rs, cs0, rs0 in gdn_snapshot:
+                cs.copy_(cs0)
+                rs.copy_(rs0)
 
         # Remove forward hooks (they synchronize — illegal during graph capture)
         saved_pre = dict(module._forward_pre_hooks)
         saved_post = dict(module._forward_hooks)
         module._forward_pre_hooks.clear()
         module._forward_hooks.clear()
+        # Warmup draws random numbers when sampling; restore the generator so the
+        # rollout draws the same ones as without capture.
+        rng_state = get_accelerator().get_rng_state()
+        start_pos = write_pos.clone()
 
         try:
-            # Warmup on side stream
-            static_token.copy_(next_token)
-            s = get_accelerator().Stream()
-            s.wait_stream(get_accelerator().current_stream())
-            with get_accelerator().stream(s):
-                for _ in range(3):
-                    out = module(
-                        static_token,
-                        attention_mask=static_causal_attn,
-                        past_key_values=ds_cache,
-                        use_cache=True,
-                        cache_position=static_cache_pos,
-                        position_ids=static_pos_ids,
-                    )
-            get_accelerator().current_stream().wait_stream(s)
+            with _disable_autocast_weight_cache():
+                # Warmup on side stream. Each step advances the position, so every
+                # warmup starts from the prompt to stay inside the cache.
+                s = get_accelerator().Stream()
+                s.wait_stream(get_accelerator().current_stream())
+                with get_accelerator().stream(s):
+                    for _ in range(3):
+                        write_pos.copy_(start_pos)
+                        decode_step()
+                get_accelerator().current_stream().wait_stream(s)
+                write_pos.copy_(start_pos)
+                restore_gdn_states()
 
-            # Capture
-            graph = get_accelerator().create_graph()
-            with get_accelerator().capture_to_graph(graph):
-                out = module(
-                    static_token,
-                    attention_mask=static_causal_attn,
-                    past_key_values=ds_cache,
-                    use_cache=True,
-                    cache_position=static_cache_pos,
-                    position_ids=static_pos_ids,
-                )
-            static_logits = out.logits
+                try:
+                    graph = get_accelerator().create_graph()
+                    with get_accelerator().capture_to_graph(graph):
+                        decode_step()
+                except Exception as e:
+                    raise _GraphCaptureFailed() from e
+
+                # Restore the GDN states, so the first replay does not start from a
+                # state that already consumed the first decode token.
+                restore_gdn_states()
         finally:
             module._forward_pre_hooks.update(saved_pre)
             module._forward_hooks.update(saved_post)
+            get_accelerator().set_rng_state(rng_state)
 
-        # --- Decode loop ---
-        eos_mask = torch.zeros(batch_size, dtype=torch.bool, device=device)
-        for step in range(max_new_tokens - 1):
-            if eos_mask.all():
-                output_ids.append(torch.full((batch_size, 1), pad_token_id, dtype=torch.long, device=device))
-                continue
-
-            # Update static inputs
-            static_token.copy_(next_token)
-            pos = prompt_len + step
-            write_pos.fill_(pos)
-            static_cache_pos.fill_(pos)
-            static_pos_ids.fill_(pos)
-            static_attn[:, pos] = 1
-            self._update_static_causal_attention(static_attn, static_causal_attn)
-
-            # Replay
-            get_accelerator().replay_graph(graph)
-            next_token = next_tokens(static_logits[:, -1, :])
-            output_ids.append(next_token)
-            eos_mask |= (next_token.squeeze(1) == eos_token_id)
-
-        return torch.cat(output_ids, dim=1)
+        state.graph = graph
 
     def sync_weights(self, step: int) -> None:  # noqa: ARG002
-        """No-op: hybrid engine reads model weights live."""
-        return None
+        """Invalidate derived-weight caches after in-place weight updates.
+
+        The colocated hybrid engine reads weights live, so there is
+        nothing to push -- but the injected forwards cache tensors
+        derived from the weights, and an in-place write (arena or reshard
+        sync) leaves those stale. Every training-step entry goes through
+        here, so each sync source invalidates uniformly instead of
+        relying on callers to remember refresh_weights().
+        """
+        self.refresh_weights()
 
     def shutdown(self) -> None:
-        """Release the captured continuous decode graph and its static cache.
+        """Release the captured decode graphs and their static caches.
 
         The rollout stays usable and captures again on the next graph rollout.
-        Under tensor parallelism the graph holds captured collectives, so release
-        it before destroying the process group.
+        Under tensor parallelism the graphs hold captured collectives, so release
+        them before destroying the process group.
         """
-        if self._continuous_graph_state is None:
+        if self._continuous_graph_state is None and self._static_graph_state is None:
             return
         get_accelerator().synchronize()
         self._continuous_graph_state = None
+        self._static_graph_state = None
