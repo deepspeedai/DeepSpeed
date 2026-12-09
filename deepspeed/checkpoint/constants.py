@@ -12,6 +12,7 @@ Various symbolic constants used for model checkpointing
 OPTIMIZER_STATE_DICT = "optimizer_state_dict"
 FP32_GROUPS = "fp32_groups"
 FP32_FLAT_GROUPS = 'fp32_flat_groups'
+FP32_SUBGROUP_LAYOUT = 'fp32_subgroup_layout'
 
 BASE_OPTIMIZER_STATE = 'base_optimizer_state'
 BASE_OPTIMIZER_STATE_STEP = 'base_optimizer_state_step'

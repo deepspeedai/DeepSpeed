@@ -272,6 +272,22 @@ class TestNVMeCheckpointing(DistributedTest):
                 finally:
                     checkpoint['param_shapes'] = shapes
                     torch.save(checkpoint, model_path)
+                zero_path = target._get_zero_ckpt_name(checkpoint_dir, 'module-only')
+                zero_checkpoint = torch.load(zero_path, weights_only=False)
+                optimizer_state = zero_checkpoint['optimizer_state_dict']
+                layout = optimizer_state.pop('fp32_subgroup_layout')
+                try:
+                    # Checkpoints written before the layout was recorded still load.
+                    torch.save(zero_checkpoint, zero_path)
+                    target.load_checkpoint(checkpoint_dir, tag='module-only', load_module_only=True)
+                    # Swap files of equal size pass the size checks; the recorded layout must refuse them.
+                    optimizer_state['fp32_subgroup_layout'] = layout[1:] + layout[:1]
+                    torch.save(zero_checkpoint, zero_path)
+                    with pytest.raises(RuntimeError, match='subgroup 0'):
+                        target.load_checkpoint(checkpoint_dir, tag='module-only', load_module_only=True)
+                finally:
+                    optimizer_state['fp32_subgroup_layout'] = layout
+                    torch.save(zero_checkpoint, zero_path)
                 for param, before in zip(parameters, expected_masters):
                     torch.testing.assert_close(safe_get_full_fp32_param(param), before, rtol=0, atol=0)
             train_step(target, batches[0])
