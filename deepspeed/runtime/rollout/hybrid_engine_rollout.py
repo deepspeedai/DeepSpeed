@@ -23,7 +23,7 @@ import math
 import time
 from contextlib import contextmanager
 from copy import copy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from inspect import signature
 from typing import ClassVar, Dict, Optional, Set, Tuple
@@ -238,6 +238,17 @@ class _ForwardProfiler:
         return start.elapsed_time(end)
 
 
+class _RowBudgetStoppingCriteria:
+    """Finish each row of ``generate()`` once it has generated its own budget of tokens."""
+
+    def __init__(self, response_start, row_budgets):
+        self.response_start = response_start
+        self.row_budgets = row_budgets
+
+    def __call__(self, input_ids, scores, **kwargs):  # noqa: ARG002
+        return self.row_budgets.to(input_ids.device) <= input_ids.shape[1] - self.response_start
+
+
 class GlobalWorkRemaining:
     """Rendezvous a local work flag over a distributed process group."""
 
@@ -252,18 +263,25 @@ class GlobalWorkRemaining:
 
 
 class _GlobalEosStoppingCriteria:
-    """Stop all local sequences only after every rank has observed EOS."""
+    """Stop all local sequences only after every rank has finished each of its rows.
 
-    def __init__(self, response_start, eos_token_id, work_remaining):
+    A row finishes on an EOS id or, with ``row_budgets``, once it has generated its own budget.
+    """
+
+    def __init__(self, response_start, eos_token_id, work_remaining, row_budgets=None):
         self.response_start = response_start
-        self.eos_token_ids = torch.as_tensor(eos_token_id).flatten()
+        self.eos_token_ids = torch.as_tensor(eos_token_id if eos_token_id is not None else [],
+                                             dtype=torch.long).flatten()
         self.work_remaining = work_remaining
+        self.row_budgets = row_budgets
 
     def __call__(self, input_ids, scores, **kwargs):  # noqa: ARG002
         response_ids = input_ids[:, self.response_start:]
         eos_token_ids = self.eos_token_ids.to(device=input_ids.device, dtype=input_ids.dtype)
-        sequence_has_eos = (response_ids.unsqueeze(-1) == eos_token_ids).any(dim=-1).any(dim=-1)
-        local_work_remaining = (~sequence_has_eos).any().to(dtype=torch.int32)
+        row_finished = (response_ids.unsqueeze(-1) == eos_token_ids).any(dim=-1).any(dim=-1)
+        if self.row_budgets is not None:
+            row_finished |= self.row_budgets.to(input_ids.device) <= response_ids.shape[1]
+        local_work_remaining = (~row_finished).any().to(dtype=torch.int32)
         global_work_remaining = self.work_remaining(local_work_remaining)
         # This is a rank-global decision, so a scalar preserves the same
         # behavior for every local sequence and remains compatible with older
@@ -499,13 +517,45 @@ class HybridEngineRollout(RolloutEngine):
 
     @torch.no_grad()
     def generate(self, request: RolloutRequest, sampling: SamplingConfig) -> RolloutBatch:
+        """Generate a response for every prompt row.
+
+        ``sampling.max_new_tokens`` may give each prompt row its own limit. Continuous batching retires each row at
+        its limit. The static batch decodes up to the largest limit, as ``generate()`` does, and each row stops at its
+        own.
+        """
         self._check_log_prob_sampling(sampling)
+        sampling, row_budgets = self._get_row_budgets(request, sampling)
         # Once per call is enough: the ranks then run the same forwards and draw the same samples.
         self._sync_rng_across_tp()
         with _full_vocabulary_logits(self.engine.module):
             if self.continuous_batch_size is not None:
-                return self._generate_continuous(request, sampling, self.continuous_batch_size)
-            return self._generate_batched(request, sampling)
+                return self._generate_continuous(request, sampling, self.continuous_batch_size, row_budgets)
+            return self._generate_batched(request, sampling, row_budgets=row_budgets)
+
+    def _get_row_budgets(self, request, sampling):
+        """``sampling`` with ``max_new_tokens`` as the call's largest limit, and each prompt row's limit as a CPU
+        tensor, or ``None`` when every row has the call's limit."""
+        batch_size = request.prompt_ids.shape[0]
+        row_budgets = None
+        max_new_tokens = sampling.max_new_tokens
+        if isinstance(max_new_tokens, list):
+            if len(max_new_tokens) != batch_size:
+                raise ValueError(f"max_new_tokens has {len(max_new_tokens)} entries for {batch_size} prompt rows")
+            row_budgets = torch.tensor(max_new_tokens, dtype=torch.long)
+            max_new_tokens = int(row_budgets.max().item())
+        zero3_sync = self._zero3_work_remaining() if self.continuous_batch_size is None else None
+        if (zero3_sync is not None and dist.is_initialized()
+                and dist.get_world_size(group=zero3_sync.process_group) > 1):
+            # ZeRO-3 ranks run the same forwards, so they decode up to the same length, whether a rank passed one
+            # limit or one per row; a rank whose limit is raised still stops each row at its own.
+            largest = torch.tensor(max_new_tokens, device=get_accelerator().current_device_name())
+            dist.all_reduce(largest, op=dist.ReduceOp.MAX, group=zero3_sync.process_group)
+            if row_budgets is None and int(largest.item()) > max_new_tokens:
+                row_budgets = torch.full((batch_size, ), max_new_tokens, dtype=torch.long)
+            max_new_tokens = int(largest.item())
+        if max_new_tokens == sampling.max_new_tokens:
+            return sampling, row_budgets
+        return replace(sampling, max_new_tokens=max_new_tokens), row_budgets
 
     def _check_log_prob_sampling(self, sampling):
         """Reject sampling settings whose log-probs a training forward cannot reproduce."""
@@ -549,14 +599,20 @@ class HybridEngineRollout(RolloutEngine):
                        group=groups.get_tensor_model_parallel_group())
         accelerator.set_rng_state(state.cpu())
 
-    def _generation_kwargs(self, sampling, attention_mask, pad_token_id, module=None):
+    def _generation_kwargs(self, sampling, attention_mask, pad_token_id, module=None, row_budgets=None):
         zero3_sync = self._zero3_work_remaining()
         eos_token_ids = self._eos_token_ids()
         # A single id stays a scalar, as generate() and generation-config preparers received it before.
         eos_token_ids = eos_token_ids[0] if len(eos_token_ids) == 1 else (eos_token_ids or None)
         stopping_criteria = None
-        if zero3_sync is not None and eos_token_ids is not None:
-            stopping_criteria = [_GlobalEosStoppingCriteria(attention_mask.shape[1], eos_token_ids, zero3_sync)]
+        if zero3_sync is not None:
+            # Every rank installs the criterion, since it all-reduces each step: whether a rank has EOS ids or rows
+            # with smaller budgets must not decide whether it joins.
+            stopping_criteria = [
+                _GlobalEosStoppingCriteria(attention_mask.shape[1], eos_token_ids, zero3_sync, row_budgets)
+            ]
+        elif row_budgets is not None:
+            stopping_criteria = [_RowBudgetStoppingCriteria(attention_mask.shape[1], row_budgets)]
         kwargs = {
             "attention_mask": attention_mask,
             "max_new_tokens": sampling.max_new_tokens,
@@ -574,7 +630,7 @@ class HybridEngineRollout(RolloutEngine):
                 kwargs["use_model_defaults"] = False
         return kwargs
 
-    def _generate_batched(self, request, sampling, mask_padding=True):
+    def _generate_batched(self, request, sampling, mask_padding=True, row_budgets=None):
         device = request.prompt_ids.device
         B = request.prompt_ids.shape[0]
         n = sampling.n_samples_per_prompt
@@ -593,6 +649,10 @@ class HybridEngineRollout(RolloutEngine):
             accelerator = get_accelerator()
             accelerator.synchronize()
             profile_start = time.perf_counter()
+
+        # Each sample of a prompt shares its row's budget.
+        if row_budgets is not None:
+            row_budgets = row_budgets.to(device=device).repeat_interleave(n, dim=0)
 
         # Expand prompts for n samples per prompt
         if n > 1:
@@ -656,8 +716,11 @@ class HybridEngineRollout(RolloutEngine):
                 output_ids, log_probs = self._generate_graph(prompt_ids, prompt_attn, max_new_tokens, pad_token_id,
                                                              module, device, sampling)
             else:
-                generate_kwargs = self._generation_kwargs(sampling, prompt_attn, pad_token_id,
-                                                          module if self.adaptive_prefill else None)
+                generate_kwargs = self._generation_kwargs(sampling,
+                                                          prompt_attn,
+                                                          pad_token_id,
+                                                          module if self.adaptive_prefill else None,
+                                                          row_budgets=row_budgets)
                 recorder = None
                 if self.return_log_probs:
                     # output_scores would keep a [batch, vocab] tensor per step until generate() returns; the
@@ -689,6 +752,13 @@ class HybridEngineRollout(RolloutEngine):
             pad_token_id=pad_token_id,
             mask_padding=mask_padding,
         )
+        if row_budgets is not None:
+            # The batch decodes to its largest budget; each row keeps only its own.
+            beyond_budget = (torch.arange(output_ids.shape[1] - prompt_len, device=output_ids.device).unsqueeze(0)
+                             >= row_budgets.to(output_ids.device).unsqueeze(1))
+            if bool(beyond_budget.any()):
+                output_ids[:, prompt_len:].masked_fill_(beyond_budget, pad_token_id)
+                response_attn = response_attn.masked_fill(beyond_budget, 0)
 
         # Build attention mask: pad positions (both left padding from prompt
         # and right padding from EOS / shorter sequences) are 0.
@@ -751,12 +821,13 @@ class HybridEngineRollout(RolloutEngine):
         return rollout_batch
 
     @torch.no_grad()
-    def _generate_continuous(self, request, sampling, max_batch_size):
+    def _generate_continuous(self, request, sampling, max_batch_size, row_budgets=None):
         """Generate independent greedy requests in an experimental continuous batch.
 
         Continuous batching currently requires one prompt row per request and
         greedy decoding. Completed rows retire immediately and pending prompts
-        prefill into the released rows before the next decode step.
+        prefill into the released rows before the next decode step. Each row
+        retires at its entry of ``row_budgets`` when given.
         """
         profile = self._start_continuous_profile() if self.enable_profiling else None
         original_request = request
@@ -840,6 +911,12 @@ class HybridEngineRollout(RolloutEngine):
         else:
             prompt_lengths = dict.fromkeys(range(batch_size), request.prompt_ids.shape[1])
         prompt_len = max(prompt_lengths.values())
+        budgets = (row_budgets.tolist() if row_budgets is not None else [sampling.max_new_tokens] * batch_size)
+        max_positions = getattr(module.config, "max_position_embeddings", None)
+        if isinstance(max_positions, int):
+            # Positions come from each row's mask, so its attended prompt tokens count, not the padded width.
+            if any(int(effective_lengths[index]) + budgets[index] > max_positions for index in range(batch_size)):
+                raise ValueError("continuous batching request exceeds the model maximum position embeddings")
         if self.adaptive_prefill and self.prefill_max_tokens is not None and prompt_len > self.prefill_max_tokens:
             raise ValueError("a prompt exceeds the prefill token limit; increase the configured limit")
         if use_graph_capture:
@@ -850,14 +927,12 @@ class HybridEngineRollout(RolloutEngine):
                                                    requests,
                                                    sampling,
                                                    max_batch_size,
+                                                   budgets=budgets,
                                                    prompt_lengths=prompt_lengths,
                                                    generation_config=prepared_generation_config,
                                                    profile=profile)
 
-        max_positions = getattr(module.config, "max_position_embeddings", None)
-        if max_positions is not None:
-            if any(length + sampling.max_new_tokens > max_positions for length in prompt_lengths.values()):
-                raise ValueError("continuous batching request exceeds the model maximum position embeddings")
+        # Positions come from each row's mask, so the cache is storage and may be wider than any row's context.
         if self.continuous_cache_capacity is not None:
             if self.continuous_cache_capacity < prompt_len:
                 raise ValueError("continuous_cache_capacity must be at least the padded prompt length")
@@ -866,8 +941,6 @@ class HybridEngineRollout(RolloutEngine):
             max_cache_len = (prompt_len +
                              sampling.max_new_tokens if align_decode_fronts else self._estimate_continuous_cache_len(
                                  prompt_len, [sampling.max_new_tokens] * batch_size, max_batch_size))
-        if max_positions is not None and max_cache_len > max_positions:
-            raise ValueError("continuous batching cache exceeds the model maximum position embeddings")
         if getattr(module, "_supports_cache_class", None) is False:
             raise ValueError("continuous batching requires a model with cache-class support; use the default "
                              "generate() path or upgrade transformers")
@@ -896,7 +969,7 @@ class HybridEngineRollout(RolloutEngine):
                     use_batched = batched_cost <= bucket_cost + decode_cost
         if use_batched:
             # A bounded rollout with no pending rows can use the existing batch path.
-            output = self._generate_batched(request, sampling, mask_padding=False)
+            output = self._generate_batched(request, sampling, mask_padding=False, row_budgets=row_budgets)
             self._last_continuous_stats = None
             if self.enable_profiling:
                 total_ms = (self._profile_start(profile) - profile["start"]) * 1000
@@ -940,7 +1013,7 @@ class HybridEngineRollout(RolloutEngine):
                          if align_decode_fronts else range(len(requests)))
         for request_id in request_order:
             request = requests[request_id]
-            scheduler.submit(ContinuousBatchRequest(request_id))
+            scheduler.submit(ContinuousBatchRequest(request_id, max_new_tokens=budgets[request_id]))
             request_by_id[request_id] = request
             responses[request_id] = []
             response_log_probs[request_id] = []
@@ -1139,8 +1212,8 @@ class HybridEngineRollout(RolloutEngine):
         return output
 
     @torch.no_grad()
-    def _generate_continuous_graph(self, original_request, requests, sampling, max_batch_size, *, prompt_lengths,
-                                   generation_config, profile):
+    def _generate_continuous_graph(self, original_request, requests, sampling, max_batch_size, *, budgets,
+                                   prompt_lengths, generation_config, profile):
         """Run continuous decoding with a fixed-capacity graph.
 
         Scheduler slots stay attached to physical cache rows for their whole
@@ -1170,9 +1243,6 @@ class HybridEngineRollout(RolloutEngine):
         minimum_cache_len = prompt_len + sampling.max_new_tokens
         max_cache_len = (self.continuous_cache_capacity
                          if self.continuous_cache_capacity is not None else minimum_cache_len)
-        max_positions = getattr(module.config, "max_position_embeddings", None)
-        if max_positions is not None and max_cache_len > max_positions:
-            raise ValueError("continuous batching cache exceeds the model maximum position embeddings")
         model_dtype = next(module.parameters()).dtype
         selector = _TokenSelector(sampling, self._repetition_penalty(module, generation_config), max_batch_size,
                                   self.return_log_probs)
@@ -1182,7 +1252,7 @@ class HybridEngineRollout(RolloutEngine):
         # With return_log_probs, the log-prob of every token in responses, as [1, 1] tensors.
         response_log_probs = {}
         for request_id, request in enumerate(requests):
-            scheduler.submit(ContinuousBatchRequest(request_id))
+            scheduler.submit(ContinuousBatchRequest(request_id, max_new_tokens=budgets[request_id]))
             request_by_id[request_id] = request
             responses[request_id] = []
             response_log_probs[request_id] = []
@@ -2360,6 +2430,7 @@ class HybridEngineRollout(RolloutEngine):
     def _generate_graph(self, prompt_ids, prompt_attn, max_new_tokens, pad_token_id, module, device, sampling):
         """Decode with DeepSpeedStaticCache + graph capture, greedy or sampled per ``sampling``.
 
+        Every row decodes up to ``max_new_tokens``, as in ``generate()``; the caller cuts each row to its budget.
         Returns the prompt and response ids, and with ``return_log_probs`` the log-prob of each response token.
         """
         from transformers import StaticCache
@@ -2371,6 +2442,14 @@ class HybridEngineRollout(RolloutEngine):
         batch_size = prompt_ids.shape[0]
         prompt_len = prompt_ids.shape[1]
         max_len = prompt_len + max_new_tokens
+        text_config = getattr(module.config, "text_config", module.config)
+        max_positions = getattr(text_config, "max_position_embeddings", None)
+        if isinstance(max_positions, int) and max_len > max_positions:
+            # generate() warns, rather than fails, when a batch passes the model's maximum length; match it.
+            logger.warning_once(
+                "This is a friendly reminder - the current text generation call will exceed the model's predefined "
+                f"maximum length ({max_positions}). Depending on the model, you may observe exceptions, performance "
+                "degradation, or nothing at all.")
         eos_token_ids = self._eos_token_ids()
         eos_ids = torch.tensor(eos_token_ids, dtype=torch.long, device=device) if eos_token_ids else None
         model_dtype = next(module.parameters()).dtype

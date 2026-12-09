@@ -30,6 +30,7 @@ from deepspeed.runtime.rollout.hybrid_engine_rollout import (
     HybridEngineRollout,
     HybridEngineRolloutConfig,
     _GlobalEosStoppingCriteria,
+    _RowBudgetStoppingCriteria,
     _TokenSelector,
     _full_vocabulary_logits,
     _disable_autocast_weight_cache,
@@ -1924,6 +1925,7 @@ def test_zero3_generation_disables_native_synced_gpus(monkeypatch):
     engine.optimizer.dp_process_group = object()
     engine.module.generate.return_value = torch.tensor([[0, 1, 2, 5, 6], [0, 3, 4, 7, 8]])
     monkeypatch.setattr("deepspeed.runtime.rollout.hybrid_engine_rollout.dist.is_initialized", lambda: True)
+    monkeypatch.setattr("deepspeed.runtime.rollout.hybrid_engine_rollout.dist.get_world_size", lambda group: 1)
 
     HybridEngineRollout(engine, _make_tokenizer()).generate(_make_request(), _make_sampling())
 
@@ -3476,3 +3478,137 @@ def test_adaptive_profile_includes_route_planning_time(force_cb):
     assert profile["num_generated_tokens"] == result.attention_mask[:, 4:].sum().item()
     if force_cb:
         assert rollout.get_last_continuous_stats()["end_to_end_ms"] == pytest.approx(clock[0] * 1000)
+
+
+# -- per-row token budgets -----------------------------------------------
+
+
+@pytest.mark.parametrize("max_new_tokens, message", [
+    ([], "empty"),
+    ([1, 0], "positive integer"),
+    ([1, True], "positive integer"),
+    ([1, 2.0], "positive integer"),
+])
+def test_sampling_validates_row_budgets(max_new_tokens, message):
+    with pytest.raises(ValueError, match=message):
+        SamplingConfig(max_new_tokens=max_new_tokens)
+
+
+def test_generate_needs_one_budget_per_prompt_row():
+    rollout = HybridEngineRollout(_make_engine(), _make_tokenizer())
+
+    with pytest.raises(ValueError, match="1 entries for 2 prompt rows"):
+        rollout.generate(_make_request(), SamplingConfig(max_new_tokens=[3]))
+
+
+def test_static_generate_stops_each_row_at_its_budget():
+    engine = _make_engine()
+    engine.zero_optimization_partition_weights.return_value = False
+    engine.module.generate.return_value = torch.tensor([[0, 1, 2, 5, 0], [0, 1, 2, 5, 0], [0, 3, 4, 7, 8],
+                                                        [0, 3, 4, 7, 8]])
+    rollout = HybridEngineRollout(engine, _make_tokenizer())
+
+    rollout.generate(_make_request(), SamplingConfig(max_new_tokens=[1, 3], n_samples_per_prompt=2))
+
+    kwargs = engine.module.generate.call_args.kwargs
+    # The batch decodes to the largest budget, and the criterion finishes each sample at its prompt's budget.
+    assert kwargs["max_new_tokens"] == 3
+    criterion = kwargs["stopping_criteria"][0]
+    assert isinstance(criterion, _RowBudgetStoppingCriteria)
+    assert criterion.row_budgets.tolist() == [1, 1, 3, 3]
+
+
+def _budget_rollout(model, pad, continuous_batch_size=None, adaptive_prefill=False, align_decode_fronts=False):
+    return HybridEngineRollout(
+        SimpleNamespace(module=model), SimpleNamespace(pad_token_id=pad, eos_token_id=None),
+        HybridEngineRolloutConfig(continuous_batch_size=continuous_batch_size,
+                                  adaptive_prefill=adaptive_prefill,
+                                  align_decode_fronts=align_decode_fronts))
+
+
+@pytest.mark.parametrize("continuous_batch_size, adaptive_prefill", [(None, False), (2, False), (2, True)])
+def test_each_row_generates_its_own_budget(continuous_batch_size, adaptive_prefill):
+    model = _make_small_qwen()
+    device = next(model.parameters()).device
+    pad = 31
+    prompt = torch.tensor([[1, 4, 5, 6], [pad, pad, 4, 5], [2, 3, 4, 5]], device=device)
+    mask = prompt.ne(pad).long()
+    budgets = [2, 5, 1]
+    rollout = _budget_rollout(model, pad, continuous_batch_size, adaptive_prefill)
+
+    result = rollout.generate(RolloutRequest(prompt, mask), SamplingConfig(max_new_tokens=budgets, temperature=0))
+
+    prompt_len = prompt.shape[1]
+    for row, budget in enumerate(budgets):
+        response_mask = result.attention_mask[row, prompt_len:]
+        assert response_mask.sum().item() == budget
+        assert not response_mask[budget:].any()
+        with torch.no_grad():
+            expected = model.generate(prompt[row:row + 1, mask[row].bool()],
+                                      max_new_tokens=budget,
+                                      do_sample=False,
+                                      pad_token_id=pad)[0, -budget:]
+        assert result.input_ids[row, prompt_len:prompt_len + budget].tolist() == expected.tolist()
+    assert torch.equal(result.input_ids[:, :prompt_len], prompt)
+
+
+@pytest.mark.parametrize("align_decode_fronts", [False, True])
+def test_continuous_rows_that_each_fit_share_a_wider_cache(align_decode_fronts):
+    # Each row fits in 16 positions on its own, but the longest prompt plus the largest budget (14 + 8) does not.
+    model = _make_small_qwen(max_position_embeddings=16)
+    device = next(model.parameters()).device
+    pad = 31
+    prompt = torch.full((2, 14), pad, device=device)
+    prompt[0, -2:] = torch.tensor([1, 4])
+    prompt[1] = torch.arange(1, 15)
+    mask = prompt.ne(pad).long()
+    rollout = _budget_rollout(model, pad, continuous_batch_size=2, align_decode_fronts=align_decode_fronts)
+
+    result = rollout.generate(RolloutRequest(prompt, mask), SamplingConfig(max_new_tokens=[8, 2], temperature=0))
+
+    assert result.attention_mask[:, 14:].sum(dim=1).tolist() == [8, 2]
+
+
+def test_zero3_ranks_join_the_stopping_rendezvous_without_eos_ids(monkeypatch):
+    # The criterion all-reduces each step, so a rank must install it whatever its EOS ids or row budgets are.
+    engine = _make_engine()
+    engine.zero_optimization_partition_weights.return_value = True
+    engine.optimizer.dp_process_group = object()
+    engine.module.generate.return_value = torch.tensor([[0, 1, 2, 5, 6], [0, 3, 4, 7, 8]])
+    monkeypatch.setattr("deepspeed.runtime.rollout.hybrid_engine_rollout.dist.is_initialized", lambda: True)
+    monkeypatch.setattr("deepspeed.runtime.rollout.hybrid_engine_rollout.dist.get_world_size", lambda group: 1)
+
+    HybridEngineRollout(engine, SimpleNamespace(pad_token_id=0,
+                                                eos_token_id=None)).generate(_make_request(), _make_sampling())
+
+    assert isinstance(engine.module.generate.call_args.kwargs["stopping_criteria"][0], _GlobalEosStoppingCriteria)
+
+
+@pytest.mark.parametrize("max_new_tokens, expected_budgets", [(2, [2, 2]), ([1, 2], [1, 2])])
+def test_zero3_ranks_agree_on_the_decode_length(monkeypatch, max_new_tokens, expected_budgets):
+    # Another rank's largest limit is 5: this rank decodes as far, and its rows still stop at their own limits.
+    engine = _make_engine()
+    engine.zero_optimization_partition_weights.return_value = True
+    engine.optimizer.dp_process_group = object()
+    engine.module.generate.return_value = torch.tensor([[0, 1, 2, 5, 6], [0, 3, 4, 7, 8]])
+    monkeypatch.setattr("deepspeed.runtime.rollout.hybrid_engine_rollout.dist.is_initialized", lambda: True)
+    monkeypatch.setattr("deepspeed.runtime.rollout.hybrid_engine_rollout.dist.get_world_size", lambda group: 2)
+    monkeypatch.setattr("deepspeed.runtime.rollout.hybrid_engine_rollout.dist.all_reduce",
+                        lambda tensor, op=None, group=None: tensor.fill_(max(int(tensor), 5)))
+
+    HybridEngineRollout(engine, _make_tokenizer()).generate(_make_request(),
+                                                            SamplingConfig(max_new_tokens=max_new_tokens))
+
+    kwargs = engine.module.generate.call_args.kwargs
+    assert kwargs["max_new_tokens"] == 5
+    assert kwargs["stopping_criteria"][0].row_budgets.tolist() == expected_budgets
+
+
+def test_zero3_stopping_counts_each_rows_budget():
+    criterion = _GlobalEosStoppingCriteria(response_start=2,
+                                           eos_token_id=None,
+                                           work_remaining=lambda local: bool(local),
+                                           row_budgets=torch.tensor([1, 3]))
+
+    assert criterion(torch.ones((2, 3), dtype=torch.long), None) is False
+    assert criterion(torch.ones((2, 5), dtype=torch.long), None) is True

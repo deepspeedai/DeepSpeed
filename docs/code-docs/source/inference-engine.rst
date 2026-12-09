@@ -35,6 +35,23 @@ generates. Its earlier name, ``student_engine``, still works and emits a
 ``use_graph_capture``, which ``RolloutConfig`` used to hold, are set on the
 backend's config.
 
+HybridEngine Rollout Token Budgets
+----------------------------------
+
+``SamplingConfig.max_new_tokens`` is either one integer for every row or a list
+with one positive integer per prompt row of the request; every sample of a
+prompt shares its row's limit. A multi-turn loop passes each row's remaining
+budget.
+
+Continuous batching retires each row at its own limit and frees its slot. The
+static path decodes the whole batch up to the largest limit, as
+``generate()`` does: a stopping criterion finishes each row at its own limit,
+and the response is cut to it. A row may therefore still be forwarded past its
+limit within the call. Like ``generate()``, the static graph path only warns
+when the padded prompt plus the largest limit passes
+``max_position_embeddings``; continuous batching checks each row's prompt plus
+its own limit.
+
 HybridEngine Rollout Log-Probabilities
 --------------------------------------
 

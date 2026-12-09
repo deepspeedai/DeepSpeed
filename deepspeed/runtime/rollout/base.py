@@ -10,7 +10,7 @@ ABC. This keeps engine-specific concerns out of the trainer loop.
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Optional
+from typing import List, Optional, Union
 
 import torch
 
@@ -29,14 +29,26 @@ class RolloutConfig:
 class SamplingConfig:
     """Sampling knobs that the trainer passes to ``generate`` each step.
 
-    ``top_k <= 0`` disables top-k filtering.
+    ``top_k <= 0`` disables top-k filtering. ``max_new_tokens`` is one limit for
+    every row, or a list with one limit per prompt row of the request; every
+    sample of a prompt gets its row's limit.
     """
 
-    max_new_tokens: int
+    max_new_tokens: Union[int, List[int]]
     temperature: float = 1.0
     top_p: float = 1.0
     top_k: int = -1
     n_samples_per_prompt: int = 1
+
+    def __post_init__(self) -> None:
+        if isinstance(self.max_new_tokens, (list, tuple)):
+            if not self.max_new_tokens:
+                raise ValueError("max_new_tokens must not be an empty list")
+            if not all(
+                    isinstance(limit, int) and not isinstance(limit, bool) and limit > 0
+                    for limit in self.max_new_tokens):
+                raise ValueError("every max_new_tokens entry must be a positive integer")
+            self.max_new_tokens = list(self.max_new_tokens)
 
 
 @dataclass
