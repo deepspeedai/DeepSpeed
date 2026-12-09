@@ -855,11 +855,6 @@ def symm_mem_rendezvous(buffer, group=None):
     return cdb.symm_mem_rendezvous(buffer, group)
 
 
-def symm_mem_has_puts() -> bool:
-    global cdb
-    return bool(cdb.symm_mem_has_puts()) if cdb is not None and hasattr(cdb, 'symm_mem_has_puts') else False
-
-
 def symm_mem_handle_at(buffer, byte_offset: int, nbytes: int, group=None):
     global cdb
     if not hasattr(cdb, 'symm_mem_handle_at'):

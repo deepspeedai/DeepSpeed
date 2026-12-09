@@ -263,6 +263,10 @@ class CUDA_Accelerator(DeepSpeedAccelerator):
     def communication_backend_name(self):
         return self._communication_backend_name
 
+    def symmetric_memory_backend_name(self):
+        # NCCL is the only torch symmetric-memory backend that reaches another host today.
+        return 'NCCL'
+
     def is_triton_supported(self):
         if not self.is_available():
             return False

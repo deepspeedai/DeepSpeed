@@ -694,14 +694,6 @@ class TorchBackend(Backend):
         group = group if group is not None else torch.distributed.group.WORLD
         return symm_mem.rendezvous(buffer, group.group_name)
 
-    def symm_mem_has_puts(self):
-        """Whether this torch build exposes symmetric-memory put and signal operations."""
-        try:
-            import torch.distributed._symmetric_memory as symm_mem
-        except ImportError:
-            return False
-        return hasattr(symm_mem, 'put_signal') and hasattr(symm_mem, 'wait_signal')
-
     def symm_mem_handle_at(self, buffer, byte_offset, nbytes, group=None):
         """A handle for ``nbytes`` at ``byte_offset`` of a rendezvoused ``buffer``, made by this process alone.
 
@@ -718,8 +710,8 @@ class TorchBackend(Backend):
         """For each ``(source, handle, peer)``, write ``source``, which lies in a rendezvoused buffer, to
         ``peer`` at ``handle``'s offset, then raise one signal at ``peer``; ordered on the current stream.
 
-        The puts are issued as one NCCL group, so NCCL drives them to all peers at once instead of one
-        after another.
+        The puts are issued as one communicator group, so the backend drives them to all peers at once
+        instead of one after another.
         """
         import torch.distributed._symmetric_memory as symm_mem
         group = group if group is not None else torch.distributed.group.WORLD

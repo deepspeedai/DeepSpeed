@@ -125,12 +125,13 @@ class TransferWindow:
     refused on every process. A failure inside the rendezvous itself is not, and leaves the other
     processes waiting.
 
-    A group whose processes are on more than one host needs CUDA: the window is then allocated with torch's
-    NCCL symmetric-memory backend, which is process-wide, so it must be the first symmetric memory the
-    process allocates. NCCL then reports which windows each process maps, which may span hosts that share
+    A group whose processes are on more than one host needs an accelerator with a symmetric-memory
+    backend: the window is then allocated with torch's symmetric memory under the accelerator's backend,
+    which is process-wide, so it must be the first symmetric memory the process allocates. The backend
+    then reports which windows each process maps, which may span hosts that share
     an NVLink domain; ``hosts`` names, per process, the first process of its domain. ``direction`` does not
     apply between domains: their operations are staged, unless ``puts`` lets the source put packed regions
-    straight into the target's window. A process's puts go out as one NCCL group, yet staging, which sends
+    straight into the target's window. A process's puts go out as one communicator group, yet staging, which sends
     to all peers at once too, still won on two 8-GPU hosts when every process sent to all eight of the
     other host; puts won when each process sent to one peer or many small parameters. With ``pack_bytes``
     and ``puts=True``, operations between hosts that cannot be put as they lie -- strided, or outside a
@@ -226,15 +227,13 @@ class TransferWindow:
         pool, failure = None, None
         try:
             if len(set(self.hosts)) > 1:
-                if get_accelerator().device_name() != 'cuda':
-                    raise AffineTransferExecutionError('a window across hosts needs CUDA, whose NCCL puts reach them')
-                backend = 'NCCL'
-                has_puts = dist.symm_mem_has_puts()
-                if puts is True and not has_puts:
-                    raise RuntimeError(
-                        f'NCCL symmetric-memory puts need a newer torch. Current version: {torch.__version__}')
-                if puts == 'auto' and not has_puts:
-                    effective_puts = False
+                # The accelerator names the backend (and whether it has one); DeepSpeed does not guess
+                # from the device name, so another accelerator that implements cross-host symmetric
+                # memory needs no gate change here.
+                backend = get_accelerator().symmetric_memory_backend_name()
+                if backend is None:
+                    raise AffineTransferExecutionError(
+                        'a window across hosts needs a symmetric-memory backend this accelerator does not provide')
             pool = (dist.symm_mem_empty(self.nbytes, torch.uint8) if backend is None else dist.symm_mem_empty(
                 self.nbytes, torch.uint8, backend))
         except Exception as caught:
@@ -250,9 +249,33 @@ class TransferWindow:
         elif pool is None:
             raise AffineTransferExecutionError(
                 'a process could not allocate the window; no window was built') from failure
-        self.puts = effective_puts
         self.pool = pool
         self._handle = dist.symm_mem_rendezvous(pool, group)
+        self.puts_degraded_reason = None
+        if backend is not None and puts is not False:
+            # Whether puts work is left to put_signal itself, not guessed from torch's API surface:
+            # every process puts one scratch byte into its neighbour's window and waits for its
+            # predecessor's, so the probe is symmetric and a torch whose puts are absent or broken
+            # refuses (puts=True) or degrades collectively ('auto') instead of failing later, mid-transfer.
+            probe_error = None
+            try:
+                scratch = pool[0:1]
+                landing = dist.symm_mem_handle_at(pool, 0, 1, group)
+                dist.symm_mem_put_signals([(scratch, landing, (rank + 1) % world_size)])
+                dist.symm_mem_wait_signal(landing, (rank - 1) % world_size)
+            except Exception as caught:
+                probe_error = caught
+            if initialized and world_size > 1:
+                failed = torch.tensor([int(probe_error is not None)], dtype=torch.int64, device=device)
+                everyone = torch.empty((world_size, 1), dtype=torch.int64, device=device)
+                dist.all_gather(list(everyone.unbind(0)), failed, group=group)
+                if not everyone.all().item():
+                    if puts is True:
+                        raise AffineTransferExecutionError(
+                            'symmetric-memory puts do not work with this torch; no window was built') from probe_error
+                    effective_puts = False
+                    self.puts_degraded_reason = str(probe_error)
+        self.puts = effective_puts
         if backend is not None:
             mapped = [None] * world_size
             dist.all_gather_object(mapped, tuple(dist.symm_mem_mapped_peers(self._handle)), group=group)
@@ -318,7 +341,7 @@ class TransferWindow:
 
     def put_all(self, puts: Iterable[Tuple[int, object, torch.Tensor]]) -> None:
         """For each ``(process, target, source)``, write ``source``, which lies in this window, at ``target``
-        of ``process``, which counts one signal; all of them as one NCCL group."""
+        of ``process``, which counts one signal; all of them as one communicator group."""
         import deepspeed.comm as dist
         dist.symm_mem_put_signals(((source, target, process) for process, target, source in puts), self.group)
 

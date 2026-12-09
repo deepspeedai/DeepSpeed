@@ -1044,20 +1044,29 @@ class TestWindowAcrossHosts(DistributedTest):
             pytest.skip('a window across hosts needs CUDA')
         _join_transfer_group()
         dtype, rank = torch.bfloat16, dist.get_rank()
+
+        # A torch whose puts are absent or broken: the construction probe exercises put_signal itself,
+        # so puts=True refuses everywhere with the probe error chained, 'auto' degrades collectively
+        # with the reason recorded on the window, and staged windows never probe.
+        def no_puts(*args, **kwargs):
+            raise RuntimeError('this torch has no working symmetric-memory puts')
+
         with mock.patch('deepspeed.checkpoint.affine_transfer_executor.socket.gethostname',
-                        return_value=f'host{rank // 2}'), mock.patch('deepspeed.comm.symm_mem_mapped_peers',
-                                                                     return_value=[
-                                                                         rank // 2 * 2, rank // 2 * 2 + 1
-                                                                     ]), mock.patch('deepspeed.comm.symm_mem_has_puts',
-                                                                                    return_value=False):
-            with pytest.raises(AffineTransferExecutionError, match='could not allocate the window') as refused:
+                        return_value=f'host{rank // 2}'), mock.patch(
+                            'deepspeed.comm.symm_mem_mapped_peers',
+                            return_value=[rank // 2 * 2,
+                                          rank // 2 * 2 + 1]), mock.patch('deepspeed.comm.symm_mem_put_signals',
+                                                                          side_effect=no_puts):
+            with pytest.raises(AffineTransferExecutionError,
+                               match='symmetric-memory puts do not work with this torch') as refused:
                 TransferWindow(1 << 20, puts=True)
-            assert 'newer torch' in str(refused.value.__cause__)
+            assert 'no working symmetric-memory puts' in str(refused.value.__cause__)
 
             staged_window = TransferWindow(1 << 20, puts=False)
             auto_window = TransferWindow(1 << 20, puts='auto')
         assert staged_window.puts is False
         assert auto_window.puts is False
+        assert 'no working symmetric-memory puts' in auto_window.puts_degraded_reason
         rows = contiguous_split_map((16, 16), [4] * 4, 0)
         shifted = TransferEndpoints({location: location
                                      for location in range(4)},
