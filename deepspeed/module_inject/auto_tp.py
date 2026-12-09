@@ -536,7 +536,11 @@ class AutoTP():
 
         This method uses TPLayerSpec to determine how to partition the layer.
         """
-        if getattr(child, "replaced", False) == True or isinstance(child, TensorParallel_Layer):
+        if getattr(child, "replaced", False) == True:
+            return child
+        if isinstance(child, TensorParallel_Layer) and child.mp_group is not None and child.tp_world_size > 1:
+            # Already sharded, over a group the engine checks against its own. A layer without one, such as
+            # LinearLayer.from_weights, holds the full weight and follows the rules.
             return child
 
         if self._is_vocab_parallel_lm_head(child, name):

@@ -1471,8 +1471,9 @@ class HybridEngineRollout(RolloutEngine):
     def _capture_groups(self, module=None):
         """The tensor-parallel groups whose collectives a decode forward runs."""
         capture_groups = []
-        autotp_size = self._configured_autotp_size()
-        if isinstance(autotp_size, int) and autotp_size > 1:
+        # The group _sync_rng_across_tp shares the random state over, found the same way, so that its ranks
+        # agree whether to capture.
+        if self._tensor_parallel_size() > 1:
             capture_groups.append(self._tensor_parallel_groups().get_tensor_model_parallel_group())
         # DeepSpeedHybridEngine with inference_tp_size > 1 shards the inference
         # containers over its own mp_group, separate from the AutoTP group.

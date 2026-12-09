@@ -43,9 +43,7 @@ def _validate_same_tp_model_init_args(existing_args, tp_size, dtype, tp_group, d
     if (existing_group is None) != (tp_group is None):
         raise ValueError("Conflicting tp_model_init arguments detected across multiple calls.")
 
-    existing_group_size = tp_group_world_size(existing_group, dist_module)
-    new_group_size = tp_group_world_size(tp_group, dist_module)
-    if existing_group_size != new_group_size:
+    if _tp_group_ranks(existing_group, dist_module) != _tp_group_ranks(tp_group, dist_module):
         raise ValueError("Conflicting tp_model_init arguments detected across multiple calls.")
 
 
@@ -78,6 +76,14 @@ def tp_group_world_size(tp_group, dist_module):
     return dist_module.get_world_size(group=tp_group)
 
 
+def _tp_group_ranks(tp_group, dist_module):
+    group_size = tp_group_world_size(tp_group, dist_module)
+    if group_size is None or group_size < 0:
+        # No group, or this rank is not a member of it.
+        return group_size
+    return [dist_module.get_global_rank(tp_group, group_rank) for group_rank in range(group_size)]
+
+
 def infer_config_dtype(config_dict: dict) -> Optional[torch.dtype]:
     bf16_config = config_dict.get("bf16", {})
     if isinstance(bf16_config, dict) and bf16_config.get("enabled", False):
@@ -88,17 +94,56 @@ def infer_config_dtype(config_dict: dict) -> Optional[torch.dtype]:
     return None
 
 
-def _find_tp_model_init_args(model):
+def _find_tp_model_init_args(model, dist_module):
+    """Return the tp_model_init arguments recorded for ``model``, and an error if its submodules were given
+    different ones."""
+    found_args = None
     if isinstance(model, torch.nn.Module):
         for module in model.modules():
             args = module.__dict__.get("_ds_tp_model_init_args")
-            if args is not None:
-                return args
-    return _TP_MODEL_INIT_ARGS
+            if args is None:
+                continue
+            if found_args is None:
+                found_args = args
+                continue
+            try:
+                _validate_same_tp_model_init_args(found_args, args["tp_size"], args["dtype"], args["tp_group"],
+                                                  dist_module)
+            except ValueError:
+                return found_args, "The model's submodules were given conflicting tp_model_init arguments."
+    if found_args is None:
+        return _TP_MODEL_INIT_ARGS, None
+    return found_args, None
 
 
 def merge_tp_model_init_into_config(config_dict: dict, mpu, mesh_param, dist_module, model=None, args=None):
-    recorded_args = _find_tp_model_init_args(model)
+    recorded_args, record_error = _find_tp_model_init_args(model, dist_module)
+    size_mismatch = False
+    if recorded_args is not None:
+        tp_group_size = tp_group_world_size(recorded_args["tp_group"], dist_module)
+        size_mismatch = tp_group_size is not None and tp_group_size != recorded_args["tp_size"]
+    if mpu is None and dist_module is not None and hasattr(dist_module, "is_initialized") \
+            and dist_module.is_initialized() and hasattr(dist_module, "all_reduce"):
+        # Every rank takes part whether or not it found a record, so that a rank which did not cannot leave the
+        # others waiting in a collective.
+        from deepspeed.accelerator import get_accelerator
+        local_rank_env = os.environ.get("LOCAL_RANK", os.environ.get("OMPI_COMM_WORLD_LOCAL_RANK"))
+        arg_device_rank = getattr(args, "device_rank", None)
+        device_rank = (arg_device_rank if arg_device_rank is not None else
+                       (int(local_rank_env) if local_rank_env is not None else -1))
+        if get_accelerator().is_available() and device_rank >= 0:
+            get_accelerator().set_device(device_rank)
+        local_flags = [recorded_args is not None, recorded_args is None, record_error is not None, size_mismatch]
+        flags = torch.tensor([int(flag) for flag in local_flags], device=get_accelerator().current_device_name())
+        dist_module.all_reduce(flags, op=dist_module.ReduceOp.MAX)
+        any_recorded, any_unrecorded, any_record_error, size_mismatch = (bool(flag) for flag in flags.tolist())
+        if any_recorded and any_unrecorded:
+            raise ValueError("tp_model_init was applied to the model on some ranks but not on others.")
+        if any_record_error:
+            raise ValueError(record_error or "The model's submodules were given conflicting tp_model_init "
+                             "arguments on another rank.")
+    elif record_error is not None:
+        raise ValueError(record_error)
     if recorded_args is None:
         return
 
@@ -148,26 +193,12 @@ def merge_tp_model_init_into_config(config_dict: dict, mpu, mesh_param, dist_mod
     if config_tp_size is None:
         tp_config["tp_size"] = tp_size
 
-    tp_group_size = tp_group_world_size(tp_group, dist_module)
     if tp_group is not None:
         config_tp_group = tp_config.get("tp_group")
         if config_tp_group is not None and config_tp_group is not tp_group:
             raise ValueError("Conflicting tensor_parallel.tp.tp_group in config and tp_model_init.")
         tp_config["tp_group"] = tp_group
 
-    size_mismatch = tp_group is not None and tp_group_size is not None and tp_group_size != tp_size
-    if mpu is None and dist_module is not None and hasattr(dist_module, "is_initialized") \
-            and dist_module.is_initialized() and hasattr(dist_module, "all_reduce"):
-        from deepspeed.accelerator import get_accelerator
-        local_rank_env = os.environ.get("LOCAL_RANK", os.environ.get("OMPI_COMM_WORLD_LOCAL_RANK"))
-        arg_device_rank = getattr(args, "device_rank", None)
-        device_rank = (arg_device_rank if arg_device_rank is not None else
-                       (int(local_rank_env) if local_rank_env is not None else -1))
-        if get_accelerator().is_available() and device_rank >= 0:
-            get_accelerator().set_device(device_rank)
-        flag = torch.tensor([int(size_mismatch)], device=get_accelerator().current_device_name())
-        dist_module.all_reduce(flag, op=dist_module.ReduceOp.MAX)
-        size_mismatch = bool(flag.item())
     if size_mismatch:
         raise ValueError(f"tp_model_init tp_size ({tp_size}) does not match tp_group size ({tp_group_size}).")
 
