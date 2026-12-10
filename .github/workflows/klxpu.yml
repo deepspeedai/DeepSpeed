@@ -20,7 +20,7 @@ jobs:
     runs-on: [self-hosted, klxpu]
     timeout-minutes: 150
     container:
-      image: iregistry.baidu-int.com/xpu/klxpu-deepspeed:latest
+      image: hub.kunlunxin.com/public/klxpu-deepspeed:latest
       options: >-
         --privileged --ipc=host --cap-add=ALL
         --device /dev/xpuctrl
