@@ -13,6 +13,7 @@ import glob
 import pickle
 import re
 import zipfile
+from concurrent.futures import ProcessPoolExecutor
 
 import torch
 from . import aio_io
@@ -294,7 +295,8 @@ _ZERO12_JOB = None
 
 
 def _exit_on_sigterm():
-    """Make ``Pool.terminate()`` (SIGTERM) unwind the worker instead of killing it outright.
+    """Make SIGTERM unwind the worker instead of killing it outright: a ``ProcessPoolExecutor`` that loses a worker
+    terminates the others.
 
     A worker killed while it loads the async_io op leaves torch's extension lock behind, and every later load of the op
     waits for that lock forever. Unwinding runs torch's ``finally`` that releases the lock.
@@ -615,9 +617,12 @@ def prestart_zero12_pool(expert_param_info, slice_shapes, dp_degree, num_workers
     import multiprocessing
     ctx = multiprocessing.get_context("spawn")
     barrier = ctx.Barrier(num_workers)
-    pool = ctx.Pool(num_workers,
-                    initializer=_init_phase_worker,
-                    initargs=(barrier, num_workers, aio_par, nbytes, dp_degree, aio_io.settings()))
+    pool = ProcessPoolExecutor(num_workers,
+                               mp_context=ctx,
+                               initializer=_init_phase_worker,
+                               initargs=(barrier, num_workers, aio_par, nbytes, dp_degree, aio_io.settings()))
+    for _ in range(num_workers):  # the executor starts a worker for each task that finds none idle
+        pool.submit(int)
     _PRESTARTED = (pool, barrier, num_workers, aio_par)
     atexit.register(_stop_prestarted)
     print(
@@ -627,15 +632,13 @@ def prestart_zero12_pool(expert_param_info, slice_shapes, dp_degree, num_workers
 
 
 def _stop_prestarted():
-    """Stop the early pool once its workers have finished their initializers: ``close()`` lets a worker that is still
-    loading the async_io op finish (see ``_exit_on_sigterm``), and stops the pool from replacing workers whose
-    initializer failed."""
+    """Stop the early pool once its workers have finished their initializers, so that none is stopped while it loads
+    the async_io op (see ``_exit_on_sigterm``)."""
     global _PRESTARTED
     if _PRESTARTED is not None:
         pool = _PRESTARTED[0]
         _PRESTARTED = None
-        pool.close()
-        pool.join()
+        pool.shutdown(wait=True)
 
 
 def _stacked_bytes(metadata, local_shape):
@@ -750,20 +753,19 @@ def _consolidate_zero12_phased(work, args, aio_par, num_workers, slice_shapes):
     tasks = [(i, dict(work), args) for i in range(num_workers)]
     if _PRESTARTED is not None and _PRESTARTED[2:] == (num_workers, aio_par):
         pool, _PRESTARTED = _PRESTARTED[0], None
-        try:
-            pool.map(_phased_worker, tasks, chunksize=1)
-        finally:
-            # map() returns at the first failed task, while other workers may still be in their initializer.
-            pool.close()
-            pool.join()
-        return
-    _stop_prestarted()
-    ctx = multiprocessing.get_context("spawn")
-    barrier = ctx.Barrier(num_workers)
-    with ctx.Pool(num_workers,
-                  initializer=_init_phase_worker,
-                  initargs=(barrier, num_workers, aio_par, 0, 0, aio_io.settings())) as pool:
-        pool.map(_phased_worker, tasks, chunksize=1)
+    else:
+        _stop_prestarted()
+        ctx = multiprocessing.get_context("spawn")
+        barrier = ctx.Barrier(num_workers)
+        pool = ProcessPoolExecutor(num_workers,
+                                   mp_context=ctx,
+                                   initializer=_init_phase_worker,
+                                   initargs=(barrier, num_workers, aio_par, 0, 0, aio_io.settings()))
+    # Each task waits at the barrier for the others, so the workers take one each. A worker that dies breaks the
+    # executor, which then terminates the others and raises; the caller redoes the stage without phases.
+    with pool:
+        for _ in pool.map(_phased_worker, tasks):
+            pass
 
 
 def consolidate_autoep_zero12_expert_states(temp_dir,
@@ -810,12 +812,14 @@ def consolidate_autoep_zero12_expert_states(temp_dir,
     # Each weight reads its own fragments and writes its own files, so workers share nothing. Workers are spawned,
     # not forked: this process has already run multi-threaded torch ops and thread pools, and a forked child that
     # enters OpenMP can wait forever for threads that were not copied. The arguments reach each worker once, through
-    # its initializer; only the weight's name travels per task.
+    # its initializer; only the weight's name travels per task. A worker that dies (or whose initializer raises) breaks
+    # the executor, which raises instead of starting another.
     import multiprocessing
-    with multiprocessing.get_context("spawn").Pool(num_workers,
-                                                   initializer=_init_zero12_worker,
-                                                   initargs=(dict(work), args, aio_par, aio_io.settings())) as pool:
-        for _ in pool.imap_unordered(_consolidate_zero12_worker, [name for name, _ in work]):
+    with ProcessPoolExecutor(num_workers,
+                             mp_context=multiprocessing.get_context("spawn"),
+                             initializer=_init_zero12_worker,
+                             initargs=(dict(work), args, aio_par, aio_io.settings())) as pool:
+        for _ in pool.map(_consolidate_zero12_worker, [name for name, _ in work]):
             pass
 
 

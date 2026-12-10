@@ -6,6 +6,7 @@
 import multiprocessing
 import os
 import time
+from concurrent.futures import ProcessPoolExecutor
 
 from deepspeed.checkpoint import autoep_universal
 
@@ -35,7 +36,9 @@ def _hold_until_terminated(marker_dir):
 
 def _prestart(monkeypatch, num_workers, initializer, initargs=()):
     ctx = multiprocessing.get_context("spawn")
-    pool = ctx.Pool(num_workers, initializer=initializer, initargs=initargs)
+    pool = ProcessPoolExecutor(num_workers, mp_context=ctx, initializer=initializer, initargs=initargs)
+    for _ in range(num_workers):  # the executor starts a worker for each task that finds none idle
+        pool.submit(int)
     monkeypatch.setattr(autoep_universal, "_PRESTARTED", (pool, ctx.Barrier(num_workers), num_workers, None))
 
 

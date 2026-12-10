@@ -8,6 +8,7 @@ import resource
 import subprocess
 import sys
 from collections import OrderedDict
+from concurrent.futures.process import BrokenProcessPool
 from types import SimpleNamespace
 
 import pytest
@@ -21,8 +22,8 @@ from deepspeed.checkpoint.constants import (AUTOEP_LAYERS_KEY, BASE_OPTIMIZER_ST
                                             PARTITION_COUNT, SINGLE_PARTITION_OF_FP32_GROUPS,
                                             UNIVERSAL_CHECKPOINT_INFO, UNIVERSAL_CHECKPOINT_VERSION_KEY,
                                             UNIVERSAL_CHECKPOINT_VERSION_VALUE, ZERO_STAGE)
-from deepspeed.checkpoint.autoep_universal import (_load_zero12_fragment, get_autoep_zero12_expert_param_info,
-                                                   prestart_zero12_pool)
+from deepspeed.checkpoint.autoep_universal import (_load_zero12_fragment, consolidate_autoep_zero12_expert_states,
+                                                   get_autoep_zero12_expert_param_info, prestart_zero12_pool)
 from deepspeed.checkpoint.ds_to_universal import _load_fragments
 from deepspeed.checkpoint.ds_to_universal import main as convert_to_universal
 from deepspeed.io import FastFileReader, FastFileWriter, FastFileWriterConfig
@@ -464,6 +465,25 @@ def test_conversion_that_cannot_lock_buffers_after_the_probe_writes_the_same_uni
 
     assert aio_io.enabled()
     assert _contents(out_dir) == deepnvme_conversion
+
+
+def test_expert_consolidation_raises_when_its_workers_die(tmp_path, monkeypatch):
+    """Here every worker's initializer raises; a worker can also be killed, e.g. for memory. multiprocessing.Pool
+    started a new worker for each one that died and waited forever for the tasks lost with them."""
+    bad_settings = dict(aio_io.settings(), block_size=0)
+    monkeypatch.setattr(aio_io, "settings", lambda: bad_settings)
+    info = get_autoep_zero12_expert_param_info(AUTOEP_LAYERS)
+    slice_shapes = {name: (LOCAL_EXPERTS, *EXPERT_SHAPE) for name in info}
+
+    with pytest.raises(BrokenProcessPool):
+        consolidate_autoep_zero12_expert_states(str(tmp_path),
+                                                str(tmp_path),
+                                                info,
+                                                slice_shapes,
+                                                DP,
+                                                1,
+                                                False,
+                                                num_workers=2)
 
 
 def test_torch_path_does_not_read_a_pointer_file_through_deepnvme(tmp_path, monkeypatch):
