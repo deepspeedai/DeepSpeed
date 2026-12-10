@@ -55,6 +55,7 @@ from .constants import (
     FOLDING_PARAM_FAMILIES,
 )
 from .autoep_affine import autoep_metadata_to_affine_map, validate_autoep_placement_descriptor
+from .utils import torch_load_mmap
 
 
 def make_folding_metadata(*,
@@ -565,7 +566,7 @@ def _load_keys(path):
                     return _StubTensorUnpickler(f).load()
     except Exception:  # anything unusual gets the full load, which reports real problems
         pass
-    return torch.load(path, map_location='cpu', weights_only=False, mmap=True)
+    return torch_load_mmap(path, map_location='cpu', weights_only=False)  # not mappable if saved without zip files
 
 
 _PHASE_TIMEOUT = 3600
