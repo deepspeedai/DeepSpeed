@@ -18,17 +18,16 @@ from deepspeed.io import FastFileReader, FastFileWriter, FastFileWriterConfig, f
 from deepspeed.io.zip_plan import Plan, crc32_combine, plan_selfcheck
 from deepspeed.ops.op_builder import AsyncIOBuilder, GDSBuilder
 
-if not deepspeed.ops.__compatible_ops__[AsyncIOBuilder.NAME]:
-    pytest.skip("async_io op is not compatible on this system", allow_module_level=True)
-
-if not sys.platform.startswith("linux"):
-    pytest.skip("O_DIRECT and /proc/self/fd are Linux-only", allow_module_level=True)
-
 BLOCK_SIZE = 1024 * 1024
 QUEUE_DEPTH = 8
 
 
 def _handle(parallelism=1):
+    # Only the tests that write files need DeepNVMe; the zip-plan tests below run wherever torch does.
+    if not deepspeed.ops.__compatible_ops__[AsyncIOBuilder.NAME]:
+        pytest.skip("async_io op is not compatible on this system")
+    if not sys.platform.startswith("linux"):
+        pytest.skip("O_DIRECT and /proc/self/fd are Linux-only")
     return AsyncIOBuilder().load(verbose=False).aio_handle(block_size=BLOCK_SIZE,
                                                            queue_depth=QUEUE_DEPTH,
                                                            single_submit=False,
