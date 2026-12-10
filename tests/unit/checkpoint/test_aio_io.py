@@ -30,6 +30,9 @@ from deepspeed.io import FastFileReader, FastFileWriter, FastFileWriterConfig
 from deepspeed.ops.op_builder import AsyncIOBuilder
 from deepspeed.utils.tensor_fragment import fragment_address
 
+# A torch without ``skip_data`` makes ``FastFileWriter.save`` take the stream path, which ignores ``source``.
+needs_skip_data = pytest.mark.skipif(not hasattr(torch.serialization, "skip_data"),
+                                     reason="needs torch.serialization.skip_data")
 needs_aio = pytest.mark.skipif(not deepspeed.ops.__compatible_ops__[AsyncIOBuilder.NAME] or sys.platform != "linux",
                                reason="needs the async_io op on Linux")
 
@@ -125,6 +128,7 @@ class TestFailedTransfersRaise:
             reader.read_ranges(path, [(4096, 8192)])
         reader.close()
 
+    @needs_skip_data
     @FAILURES
     def test_reader_source_of_a_save(self, tmp_path, monkeypatch, failure, error):
         src = str(tmp_path / "src.pt")

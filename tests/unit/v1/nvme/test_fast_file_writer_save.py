@@ -349,6 +349,7 @@ def test_factory_writers_save(tmp_path, monkeypatch, writer_type, zip_serializat
         assert path.read_bytes() == _reference(obj, zip_serialization)
 
 
+@needs_skip_data  # without the zip plan ``save`` takes the stream path, which ignores ``source``
 @pytest.mark.sequential
 @pytest.mark.parametrize("pinned_units", [2, 6])
 def test_save_reads_tensors_of_a_mapped_file_from_the_file(tmp_path, pinned_units):
