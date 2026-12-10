@@ -752,6 +752,10 @@ def _install_gdn_segment(seg: GDNSegment) -> bool:
     parent._ki_gdn_scan = scan
     fwd = _fused_gdn_forward.__get__(parent, type(parent))
 
+    # Keep the native forward so `_detect_child_cache_kwarg` can still read its
+    # signature after `forward` is replaced by the `**kwargs` wrapper below.
+    if getattr(parent, "_ki_orig_gdn_forward", None) is None:
+        parent._ki_orig_gdn_forward = parent.forward
     parent.forward = fwd
     return True
 

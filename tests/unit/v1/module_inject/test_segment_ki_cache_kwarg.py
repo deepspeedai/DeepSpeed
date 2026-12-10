@@ -3,6 +3,7 @@
 """v1 regression tests for SegKI cache keyword normalization (Transformers >= 5.24)."""
 
 import copy
+import inspect
 from types import SimpleNamespace
 
 import pytest
@@ -257,3 +258,145 @@ def test_fused_gdn_forward_accepts_both_cache_and_cache_params():
     assert c_legacy.updated_conv == 1 and c_legacy.updated_rec == 1
     assert c_new.updated_conv == 1 and c_new.updated_rec == 1
     assert torch.equal(y_legacy, y_new)
+
+
+@pytest.mark.parametrize("block_type,child_cls", [
+    ("full_attention", _StrictCacheSelfAttn),
+    ("linear_attention", _StrictCacheLinearAttn),
+])
+def test_fused_norm_forwards_falsy_cache_via_child_kwarg(block_type, child_cls):
+    """An explicit ``cache=None`` must still reach the child under the child's own keyword."""
+    child = child_cls()
+    layer = _StubDecoderLayer(block_type=block_type, child=child)
+    op = _StubFusedNormOp()
+    assert install_fused_norm(layer, op) == 1
+
+    x_decode = torch.randn(1, 1, 16, dtype=torch.bfloat16)
+    pos_emb = (torch.ones(1, 1, 16), torch.zeros(1, 1, 16))
+    with torch.no_grad():
+        layer(x_decode, pos_emb, cache=None)
+
+    assert op.calls == 1
+    assert child.received_caches == [None]
+
+
+@pytest.mark.parametrize("block_type,child_cls,default_kwarg", [
+    ("full_attention", _StrictCacheSelfAttn, "past_key_values"),
+    ("linear_attention", _StrictCacheLinearAttn, "cache_params"),
+])
+def test_fused_norm_child_cache_kwarg_is_stable_across_reinstall(block_type, child_cls, default_kwarg):
+    """Re-running ``install_fused_norm`` after the child's forward was replaced by a ``**kwargs``
+    wrapper must keep the keyword detected from the child's original forward."""
+    child = child_cls()
+    # Mimic the segment installers: stash the native forward, then swap in a ``**kwargs`` wrapper.
+    stash = "_ki_orig_attn_forward" if block_type == "full_attention" else "_ki_orig_gdn_forward"
+    setattr(child, stash, child.forward)
+    native = child.forward
+    child.forward = lambda *args, **kwargs: native(*args, **kwargs)
+
+    layer = _StubDecoderLayer(block_type=block_type, child=child)
+    op = _StubFusedNormOp()
+    assert install_fused_norm(layer, op) == 1
+    assert layer._ki_child_cache_kwarg == "cache"
+    assert install_fused_norm(layer, op) == 1
+    assert layer._ki_child_cache_kwarg == "cache"
+
+    x_decode = torch.randn(1, 1, 16, dtype=torch.bfloat16)
+    pos_emb = (torch.ones(1, 1, 16), torch.zeros(1, 1, 16))
+    sentinel = object()
+    with torch.no_grad():
+        layer(x_decode, pos_emb, cache=sentinel)
+    assert child.received_caches == [sentinel]
+
+
+@pytest.mark.parametrize("block_type,default_kwarg", [
+    ("full_attention", "past_key_values"),
+    ("linear_attention", "cache_params"),
+])
+def test_fused_norm_missing_child_falls_back_to_default_kwarg(block_type, default_kwarg):
+    layer = _StubDecoderLayer(block_type=block_type, child=None)
+    assert install_fused_norm(layer, _StubFusedNormOp()) == 1
+    assert layer._ki_child_cache_kwarg == default_kwarg
+
+
+def test_fused_norm_native_child_grad_enabled_fallback_and_graph_capture():
+    """Grad-enabled forwards take the original path after injection; on an accelerator, repeated
+    graph-capture rollouts through the fused norm path stay deterministic."""
+    pytest.importorskip("transformers.models.qwen3_5.modeling_qwen3_5")
+    from types import SimpleNamespace
+
+    from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
+    from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5ForCausalLM
+
+    cfg = Qwen3_5TextConfig(
+        vocab_size=128,
+        hidden_size=128,
+        intermediate_size=256,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=64,
+        layer_types=["full_attention"],
+        num_hidden_layers=1,
+    )
+    torch.manual_seed(7)
+    model = Qwen3_5ForCausalLM(cfg).bfloat16().train()
+    assert install_fused_norm(model, _StubFusedNormOp()) == 1
+    ids = torch.randint(5, 100, (2, 6))
+    model(input_ids=ids, use_cache=False).logits.float().sum().backward()
+    assert model.model.layers[0].post_attention_layernorm.weight.grad is not None
+
+    from deepspeed.accelerator import get_accelerator
+    accelerator = get_accelerator()
+    builder = accelerator.create_op_builder("FusedGLUBuilder")
+    if accelerator.device_name() == "cpu" or builder is None or type(builder).__name__ == "NotImplementedBuilder":
+        pytest.skip("graph capture needs an accelerator with the fused GLU op")
+
+    from deepspeed.runtime.rollout.base import RolloutRequest, SamplingConfig
+    from deepspeed.runtime.rollout.hybrid_engine_rollout import HybridEngineRollout, HybridEngineRolloutConfig
+
+    device = accelerator.device_name()
+    gpu_model = Qwen3_5ForCausalLM(cfg).to(device=device, dtype=torch.bfloat16).eval()
+    rollout = HybridEngineRollout(SimpleNamespace(module=gpu_model), SimpleNamespace(pad_token_id=0, eos_token_id=None),
+                                  HybridEngineRolloutConfig(use_graph_capture=True, use_segki=True))
+    prompt = torch.randint(5, 100, (2, 8), device=device)
+    req = RolloutRequest(prompt_ids=prompt, prompt_attention_mask=torch.ones_like(prompt))
+    sampling = SamplingConfig(max_new_tokens=4, temperature=0.0)
+    out1 = rollout.generate(req, sampling)
+    assert getattr(gpu_model.model.layers[0], "_ki_norm_op", None) is not None
+    out2 = rollout.generate(req, sampling)
+    assert torch.equal(out1.input_ids, out2.input_ids)
+    rollout.shutdown()
+
+
+def test_install_gdn_segment_keeps_native_forward_for_cache_kwarg_detection(monkeypatch):
+    """After ``_install_gdn_segment`` swaps ``forward``, the child's original signature must stay
+    discoverable, so re-detection keeps ``cache`` instead of falling back to ``cache_params``."""
+    m5 = pytest.importorskip("transformers.models.qwen3_5.modeling_qwen3_5")
+    from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
+
+    import deepspeed.module_inject.segment_ki as ki
+
+    cfg = Qwen3_5TextConfig(hidden_size=64,
+                            linear_conv_kernel_dim=4,
+                            linear_key_head_dim=16,
+                            linear_value_head_dim=16,
+                            linear_num_key_heads=2,
+                            linear_num_value_heads=4,
+                            layer_types=["linear_attention"],
+                            num_hidden_layers=1)
+    gdn = m5.Qwen3_5GatedDeltaNet(cfg, layer_idx=0)
+    if "cache" not in inspect.signature(gdn.forward).parameters:
+        pytest.skip("native GatedDeltaNet.forward does not take `cache=` on this Transformers version")
+
+    monkeypatch.setattr(m5, "causal_conv1d_update", lambda *a, **k: None, raising=False)
+    monkeypatch.setattr(m5, "causal_conv1d_fn", lambda *a, **k: None, raising=False)
+    monkeypatch.setattr(ki, "_load_native_op", lambda: object())
+    seg = ki.GDNSegment(parent=gdn,
+                        in_proj_qkv=gdn.in_proj_qkv,
+                        in_proj_z=gdn.in_proj_z,
+                        in_proj_b=gdn.in_proj_b,
+                        in_proj_a=gdn.in_proj_a)
+    assert ki._install_gdn_segment(seg)
+    assert ki._detect_child_cache_kwarg(gdn, "cache_params") == "cache"
+    assert ki._install_gdn_segment(seg)
+    assert ki._detect_child_cache_kwarg(gdn, "cache_params") == "cache"
