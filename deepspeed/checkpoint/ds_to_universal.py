@@ -310,7 +310,7 @@ def dump_param_fragment(dir, tp_index, dp_index, state_name, state_flat_tensor, 
 def _load_fragments(paths):
     """The fragment tensors in ``paths``. Pointer files are read from their shards with DeepNVMe,
     as views of a page-locked buffer that the next read reuses: callers copy them (``torch.cat``) before reading more."""
-    pointers = [aio_io.read_pointer(p) for p in paths]
+    pointers = [aio_io.read_pointer(p) if aio_io.enabled() else None for p in paths]
     if not any(pointers):
         return [torch_load_mmap(p, weights_only=False) for p in paths]
     read = iter(aio_io.read_fragments([info for info in pointers if info is not None]))

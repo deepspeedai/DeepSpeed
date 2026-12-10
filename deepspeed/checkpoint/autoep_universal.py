@@ -324,7 +324,7 @@ def _consolidate_zero12_worker(param_name):
 
 def _load_zero12_fragment(path):
     """One fragment: a pointer file of a conversion that uses DeepNVMe, or a ``torch.save`` file."""
-    pointer = aio_io.read_pointer(path)
+    pointer = aio_io.read_pointer(path) if aio_io.enabled() else None
     if pointer is None:
         return torch.load(path, map_location='cpu', weights_only=False)
     return aio_io.read_fragments([pointer])[0].clone()  # the next read reuses the buffer

@@ -19,6 +19,8 @@ from deepspeed.checkpoint.constants import (AUTOEP_LAYERS_KEY, BASE_OPTIMIZER_ST
                                             PARTITION_COUNT, SINGLE_PARTITION_OF_FP32_GROUPS,
                                             UNIVERSAL_CHECKPOINT_INFO, UNIVERSAL_CHECKPOINT_VERSION_KEY,
                                             UNIVERSAL_CHECKPOINT_VERSION_VALUE, ZERO_STAGE)
+from deepspeed.checkpoint.autoep_universal import _load_zero12_fragment
+from deepspeed.checkpoint.ds_to_universal import _load_fragments
 from deepspeed.checkpoint.ds_to_universal import main as convert_to_universal
 from deepspeed.io import FastFileReader, FastFileWriter, FastFileWriterConfig
 from deepspeed.ops.op_builder import AsyncIOBuilder
@@ -364,3 +366,17 @@ def test_conversion_without_deepnvme_writes_the_same_universal_checkpoint(autoep
 
     assert not aio_io.enabled()
     assert _contents(out_dir) == deepnvme_conversion
+
+
+def test_torch_path_does_not_read_a_pointer_file_through_deepnvme(tmp_path, monkeypatch):
+    """A pointer file left in the temp folder by a conversion that used DeepNVMe is not read with DeepNVMe by a
+    conversion that uses torch.save: it is an error, as any file that is not a torch.save file is."""
+    pointer = str(tmp_path / "exp_avg.00")
+    aio_io.write_pointers(str(tmp_path / "shard.pt"), [(0, 4096, pointer)])
+    monkeypatch.setitem(aio_io._settings, "enabled", False)
+    monkeypatch.setattr(aio_io, "read_fragments",
+                        lambda pointers: pytest.fail("a pointer file was read with DeepNVMe"))
+    with pytest.raises(Exception):
+        _load_fragments([pointer])
+    with pytest.raises(Exception):
+        _load_zero12_fragment(pointer)
