@@ -601,15 +601,16 @@ def prestart_zero12_pool(expert_param_info, slice_shapes, dp_degree, num_workers
     ``consolidate_autoep_zero12_expert_states`` uses the pool if its worker count matches and stops it otherwise.
     """
     global _PRESTARTED
+    _stop_prestarted()  # one left by an earlier conversion is sized for its weights
     work = list(expert_param_info.items())
-    if _PRESTARTED is not None or not work or not aio_io.enabled():
+    if not work or not aio_io.enabled():
         return
     if any(name not in slice_shapes for name, _ in work) or not _phased_eligible(work, slice_shapes):
         return
     num_workers, aio_par = zero12_workers(expert_param_info, num_workers)
     if num_workers < 2:
         return
-    nbytes = max(torch.Size(tuple(slice_shapes[name])).numel() * metadata['ep_size'] * 4 for name, metadata in work)
+    nbytes = max(_stacked_bytes(metadata, slice_shapes[name]) for name, metadata in work)
     import atexit
     import multiprocessing
     ctx = multiprocessing.get_context("spawn")
@@ -635,6 +636,11 @@ def _stop_prestarted():
         _PRESTARTED = None
         pool.close()
         pool.join()
+
+
+def _stacked_bytes(metadata, local_shape):
+    """Size of one consolidated state of a weight that ``_phased_eligible`` accepts."""
+    return torch.Size(tuple(local_shape)).numel() * metadata['ep_size'] * 4
 
 
 def _phased_eligible(work, slice_shapes):
@@ -665,6 +671,7 @@ def _phased_worker(task):
     names = list(info)
     rounds = -(-len(names) // nworkers) * len(_ZERO12_STATES)
     z12 = aio_io.zero12()
+    mine = names[worker_id::nworkers]
     t = dict(read=0.0, read_barrier=0.0, write_submit=0.0, copy=0.0, save=0.0, write_wait=0.0, write_barrier=0.0)
     pending = None  # (slot, nbytes, path): serialized in the previous cycle, written in this one
     cycles = 0
@@ -675,6 +682,8 @@ def _phased_worker(task):
         t[key] += time.monotonic() - t0
 
     try:
+        if mine:  # growing the buffers in the loop would discard the state serialized in the cycle before
+            z12.ensure(max(_stacked_bytes(info[name], slice_shapes[name]) for name in mine))
         for cycle in range(rounds + 1):
             current = None
             if cycle < rounds:
@@ -690,7 +699,6 @@ def _phased_worker(task):
                 if layout is None:
                     raise aio_io.Unsupported(f"{name}.{state} is not made of pointer files")
                 rows, total = layout
-                z12.ensure(total * 4)
                 plan, staged = z12.plan_pointer_rows(rows)
                 t0 = time.monotonic()
                 z12.read_planned(plan, staged)

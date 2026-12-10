@@ -21,7 +21,8 @@ from deepspeed.checkpoint.constants import (AUTOEP_LAYERS_KEY, BASE_OPTIMIZER_ST
                                             PARTITION_COUNT, SINGLE_PARTITION_OF_FP32_GROUPS,
                                             UNIVERSAL_CHECKPOINT_INFO, UNIVERSAL_CHECKPOINT_VERSION_KEY,
                                             UNIVERSAL_CHECKPOINT_VERSION_VALUE, ZERO_STAGE)
-from deepspeed.checkpoint.autoep_universal import _load_zero12_fragment
+from deepspeed.checkpoint.autoep_universal import (_load_zero12_fragment, get_autoep_zero12_expert_param_info,
+                                                   prestart_zero12_pool)
 from deepspeed.checkpoint.ds_to_universal import _load_fragments
 from deepspeed.checkpoint.ds_to_universal import main as convert_to_universal
 from deepspeed.io import FastFileReader, FastFileWriter, FastFileWriterConfig
@@ -183,21 +184,32 @@ DP, EP, EXPERTS, LOCAL_EXPERTS = 4, 2, 4, 2
 DENSE_SHAPE, EXPERT_SHAPE = (8, 64), (16, 32)
 WEIGHTS = ("w1", "w2", "w3")
 STATES = ("fp32", "exp_avg", "exp_avg_sq")
+AUTOEP_LAYERS = [{
+    "moe_layer_id": 0,
+    "module_path": "layer",
+    "expert_key_prefix": "layer.experts",
+    "num_experts": EXPERTS,
+    "num_local_experts": LOCAL_EXPERTS,
+    "ep_size": EP,
+}]
 
 
-def _source_tensors():
+def _source_tensors(expert_shapes=None):
+    expert_shapes = expert_shapes or dict.fromkeys(WEIGHTS, EXPERT_SHAPE)
     g = torch.Generator().manual_seed(0)
     dense = {state: torch.randn(DENSE_SHAPE, generator=g) for state in STATES}
-    experts = {(w, state): torch.randn((EXPERTS, *EXPERT_SHAPE), generator=g) for w in WEIGHTS for state in STATES}
+    experts = {(w, state): torch.randn((EXPERTS, *expert_shapes[w]), generator=g) for w in WEIGHTS for state in STATES}
     return dense, experts
 
 
-def _write_autoep_zero2_checkpoint(ckpt_dir):
+def _write_autoep_zero2_checkpoint(ckpt_dir, expert_shapes=None):
+    """``expert_shapes``: the shape of one expert of each weight."""
+    expert_shapes = expert_shapes or dict.fromkeys(WEIGHTS, EXPERT_SHAPE)
     os.makedirs(ckpt_dir)
-    dense, experts = _source_tensors()
+    dense, experts = _source_tensors(expert_shapes)
     dense_part = dense["fp32"].numel() // DP
-    expert_numel = LOCAL_EXPERTS * torch.Size(EXPERT_SHAPE).numel()
-    expert_part = len(WEIGHTS) * expert_numel // (DP // EP)
+    expert_numels = [LOCAL_EXPERTS * torch.Size(expert_shapes[w]).numel() for w in WEIGHTS]
+    expert_part = sum(expert_numels) // (DP // EP)
     for dp_rank in range(DP):
         ep_rank, edp_rank = dp_rank % EP, dp_rank // EP
         local = slice(ep_rank * LOCAL_EXPERTS, (ep_rank + 1) * LOCAL_EXPERTS)
@@ -211,8 +223,9 @@ def _write_autoep_zero2_checkpoint(ckpt_dir):
         }
         expert_slices = OrderedDict()
         for i, w in enumerate(WEIGHTS):
-            lo = max(i * expert_numel, edp_rank * expert_part)
-            hi = min((i + 1) * expert_numel, (edp_rank + 1) * expert_part)
+            start = sum(expert_numels[:i])
+            lo = max(start, edp_rank * expert_part)
+            hi = min(start + expert_numels[i], (edp_rank + 1) * expert_part)
             if hi > lo:
                 expert_slices[f"layer.experts.{w}"] = fragment_address(numel=hi - lo,
                                                                        start=lo - edp_rank * expert_part)
@@ -251,20 +264,14 @@ def _write_autoep_zero2_checkpoint(ckpt_dir):
             module,
             PARAM_SHAPES: [
                 OrderedDict({"dense.weight": torch.Size(DENSE_SHAPE)}),
-                OrderedDict({f"layer.experts.{w}": torch.Size((LOCAL_EXPERTS, *EXPERT_SHAPE))
+                OrderedDict({f"layer.experts.{w}": torch.Size((LOCAL_EXPERTS, *expert_shapes[w]))
                              for w in WEIGHTS}),
             ],
             "ds_config": {
                 "use_data_before_expert_parallelism": False
             },
-            AUTOEP_LAYERS_KEY: [{
-                "moe_layer_id": 0,
-                "module_path": "layer",
-                "expert_key_prefix": "layer.experts",
-                "num_experts": EXPERTS,
-                "num_local_experts": LOCAL_EXPERTS,
-                "ep_size": EP,
-            }],
+            AUTOEP_LAYERS_KEY:
+            AUTOEP_LAYERS,
             UNIVERSAL_CHECKPOINT_INFO: {
                 UNIVERSAL_CHECKPOINT_VERSION_KEY: UNIVERSAL_CHECKPOINT_VERSION_VALUE
             },
@@ -329,15 +336,19 @@ def deepnvme_conversion(autoep_checkpoint, tmp_path_factory):
     return _contents(out_dir)
 
 
+def _assert_rebuilds_every_state(contents, expert_shapes=None):
+    dense, experts = _source_tensors(expert_shapes)
+    for state in STATES:
+        assert contents[f"zero/dense.weight/{state}.pt"][PARAM][2] == dense[state].numpy().tobytes()
+        for w in WEIGHTS:
+            saved = contents[f"zero/layer.experts.{w}/{state}.pt"][PARAM]
+            assert saved[:2] == (torch.float32, tuple(experts[(w, state)].shape))
+            assert saved[2] == experts[(w, state)].numpy().tobytes()
+
+
 @needs_aio
 def test_deepnvme_conversion_of_an_autoep_checkpoint_rebuilds_every_state(deepnvme_conversion):
-    dense, experts = _source_tensors()
-    for state in STATES:
-        assert deepnvme_conversion[f"zero/dense.weight/{state}.pt"][PARAM][2] == dense[state].numpy().tobytes()
-        for w in WEIGHTS:
-            saved = deepnvme_conversion[f"zero/layer.experts.{w}/{state}.pt"][PARAM]
-            assert saved[:2] == (torch.float32, (EXPERTS, *EXPERT_SHAPE))
-            assert saved[2] == experts[(w, state)].numpy().tobytes()
+    _assert_rebuilds_every_state(deepnvme_conversion)
 
 
 @needs_aio
@@ -348,6 +359,28 @@ def test_forked_workers_of_a_process_that_already_converted_a_checkpoint_do_not_
     out_dir = str(tmp_path / "universal")
     _convert(autoep_checkpoint, out_dir, num_workers=2)
     assert _contents(out_dir) == deepnvme_conversion
+
+
+@needs_aio
+def test_phased_consolidation_after_a_pool_left_by_another_conversion(autoep_checkpoint, tmp_path, capfd):
+    """Worker 0 of 2 consolidates w1, then w3, which is larger. Its buffers were sized for the experts of the conversion
+    that left the pool, and growing them in the loop discarded w1's last state, serialized but not yet written."""
+    shapes = {"w1": EXPERT_SHAPE, "w2": EXPERT_SHAPE, "w3": (4 * EXPERT_SHAPE[0], EXPERT_SHAPE[1])}
+    ckpt_dir = str(tmp_path / "ckpt")
+    _write_autoep_zero2_checkpoint(ckpt_dir, shapes)
+    os.makedirs(tmp_path / "left")
+    assert aio_io.enable_if_usable(os.path.join(autoep_checkpoint, "mp_rank_00_model_states.pt"),
+                                   str(tmp_path / "left"))
+    prestart_zero12_pool(get_autoep_zero12_expert_param_info(AUTOEP_LAYERS),
+                         {f"layer.experts.{w}": (LOCAL_EXPERTS, *EXPERT_SHAPE)
+                          for w in WEIGHTS}, DP, 2)
+    out_dir = str(tmp_path / "universal")
+
+    _convert(ckpt_dir, out_dir, num_workers=2)
+
+    _assert_rebuilds_every_state(_contents(out_dir), shapes)
+    output = capfd.readouterr().out
+    assert "phased consolidation pid" in output and "redoing it without phases" not in output
 
 
 def _no_o_direct_platform(monkeypatch):
