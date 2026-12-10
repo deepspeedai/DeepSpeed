@@ -3,6 +3,7 @@
 
 # DeepSpeed Team
 
+from copy import deepcopy
 import math
 import mmap
 import os
@@ -51,6 +52,14 @@ def torch_load_mmap(path, **kwargs):
     if required_torch_version(min_version=2.1) and isinstance(path, (str, os.PathLike)) and zipfile.is_zipfile(path):
         kwargs["mmap"] = True
     return torch.load(path, **kwargs)
+
+
+def copy_state_except(state, keep):
+    """A copy of the dict ``state`` that shares nothing with it but the value of ``keep``, so that it does not depend
+    on the file ``state`` was memory-mapped from. The values are copied in one operation, so tensors and objects that
+    several of them share (or views of one storage) are still shared in the copy, as they are in a normal load."""
+    copied = deepcopy({key: value for key, value in state.items() if key != keep})
+    return {key: state[key] if key == keep else copied[key] for key in state}
 
 
 def get_layer_ckpt_name_for_rank(base_folder, layer_id, tp_rank):
