@@ -34,9 +34,10 @@ ULYSSES_SP2_MPU = SimpleNamespace(initialize_sequence_parallel=lambda size: None
 TP2_MPU = SimpleNamespace(get_tensor_model_parallel_world_size=lambda: 2, get_tensor_model_parallel_rank=lambda: 1)
 
 
-def _write_checkpoint_layout(tmpdir, parallel_dimensions, autoep_metadata=None, mp_world_size=None):
+def _write_checkpoint_layout(tmpdir, parallel_dimensions, autoep_metadata=None, mp_world_size=None, ds_configs=None):
     for mp_rank, dimensions in enumerate(parallel_dimensions):
-        state = {PARAM_SHAPES: [{}], UNIVERSAL_CHECKPOINT_INFO: {"source": "writer"}, "ds_config": {}}
+        ds_config = ds_configs[mp_rank] if ds_configs is not None else {}
+        state = {PARAM_SHAPES: [{}], UNIVERSAL_CHECKPOINT_INFO: {"source": "writer"}, "ds_config": ds_config}
         if mp_world_size is not None:
             state["mp_world_size"] = mp_world_size
         if autoep_metadata is not None:
@@ -254,15 +255,16 @@ def test_copy_file_refuses_to_copy_a_file_onto_itself(tmpdir, monkeypatch, clone
         }
     }, {}], False),
 ])
-def test_skip_expert_fp32_is_read_from_the_checkpointed_ds_config(configs, expected):
-    metadata = [(f"mp_rank_0{i}_model_states.pt", {"ds_config": config}) for i, config in enumerate(configs)]
-    assert _skip_expert_fp32(metadata) is expected
+def test_skip_expert_fp32_is_read_from_the_checkpointed_ds_config(tmpdir, configs, expected):
+    """DeepSpeedCheckpoint keeps only some of each model-states file's ds_config; the opt-out must be part of it."""
+    _write_checkpoint_layout(tmpdir, [PP2_TP1] * len(configs) if len(configs) > 1 else [PP1_TP1], ds_configs=configs)
+    assert _skip_expert_fp32(DeepSpeedCheckpoint(str(tmpdir)).model_state_metadata) is expected
 
 
-def test_skip_expert_fp32_must_be_a_boolean():
-    metadata = [("mp_rank_00_model_states.pt", {"ds_config": {"checkpoint": {"universal_skip_expert_fp32": "no"}}})]
+def test_skip_expert_fp32_must_be_a_boolean(tmpdir):
+    _write_checkpoint_layout(tmpdir, [PP1_TP1], ds_configs=[{"checkpoint": {"universal_skip_expert_fp32": "no"}}])
     with pytest.raises(RuntimeError, match="must be a boolean"):
-        _skip_expert_fp32(metadata)
+        _skip_expert_fp32(DeepSpeedCheckpoint(str(tmpdir)).model_state_metadata)
 
 
 def test_universal_skip_expert_fp32_config_knob():
