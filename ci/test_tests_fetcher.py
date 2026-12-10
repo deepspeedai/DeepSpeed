@@ -292,27 +292,27 @@ _GATE_RUNS = (0, "should_run=true\n")
 _GATE_SKIPS = (0, "should_run=false\n")
 
 
-def _run_gate(repo: TmpRepo, ignore: str = "", base: str = "master") -> tuple[int, str]:
+def _run_gate(repo: TmpRepo, ignore: str = "", base: str = "master", only: str = "") -> tuple[int, str]:
     """Run ci/check_paths.py in ``repo``; return its exit code and what it wrote to GITHUB_OUTPUT."""
     script = Path(__file__).resolve().parent / "check_paths.py"
     fd, output = tempfile.mkstemp(prefix="ds-gate-output-")
     os.close(fd)
     try:
         env = dict(os.environ, GITHUB_OUTPUT=output)
-        command = [sys.executable, str(script), "--base", base, "--ignore", ignore]
+        command = [sys.executable, str(script), "--base", base, "--ignore", ignore, "--only", only]
         result = subprocess.run(command, cwd=repo.root, env=env, capture_output=True)
         return result.returncode, Path(output).read_text(encoding="utf-8")
     finally:
         os.unlink(output)
 
 
-def _gate_after_writing(paths: tuple[str, ...], ignore: str = "") -> tuple[int, str]:
+def _gate_after_writing(paths: tuple[str, ...], ignore: str = "", only: str = "") -> tuple[int, str]:
     repo = TmpRepo()
     try:
         for rel in paths:
             repo.write(rel, "# changed\n")
         repo.commit("change paths")
-        return _run_gate(repo, ignore)
+        return _run_gate(repo, ignore, only=only)
     finally:
         repo.cleanup()
 
@@ -345,6 +345,14 @@ def test_check_paths_pr_ignore_matches_exact_files_and_directories() -> None:
         assert _gate_after_writing(ignored + (near_miss, ), ignore) == _GATE_RUNS, near_miss
 
 
+def test_check_paths_only_matches_exact_files_and_directories() -> None:
+    only = "csrc/ deepspeed/shared.py"
+    for listed in ("csrc/kernel.cu", "csrc/new/kernel.h", "deepspeed/shared.py"):
+        assert _gate_after_writing(("deepspeed/leaf.py", listed), only=only) == _GATE_RUNS, listed
+    for unlisted in ("deepspeed/leaf.py", "csrc/README.md", "csrc2/kernel.cu", "deepspeed/shared.py.bak"):
+        assert _gate_after_writing((unlisted, ), only=only) == _GATE_SKIPS, unlisted
+
+
 def test_check_paths_runs_ci_when_unsure() -> None:
     repo = TmpRepo()
     try:
@@ -356,6 +364,10 @@ def test_check_paths_runs_ci_when_unsure() -> None:
         assert code != 0 and output == "", "a git failure did not fail the gate"
         code, output = _run_gate(repo, ignore="deepspeed/inference/v2/**")
         assert code != 0 and output == "", "a glob in --ignore was accepted"
+        # A misspelled or moved --only entry would otherwise match nothing and skip CI for every change.
+        for missing in ("csrc", "kernels/"):
+            code, output = _run_gate(repo, only=missing)
+            assert code != 0 and output == "", f"--only accepted {missing!r}"
     finally:
         repo.cleanup()
 
@@ -422,6 +434,7 @@ def _run_gate_step(repo: TmpRepo, event: str) -> tuple[int, str]:
             GITHUB_EVENT_NAME=event,
             MERGE_GROUP_BASE_SHA=base if event == "merge_group" else "",
             PR_IGNORE="",
+            ONLY_PATHS="",
             GITHUB_OUTPUT=str(output),
             RUNNER_TEMP=str(work),
         )

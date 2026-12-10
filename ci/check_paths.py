@@ -31,8 +31,8 @@ def is_docs_path(path: str) -> bool:
     return path.startswith(DOC_DIRS) or path.endswith(DOC_SUFFIXES)
 
 
-def _is_ignored(path: str, ignore: list[str]) -> bool:
-    for entry in ignore:
+def _matches(path: str, entries: list[str]) -> bool:
+    for entry in entries:
         # An entry ending in "/" is a directory; anything else names exactly one file.
         if entry.endswith("/"):
             if path.startswith(entry):
@@ -63,15 +63,31 @@ def main() -> None:
         default="",
         help="Whitespace-separated files, or directories ending in '/', whose changes also skip CI.",
     )
+    parser.add_argument(
+        "--only",
+        default="",
+        help="Whitespace-separated files, or directories ending in '/'; if given, only their changes need CI.",
+    )
     args = parser.parse_args()
 
     ignore = ["version.txt", *args.ignore.split()]
     for entry in ignore:
         if any(char in entry for char in "*?["):
             parser.error(f"--ignore takes plain paths, not globs: {entry!r}")
+    only = args.only.split()
+    for entry in only:
+        if entry.endswith("/"):
+            exists = os.path.isdir(entry)
+        else:
+            exists = os.path.isfile(entry)
+        # A misspelled or moved entry would match nothing and skip CI for every change.
+        if not exists:
+            parser.error(f"--only path not found in the checkout: {entry!r}")
 
     paths = _changed_paths(args.base, args.head)
-    needs_ci = [path for path in paths if not is_docs_path(path) and not _is_ignored(path, ignore)]
+    needs_ci = [path for path in paths if not is_docs_path(path) and not _matches(path, ignore)]
+    if only:
+        needs_ci = [path for path in needs_ci if _matches(path, only)]
     if not paths:
         # An empty diff is no evidence that the tests are unnecessary.
         should_run = True
@@ -81,7 +97,7 @@ def main() -> None:
         reason = f"{len(needs_ci)} changed path(s) need CI, e.g. {needs_ci[0]!r}"
     else:
         should_run = False
-        reason = f"all {len(paths)} changed path(s) are documentation or ignored"
+        reason = f"all {len(paths)} changed path(s) are documentation, ignored, or outside --only"
 
     value = "true" if should_run else "false"
     print(f"should_run={value} ({reason})")
