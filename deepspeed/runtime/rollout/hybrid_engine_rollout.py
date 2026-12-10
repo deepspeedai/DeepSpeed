@@ -1391,9 +1391,12 @@ class HybridEngineRollout(RolloutEngine):
                 decode_logits = torch.cat(
                     [decode_logits_all[slot_by_request[request_id], -1, :].unsqueeze(0) for request_id in decode_ids],
                     dim=0)
-                decode_slots = torch.tensor([slot_by_request[request_id] for request_id in decode_ids],
-                                            dtype=torch.long,
-                                            device=device)
+                # Only the repetition penalty reads the slots; copying them to the device every step costs time.
+                decode_slots = None
+                if selector.seen is not None:
+                    decode_slots = torch.tensor([slot_by_request[request_id] for request_id in decode_ids],
+                                                dtype=torch.long,
+                                                device=device)
                 decoded, log_probs = selector(decode_logits, decode_slots)
                 for request_id, token in zip(decode_ids, decoded.split(1, dim=0)):
                     decoded_tokens[request_id] = token
