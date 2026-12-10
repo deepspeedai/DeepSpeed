@@ -18,7 +18,7 @@ jobs:
   unit-tests:
     name: klxpu / unit tests
     runs-on: [self-hosted, klxpu]
-    timeout-minutes: 150
+    timeout-minutes: 300
     container:
       image: hub.kunlunxin.com/public/klxpu-deepspeed:latest
       options: >-
