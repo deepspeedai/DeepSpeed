@@ -413,39 +413,26 @@ def enable_native_activation_checkpoint_offload(model):
     import deepspeed
     from transformers.modeling_layers import GradientCheckpointingLayer
 
-    # Bound the pinned-buffer pool. The engine's default cap is 4096 *buffers*, which is
-    # harmless at short sequences (~256 MiB each) and fatal at long ones (~1.94 GiB each at
-    # 253,952 tokens): host peaked at 1890/2000 GiB with only 79 GiB of GPU in use, so the
-    # job was killed for host exhaustion while HBM sat idle. Only a few buffers are ever
-    # in flight (keep_last_count=1 plus undrained D2H copies) and reuse is keyed by shape,
-    # so one per layer is plenty -- this allows 2x that.
-    # Pool size must be bounded by BYTES, not by layer count. Measured the hard way:
-    # capping at 2*num_hidden_layers (72 for Qwen3-8B) changed nothing -- host stayed at
-    # 1891 GiB and 294,912 still died -- because at 253,952 tokens each buffer is 1.94 GiB,
-    # so 72 buffers still permits ~140 GiB/rank (~1.1 TB across 8 ranks), which is the
-    # entire excess. That is the same mistake as the engine's own 4096 default: a count cap
-    # means something completely different at 256 MiB/buffer than at 1.94 GiB/buffer.
-    #
-    # What actually bounds the requirement is concurrency, not depth. Buffers are keyed by
-    # shape, and every decoder layer offloads the same shape, so one buffer can serve all
-    # layers in turn as each D2H drains; only keep_last_count=1 plus a few undrained copies
-    # are ever live at once. A small constant is therefore both sufficient and
-    # length-independent. Kept at 8 rather than 2 so reuse still absorbs copies that have
-    # not drained -- the pool exists to avoid cold cudaHostAlloc, whose stall is its own
-    # pathology (see autorun/DIAGNOSTIC_packed_1m_allreduce_wedge.md).
+    # Size the pinned-buffer pool by bytes, not count. Every offloaded boundary stays on the host from its forward until
+    # backward restores it, so one step needs (layers x boundaries per layer - keep_last) host buffers at once whatever
+    # the pool holds; the pool only decides which free buffers survive to the next step. A small count cap (it was 8)
+    # frees most of them after every backward, and the next forward allocates them again: harmless under PyTorch's
+    # caching host allocator, which keeps freed blocks (and rounds each up to a power of two), but with exact-size
+    # native pinning it page-locks the whole offload volume every step. "auto" keeps exactly one step's worth of free
+    # buffers (the peak bytes ever in use at once), evicting shapes not used recently, so a fixed-shape run reuses every
+    # buffer and host memory is one step's offload volume; the count cap is left at the engine default.
     n_layers = getattr(getattr(model, "config", None), "num_hidden_layers", 0) or 32
-    pool_buffers = 8
     ds_ckpt._cpu_offload_engine = _ActivationOffloadEngine(
         keep_last_count=1,
         min_offload_bytes=0,
         use_pin_memory=True,
         use_streams=True,
         prefetch=bool(getattr(ds_ckpt, "_cpu_offload_prefetch", False)),
-        max_cpu_buffer_pool_count=pool_buffers,
+        max_cpu_buffer_pool_bytes="auto",
     )
     print(
-        f"[deepspeed] activation-offload pinned pool capped at {pool_buffers} buffers "
-        f"(model has {n_layers} layers; engine default 4096 is unbounded in bytes)",
+        f"[deepspeed] activation-offload keep_last_count=1, pinned pool sized by bytes (auto: one step's "
+        f"offload volume); model has {n_layers} layers",
         file=sys.stderr,
     )
     deepspeed.checkpointing.configure(mpu_=None, checkpoint_in_cpu=True)
