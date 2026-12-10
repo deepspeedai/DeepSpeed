@@ -43,6 +43,10 @@ class CheckpointActivationOffloadStats:
     offloaded_bytes: int = 0
     restored_bytes: int = 0
     prefetched_tensors: int = 0
+    host_buffer_allocations: int = 0
+    host_buffer_allocated_bytes: int = 0
+    host_buffer_reuses: int = 0
+    host_buffer_evictions: int = 0
 
 
 @dataclass(frozen=True)
@@ -75,6 +79,7 @@ class _ActivationOffloadEngine:
         max_cpu_buffer_pool_count: int = 4096,
         keep_last_count: int = 1,
         prefetch: bool = False,
+        max_cpu_buffer_pool_bytes: int | str | None = None,
     ) -> None:
         if keep_last_count < 0:
             raise ValueError(f"keep_last_count must be >= 0, got {keep_last_count}")
@@ -84,11 +89,25 @@ class _ActivationOffloadEngine:
             raise ValueError(f"max_cpu_buffer_pool_count must be >= 0, got {max_cpu_buffer_pool_count}")
         if min_offload_bytes < 0:
             raise ValueError(f"min_offload_bytes must be >= 0, got {min_offload_bytes}")
+        if not (max_cpu_buffer_pool_bytes is None or max_cpu_buffer_pool_bytes == "auto" or
+                (isinstance(max_cpu_buffer_pool_bytes, int) and max_cpu_buffer_pool_bytes >= 0)):
+            raise ValueError(
+                f"max_cpu_buffer_pool_bytes must be None, 'auto' or >= 0, got {max_cpu_buffer_pool_bytes!r}")
 
         self.use_pin_memory = use_pin_memory
         self.min_offload_bytes = min_offload_bytes
         self.max_fwd_stash_count = max_fwd_stash_count
         self.max_cpu_buffer_pool_count = max_cpu_buffer_pool_count
+        # Byte budget for free (reusable) host buffers. None: count cap only. "auto": keep as many free bytes as were
+        # ever in use at once, i.e. one step's offload volume, so a fixed-shape step reuses every buffer instead of
+        # allocating (and, with exact-size pinning, page-locking) them again. Shapes not used recently are evicted
+        # first, which bounds variable-length runs.
+        self.max_cpu_buffer_pool_bytes = max_cpu_buffer_pool_bytes
+        self._host_in_use_bytes = 0
+        self._host_in_use_peak_bytes = 0
+        self._cpu_buffer_pool_bytes = 0
+        self._pool_key_last_use: dict[_BufferKey, int] = {}
+        self._pool_use_clock = 0
         # Keep the last inputs on GPU; the first backward needs them before a
         # D2H would finish.
         self.keep_last_count = keep_last_count
@@ -159,11 +178,43 @@ class _ActivationOffloadEngine:
             self.use_pin_memory,
         )
 
+    def _pool_byte_budget(self) -> Optional[int]:
+        if self.max_cpu_buffer_pool_bytes == "auto":
+            return self._host_in_use_peak_bytes
+        return self.max_cpu_buffer_pool_bytes
+
+    def _touch_pool_key(self, key: _BufferKey) -> None:
+        self._pool_use_clock += 1
+        self._pool_key_last_use[key] = self._pool_use_clock
+
+    def _evict_one(self, keep_key: _BufferKey) -> bool:
+        """Drop one free buffer, from the least recently used shape other than ``keep_key`` if there is one."""
+        candidates = [k for k, bufs in self._cpu_buffer_pool.items() if bufs]
+        if not candidates:
+            return False
+        others = [k for k in candidates if k != keep_key]
+        victim_key = min(others or candidates, key=lambda k: self._pool_key_last_use.get(k, 0))
+        victim = self._cpu_buffer_pool[victim_key].pop()
+        self._cpu_buffer_pool_count -= 1
+        self._cpu_buffer_pool_bytes -= self._num_bytes(victim)
+        self.stats.host_buffer_evictions += 1
+        return True
+
     def _pool_cpu_buffer(self, key: _BufferKey, tensor: torch.Tensor) -> None:
+        num_bytes = self._num_bytes(tensor)
+        self._host_in_use_bytes = max(0, self._host_in_use_bytes - num_bytes)
         if self._cpu_buffer_pool_count >= self.max_cpu_buffer_pool_count:
             return
+        budget = self._pool_byte_budget()
+        if budget is not None:
+            while self._cpu_buffer_pool_bytes + num_bytes > budget and self._evict_one(key):
+                pass
+            if self._cpu_buffer_pool_bytes + num_bytes > budget:
+                return
         self._cpu_buffer_pool.setdefault(key, []).append(tensor)
         self._cpu_buffer_pool_count += 1
+        self._cpu_buffer_pool_bytes += num_bytes
+        self._touch_pool_key(key)
 
     def _reap_cpu_buffer_pool(self, force: bool = False) -> None:
         pending = self._pending_cpu_buffers
@@ -182,15 +233,27 @@ class _ActivationOffloadEngine:
         key = self._buffer_key(tensor)
         pool = self._cpu_buffer_pool.get(key)
         if pool:
+            host = pool.pop()
             self._cpu_buffer_pool_count -= 1
-            return pool.pop(), key
+            self._cpu_buffer_pool_bytes -= self._num_bytes(host)
+            self._note_in_use(host)
+            self._touch_pool_key(key)
+            self.stats.host_buffer_reuses += 1
+            return host, key
         # Dense host buffer: restore rebuilds strides device-side, so matching
         # shape/dtype is enough and we pin via the accelerator API (honors
         # DS_PIN_MEMORY_BACKEND and its accounting).
         host = torch.empty(tuple(tensor.size()), dtype=tensor.dtype, layout=tensor.layout, device="cpu")
         if self.use_pin_memory:
             host = get_accelerator().pin_memory(host, make_copy=False)
+        self._note_in_use(host)
+        self.stats.host_buffer_allocations += 1
+        self.stats.host_buffer_allocated_bytes += self._num_bytes(host)
         return host, key
+
+    def _note_in_use(self, host: torch.Tensor) -> None:
+        self._host_in_use_bytes += self._num_bytes(host)
+        self._host_in_use_peak_bytes = max(self._host_in_use_peak_bytes, self._host_in_use_bytes)
 
     def _start_offload(self, tensor_id: int, tensor: torch.Tensor, reap_id: int | None = None) -> None:
         if self.use_streams:
@@ -394,6 +457,7 @@ class _ActivationOffloadEngine:
         self._pending_cpu_buffers.clear()
         self._order.clear()
         self._reloads.clear()
+        self._host_in_use_bytes = 0
         self._next_id = 0
 
     def _sync_and_clear(self) -> None:
