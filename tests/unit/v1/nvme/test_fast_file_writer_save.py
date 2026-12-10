@@ -186,6 +186,43 @@ def test_save_rejects_device_buffer(tmp_path):
     writer.close()
 
 
+class _FailingWrites:
+    """A DeepNVMe handle whose writes fail. As with the real handle, ``wait`` raises once every write in flight has
+    finished; a ``wait`` with none in flight, on which the real handle aborts the process, is counted."""
+
+    def __init__(self, aio):
+        self._aio = aio
+        self.in_flight = 0
+        self.idle_waits = 0
+
+    def get_alignment(self):
+        return self._aio.get_alignment()
+
+    def async_pwrite(self, buffer, fd, offset):
+        self.in_flight += 1
+        return 0
+
+    def wait(self):
+        if self.in_flight == 0:
+            self.idle_waits += 1
+            return 0
+        self.in_flight = 0
+        raise RuntimeError("write failed: No space left on device")
+
+
+@pytest.mark.sequential
+def test_save_raises_when_a_write_fails(tmp_path):
+    aio = _handle()
+    pinned = aio.new_cpu_locked_tensor(8 * aio.get_alignment(), torch.empty(0, dtype=torch.uint8))
+    failing = _FailingWrites(aio)
+    writer = FastFileWriter(file_path=str(tmp_path / "ckpt.pt"),
+                            config=FastFileWriterConfig(dnvme_handle=failing, pinned_tensor=pinned))
+    with pytest.raises(RuntimeError, match="No space left on device"):
+        writer.save({"t": torch.arange(100000, dtype=torch.float32)})
+    assert failing.idle_waits == 0
+    writer.close()
+
+
 @pytest.mark.sequential
 def test_each_parallel_writer_writes_a_complete_zip(tmp_path):
     obj = {"t": torch.arange(50000, dtype=torch.float32)}

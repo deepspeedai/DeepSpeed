@@ -139,8 +139,8 @@ class FastFileWriter(BaseFileWriter):
                 slot = i % self._windows
                 if pending and self._windows == 1:  # the one window is still being written, and is filled next
                     t = time.time()
-                    self._wait_for_write()
                     pending = False
+                    self._wait_for_write()
                     self._incr_stats(AIO_WRITE_SEC_KEY, time.time() - t)
                 sources = []
                 for r, a, b in plan.pieces(lo, hi):
@@ -154,8 +154,8 @@ class FastFileWriter(BaseFileWriter):
                 self._incr_stats(AIO_FILL_BUFFER_COUNT_KEY)
                 t = time.time()
                 if pending:
-                    self._wait_for_write()
                     pending = False
+                    self._wait_for_write()
                 body = (hi - lo) // align * align
                 if hi - lo > body:
                     t1 = time.time()
@@ -171,10 +171,12 @@ class FastFileWriter(BaseFileWriter):
                 self._incr_stats(AIO_WRITE_SEC_KEY, time.time() - t)
             if pending:
                 t = time.time()
-                self._wait_for_write()
                 pending = False
+                self._wait_for_write()
                 self._incr_stats(AIO_WRITE_SEC_KEY, time.time() - t)
         finally:
+            # ``wait`` drains every write before it raises, and a ``wait`` with none in flight aborts the process, so
+            # ``pending`` is cleared before each wait above.
             if pending:
                 try:
                     self._wait_for_write()
