@@ -315,6 +315,16 @@ class TestUlyssesSPViTAttention:
         torch.testing.assert_close(seed, torch.ones_like(seed), rtol=0, atol=0)
         torch.testing.assert_close(patches.grad, torch.full_like(patches, 3), rtol=0, atol=0)
 
+    def test_double_backward_is_rejected(self, monkeypatch):
+        patches = torch.ones(2, 2, 3, dtype=torch.float32, requires_grad=True)
+        peer_grad = torch.ones(2, 4, 3, dtype=torch.float32)
+        process_group = _mock_sequence_collectives(monkeypatch, (patches, patches), 0, peer_grad)
+        wrapper = UlyssesSPViTAttention(_FakeViTAttn(), process_group, has_cls_token=False)
+        output = wrapper(patches)
+        first_grad, = torch.autograd.grad((output * output).sum(), patches, create_graph=True)
+        with pytest.raises(RuntimeError, match="once_differentiable"):
+            first_grad.sum().backward()
+
 
 # ---------------------------------------------------------------------------
 # auto_wrap_model_for_sp tests

@@ -3,6 +3,7 @@
 
 import torch
 import torch.nn.functional as F
+from torch.autograd.function import once_differentiable
 
 import deepspeed.comm as dist
 
@@ -24,10 +25,11 @@ class _AllGatherSequence(torch.autograd.Function):
         return torch.cat([part[:, :length, :] for part, length in zip(parts, lengths)], dim=1)
 
     @staticmethod
+    @once_differentiable
     def backward(ctx, grad_output):
         # Each rank's loss can depend on every shard. Sum those contributions
         # before selecting this rank's slice, without modifying the incoming gradient.
-        grad_full = grad_output.contiguous().clone()
+        grad_full = grad_output.clone(memory_format=torch.contiguous_format)
         dist.all_reduce(grad_full, op=dist.ReduceOp.SUM, group=ctx.process_group)
         grad_local = grad_full[:, ctx.start:ctx.start + ctx.local_len, :]
         return grad_local.contiguous(), None, None, None
