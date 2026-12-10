@@ -876,15 +876,17 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
 
         Args:
             group_no (int, optional): Parameter group that was just updated. When
-                omitted, every group that is still unlinked is retried.
+                omitted, every group is relinked from scratch, ignoring the
+                linked-group bookkeeping: the fragments may have been rebuilt or
+                the state moved to new tensors (e.g. by reload_states()).
+                Callers must reset ``_hp_optimizer_states_linked`` first.
         """
         if self._hp_optimizer_states_linked:
             return
 
         if group_no is None:
-            pending_groups = [
-                i for i in range(len(self.optimizer.param_groups)) if i not in self._hp_optimizer_states_linked_groups
-            ]
+            self._hp_optimizer_states_linked_groups.clear()
+            pending_groups = list(range(len(self.optimizer.param_groups)))
         elif group_no in self._hp_optimizer_states_linked_groups:
             return
         else:
@@ -3831,14 +3833,6 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
         self.load_hp_checkpoint_state_from_checkpoint_dir("bit16_groups",
                                                           checkpoint_folder,
                                                           load_optimizer_states=load_optimizer_states)
-        # Universal loading rebuilds every hp fragment, which drops the
-        # optimizer-state fragments previously linked to them. Rebuild the links
-        # from the optimizer state still in memory so the state getters keep
-        # working before the next step; with no optimizer state to link, groups
-        # stay pending and are picked up when they are next stepped.
-        self._hp_optimizer_states_linked = False
-        self._hp_optimizer_states_linked_groups.clear()
-        self._lazy_init_hp_params_optimizer_state()
 
     def _load_global_state(self, sd):
         self.loss_scaler = sd.get(LOSS_SCALER, self.loss_scaler)

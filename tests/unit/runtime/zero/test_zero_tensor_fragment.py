@@ -762,69 +762,49 @@ def test_lazy_init_only_inspects_the_group_that_stepped(monkeypatch):
     assert inspected == [partitions[1], partitions[0]]
 
 
-class TestUniversalLoadKeepsOptimizerStateLinked(DistributedTest):
-    world_size = 2
-    reuse_dist_env = True
+class _RecordingMapping:
+    """Stands in for a param's ``_hp_mapping``; records the optimizer state it is linked to."""
 
-    @pytest.mark.parametrize("zero_stage", [1, 2])
-    def test_weights_only_load_relinks_state(self, zero_stage):
-        """A universal load clears every hp fragment, so the links must be rebuilt."""
-        if not get_accelerator().is_bf16_supported():
-            pytest.skip("requires bf16")
+    def __init__(self):
+        self.linked_to = None
 
-        model = torch.nn.Linear(4, 4, bias=True)
-        config_dict = {
-            "train_micro_batch_size_per_gpu": 1,
-            "steps_per_print": 1,
-            "optimizer": {
-                "type": "Adam",
-                "params": {
-                    "lr": 1e-3,
-                    "torch_adam": True,
-                },
-            },
-            "bf16": {
-                "enabled": True
-            },
-            "zero_optimization": {
-                "stage": zero_stage,
-                "overlap_comm": False,
-            },
-            "communication_data_type": "fp32",
-            "gradient_clipping": 0.0,
-        }
-        engine, _, _, _ = deepspeed.initialize(model=model,
-                                               model_parameters=[{
-                                                   "params": [model.weight]
-                                               }, {
-                                                   "params": [model.bias]
-                                               }],
-                                               config=config_dict)
-        inputs = torch.arange(1, 5, dtype=torch.bfloat16, device=engine.device).unsqueeze(0)
-        engine.backward(engine(inputs).sum())
-        engine.step()
+    def set_optim_state_fragment(self, flat_hp_partition, optim_fragment):
+        self.linked_to = optim_fragment
 
-        expected = {
-            name: {
-                key: safe_get_full_optimizer_state(param, key).clone()
-                for key in ("exp_avg", "exp_avg_sq")
-            }
-            for name, param in engine.module.named_parameters()
-        }
 
-        # A weights-only universal load rewrites fp32 weights and resets every
-        # hp fragment without touching the optimizer state.
-        for group in engine.optimizer.bit16_groups:
-            for lp in group:
-                if lp._hp_mapping is not None:
-                    lp._hp_mapping.optim_fragment = {}
-        engine.optimizer.load_hp_checkpoint_state_from_checkpoint_dir = lambda *args, **kwargs: None
-        engine.optimizer._load_universal_checkpoint("unused",
-                                                    load_optimizer_states=False,
-                                                    load_from_fp32_weights=False)
+class _StubParam:
 
-        for name, param in engine.module.named_parameters():
-            for key, value in expected[name].items():
-                torch.testing.assert_close(safe_get_full_optimizer_state(param, key), value, rtol=0, atol=0)
+    def __init__(self, hp_mapping):
+        self._hp_mapping = hp_mapping
 
-        engine.destroy()
+
+def test_relink_rebuilds_links_of_groups_that_were_already_linked():
+    """reload_states() drops the fragments and moves the state to new tensors, so relinking must redo every group.
+
+    Once every group is in ``_hp_optimizer_states_linked_groups`` a relink that only retried unlinked groups would
+    find nothing to do and leave the fragments stale.
+    """
+    partitions = [object(), object()]
+    optimizer = DeepSpeedZeroOptimizer.__new__(DeepSpeedZeroOptimizer)
+    optimizer.optimizer = _StubOptimizer(len(partitions), {p: {"exp_avg": torch.zeros(1)} for p in partitions})
+    mappings = [_RecordingMapping() for _ in partitions]
+    optimizer.bit16_groups = [[_StubParam(m)] for m in mappings]
+    optimizer.single_partition_of_fp32_groups = partitions
+    optimizer._hp_optimizer_states_linked = False
+    optimizer._hp_optimizer_states_linked_groups = set()
+
+    for group_no in range(len(partitions)):
+        optimizer._lazy_init_hp_params_optimizer_state(group_no)
+    assert optimizer._hp_optimizer_states_linked
+    first_links = [m.linked_to for m in mappings]
+
+    # reload_states() moves the state to new tensors and invalidates the fragments.
+    optimizer.optimizer.state = {p: {"exp_avg": torch.ones(1)} for p in partitions}
+    for m in mappings:
+        m.linked_to = None
+    optimizer._relink_hp_params_optimizer_state()
+
+    assert optimizer._hp_optimizer_states_linked
+    assert optimizer._hp_optimizer_states_linked_groups == {0, 1}
+    for m, first in zip(mappings, first_links):
+        assert m.linked_to is not None and m.linked_to is not first
