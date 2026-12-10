@@ -56,11 +56,13 @@ def record_tp_model_init_args(tp_size, dtype, tp_group, dist_module, model=None)
     }
 
     if model is not None:
-        existing_args = model.__dict__.get("_ds_tp_model_init_args")
+        from deepspeed.utils import groups
+        existing_args = groups.get_module_handle(model, "_ds_tp_model_init_args")
         if existing_args is not None:
             _validate_same_tp_model_init_args(existing_args, tp_size, dtype, tp_group, dist_module)
             return
-        setattr(model, "_ds_tp_model_init_args", new_args)
+        # The arguments may hold a process group, which must not make the model uncopyable.
+        groups.set_module_handle(model, "_ds_tp_model_init_args", new_args)
         return
 
     if _TP_MODEL_INIT_ARGS is None:
@@ -97,10 +99,11 @@ def infer_config_dtype(config_dict: dict) -> Optional[torch.dtype]:
 def _find_tp_model_init_args(model, dist_module):
     """Return the tp_model_init arguments recorded for ``model``, and an error if its submodules were given
     different ones."""
+    from deepspeed.utils import groups
     found_args = None
     if isinstance(model, torch.nn.Module):
         for module in model.modules():
-            args = module.__dict__.get("_ds_tp_model_init_args")
+            args = groups.get_module_handle(module, "_ds_tp_model_init_args")
             if args is None:
                 continue
             if found_args is None:
@@ -135,12 +138,21 @@ def merge_tp_model_init_into_config(config_dict: dict, mpu, mesh_param, dist_mod
                        (int(local_rank_env) if local_rank_env is not None else -1))
         if get_accelerator().is_available() and device_rank >= 0:
             get_accelerator().set_device(device_rank)
-        local_flags = [recorded_args is not None, recorded_args is None, record_error is not None, size_mismatch]
+        # The recorded size and its negation, so that one MAX reduction also yields the smallest size.
+        recorded_size = 0 if recorded_args is None else int(recorded_args["tp_size"])
+        local_flags = [
+            recorded_args is not None, recorded_args is None, record_error is not None, size_mismatch, recorded_size,
+            -recorded_size
+        ]
         flags = torch.tensor([int(flag) for flag in local_flags], device=get_accelerator().current_device_name())
         dist_module.all_reduce(flags, op=dist_module.ReduceOp.MAX)
-        any_recorded, any_unrecorded, any_record_error, size_mismatch = (bool(flag) for flag in flags.tolist())
+        any_recorded, any_unrecorded, any_record_error, size_mismatch, largest_size, negated_smallest_size = (
+            flags.tolist())
         if any_recorded and any_unrecorded:
             raise ValueError("tp_model_init was applied to the model on some ranks but not on others.")
+        if any_recorded and largest_size != -negated_smallest_size:
+            # Group creation sizes its mesh from this, so ranks that disagree would build different groups.
+            raise ValueError("tp_model_init was given different tp_size values on different ranks.")
         if any_record_error:
             raise ValueError(record_error or "The model's submodules were given conflicting tp_model_init "
                              "arguments on another rank.")

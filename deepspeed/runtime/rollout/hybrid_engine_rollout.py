@@ -381,9 +381,9 @@ class HybridEngineRollout(RolloutEngine):
             if isinstance(mpu, groups.TensorParallelGroups):
                 return mpu
             if isinstance(candidate, torch.nn.Module):
-                tp_group = candidate.__dict__.get("_ds_autotp_group")
+                tp_group = groups.get_module_handle(candidate, "_ds_autotp_group")
                 if tp_group is not None:
-                    dp_group = candidate.__dict__.get("_ds_autotp_dp_group")
+                    dp_group = groups.get_module_handle(candidate, "_ds_autotp_dp_group")
                     return groups.TensorParallelGroups(dp_group, tp_group, process_wide=False)
         return groups
 
@@ -398,6 +398,9 @@ class HybridEngineRollout(RolloutEngine):
                 autotp_size = candidate.__dict__.get("ds_autotp_size")
                 if isinstance(autotp_size, int):
                     return autotp_size
+                # A plain data parallel engine's model: another engine's process-wide TP groups are not its own.
+                if candidate.__dict__.get("_ds_autotp_tp_world_size") == 1:
+                    return 1
         return None
 
     def _tensor_parallel_size(self):

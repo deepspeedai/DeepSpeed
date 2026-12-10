@@ -279,18 +279,23 @@ def autotp_storage_affine_maps(model, optimizer_states=False, tp_group=None, dp_
     model. A rank's storage of a layout piece that is dense in its shard is at most
     ``2 * ndim - 1`` boxes; any other layout piece keeps one piece per row.
     """
+    from deepspeed.utils import groups
     tp_world_size = None
     if tp_group is None:
-        tp_group = getattr(model, '_ds_autotp_group', None)
-    if tp_group is None:
+        # What the engine recorded on the model it wrapped, which may be a submodule of ``model``.
+        for module in model.modules():
+            tp_group = groups.get_module_handle(module, '_ds_autotp_group')
+            if tp_group is not None:
+                break
+            if module.__dict__.get('_ds_autotp_tp_world_size') == 1:
+                tp_world_size = 1
+                break
+    if tp_group is None and tp_world_size is None:
         # The group the layers were sharded over, which an engine with groups of its own does not publish.
         from deepspeed.module_inject.layers import TensorParallel_Layer
         tp_group = next((module.mp_group for module in model.modules()
                          if isinstance(module, TensorParallel_Layer) and module.mp_group is not None), None)
-    if tp_group is None and getattr(model, '_ds_autotp_tp_world_size', None) == 1:
-        tp_world_size = 1
-    elif tp_group is None:
-        from deepspeed.utils import groups
+    if tp_group is None and tp_world_size is None:
         tp_group = groups.get_tensor_model_parallel_group()
     if tp_world_size is None:
         tp_world_size = dist.get_world_size(group=tp_group)
@@ -332,12 +337,12 @@ def autotp_storage_affine_maps(model, optimizer_states=False, tp_group=None, dp_
         if optimizer_states:
             storage_maps = zero_optimizer_storage_affine_maps(params)
         else:
-            default_dp_group = dp_group or getattr(model, '_ds_autotp_dp_group', None)
+            default_dp_group = dp_group
             if default_dp_group is None:
                 # The attribute may live on a submodule when the model is wrapped (e.g.,
                 # Sequential(inner_module)); search before falling back to globals.
                 for module in model.modules():
-                    default_dp_group = getattr(module, '_ds_autotp_dp_group', None)
+                    default_dp_group = groups.get_module_handle(module, '_ds_autotp_dp_group')
                     if default_dp_group is not None:
                         break
             if default_dp_group is None and tp_group is None and tp_world_size == 1:

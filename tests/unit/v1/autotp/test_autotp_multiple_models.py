@@ -1103,12 +1103,40 @@ class TestAutoTPEnginesWithDifferentLayouts(DistributedTest):
         engine = build_engine(tp_size=2, model=model, shard=True)
         assert engine.module.linears[0].weight.shape == (4, 8)
 
-    def test_model_of_a_plain_data_parallel_engine_can_be_deep_copied(self):
-        # The engine kept a process group on the model, which deepcopy (an EMA copy, for example) cannot copy.
-        engine = build_engine(tp_size=1)
+    @pytest.mark.parametrize("tp_size", [1, 2])
+    def test_engine_models_can_be_deep_copied(self, tp_size):
+        # The engine kept process groups on the model, which deepcopy (an EMA copy, for example) cannot copy.
+        engine = build_engine(tp_size=tp_size)
         copied = copy.deepcopy(engine.module)
         for actual, expected in zip(copied.parameters(), engine.module.parameters()):
             assert torch.equal(actual, expected)
+
+    def test_model_given_a_tp_model_init_group_can_be_deep_copied(self):
+        # tp_model_init recorded its process group on the model.
+        tp_groups = [dist.new_group(ranks=ranks) for ranks in ([0, 1], [2, 3])]
+        model = SimpleModel(hidden_dim=8)
+        deepspeed.tp_model_init(model, tp_size=2, dtype=torch.float32, tp_group=tp_groups[dist.get_rank() // 2])
+        copy.deepcopy(model)
+
+    def test_tp_model_init_sizes_must_agree_across_ranks(self):
+        # Every rank had a record, so the presence check passed while ranks built groups of different sizes.
+        model = SimpleModel(hidden_dim=8)
+        deepspeed.tp_model_init(model, tp_size=2 if dist.get_rank() < 2 else 4, dtype=torch.float32)
+        with pytest.raises(ValueError, match="different tp_size"):
+            deepspeed.initialize(model=model,
+                                 model_parameters=model.parameters(),
+                                 config={"train_micro_batch_size_per_gpu": 1})
+
+    def test_storage_maps_of_a_wrapped_model_use_its_engines_groups(self):
+        # The wrapper hid the engine's own TP4 group, so the maps used the earlier engine's process-wide TP2 layout.
+        from deepspeed.checkpoint.zero_affine import autotp_storage_affine_maps
+        build_engine(tp_size=2)
+        second = build_engine(tp_size=4)
+        assert not second.mpu.process_wide
+        maps = autotp_storage_affine_maps(torch.nn.Sequential(second.module))
+        for param_map in maps.values():
+            holders = {rank for rank, pieces in param_map.pieces_by_rank.items() if pieces}
+            assert holders == set(range(dist.get_world_size()))
 
     def test_storage_maps_use_the_given_data_parallel_group(self):
         # ZeRO-1 recorded its data parallel group on the parameters, which took precedence over the given one.

@@ -281,6 +281,39 @@ def _init_tp_mesh_device(tensor_model_parallel_size=1, data_parallel_size=None):
     return _DATA_PARALLEL_GROUP, _MODEL_PARALLEL_GROUP
 
 
+class _SharedHandle:
+    """A communicator kept on a module, shared rather than copied when the module is copied.
+
+    Process groups can be neither copied nor pickled, so a module holding one directly would fail
+    ``copy.deepcopy`` (to make an EMA copy, for example).
+    """
+    __slots__ = ("value", )
+
+    def __init__(self, value):
+        self.value = value
+
+    def __copy__(self):
+        return self
+
+    def __deepcopy__(self, memo):
+        return self
+
+    def __reduce__(self):
+        # A pickled module is restored where these communicators do not exist.
+        return (_SharedHandle, (None, ))
+
+
+def set_module_handle(module, name, value):
+    """Record ``value`` (a process group, or data holding one) on ``module`` without making it uncopyable."""
+    setattr(module, name, _SharedHandle(value))
+
+
+def get_module_handle(module, name):
+    """The value ``set_module_handle`` recorded on ``module`` itself, or None."""
+    handle = module.__dict__.get(name)
+    return None if handle is None else handle.value
+
+
 class TensorParallelGroups:
     """The TP/DP groups of one engine, with the interface of an mpu (#9081).
 

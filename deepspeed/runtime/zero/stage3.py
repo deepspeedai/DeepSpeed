@@ -4283,11 +4283,12 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
             from deepspeed.utils.bwc import bwc_tensor_model_parallel_group
             if _get_param_uc_restore_meta(param):
                 if self._tensor_parallel_mpu is None:
-                    tp_group = groups.get_tensor_model_parallel_group()
+                    # No tensor-parallel mpu: this engine's parameters are TP1, whatever another engine published.
+                    tp_rank, tp_world_size = 0, 1
                 else:
                     tp_group = bwc_tensor_model_parallel_group(self._tensor_parallel_mpu)
-                tp_shard = _resolve_autotp_partition(param, ckpt_dict, loaded_checkpoint_state,
-                                                     dist.get_rank(tp_group), dist.get_world_size(tp_group))
+                    tp_rank, tp_world_size = dist.get_rank(tp_group), dist.get_world_size(tp_group)
+                tp_shard = _resolve_autotp_partition(param, ckpt_dict, loaded_checkpoint_state, tp_rank, tp_world_size)
                 if tp_shard is not None:
                     loaded_checkpoint_state = tp_shard
 

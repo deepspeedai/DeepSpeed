@@ -388,13 +388,26 @@ def test_rollout_uses_the_engines_own_tp_groups_for_rng_and_capture(monkeypatch)
     broadcasts.clear()
     sharded_module = torch.nn.Linear(2, 2)
     sharded_module.ds_autotp_size = 4
-    sharded_module._ds_autotp_group = own_tp
-    sharded_module._ds_autotp_dp_group = own_dp
+    groups.set_module_handle(sharded_module, "_ds_autotp_group", own_tp)
+    groups.set_module_handle(sharded_module, "_ds_autotp_dp_group", own_dp)
     rollout.engine = SimpleNamespace(module=sharded_module)
     assert rollout._tensor_parallel_size() == 4
     assert rollout._capture_groups() == [own_tp]
     rollout._sync_rng_across_tp()
     assert broadcasts == [(2, own_tp)]
+
+
+def test_rollout_of_a_plain_data_parallel_model_ignores_another_engines_tp_groups(monkeypatch):
+    # A plain DP engine's model carries a TP1 marker; a later TP2 engine's process-wide groups are not its own.
+    from deepspeed.utils import groups
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(groups, "get_tensor_model_parallel_world_size", lambda: 2)
+    plain_module = torch.nn.Linear(2, 2)
+    plain_module._ds_autotp_tp_world_size = 1
+    rollout = HybridEngineRollout.__new__(HybridEngineRollout)
+    rollout.engine = SimpleNamespace(module=plain_module)
+    assert rollout._tensor_parallel_size() == 1
+    assert rollout._capture_groups() == []
 
 
 def test_recapture_is_agreed_over_the_hybrid_engine_inference_tp_group(monkeypatch):

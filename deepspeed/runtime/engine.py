@@ -462,9 +462,9 @@ def _find_autotp_sharded_state(model):
         module_tp_group = None
         if getattr(module, "ds_autotp_parsed", False):
             is_parsed = True
-            module_tp_group = getattr(module, "_ds_autotp_group", None)
+            module_tp_group = groups.get_module_handle(module, "_ds_autotp_group")
             if sharded_dp_group is None:
-                sharded_dp_group = getattr(module, "_ds_autotp_dp_group", None)
+                sharded_dp_group = groups.get_module_handle(module, "_ds_autotp_dp_group")
         elif isinstance(module, TensorParallel_Layer) and module.tp_world_size > 1 and module.mp_group is not None:
             is_parsed = True
             module_tp_group = module.mp_group
@@ -782,9 +782,9 @@ class DeepSpeedEngine(Module):
                                                        process_wide=not groups._holds_explicit_mpu()
                                                        and groups.mesh_device is None)
         if self._owns_parallel_groups():
-            setattr(model, "_ds_autotp_group", self.mpu.get_tensor_model_parallel_group())
+            groups.set_module_handle(model, "_ds_autotp_group", self.mpu.get_tensor_model_parallel_group())
             self._autotp_dp_group = self.mpu.get_data_parallel_group()
-            setattr(model, "_ds_autotp_dp_group", self._autotp_dp_group)
+            groups.set_module_handle(model, "_ds_autotp_dp_group", self._autotp_dp_group)
         self._configure_quantization(model)
         see_memory_usage("DeepSpeed Engine: After args sanity test", force=self.memory_breakdown())
 
@@ -1196,12 +1196,12 @@ class DeepSpeedEngine(Module):
         configure_tensor_parallel_runtime(tp_config)
         replacement_sources = self._apply_autotp_partitioning(model, tp_config)
         setattr(model, "ds_autotp_size", self.autotp_size())
-        setattr(model, "_ds_autotp_group", self.mpu.get_tensor_model_parallel_group())
+        groups.set_module_handle(model, "_ds_autotp_group", self.mpu.get_tensor_model_parallel_group())
         # Store the DP group on the engine so callers with a shared model can pass the
         # correct replica group to autotp_storage_affine_maps instead of reading the model's
         # attribute, which a second engine would overwrite.
         self._autotp_dp_group = self.mpu.get_data_parallel_group()
-        setattr(model, "_ds_autotp_dp_group", self._autotp_dp_group)
+        groups.set_module_handle(model, "_ds_autotp_dp_group", self._autotp_dp_group)
         if hasattr(model, "_ds_autotp_tp_world_size"):
             delattr(model, "_ds_autotp_tp_world_size")
         return replacement_sources
@@ -4497,7 +4497,7 @@ class DeepSpeedEngine(Module):
     def _reduce_expert_gradients(self, expert_grads, elements_per_buffer):
         # to maintain the gradients value unaffected by ep_size setting,
         # utilize dp_world_size for allreduce average
-        dp_world_size = self.dp_world_size
+        dp_world_size = dist.get_world_size(self.data_parallel_group)
         for ep_name, expert_grads_group in expert_grads.items():
             ep_dp_group = groups._get_expert_data_parallel_group(ep_name)
             split_sparse_tensor_buckets, split_dense_tensor_buckets = split_half_float_double_sparse(
