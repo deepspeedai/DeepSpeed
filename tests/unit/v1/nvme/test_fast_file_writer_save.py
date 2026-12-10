@@ -16,7 +16,7 @@ import deepspeed
 from deepspeed.accelerator import get_accelerator
 from deepspeed.io import FastFileWriter, FastFileWriterConfig
 from deepspeed.io.zip_plan import Plan, crc32_combine, plan_selfcheck
-from deepspeed.ops.op_builder import AsyncIOBuilder
+from deepspeed.ops.op_builder import AsyncIOBuilder, GDSBuilder
 
 if not deepspeed.ops.__compatible_ops__[AsyncIOBuilder.NAME]:
     pytest.skip("async_io op is not compatible on this system", allow_module_level=True)
@@ -177,13 +177,19 @@ def test_no_fd_leak(tmp_path):
 
 
 @pytest.mark.sequential
-def test_save_rejects_device_buffer(tmp_path):
-    aio = _handle()
-    cfg = FastFileWriterConfig(dnvme_handle=aio, pinned_tensor=torch.empty(1 << 20, dtype=torch.uint8, device="meta"))
-    writer = FastFileWriter(file_path=str(tmp_path / "gds.pt"), config=cfg)
-    with pytest.raises(ValueError, match="GDS"):
-        writer.save({"t": torch.arange(10)})
+@pytest.mark.skipif(not deepspeed.ops.__compatible_ops__[GDSBuilder.NAME], reason="needs the gds op")
+def test_save_with_gds_buffer(tmp_path):
+    # A GDS (device) buffer is written through the stream path, as checkpoints with use_gds were before save existed.
+    gds = GDSBuilder().load().gds_handle(BLOCK_SIZE, QUEUE_DEPTH, False, False, 1)
+    buffer = torch.zeros(8 * gds.get_alignment(), dtype=torch.uint8, device=get_accelerator().current_device_name())
+    gds.pin_device_tensor(buffer)
+    obj = {"t": torch.arange(100000, dtype=torch.float32)}
+    writer = FastFileWriter(file_path=str(tmp_path / "ckpt.pt"),
+                            config=FastFileWriterConfig(dnvme_handle=gds, pinned_tensor=buffer))
+    writer.save(obj)
     writer.close()
+    gds.unpin_device_tensor(buffer)
+    assert (tmp_path / "ckpt.pt").read_bytes() == _reference(obj)
 
 
 class _FailingWrites:

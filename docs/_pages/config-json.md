@@ -1903,7 +1903,7 @@ Selects how checkpoint files are written. Without a `writer` entry, checkpoints 
 | `io_buffer_double` | Use double buffering with the `FAST` writer. | `true` |
 | `show_statistics` | Print the writer's I/O statistics when a file is closed. | `false` |
 
-With the `FAST` writer every file is an ordinary `torch.save` checkpoint: for the default zip format it is byte-identical to `torch.save(obj, file)` and loads with `torch.load`. The speedup, which comes from computing checksums on a thread pool and overlapping them with DeepNVMe writes, needs stock PyTorch with `torch.serialization.skip_data` and the `async_io` op, and a pinned host buffer (a GDS device buffer is rejected). The legacy format (`"checkpoint_serialization": false`), and any object or PyTorch version that fails DeepSpeed's check of the zip layout, are written through a plain stream without the speedup.
+With the `FAST` writer every file is an ordinary `torch.save` checkpoint: for the default zip format it is byte-identical to `torch.save(obj, file)` and loads with `torch.load`. The speedup, which comes from computing checksums on a thread pool and overlapping them with DeepNVMe writes, needs stock PyTorch with `torch.serialization.skip_data` and the `async_io` op, and a pinned host buffer. The legacy format (`"checkpoint_serialization": false`), a GDS device buffer, and any object or PyTorch version that fails DeepSpeed's check of the zip layout, are written through a plain stream without the speedup.
 
 ### AutoSP options
 
