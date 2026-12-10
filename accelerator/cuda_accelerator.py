@@ -197,19 +197,30 @@ class CUDA_Accelerator(DeepSpeedAccelerator):
         else:
             return torch_gpu_id
 
-    def available_memory(self, device_index=None):
-        if pynvml:
-            if device_index is None:
-                device_index = self.current_device()
-            nvml_gpu_id = self._get_nvml_gpu_id(device_index)
-            if isinstance(nvml_gpu_id, str):
-                handle = pynvml.nvmlDeviceGetHandleByUUID(nvml_gpu_id.encode())
-            else:
-                handle = pynvml.nvmlDeviceGetHandleByIndex(nvml_gpu_id)
-            info = pynvml.nvmlDeviceGetMemoryInfo(handle)
-            return info.free
+    def _get_nvml_memory_info(self, device_index):
+        if device_index is None:
+            device_index = self.current_device()
+        nvml_gpu_id = self._get_nvml_gpu_id(device_index)
+        if isinstance(nvml_gpu_id, str):
+            handle = pynvml.nvmlDeviceGetHandleByUUID(nvml_gpu_id.encode())
         else:
-            return self.total_memory(device_index) - self.memory_allocated(device_index)
+            handle = pynvml.nvmlDeviceGetHandleByIndex(nvml_gpu_id)
+        return pynvml.nvmlDeviceGetMemoryInfo(handle)
+
+    def available_memory(self, device_index=None):
+        if torch.version.hip is not None:
+            return torch.cuda.mem_get_info(device_index)[0]
+        if pynvml:
+            return self._get_nvml_memory_info(device_index).free
+        return self.total_memory(device_index) - self.memory_allocated(device_index)
+
+    def device_memory_used(self, device_index=None):
+        if torch.version.hip is not None:
+            free, total = torch.cuda.mem_get_info(device_index)
+            return total - free
+        if pynvml:
+            return self._get_nvml_memory_info(device_index).used
+        return None
 
     # Data types
     def is_bf16_supported(self):

@@ -70,6 +70,17 @@ local_rank = get_accelerator().current_device()
 ```
 2. For `torch.cuda.default_generators[index]`, convert to `get_accelerator().default_generator(index)`
 
+## Device-wide memory queries
+
+`get_accelerator().device_memory_used()` reports device-wide used bytes, including
+other processes and allocations outside PyTorch. DeepCompile subtracts the current
+PyTorch allocator's reserved bytes from this reading to estimate external memory.
+The CUDA accelerator uses NVML on NVIDIA and the HIP runtime memory query on ROCm.
+On ROCm, `available_memory()` also uses the runtime's free-memory reading.
+Backends without a device-wide query return `None`; DeepCompile then retains its
+zero external-memory adjustment. Do not derive device-wide usage from
+`memory_allocated()`, which only covers tensors in the current PyTorch process.
+
 ## Port accelerator device name
 For CUDA specific device name such as `'cuda'` or `'cuda:0'`, or `'cuda:1'`, we convert them to `get_accelerator().device_name()`, `get_accelerator().device_name(0)`, and `get_accelerator().device_name(1)`.
 
