@@ -2820,7 +2820,9 @@ class DeepSpeedEngine(Module):
                                    dp_process_group=self.seq_data_parallel_group,
                                    timers=timers,
                                    grad_acc_dtype=self.get_data_types()[1],
-                                   has_moe_layers=self.has_moe_layers)
+                                   has_moe_layers=self.has_moe_layers,
+                                   torch_autocast_enabled=self.torch_autocast_enabled(),
+                                   communication_data_type=self.communication_data_type)
 
         return optimizer
 
@@ -2896,6 +2898,8 @@ class DeepSpeedEngine(Module):
                 bf16_optimizer_states=self.bf16_optimizer_states(),
                 gradient_accumulation_dtype=gradient_accumulation_dtype,
                 communication_data_type=self.communication_data_type,
+                torch_autocast_enabled=self.torch_autocast_enabled(),
+                torch_autocast_dtype=self.torch_autocast_dtype(),
                 elastic_checkpoint=self.zero_elastic_checkpoint(),
                 check_grad_overflow=check_grad_overflow,
                 compute_grad_norm=self.zero_compute_grad_norm(),
@@ -2981,6 +2985,8 @@ class DeepSpeedEngine(Module):
                     gradient_accumulation_dtype=gradient_accumulation_dtype,
                     model_dtype=model_dtype,
                     communication_data_type=self.communication_data_type,
+                    torch_autocast_enabled=self.torch_autocast_enabled(),
+                    torch_autocast_dtype=self.torch_autocast_dtype(),
                     fp16_master_weights_and_gradients=self.fp16_master_weights_and_gradients(),
                     bf16_master_weights_and_gradients=self.bf16_master_weights_and_gradients(),
                     bf16_optimizer_states=self.bf16_optimizer_states(),
