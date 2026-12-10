@@ -579,15 +579,17 @@ class TestAutoTPSequenceShardingRejects(DistributedTest):
         assert raised
 
     def test_skipped_gradient_sum(self):
-        """PyTorch skips the tensor hooks of a weight that a custom autograd function saves inside non-reentrant
-        activation checkpointing. At ZeRO-1 the decoder norms' gradient sum runs in such a hook, so backward must
-        fail instead of leaving each rank with the gradient of its own tokens."""
+        """PyTorch 2.8 and 2.9 skip the tensor hooks of a weight that a custom autograd function saves inside
+        non-reentrant activation checkpointing; 2.13 and later run them. At ZeRO-1 the decoder norms' gradient sum
+        runs in such a hook, so a norm weight must never train on the gradient of this rank's tokens alone: backward
+        either fails, or the step matches the unsharded model."""
         skip_on_device()
         pytest.importorskip("transformers")
 
         config, model = build_qwen3_model()
         for layer in model.model.layers:
             layer.post_attention_layernorm = _FusedStyleRMSNorm(layer.post_attention_layernorm)
+        reference = copy.deepcopy(model).to(get_accelerator().current_device_name())
         model.gradient_checkpointing_enable()
         engine, _, _, _ = deepspeed.initialize(model=model,
                                                model_parameters=model.parameters(),
@@ -596,10 +598,18 @@ class TestAutoTPSequenceShardingRejects(DistributedTest):
         loss = engine(input_ids=input_ids, labels=input_ids).loss
         try:
             engine.backward(loss)
-            raised = False
         except RuntimeError as error:
-            raised = "post_attention_layernorm" in str(error)
-        assert raised
+            assert "post_attention_layernorm" in str(error), error
+            return
+
+        # This PyTorch ran the hook, so the gradient was summed over the tensor-parallel group.
+        engine.step()
+        reference_optimizer = torch.optim.SGD(reference.parameters(), lr=0.1)
+        reference(input_ids=input_ids, labels=input_ids).loss.backward()
+        reference_optimizer.step()
+        norm = engine.module.model.layers[0].post_attention_layernorm.weight
+        reference_norm = reference.model.layers[0].post_attention_layernorm.weight
+        torch.testing.assert_close(norm.detach(), reference_norm.detach(), rtol=1e-5, atol=1e-6)
 
     def test_unfrozen_after_initialize(self):
         """A replicated decoder-layer parameter frozen at initialization gets no gradient sum. Unfrozen later, it

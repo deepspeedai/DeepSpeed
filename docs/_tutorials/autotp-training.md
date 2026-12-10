@@ -226,10 +226,11 @@ module: an unsharded attention would attend over the wrong tokens. These two
 conditions are not checked.
 
 At ZeRO stages 0, 1 and 2 the gradient sum of a replicated parameter runs in a
-tensor hook. PyTorch skips that hook when a custom autograd function, such as a
-fused norm kernel, saves the parameter inside non-reentrant activation
+tensor hook. PyTorch 2.8 and 2.9 skip that hook when a custom autograd function,
+such as a fused norm kernel, saves the parameter inside non-reentrant activation
 checkpointing (the Hugging Face `gradient_checkpointing_enable()` default); the
 backward pass then raises an error instead of training on a partial gradient.
+PyTorch 2.13 and later run the hook.
 ZeRO-3 sums these gradients after accumulation and is not affected.
 
 The hidden states are gathered again after the last decoder layer, so the final
