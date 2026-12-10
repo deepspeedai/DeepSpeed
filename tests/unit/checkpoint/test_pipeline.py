@@ -106,14 +106,24 @@ class TestPipelineCheckpoint(DistributedTest):
                 assert torch.allclose(p0, p1, atol=1e-07), f"Model state {p0} is not equal to {p1}"
 
 
+def _embed_forward(module, token_ids):
+    return module(token_ids)
+
+
+def _lm_head_forward(module, hidden_states):
+    return torch.nn.functional.linear(hidden_states, module.weight)
+
+
 class TestTiedPipelineCheckpoint(DistributedTest):
     world_size = 2
 
-    @pytest.mark.parametrize('case', ['wrapped', 'mixed', 'legacy', 'exclude_frozen', 'dualpipe'])
+    @pytest.mark.parametrize('case', ['wrapped', 'mixed', 'legacy', 'legacy_untied', 'exclude_frozen', 'dualpipe'])
     def test_checkpoint_round_trip(self, case, tmp_path):
         dualpipe = case == 'dualpipe'
-        legacy = case == 'legacy'
+        legacy = case in ('legacy', 'legacy_untied')
+        legacy_untied = case == 'legacy_untied'
         exclude_frozen = case == 'exclude_frozen'
+        has_bias = exclude_frozen or legacy_untied
         module_class = DualPipeVModule if dualpipe else PipelineModule
         layer_keys = ['tied0', 'tied1', 'tied0', 'tied1'] if dualpipe else ['tied0', 'tied0']
         config = {'train_batch_size': 4, 'train_micro_batch_size_per_gpu': 1}
@@ -124,7 +134,7 @@ class TestTiedPipelineCheckpoint(DistributedTest):
                 forward_fn = torch.nn.Linear.forward
                 if idx > 0 and (case == 'mixed' or legacy):
                     forward_fn = None
-                layers.append(TiedLayerSpec(key, torch.nn.Linear, 2, 2, bias=exclude_frozen, forward_fn=forward_fn))
+                layers.append(TiedLayerSpec(key, torch.nn.Linear, 2, 2, bias=has_bias, forward_fn=forward_fn))
             model = module_class(layers, num_stages=self.world_size, partition_method='uniform')
             if exclude_frozen:
                 model.tied_modules['tied0'].bias.requires_grad_(False)
@@ -135,7 +145,7 @@ class TestTiedPipelineCheckpoint(DistributedTest):
         with torch.no_grad():
             for key, layer in engine.module.tied_modules.items():
                 layer.weight.fill_(layer_keys.index(key) + 1)
-                if exclude_frozen:
+                if has_bias:
                     layer.bias.fill_(7)
         engine.save_checkpoint(tmp_path, tag='tied', exclude_frozen_parameters=exclude_frozen)
 
@@ -148,7 +158,7 @@ class TestTiedPipelineCheckpoint(DistributedTest):
         with torch.no_grad():
             for layer in fresh.module.tied_modules.values():
                 layer.weight.zero_()
-                if exclude_frozen:
+                if has_bias:
                     layer.bias.fill_(9)
         load_path, _ = fresh.load_checkpoint(tmp_path, tag='tied', load_module_strict=not exclude_frozen)
 
@@ -157,8 +167,23 @@ class TestTiedPipelineCheckpoint(DistributedTest):
             assert torch.equal(layer.weight, torch.full_like(layer.weight, layer_keys.index(key) + 1))
             if exclude_frozen:
                 assert torch.equal(layer.bias, torch.full_like(layer.bias, 9))
+            elif legacy_untied:
+                expected_bias = 9 if dist.get_rank() == 0 else 7
+                assert torch.equal(layer.bias, torch.full_like(layer.bias, expected_bias))
         for idx in range(int(legacy), len(layer_keys)):
             assert (tmp_path / 'tied' / f'layer_{idx:02d}-model_states.pt').is_file()
+
+        if legacy_untied:
+            # Strict legacy loading must still reject a fallback checkpoint missing the tied weight.
+            if dist.get_rank() == 1:
+                ckpt_file = tmp_path / 'tied' / 'layer_01-model_states.pt'
+                state = torch.load(ckpt_file, weights_only=True)
+                state.pop('weight')
+                torch.save(state, ckpt_file)
+            dist.barrier()
+            strict_fresh = make_engine()
+            with pytest.raises(RuntimeError, match="Missing key"):
+                strict_fresh.load_checkpoint(tmp_path, tag='tied', load_module_strict=True)
 
     @pytest.mark.parametrize('checkpointable_layers', [None, ['Linear']])
     def test_tied_layer_activation_checkpointing(self, checkpointable_layers):
@@ -180,6 +205,49 @@ class TestTiedPipelineCheckpoint(DistributedTest):
         if checkpointable_layers is not None:
             model.compile(backend='eager')
         model.set_checkpoint_interval(1)
-        model(torch.ones(1, 2, device=get_accelerator().current_device_name()))
+        model(torch.ones(1, 2, device=get_accelerator().current_device_name(), requires_grad=True))
 
         assert checkpointed == [True]
+
+    @pytest.mark.parametrize('use_reentrant', [True, False])
+    def test_tied_embedding_activation_checkpointing_train_batch(self, use_reentrant):
+        vocab_size, hidden_size = 8, 4
+        init_weight = torch.arange(vocab_size * hidden_size, dtype=torch.float32).reshape(vocab_size, hidden_size) / 10
+        token_ids = torch.tensor([1, 3], dtype=torch.long)
+        labels = torch.tensor([2, 5], dtype=torch.long)
+
+        def run_step(checkpoint_interval):
+            layers = [
+                TiedLayerSpec('embed', torch.nn.Embedding, vocab_size, hidden_size, forward_fn=_embed_forward),
+                TiedLayerSpec('embed', torch.nn.Embedding, vocab_size, hidden_size, forward_fn=_lm_head_forward),
+            ]
+            model = PipelineModule(layers,
+                                   num_stages=self.world_size,
+                                   partition_method='uniform',
+                                   loss_fn=torch.nn.CrossEntropyLoss())
+            with torch.no_grad():
+                model.tied_modules['embed'].weight.copy_(init_weight)
+            config = {
+                'train_batch_size': 2,
+                'train_micro_batch_size_per_gpu': 2,
+                'optimizer': {
+                    'type': 'SGD',
+                    'params': {
+                        'lr': 0.1
+                    }
+                },
+                'pipeline': {
+                    'activation_checkpoint_interval': checkpoint_interval,
+                    'use_reentrant': use_reentrant
+                },
+            }
+            engine, _, _, _ = deepspeed.initialize(model=model, config=config)
+            batch_iter = iter([(token_ids, labels)])
+            engine.train_batch(data_iter=batch_iter)
+            return engine.module.tied_modules['embed'].weight.detach().cpu().clone()
+
+        baseline = run_step(checkpoint_interval=0)
+        checkpointed = run_step(checkpoint_interval=1)
+
+        assert not torch.equal(checkpointed, init_weight)
+        assert torch.allclose(checkpointed, baseline, atol=1e-6)

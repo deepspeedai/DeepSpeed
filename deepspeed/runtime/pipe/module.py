@@ -96,6 +96,14 @@ def _unwrap_tied_forward(layer):
     return layer.module if isinstance(layer, _TiedLayerForward) else layer
 
 
+def _has_grad_tensor(obj):
+    if torch.is_tensor(obj):
+        return obj.requires_grad
+    if isinstance(obj, (tuple, list)):
+        return any(_has_grad_tensor(item) for item in obj)
+    return False
+
+
 class PipelineModule(nn.Module):
     """Modules to be parallelized with pipeline parallelism.
 
@@ -401,7 +409,7 @@ class PipelineModule(nn.Module):
                 if not isinstance(x, tuple):
                     x = (x, )
 
-                if is_checkpointable_result:
+                if is_checkpointable_result and self._can_checkpoint_inputs(x):
                     x = self.activation_checkpoint_func(exec_range_func(start_idx, end_idx), *x)
                 else:
                     x = exec_range_func(start_idx, end_idx)(*x)
@@ -679,7 +687,20 @@ class PipelineModule(nn.Module):
 
             if tied_weight_attrs is not None:
                 checkpoint = {name: checkpoint[name] for name in tied_weight_attrs if name in checkpoint}
-            layer.load_state_dict(checkpoint, strict=strict)
+                if strict:
+                    missing_tied = [name for name in tied_weight_attrs if name not in checkpoint]
+                    if missing_tied:
+                        raise RuntimeError(
+                            f"Error(s) in loading state_dict for {layer.__class__.__name__}:\n"
+                            f"\tMissing key(s) in state_dict: {', '.join(repr(k) for k in missing_tied)}.")
+                incompatible = layer.load_state_dict(checkpoint, strict=False)
+                if strict and incompatible.unexpected_keys:
+                    raise RuntimeError(
+                        f"Error(s) in loading state_dict for {layer.__class__.__name__}:\n"
+                        f"\tUnexpected key(s) in state_dict: {', '.join(repr(k) for k in incompatible.unexpected_keys)}."
+                    )
+            else:
+                layer.load_state_dict(checkpoint, strict=strict)
 
         self._synchronize_tied_weights()
 
@@ -697,6 +718,13 @@ class PipelineModule(nn.Module):
                 weight_attrs = None if self.stage_owner(tied_idx) == self.stage_id else spec.tied_weight_attr
                 return checkpoint_files, weight_attrs
         raise FileNotFoundError(f"No checkpoint for tied layer {layer_idx} (key '{spec.key}') in {load_dir}")
+
+    def _can_checkpoint_inputs(self, inputs):
+        # Reentrant checkpointing runs forward under no_grad and only attaches a backward
+        # edge when an input requires grad; otherwise parameter gradients are lost.
+        if self.activation_checkpoint_func is checkpointing.non_reentrant_checkpoint:
+            return True
+        return _has_grad_tensor(inputs)
 
     def _is_checkpointable(self, funcs):
         funcs = [_unwrap_tied_forward(f) for f in funcs]
