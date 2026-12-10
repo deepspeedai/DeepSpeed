@@ -77,7 +77,11 @@ class FastFileReader:
     # -- buffers -------------------------------------------------------------------------------------------------------
 
     def _alloc(self, nbytes):
-        return self.handles[0].new_cpu_locked_tensor(nbytes, torch.empty(0, dtype=torch.uint8))
+        """``MemoryError`` if the buffer cannot be locked (``ulimit -l``, memory)."""
+        try:
+            return self.handles[0].new_cpu_locked_tensor(nbytes, torch.empty(0, dtype=torch.uint8))
+        except RuntimeError as e:
+            raise MemoryError(f"cannot lock {nbytes} bytes of memory: {e}") from e
 
     def _free(self, t):
         if t is not None:
@@ -87,6 +91,7 @@ class FastFileReader:
         if nbytes <= self.scap[i]:
             return
         self._free(self.sbuf[i])
+        self.sbuf[i], self.snp[i], self.scap[i] = None, None, 0
         self.sbuf[i] = self._alloc(nbytes)
         self.snp[i], self.scap[i] = self.sbuf[i].numpy(), nbytes
 
@@ -94,6 +99,7 @@ class FastFileReader:
         if nbytes <= self.xcap:
             return
         self._free(self.xbuf)
+        self.xbuf, self.xnp, self.xcap = None, None, 0
         self.xbuf = self._alloc(nbytes)
         self.xnp, self.xcap = self.xbuf.numpy(), nbytes
 

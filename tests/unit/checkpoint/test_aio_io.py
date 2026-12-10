@@ -4,6 +4,8 @@
 # DeepSpeed Team
 
 import os
+import resource
+import subprocess
 import sys
 from collections import OrderedDict
 from types import SimpleNamespace
@@ -54,13 +56,19 @@ class _Handle:
     """An ``aio_handle`` (see csrc/aio/py_lib/py_ds_aio.cpp): ``async_pread`` and ``async_pwrite`` return 0 once the
     transfer is queued and nonzero when it is not, as when the file cannot be opened with O_DIRECT; ``wait()`` returns
     the number of transfers that completed. ``status`` is returned by every submission without queueing it; ``lost``
-    transfers are left out of what ``wait()`` returns."""
+    transfers are left out of what ``wait()`` returns. Without ``locks``, ``new_cpu_locked_tensor`` raises, as it does
+    when mlock fails (csrc/pin_memory/deepspeed_pin_tensor.cpp)."""
 
-    def __init__(self, handle, status=0, lost=0):
-        self._handle, self._status, self._lost = handle, status, lost
+    def __init__(self, handle, status=0, lost=0, locks=True):
+        self._handle, self._status, self._lost, self._locks = handle, status, lost, locks
 
     def __getattr__(self, name):
         return getattr(self._handle, name)
+
+    def new_cpu_locked_tensor(self, num_elem, example_tensor):
+        if not self._locks:
+            raise RuntimeError(f"could not allocate {num_elem} bytes of page-locked memory (see ulimit -l)")
+        return self._handle.new_cpu_locked_tensor(num_elem, example_tensor)
 
     def async_pread(self, buffer, filename, file_offset=0):
         if self._status:
@@ -365,6 +373,63 @@ def test_conversion_without_deepnvme_writes_the_same_universal_checkpoint(autoep
     _convert(autoep_checkpoint, out_dir)
 
     assert not aio_io.enabled()
+    assert _contents(out_dir) == deepnvme_conversion
+
+
+def _ignores_locked_memory_limit():
+    """mlock ignores RLIMIT_MEMLOCK in a process with CAP_IPC_LOCK."""
+    try:
+        with open("/proc/self/status") as f:
+            return any(line.startswith("CapEff:") and int(line.split()[1], 16) >> 14 & 1 for line in f)
+    except OSError:
+        return False
+
+
+@needs_aio
+@pytest.mark.skipif(_ignores_locked_memory_limit(), reason="mlock ignores RLIMIT_MEMLOCK with CAP_IPC_LOCK")
+def test_conversion_under_a_low_locked_memory_limit_writes_the_same_universal_checkpoint(
+        autoep_checkpoint, deepnvme_conversion, tmp_path):
+    """Under ``ulimit -l`` of 1 MiB the probe can lock its block but not the write buffers of a process, so the
+    conversion uses torch.save. A failed lock aborts the process unless it raises, hence a separate process."""
+    out_dir = str(tmp_path / "universal")
+    limit = 1 << 20
+    command = [sys.executable, "-m", "deepspeed.checkpoint.ds_to_universal", "--input_folder", autoep_checkpoint]
+    command += ["--output_folder", out_dir, "--num_extract_workers", "1", "--num_merge_workers", "1"]
+    repo = os.path.dirname(os.path.dirname(deepspeed.__file__))
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join([repo, os.environ.get("PYTHONPATH", "")]))
+    result = subprocess.run(command,
+                            preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_MEMLOCK, (limit, limit)),
+                            env=env,
+                            capture_output=True,
+                            text=True,
+                            timeout=900)
+
+    assert result.returncode == 0, result.stdout[-2000:] + result.stderr[-2000:]
+    assert "DeepNVMe not used (Unsupported: cannot lock" in result.stdout
+    assert _contents(out_dir) == deepnvme_conversion
+
+
+@needs_aio
+def test_conversion_that_cannot_lock_buffers_after_the_probe_writes_the_same_universal_checkpoint(
+        autoep_checkpoint, deepnvme_conversion, tmp_path, monkeypatch):
+    """Buffers sized to the checkpoint are locked after the probe, in every stage. A stage that cannot lock them reads
+    the pointer files and writes its files without them."""
+    monkeypatch.setattr(aio_io, "_zero12", None)
+    monkeypatch.setattr(aio_io, "_unlocked_pid", None)
+    enable_if_usable = aio_io.enable_if_usable
+
+    def probe_then_fail_to_lock(*args):
+        decision = enable_if_usable(*args)
+        monkeypatch.setattr(aio_io, "_io", None)
+        _patch_async_io(monkeypatch, locks=False)
+        return decision
+
+    monkeypatch.setattr(aio_io, "enable_if_usable", probe_then_fail_to_lock)
+    out_dir = str(tmp_path / "universal")
+
+    _convert(autoep_checkpoint, out_dir)
+
+    assert aio_io.enabled()
     assert _contents(out_dir) == deepnvme_conversion
 
 

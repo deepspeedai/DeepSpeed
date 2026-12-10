@@ -362,8 +362,8 @@ def _consolidate_zero12_state_aio(param_name, state_name, metadata, local_shape,
                                   use_data_before_expert_parallel):
     """DeepNVMe path for one state of a weight without an expert placement map: read every EP rank's fragments from the
     shards straight into its rows of one page-locked buffer and save that. Returns False, having written nothing, when
-    the conversion does not use DeepNVMe or the fragments are not laid out for it (see ``_zero12_state_reads``); the
-    caller then takes the general path."""
+    the conversion does not use DeepNVMe, the fragments are not laid out for it (see ``_zero12_state_reads``) or the
+    buffers cannot be locked; the caller then takes the general path."""
     if not aio_io.enabled():
         return False
     layout = _zero12_state_reads(param_name, state_name, metadata, local_shape, temp_dir, dp_degree,
@@ -375,8 +375,12 @@ def _consolidate_zero12_state_aio(param_name, state_name, metadata, local_shape,
     # Parallel async reads of every fragment into one page-locked buffer, serialization into a second one, and an
     # async write that completes while the next state is read (flushed at the end of the weight).
     z12 = aio_io.zero12()
-    z12.ensure(total * 4)
-    z12.read_pointer_rows(rows)
+    try:
+        z12.ensure(total * 4)
+        z12.read_pointer_rows(rows)  # locks its staging buffer before it queues a read
+    except aio_io.Unsupported as e:
+        print(f"[universal checkpoint] {param_name}.{state_name} not consolidated with DeepNVMe ({e})", flush=True)
+        return False
     z12.save(
         {
             PARAM: z12.tensor(total * 4, (num_experts, *local_shape[1:])),

@@ -134,6 +134,9 @@ def _unusable_reason(src_file, out_dir):
         with open(probe_path, "rb") as f:
             if f.read() != buf.numpy().tobytes():
                 return f"DeepNVMe wrote wrong bytes in {out_dir}"
+        # The write buffers that every process of the conversion locks; a lower ``ulimit -l`` takes the torch path
+        # here, before any pointer file exists. Larger buffers sized to the checkpoint fall back where they are made.
+        _io_for_process()
     except Exception as e:  # e.g. wait() raises the error of a failed transfer
         return f"{type(e).__name__}: {e}"
     finally:
@@ -204,7 +207,11 @@ def _handle(par):
 
 
 def _pinned(handle, nbytes):
-    return handle.new_cpu_locked_tensor(nbytes, torch.empty(0, dtype=torch.uint8))
+    """A page-locked buffer of ``nbytes``; ``Unsupported`` if it cannot be locked (``ulimit -l``, memory)."""
+    try:
+        return handle.new_cpu_locked_tensor(nbytes, torch.empty(0, dtype=torch.uint8))
+    except RuntimeError as e:
+        raise Unsupported(f"cannot lock {nbytes} bytes of memory: {e}") from e
 
 
 def _submitted(status, what):
@@ -311,6 +318,7 @@ class Zero12:
             return
         if self.xbuf is not None:
             self.read.free_cpu_locked_tensor(self.xbuf)
+        self.xbuf, self.xnp, self.xcap = None, None, 0
         t0 = time.monotonic()
         self.xbuf = _pinned(self.read, nbytes)
         self.xnp, self.xcap = self.xbuf.numpy(), nbytes
@@ -394,16 +402,26 @@ class Zero12:
                 flush=True)
 
     def ensure(self, nbytes):
-        """Buffers for one stacked tensor of ``nbytes`` (grown, never shrunk)."""
+        """Buffers for one stacked tensor of ``nbytes`` (grown, never shrunk). Growing them waits for the writes in
+        flight and discards what the output buffers hold. ``Unsupported`` if they cannot be locked."""
         if nbytes <= self.capacity:
             return
         self.flush()
         for t in [self.rbuf] + (self.bbuf or []):
             if t is not None:
                 self.read.free_cpu_locked_tensor(t)
+        self.rbuf = self.bbuf = self.rnp = self.bnp = None
+        self.capacity = 0
         t0 = time.monotonic()
-        self.rbuf = _pinned(self.read, nbytes + self.unit)
-        self.bbuf = [_pinned(self.read, nbytes + (64 << 20)) for _ in range(2)]
+        bufs = []
+        try:
+            for n in (nbytes + self.unit, nbytes + (64 << 20), nbytes + (64 << 20)):
+                bufs.append(_pinned(self.read, n))
+        except Unsupported:
+            for t in bufs:
+                self.read.free_cpu_locked_tensor(t)
+            raise
+        self.rbuf, self.bbuf = bufs[0], bufs[1:]
         self.rnp, self.bnp = self.rbuf.numpy(), [t.numpy() for t in self.bbuf]
         self.capacity = nbytes
         print(
@@ -543,16 +561,26 @@ class _Io:
 
 
 _io, _io_pid = None, None
+_unlocked_pid = None  # a process whose _Io could not lock its buffers, which does not try again
 # What a forked child inherited: destroying a handle joins its I/O threads, which only the parent has, and hangs.
 _inherited = []
 
 
 def _io_for_process():
-    global _io, _io_pid
+    """This process's ``_Io``; ``Unsupported`` if it cannot lock its buffers."""
+    global _io, _io_pid, _unlocked_pid
     if _io is None or _io_pid != os.getpid():  # a forked child makes its own
         if _io is not None:
             _inherited.append(_io)
-        _io, _io_pid = _Io(), os.getpid()
+            _io = None
+        if _unlocked_pid == os.getpid():
+            raise Unsupported("this process cannot lock the DeepNVMe write buffers")
+        try:
+            _io = _Io()
+        except Unsupported:
+            _unlocked_pid = os.getpid()
+            raise
+        _io_pid = os.getpid()
     return _io
 
 
@@ -562,27 +590,52 @@ def save(obj, path, src_path=None):
     if not enabled():
         torch.save(obj, path)
         return
-    io = _io_for_process()
+    try:
+        io = _io_for_process()
+    except Unsupported:  # this process cannot lock the write buffers
+        torch.save(obj, path)
+        return
     writer = FastFileWriter(path,
                             FastFileWriterConfig(dnvme_handle=io.handle, pinned_tensor=io.buffer),
                             num_threads=io.threads)
+    unlocked = False
     try:
         writer.save(obj, source=io.reader.mapped_source(src_path) if src_path else None)
+    except MemoryError:  # the reader cannot lock a buffer for the source tensors
+        unlocked = True
     finally:
         writer.close()
+    if unlocked:
+        torch.save(obj, path)
 
 
 def read_tensors(tensors, src_path):
-    """See ``FastFileReader.read_tensors``."""
-    return _io_for_process().reader.read_tensors(tensors, src_path)
+    """See ``FastFileReader.read_tensors``; None for every tensor when no page-locked buffer can be had for them."""
+    try:
+        return _io_for_process().reader.read_tensors(tensors, src_path)
+    except (Unsupported, MemoryError):
+        return [None] * len(tensors)
+
+
+def _read_unlocked(info):
+    """``read_fragments`` of one fragment with buffered I/O, into memory of its own."""
+    out = np.empty(info["numel"], dtype=np.float32)
+    with open(info["shard"], "rb") as f:
+        f.seek(info["offset"])
+        if f.readinto(memoryview(out).cast("B")) != out.nbytes:
+            raise RuntimeError(f"{info['shard']} ends before byte {info['offset'] + out.nbytes}")
+    return torch.from_numpy(out)
 
 
 def read_fragments(pointers):
     """float32 tensors of fragments left in their shards (``read_pointer`` of their pointer files), read with DeepNVMe as
-    views of a page-locked buffer that the next read reuses."""
+    views of a page-locked buffer that the next read reuses, or with buffered I/O when no such buffer can be had."""
     jobs = [(i, info["shard"], info["offset"], info["numel"] * 4) for i, info in enumerate(pointers)]
-    reader = _io_for_process().reader
-    place = reader.read_jobs(jobs)
+    try:
+        reader = _io_for_process().reader
+        place = reader.read_jobs(jobs)
+    except (Unsupported, MemoryError):
+        return [_read_unlocked(info) for info in pointers]
     return [
         torch.from_numpy(reader.xnp[place[i]:place[i] + 4 * info["numel"]]).view(torch.float32)
         for i, info in enumerate(pointers)
