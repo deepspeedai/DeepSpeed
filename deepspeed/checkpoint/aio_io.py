@@ -207,6 +207,27 @@ def _pinned(handle, nbytes):
     return handle.new_cpu_locked_tensor(nbytes, torch.empty(0, dtype=torch.uint8))
 
 
+def _submitted(status, what):
+    """``status`` of ``async_pread`` or ``async_pwrite``: nonzero when nothing was queued, e.g. when the file could not
+    be opened."""
+    if status != 0:
+        raise RuntimeError(f"DeepNVMe could not submit {what}: status {status}")
+
+
+def _completed(count, expected, what):
+    """``count``: what ``wait()`` returned, the number of transfers that completed."""
+    if count != expected:
+        raise RuntimeError(f"DeepNVMe completed {count} of {expected} {what}")
+
+
+def _drain(handle):
+    """Wait for what ``handle`` still has in flight after an error, which the caller reports instead."""
+    try:
+        handle.wait()
+    except Exception:
+        pass
+
+
 # ---------------------------------------------------------------------------------------------------------------------
 # Locating tensors in a mapped checkpoint file
 # ---------------------------------------------------------------------------------------------------------------------
@@ -317,27 +338,34 @@ class Zero12:
             return
         unit = self.unit
         self.ensure_stage(staged_bytes)
-        sizes, submitted = {}, False
-        for shard, a, shift, dest, nbytes, p, span in plan:
-            if shard not in sizes:
-                sizes[shard] = os.path.getsize(shard)
-            size = sizes[shard]
-            if a + span > size:  # DeepNVMe rejects reads past the end of the file; read the sub-unit rest with buffered I/O
-                n_al = (size - a) // unit * unit
-                if n_al:
-                    self.read.async_pread(self.xbuf.narrow(0, p, n_al), shard, a)
-                    submitted = True
-                fd = os.open(shard, os.O_RDONLY)
-                try:
-                    rest = os.pread(fd, size - a - n_al, a + n_al)
-                finally:
-                    os.close(fd)
-                self.xnp[p + n_al:p + n_al + len(rest)] = np.frombuffer(rest, np.uint8)
-            else:
-                self.read.async_pread(self.xbuf.narrow(0, p, span), shard, a)
-                submitted = True
+        sizes, submitted = {}, 0
+        try:
+            for shard, a, shift, dest, nbytes, p, span in plan:
+                if shard not in sizes:
+                    sizes[shard] = os.path.getsize(shard)
+                size = sizes[shard]
+                if a + span > size:  # DeepNVMe rejects reads past the end of the file; read the rest with buffered I/O
+                    n_al = (size - a) // unit * unit
+                    if n_al:
+                        _submitted(self.read.async_pread(self.xbuf.narrow(0, p, n_al), shard, a), f"a read of {shard}")
+                        submitted += 1
+                    fd = os.open(shard, os.O_RDONLY)
+                    try:
+                        rest = os.pread(fd, size - a - n_al, a + n_al)
+                    finally:
+                        os.close(fd)
+                    if n_al + len(rest) < shift + nbytes:
+                        raise RuntimeError(f"{shard} ends before byte {a + shift + nbytes}")
+                    self.xnp[p + n_al:p + n_al + len(rest)] = np.frombuffer(rest, np.uint8)
+                else:
+                    _submitted(self.read.async_pread(self.xbuf.narrow(0, p, span), shard, a), f"a read of {shard}")
+                    submitted += 1
+        except BaseException:
+            if submitted:  # the reads already queued write into the staging buffer: let them finish before it is reused
+                _drain(self.read)
+            raise
         if submitted:
-            self.read.wait()
+            _completed(self.read.wait(), submitted, "reads")
 
     def copy_planned(self, plan):
         """Copy each staged row into its place in the consolidated buffer."""
@@ -448,12 +476,13 @@ class Zero12:
         try:
             os.ftruncate(fd,
                          nbytes)  # size it first: writes that extend a file are slower on XFS (12 vs 15 GB/s measured)
-            if nbytes > body:
-                os.pwrite(fd, self.bnp[slot][body:nbytes].tobytes(), body)
+            if nbytes > body and os.pwrite(fd, self.bnp[slot][body:nbytes].tobytes(), body) != nbytes - body:
+                raise RuntimeError(f"short write of {path}")
         finally:
             os.close(fd)
         if body:
-            self.write[slot].async_pwrite(self.bbuf[slot].narrow(0, 0, body), path, 0)
+            _submitted(self.write[slot].async_pwrite(self.bbuf[slot].narrow(0, 0, body), path, 0),
+                       f"a write of {path}")
             self.pending[slot] = True
 
     def save(self, obj, path):
@@ -462,7 +491,7 @@ class Zero12:
         t0 = time.monotonic()
         if self.pending[slot]:
             self.pending[slot] = False
-            self.write[slot].wait()
+            _completed(self.write[slot].wait(), 1, "writes")
         self.stat["write_wait"] += time.monotonic() - t0
         self.submit_write(slot, self.serialize(obj, slot), path)
 
@@ -473,7 +502,7 @@ class Zero12:
             if self.pending[slot]:
                 self.pending[slot] = False
                 try:
-                    self.write[slot].wait()
+                    _completed(self.write[slot].wait(), 1, "writes")
                 except Exception as e:  # keep draining the other slot, then report
                     error = error or e
         if error:

@@ -92,7 +92,8 @@ class FastFileWriter(BaseFileWriter):
         ``source`` supplies the bytes of tensor records from somewhere other than memory (see
         ``FastFileReader.mapped_source``): ``bind(plan)`` is called once, then ``request(pieces)`` for a window one window
         ahead and ``collect(token)`` for the window being filled, which returns one array (or None, meaning take that
-        piece from memory) per piece. It is ignored on the stream path."""
+        piece from memory) per piece; after an error, ``collect`` is also called for a window already requested. It is
+        ignored on the stream path."""
         if not use_zipfile or self._pinned_tensor.device.type != 'cpu':
             return super(FastFileWriter, self).save(obj, use_zipfile)
         if self._stats[WRITE_BYTES_KEY] != 0:
@@ -135,6 +136,7 @@ class FastFileWriter(BaseFileWriter):
         windows = [(lo, min(plan.n, lo + window)) for lo in range(0, plan.n, window)]
         memory = {}
         pending = False
+        token = None
         pool = ThreadPoolExecutor(self._num_threads) if self._num_threads > 1 else None
         tail_fd = os.open(self._file_path, os.O_WRONLY)  # the O_DIRECT fd cannot write an unaligned tail
         try:
@@ -153,8 +155,10 @@ class FastFileWriter(BaseFileWriter):
                 fetched = [None] * len(pieces)
                 if source is not None:
                     following = source.request(plan.pieces(*windows[i + 1])) if i + 1 < len(windows) else None
-                    fetched = source.collect(token)
-                    token = following
+                    try:
+                        fetched = source.collect(token)
+                    finally:
+                        token = following
                 sources = []
                 for (r, a, b), data in zip(pieces, fetched):
                     if data is None:
@@ -195,6 +199,11 @@ class FastFileWriter(BaseFileWriter):
             if pending:
                 try:
                     self._wait_for_write()
+                except Exception:  # noqa: BLE001 - the error that got us here matters more
+                    pass
+            if token is not None:  # the reads of a window that will not be filled are still in flight
+                try:
+                    source.collect(token)
                 except Exception:  # noqa: BLE001 - the error that got us here matters more
                     pass
             os.close(tail_fd)

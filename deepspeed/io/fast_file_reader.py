@@ -26,6 +26,13 @@ def _round_up(n, unit):
     return -(-n // unit) * unit
 
 
+def _wait(handle, submitted):
+    """Wait for the ``submitted`` reads of ``handle``, raising if not all of them completed."""
+    completed = handle.wait()
+    if completed != submitted:
+        raise RuntimeError(f"DeepNVMe completed {completed} of {submitted} reads")
+
+
 class FileMap:
     """Where ``path`` is memory-mapped in this process (any number of mappings), for finding the file offset of a
     tensor's memory."""
@@ -101,8 +108,8 @@ class FastFileReader:
 
     def _submit(self, handle, buf, npbuf, ensure, jobs):
         """``jobs``: ``[(key, path, offset, nbytes)]``. Reads each job's bytes (ranges of one file that are close
-        together share one aligned read) and returns ``({key: position in the buffer}, submitted)``. ``ensure(n)`` sizes
-        the buffer before anything is submitted; ``buf()`` and ``npbuf()`` return it afterwards."""
+        together share one aligned read) and returns ``({key: position in the buffer}, number of reads submitted)``.
+        ``ensure(n)`` sizes the buffer before anything is submitted; ``buf()`` and ``npbuf()`` return it afterwards."""
         unit = self.unit
         groups = []  # [path, start, end, [(key, offset)]]
         for key, path, off, nbytes in sorted(jobs, key=lambda j: (j[1], j[2])):
@@ -119,27 +126,43 @@ class FastFileReader:
             plan.append((path, a, end, span, pos, members))
             pos += span
         ensure(pos)
-        out, submitted, sizes = {}, False, {}
-        for path, a, end, span, p, members in plan:
-            size = sizes.get(path)
-            if size is None:
-                size = sizes[path] = os.path.getsize(path)
-            if a + span > size:  # DeepNVMe rejects reads past the end of the file; read the sub-unit rest buffered
-                n_al = (size - a) // unit * unit
-                if n_al:
-                    handle.async_pread(buf().narrow(0, p, n_al), path, a)
-                    submitted = True
-                fd = os.open(path, os.O_RDONLY)
+        out, submitted, sizes = {}, 0, {}
+
+        def submit(nbytes, p, path, a):
+            nonlocal submitted
+            status = handle.async_pread(buf().narrow(0, p, nbytes), path, a)
+            if status != 0:
+                raise RuntimeError(f"DeepNVMe could not submit a read of {path} at byte {a}: status {status}")
+            submitted += 1
+
+        try:
+            for path, a, end, span, p, members in plan:
+                size = sizes.get(path)
+                if size is None:
+                    size = sizes[path] = os.path.getsize(path)
+                if a + span > size:  # DeepNVMe rejects reads past the end of the file; read the sub-unit rest buffered
+                    n_al = (size - a) // unit * unit
+                    if n_al:
+                        submit(n_al, p, path, a)
+                    fd = os.open(path, os.O_RDONLY)
+                    try:
+                        rest = os.pread(fd, end - a - n_al, a + n_al) if end - a > n_al else b""
+                    finally:
+                        os.close(fd)
+                    if len(rest) != end - a - n_al:
+                        raise RuntimeError(f"{path} ends before byte {end}")
+                    npbuf()[p + n_al:p + n_al + len(rest)] = np.frombuffer(rest, np.uint8)
+                else:
+                    submit(span, p, path, a)
+                for key, off in members:
+                    out[key] = p + off - a
+        except BaseException:
+            if submitted:  # the reads already queued write into the buffer: let them finish before it is reused
                 try:
-                    rest = os.pread(fd, end - a - n_al, a + n_al) if end - a > n_al else b""
-                finally:
-                    os.close(fd)
-                npbuf()[p + n_al:p + n_al + len(rest)] = np.frombuffer(rest, np.uint8)
-            else:
-                handle.async_pread(buf().narrow(0, p, span), path, a)
-                submitted = True
-            for key, off in members:
-                out[key] = p + off - a
+                    handle.wait()
+                except Exception:
+                    pass
+            raise
         return out, submitted
 
     def read_jobs(self, jobs):
@@ -148,7 +171,7 @@ class FastFileReader:
         place, submitted = self._submit(self.handles[0], lambda: self.xbuf, lambda: self.xnp, self._ensure_xbuf, jobs)
         if submitted:
             t = time.monotonic()
-            self.handles[0].wait()
+            _wait(self.handles[0], submitted)
             self.stat["read"] += time.monotonic() - t
         self.stat["bytes"] += sum(j[3] for j in jobs)
         return place
@@ -219,7 +242,7 @@ class _MappedSource:
         rd = self.reader
         if submitted:
             t = time.monotonic()
-            rd.handles[slot].wait()
+            _wait(rd.handles[slot], submitted)
             rd.stat["read"] += time.monotonic() - t
         out = [None] * len(pieces)
         for k, pos in place.items():

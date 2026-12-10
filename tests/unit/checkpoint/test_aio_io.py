@@ -20,6 +20,7 @@ from deepspeed.checkpoint.constants import (AUTOEP_LAYERS_KEY, BASE_OPTIMIZER_ST
                                             UNIVERSAL_CHECKPOINT_INFO, UNIVERSAL_CHECKPOINT_VERSION_KEY,
                                             UNIVERSAL_CHECKPOINT_VERSION_VALUE, ZERO_STAGE)
 from deepspeed.checkpoint.ds_to_universal import main as convert_to_universal
+from deepspeed.io import FastFileReader, FastFileWriter, FastFileWriterConfig
 from deepspeed.ops.op_builder import AsyncIOBuilder
 from deepspeed.utils.tensor_fragment import fragment_address
 
@@ -50,10 +51,11 @@ class TestLocatingTensorsInAShard:
 class _Handle:
     """An ``aio_handle`` (see csrc/aio/py_lib/py_ds_aio.cpp): ``async_pread`` and ``async_pwrite`` return 0 once the
     transfer is queued and nonzero when it is not, as when the file cannot be opened with O_DIRECT; ``wait()`` returns
-    the number of transfers that completed. ``status`` is returned by every submission without queueing it."""
+    the number of transfers that completed. ``status`` is returned by every submission without queueing it; ``lost``
+    transfers are left out of what ``wait()`` returns."""
 
-    def __init__(self, handle, status=0):
-        self._handle, self._status = handle, status
+    def __init__(self, handle, status=0, lost=0):
+        self._handle, self._status, self._lost = handle, status, lost
 
     def __getattr__(self, name):
         return getattr(self._handle, name)
@@ -68,6 +70,9 @@ class _Handle:
             return self._status
         return self._handle.async_pwrite(buffer, filename, file_offset)
 
+    def wait(self):
+        return self._handle.wait() - self._lost
+
 
 def _patch_async_io(monkeypatch, **behaviour):
     real_load = AsyncIOBuilder.load
@@ -81,6 +86,78 @@ def _patch_async_io(monkeypatch, **behaviour):
             return _Handle(self._op.aio_handle(**kwargs), **behaviour)
 
     monkeypatch.setattr(AsyncIOBuilder, "load", lambda self, verbose=True: Op(real_load(self, verbose=verbose)))
+
+
+# A transfer that DeepNVMe did not queue, and one that it did not complete: both must raise rather than leave whatever
+# the buffer held before, as if it were the file's bytes.
+FAILURES = pytest.mark.parametrize("failure,error", [(dict(status=-1), "could not submit"),
+                                                     (dict(lost=1), "completed 0 of 1")],
+                                   ids=["not_queued", "not_completed"])
+
+
+@needs_aio
+class TestFailedTransfersRaise:
+
+    @staticmethod
+    def _file(tmp_path, nbytes=64 << 10):
+        path = tmp_path / "data.bin"
+        path.write_bytes(bytes(range(256)) * (nbytes // 256))
+        return str(path)
+
+    @FAILURES
+    def test_reader_read_ranges(self, tmp_path, monkeypatch, failure, error):
+        path = self._file(tmp_path)
+        _patch_async_io(monkeypatch, **failure)
+        reader = FastFileReader(par=1)
+        with pytest.raises(RuntimeError, match=error):
+            reader.read_ranges(path, [(4096, 8192)])
+        reader.close()
+
+    @FAILURES
+    def test_reader_source_of_a_save(self, tmp_path, monkeypatch, failure, error):
+        src = str(tmp_path / "src.pt")
+        torch.save({"t": torch.arange(64 << 10, dtype=torch.float32)}, src)
+        loaded = torch.load(src, mmap=True, weights_only=False)
+        handle = AsyncIOBuilder().load(verbose=False).aio_handle(block_size=1 << 20,
+                                                                 queue_depth=8,
+                                                                 single_submit=False,
+                                                                 overlap_events=False,
+                                                                 intra_op_parallelism=1)
+        pinned = handle.new_cpu_locked_tensor(2 * 4096, torch.empty(0, dtype=torch.uint8))
+        writer = FastFileWriter(str(tmp_path / "out.pt"),
+                                FastFileWriterConfig(dnvme_handle=handle, pinned_tensor=pinned))
+        _patch_async_io(monkeypatch, **failure)
+        reader = FastFileReader(par=1)
+        with pytest.raises(RuntimeError, match=error):
+            writer.save(loaded, source=reader.mapped_source(src))
+        writer.close()
+        reader.close()
+
+    @FAILURES
+    def test_zero12_read_of_fragments_in_a_shard(self, tmp_path, monkeypatch, failure, error):
+        path = self._file(tmp_path)
+        _patch_async_io(monkeypatch, **failure)
+        z12 = aio_io.Zero12(1)
+        z12.ensure(8192)
+        with pytest.raises(RuntimeError, match=error):
+            z12.read_pointer_rows([(path, 4100, 0, 8192)])
+
+    @FAILURES
+    def test_zero12_write_of_a_stacked_state(self, tmp_path, monkeypatch, failure, error):
+        _patch_async_io(monkeypatch, **failure)
+        z12 = aio_io.Zero12(1)
+        z12.ensure(64 << 10)
+        with pytest.raises(RuntimeError, match=error):
+            z12.save({"t": z12.tensor(64 << 10, (16 << 10, ))}, str(tmp_path / "state.pt"))
+            z12.flush()
+
+    def test_zero12_read_of_a_fragment_beyond_the_end_of_the_shard(self, tmp_path):
+        """The shard is shorter than its pointer files say, e.g. truncated by a copy."""
+        path = self._file(tmp_path, 16 << 10)
+        z12 = aio_io.Zero12(1)
+        z12.ensure(8192)
+        with pytest.raises(RuntimeError, match="ends before"):
+            z12.read_pointer_rows([(path, 12288, 0, 8192)])
 
 
 @pytest.fixture(autouse=True)
