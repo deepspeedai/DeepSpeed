@@ -14,7 +14,7 @@ import torch
 
 import deepspeed
 from deepspeed.accelerator import get_accelerator
-from deepspeed.io import FastFileWriter, FastFileWriterConfig
+from deepspeed.io import FastFileWriter, FastFileWriterConfig, fast_file_writer
 from deepspeed.io.zip_plan import Plan, crc32_combine, plan_selfcheck
 from deepspeed.ops.op_builder import AsyncIOBuilder, GDSBuilder
 
@@ -82,6 +82,13 @@ def _check_plan_in_windows(obj, window, piece):
     assert bytes(out) == _reference(obj)
 
 
+# Plan reads the layout of a zip file from torch.save(..., skip_data); a torch without it uses the stream path, which
+# test_save_without_the_zip_plan_is_byte_identical covers.
+needs_skip_data = pytest.mark.skipif(not hasattr(torch.serialization, "skip_data"),
+                                     reason="needs torch.serialization.skip_data")
+
+
+@needs_skip_data
 def test_selfcheck():
     assert plan_selfcheck()
 
@@ -94,11 +101,26 @@ def test_crc32_combine(a_len, b_len):
     assert crc32_combine(zlib.crc32(a), zlib.crc32(b), len(b)) == zlib.crc32(a + b)
 
 
+@needs_skip_data
 @pytest.mark.parametrize("piece", [1 << 26, 1000])
 @pytest.mark.parametrize("window", [97, 4096, 12345, 1 << 30])
 @pytest.mark.parametrize("name", list(_objects()))
 def test_plan_matches_torch_save(name, window, piece):
     _check_plan_in_windows(_objects()[name], window, piece)
+
+
+@pytest.mark.sequential
+@pytest.mark.parametrize("name", list(_objects()))
+def test_save_without_the_zip_plan_is_byte_identical(tmp_path, monkeypatch, name):
+    """What a torch without ``skip_data`` does: the self-check fails and ``save`` takes the stream path."""
+    monkeypatch.setattr(fast_file_writer, "_zip_plan_works", lambda: False)
+    obj = _objects()[name]
+    aio = _handle()
+    writer, pinned = _writer(tmp_path / "ckpt.pt", aio, 8 * aio.get_alignment())
+    writer.save(obj)
+    writer.close()
+    assert (tmp_path / "ckpt.pt").read_bytes() == _reference(obj)
+    del pinned
 
 
 @pytest.mark.sequential
