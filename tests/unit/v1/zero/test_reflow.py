@@ -996,11 +996,32 @@ class TestReflowCPUPlacementMatchesZeroOffload(DistributedTest):
         pinned_cpus = set()
         originals = {}
         native = None
+        # The worker partition is NUMA-local to the rank's GPU, so record what this rank declared
+        # and how its masks were dispatched instead of assuming host-wide CPU coverage.
+        declared_masks = None
+        rank_worker_cores = set()
+        dispatch_order = []
+        param_updates = [0]
 
         def observe(engine):
-            nonlocal native
+            nonlocal native, declared_masks
             pinned_cpus.update(os.sched_getaffinity(0))
             native = engine.optimizer.optimizer.ds_opt_adam
+            worker_cores = getattr(engine.optimizer, "_worker_cpu_affinity_mask", None)
+            if worker_cores is not None:
+                rank_worker_cores.update(worker_cores)
+            masks = getattr(engine.optimizer, "_bucketwise_worker_cpu_affinity_masks", None)
+            if masks is not None:
+                declared_masks = [frozenset(mask) for mask in masks]
+                order = dispatch_order
+
+                class _RecordingMasks(list):
+
+                    def __getitem__(self, index):
+                        order.append(index)
+                        return super().__getitem__(index)
+
+                engine.optimizer._bucketwise_worker_cpu_affinity_masks = _RecordingMasks(list(masks))
             for phase in ("params", "state"):
                 name = f"reflow_adam_update_{phase}_halfgrad"
                 original = getattr(native, name)
@@ -1009,6 +1030,7 @@ class TestReflowCPUPlacementMatchesZeroOffload(DistributedTest):
                 def recorded(*args, _phase=phase, _original=original, **kwargs):
                     mask = frozenset(os.sched_getaffinity(0))
                     if _phase == "params":
+                        param_updates[0] += 1
                         param_masks.setdefault(threading.get_native_id(), set()).add(mask)
                     else:
                         state_masks.add(mask)
@@ -1043,10 +1065,37 @@ class TestReflowCPUPlacementMatchesZeroOffload(DistributedTest):
         all_used = set().union(*(used for _, used in placements))
         assert {cpu_siblings(cpu) for cpu in all_main}.isdisjoint({cpu_siblings(cpu) for cpu in all_used})
         if worker_affinity == "task":
-            remaining = set(original_cpus) - all_main
-            if worker_type == "physical":
-                remaining = {min(set(group) & remaining) for group in groups if set(group) & remaining}
-            assert all_used == remaining
+            # Compare against the ranks' own declared partitions, not the host-wide process affinity.
+            # A rank only owns the CPUs that are NUMA-local to its GPU, so the ranks are not required
+            # to cover every CPU of the host -- they cannot when several GPUs share one NUMA node.
+            local = [None] * dist.get_world_size()
+            dist.all_gather_object(local,
+                                   (declared_masks, sorted(rank_worker_cores), dispatch_order, param_updates[0]))
+            all_declared = set().union(*(set().union(*masks) for masks, _, _, _ in local if masks))
+            all_rank_cores = set().union(*(set(cores) for _, cores, _, _ in local if cores))
+            # Workers may only be pinned inside the partition their own rank declared.
+            assert all_used <= all_declared, sorted(all_used - all_declared)
+            # The declared partition must tile the rank's worker cores: none dropped, none extra.
+            assert all_declared == all_rank_cores, {
+                "declared_not_in_rank_cores": sorted(all_declared - all_rank_cores),
+                "rank_cores_not_declared": sorted(all_rank_cores - all_declared)
+            }
+            # Round-robin dispatch must reach every worker mask, in order, without skipping any.
+            progress = []
+            for masks, _, order, updates in local:
+                if not masks:
+                    continue
+                count = len(masks)
+                expected_order = [index % count for index in range(len(order))]
+                assert order == expected_order, {
+                    "skipped_masks": sorted(set(range(count)) - set(order)),
+                    "dispatch_order": order
+                }
+                progress.append((count, updates))
+            # Every worker mask carries param work only when the run submitted at least one bucketwise
+            # param update per mask; a short run legitimately stops before the tail masks.
+            if all(count <= updates for count, updates in progress):
+                assert all_used == all_declared, sorted(all_declared - all_used)
         for want, got in zip(expected["losses"], actual["losses"]):
             assert torch.equal(got, want)
         for want, got in zip(expected["fp32_params"], actual["fp32_params"]):
