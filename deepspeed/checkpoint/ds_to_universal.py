@@ -15,6 +15,7 @@ from concurrent.futures import ProcessPoolExecutor
 import os
 import re
 import shutil
+import sys
 import time
 import torch
 import tqdm
@@ -1300,6 +1301,15 @@ def _choose_io(args, checkpoint_file):
 
 
 def main(args):
+    try:
+        _convert(args)
+    finally:  # a pool started early for stage 2.6 that no stage claimed (an error came first) must not outlive the call
+        autoep = sys.modules.get('deepspeed.checkpoint.autoep_universal')
+        if autoep is not None:
+            autoep._stop_prestarted()
+
+
+def _convert(args):
     print('Convert DeepSpeed Checkpoint to Universal Checkpoint')
     aio_io.configure(block_size=getattr(args, 'aio_block_size', None),
                      queue_depth=getattr(args, 'aio_queue_depth', None),
