@@ -3,6 +3,11 @@
 
 # DeepSpeed Team
 
+import glob
+import os
+
+import deepspeed
+import deepspeed.comm as dist
 from deepspeed.moe.utils import split_params_into_different_moe_groups_for_optimizer
 from deepspeed.utils.torch import required_torch_version
 
@@ -83,3 +88,61 @@ class TestMoECheckpoint(DistributedTest):
                                             base_optimizers=optimizers,
                                             seq_dataloader=True,
                                             dtype=torch.float16)
+
+
+class TestMoEZeroToFP32(DistributedTest):
+    world_size = 4
+
+    # ZeRO-1 checkpoints don't store frozen params at all, so frozen experts are only checked with ZeRO-2.
+    @pytest.mark.parametrize("zero_stage, freeze_expert_bias", [(1, False), (2, False), (2, True)])
+    @pytest.mark.parametrize("ep_size", [2, 4])
+    def test_zero_to_fp32_moe(self, tmpdir, zero_stage, freeze_expert_bias, ep_size):
+        from deepspeed.utils.zero_to_fp32 import get_fp32_state_dict_from_zero_checkpoint
+
+        config_dict = {
+            "train_batch_size": 8,
+            "optimizer": {
+                "type": 'Adam',
+                "params": {
+                    "lr": 0.01,
+                    "torch_adam": True
+                }
+            },
+            "zero_optimization": {
+                "stage": zero_stage,
+            }
+        }
+        hidden_dim = 16
+        model = SimpleMoEModel(hidden_dim=hidden_dim, num_experts=4, ep_size=ep_size)
+        if freeze_expert_bias:
+            for name, param in model.named_parameters():
+                if "deepspeed_experts" in name and name.endswith("bias"):
+                    param.requires_grad_(False)
+        param_group = {'params': [p for p in model.parameters() if p.requires_grad], 'name': 'random-unique-name'}
+        params = split_params_into_different_moe_groups_for_optimizer(param_group)
+        optimizer = torch.optim.AdamW(params=params)
+        model, _, _, _ = deepspeed.initialize(config=config_dict, model=model, optimizer=optimizer)
+        data_loader = sequence_dataloader(model=model,
+                                          total_samples=8,
+                                          hidden_dim=hidden_dim,
+                                          device=model.device,
+                                          dtype=torch.float32)
+        for batch in data_loader:
+            loss = model(batch[0], batch[1])
+            model.backward(loss)
+            model.step()
+
+        save_dir = str(tmpdir)
+        model.save_checkpoint(save_dir, tag="step")
+        dist.barrier()
+
+        # Training is in fp32, so the fp32 master weights match the module weights. The engine saves
+        # every expert, under its global index, in its own file; the rest is the same on every rank.
+        expected = {name: p for name, p in model.module.state_dict().items() if "deepspeed_experts" not in name}
+        for file in glob.glob(os.path.join(save_dir, "step", "layer_*_expert_*_model_states.pt")):
+            expected.update(torch.load(file, weights_only=False))
+
+        state_dict = get_fp32_state_dict_from_zero_checkpoint(save_dir, tag="step")
+        assert sorted(state_dict.keys()) == sorted(expected.keys())
+        for name, tensor in expected.items():
+            assert torch.equal(state_dict[name], tensor.cpu()), name
