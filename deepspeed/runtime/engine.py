@@ -2450,6 +2450,16 @@ class DeepSpeedEngine(Module):
                                          "created by the engine transform instead of wrapping AutoEPMoELayer modules "
                                          "directly in zero.Init.")
                 if actual_group is not None:
+                    if (dist.get_world_size(group=actual_group) != dist.get_world_size(group=partition_group)
+                            and dist.get_world_size(group=partition_group) == 1):
+                        # When the engine's DP group is a singleton (e.g. AutoTP consumes
+                        # every rank), parameters created under zero.Init before TP groups
+                        # existed still carry the wider world partition group. Unshard them
+                        # once and re-tag them to the singleton group so ZeRO-3 does not
+                        # issue cross-rank collectives on the same communicator as TP.
+                        self._unshard_param_for_singleton_dp(param)
+                        param.ds_process_group = partition_group
+                        actual_group = partition_group
                     # Keep placement metadata consistent with the actual
                     # partitioning rather than the freshly resolved target.
                     partition_group = actual_group
@@ -2459,6 +2469,27 @@ class DeepSpeedEngine(Module):
             param.ds_zero_partition_process_group = partition_group
             param.ds_zero_partition_rank = dist.get_rank(group=partition_group)
             param.ds_zero_partition_world_size = dist.get_world_size(group=partition_group)
+
+    @staticmethod
+    def _unshard_param_for_singleton_dp(param):
+        from deepspeed.runtime.zero.partition_parameters import ZeroParamStatus
+        from deepspeed.runtime.swap_tensor.partitioned_param_swapper import PartitionedParamStatus
+
+        target_device = param.ds_tensor.device if getattr(param, "ds_tensor", None) is not None else None
+        with torch.no_grad():
+            param.all_gather()
+            full = param.data.detach().clone().contiguous()
+        ds_tensor = full.reshape(-1)
+        if target_device is not None and ds_tensor.device != target_device:
+            ds_tensor = ds_tensor.to(device=target_device)
+        ds_tensor.requires_grad = False
+        ds_tensor.ds_numel = full.numel()
+        ds_tensor.status = PartitionedParamStatus.AVAILABLE
+        ds_tensor.final_location = None
+        param.ds_numel = full.numel()
+        param.ds_numel_aligned = full.numel()
+        param.ds_tensor = ds_tensor
+        param.ds_status = ZeroParamStatus.AVAILABLE
 
     # check if parameters are duplicated in optimizer param_groups
     def _check_for_duplicates(self, optimizer):
