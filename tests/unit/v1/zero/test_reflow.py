@@ -106,6 +106,31 @@ def cpu_siblings(cpu):
         pytest.skip("requires readable Linux CPU topology")
 
 
+def numa_cpus_by_node(cpus):
+    """Return {numa_node_id: cpus} clipped to `cpus`, read from sysfs.
+
+    This is an oracle independent of reflow's plan. A rank may only own the CPUs local to its GPU, so
+    the test has to know the real node boundaries; deriving them from the plan under test would make
+    a planner that drops or borrows CPUs verify itself. Kernels built without CONFIG_NUMA expose no
+    nodes, and the whole CPU set is then a single node.
+    """
+    base = "/sys/devices/system/node"
+    try:
+        names = sorted(name for name in os.listdir(base) if name.startswith("node") and name[4:].isdigit())
+    except OSError:
+        names = []
+    nodes = {}
+    for name in names:
+        try:
+            with open(f"{base}/{name}/cpulist") as handle:
+                node_cpus = set(parse_range_list(handle.read().strip())) & cpus
+        except (OSError, ValueError):
+            return {0: set(cpus)}
+        if node_cpus:
+            nodes[int(name[4:])] = node_cpus
+    return nodes or {0: set(cpus)}
+
+
 def available_physical_cpus():
     if not hasattr(os, "sched_getaffinity"):
         pytest.skip("requires Linux CPU affinity")
@@ -996,10 +1021,9 @@ class TestReflowCPUPlacementMatchesZeroOffload(DistributedTest):
         pinned_cpus = set()
         originals = {}
         native = None
-        # The worker partition is NUMA-local to the rank's GPU, so record what this rank declared
-        # and how its masks were dispatched instead of assuming host-wide CPU coverage.
+        # Expected CPU placement must come from topology, not from reflow's plan, so the only state
+        # recorded here is how the masks were dispatched (see the dispatch-order assertion below).
         declared_masks = None
-        rank_worker_cores = set()
         dispatch_order = []
         param_updates = [0]
 
@@ -1007,9 +1031,6 @@ class TestReflowCPUPlacementMatchesZeroOffload(DistributedTest):
             nonlocal native, declared_masks
             pinned_cpus.update(os.sched_getaffinity(0))
             native = engine.optimizer.optimizer.ds_opt_adam
-            worker_cores = getattr(engine.optimizer, "_worker_cpu_affinity_mask", None)
-            if worker_cores is not None:
-                rank_worker_cores.update(worker_cores)
             masks = getattr(engine.optimizer, "_bucketwise_worker_cpu_affinity_masks", None)
             if masks is not None:
                 declared_masks = [frozenset(mask) for mask in masks]
@@ -1064,38 +1085,48 @@ class TestReflowCPUPlacementMatchesZeroOffload(DistributedTest):
         all_main = set().union(*(main for main, _ in placements))
         all_used = set().union(*(used for _, used in placements))
         assert {cpu_siblings(cpu) for cpu in all_main}.isdisjoint({cpu_siblings(cpu) for cpu in all_used})
+        # Worker cores are exclusive per rank. Comparing the union across ranks would hide a rank that
+        # pins its workers onto another rank's cores, which is how a placement regression oversubscribes
+        # a CPU, so compare the gathered placements pairwise.
+        for left in range(len(placements)):
+            for right in range(left + 1, len(placements)):
+                shared = placements[left][1] & placements[right][1]
+                assert not shared, {"ranks": (left, right), "shared_worker_cpus": sorted(shared)}
         if worker_affinity == "task":
-            # Compare against the ranks' own declared partitions, not the host-wide process affinity.
-            # A rank only owns the CPUs that are NUMA-local to its GPU, so the ranks are not required
-            # to cover every CPU of the host -- they cannot when several GPUs share one NUMA node.
-            local = [None] * dist.get_world_size()
-            dist.all_gather_object(local,
-                                   (declared_masks, sorted(rank_worker_cores), dispatch_order, param_updates[0]))
-            all_declared = set().union(*(set().union(*masks) for masks, _, _, _ in local if masks))
-            all_rank_cores = set().union(*(set(cores) for _, cores, _, _ in local if cores))
-            # Workers may only be pinned inside the partition their own rank declared.
-            assert all_used <= all_declared, sorted(all_used - all_declared)
-            # The declared partition must tile the rank's worker cores: none dropped, none extra.
-            assert all_declared == all_rank_cores, {
-                "declared_not_in_rank_cores": sorted(all_declared - all_rank_cores),
-                "rank_cores_not_declared": sorted(all_rank_cores - all_declared)
-            }
-            # Round-robin dispatch must reach every worker mask, in order, without skipping any.
-            progress = []
-            for masks, _, order, updates in local:
-                if not masks:
+            # Round-robin dispatch must hand every worker mask to a task, in order, without skipping one.
+            # The masks are private state, and observing the dispatch index sequence is the only way to
+            # pin that specific regression, hence the deliberately narrow read here.
+            dispatched = [None] * dist.get_world_size()
+            dist.all_gather_object(dispatched,
+                                   (len(declared_masks) if declared_masks else 0, dispatch_order, param_updates[0]))
+            for count, order, _ in dispatched:
+                if not count:
                     continue
-                count = len(masks)
                 expected_order = [index % count for index in range(len(order))]
                 assert order == expected_order, {
                     "skipped_masks": sorted(set(range(count)) - set(order)),
                     "dispatch_order": order
                 }
-                progress.append((count, updates))
-            # Every worker mask carries param work only when the run submitted at least one bucketwise
-            # param update per mask; a short run legitimately stops before the tail masks.
-            if all(count <= updates for count, updates in progress):
-                assert all_used == all_declared, sorted(all_declared - all_used)
+            # A rank owns only the CPUs local to its GPU, so the ranks are not required to cover every
+            # NUMA node of the host -- they cannot when several GPUs share one node. Every node they do
+            # use must, however, be used completely. Expectations come from sysfs, so a planner that
+            # drops an eligible CPU cannot satisfy them by construction.
+            # A run that submits fewer bucketwise updates than there are worker masks never reaches the
+            # tail masks, so only the documented case (enough updates) can check completeness.
+            if all(count <= updates for count, _, updates in dispatched if count):
+                busy = all_main | all_used
+                for node_id, node_cpus in numa_cpus_by_node(set(original_cpus)).items():
+                    node_groups = [set(group) & node_cpus for group in groups if set(group) & node_cpus]
+                    if not any(group & busy for group in node_groups):
+                        continue  # the job does not use this node at all
+                    # One physical core is covered by its worker representative (physical placement) or
+                    # by both of its SMT threads (logical placement).
+                    for group in node_groups:
+                        covered = group & busy
+                        if worker_type == "physical":
+                            assert covered, {"numa_node": node_id, "unused_core": sorted(group)}
+                        else:
+                            assert covered == group, {"numa_node": node_id, "unused_cpus": sorted(group - covered)}
         for want, got in zip(expected["losses"], actual["losses"]):
             assert torch.equal(got, want)
         for want, got in zip(expected["fp32_params"], actual["fp32_params"]):
