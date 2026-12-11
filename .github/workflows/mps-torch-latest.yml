@@ -69,5 +69,6 @@ jobs:
             -n 3 --max-worker-restart=2 \
             unit/accelerator/test_mps_accelerator.py \
             unit/ops/adam/test_adamw.py \
+            unit/ops/adam/test_cpu_adam_mps_builder.py \
             unit/comm/test_dist.py \
             unit/runtime/test_ds_config_dict.py
