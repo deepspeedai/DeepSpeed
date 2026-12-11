@@ -106,13 +106,13 @@ def cpu_siblings(cpu):
         pytest.skip("requires readable Linux CPU topology")
 
 
-def numa_cpus_by_node(cpus):
-    """Return {numa_node_id: cpus} clipped to `cpus`, read from sysfs.
+def numa_cpus_by_node(cpus=None):
+    """Return {numa_node_id: cpus}, read from sysfs and clipped to `cpus` when one is given.
 
     This is an oracle independent of reflow's plan. A rank may only own the CPUs local to its GPU, so
     the test has to know the real node boundaries; deriving them from the plan under test would make
     a planner that drops or borrows CPUs verify itself. Kernels built without CONFIG_NUMA expose no
-    nodes, and the whole CPU set is then a single node.
+    nodes, and the whole CPU set is then treated as a single node.
     """
     base = "/sys/devices/system/node"
     try:
@@ -123,12 +123,37 @@ def numa_cpus_by_node(cpus):
     for name in names:
         try:
             with open(f"{base}/{name}/cpulist") as handle:
-                node_cpus = set(parse_range_list(handle.read().strip())) & cpus
+                node_cpus = set(parse_range_list(handle.read().strip()))
         except (OSError, ValueError):
-            return {0: set(cpus)}
+            return {0: set(cpus)} if cpus is not None else {}
+        if cpus is not None:
+            node_cpus &= cpus
         if node_cpus:
             nodes[int(name[4:])] = node_cpus
-    return nodes or {0: set(cpus)}
+    if nodes:
+        return nodes
+    return {0: set(cpus)} if cpus is not None else {}
+
+
+def gpu_numa_node(device_index):
+    """NUMA node of the GPU at `device_index`, read from PCI sysfs; None when unreadable."""
+    try:
+        props = torch.cuda.get_device_properties(device_index)  #ignore-cuda
+        bdf = (f"{int(props.pci_domain_id):04x}:{int(props.pci_bus_id):02x}:"
+               f"{int(props.pci_device_id):02x}.0")
+        with open(f"/sys/bus/pci/devices/{bdf}/numa_node") as handle:
+            node = int(handle.read().strip())
+    except (OSError, ValueError, AttributeError, AssertionError, RuntimeError):
+        return None
+    return node if node >= 0 else None
+
+
+def current_gpu_numa_node():
+    """NUMA node of the GPU this rank runs on, or None when the topology is not readable."""
+    try:
+        return gpu_numa_node(get_accelerator().current_device())
+    except (AttributeError, AssertionError, RuntimeError):
+        return None
 
 
 def available_physical_cpus():
@@ -1025,7 +1050,6 @@ class TestReflowCPUPlacementMatchesZeroOffload(DistributedTest):
         # recorded here is how the masks were dispatched (see the dispatch-order assertion below).
         declared_masks = None
         dispatch_order = []
-        param_updates = [0]
 
         def observe(engine):
             nonlocal native, declared_masks
@@ -1051,7 +1075,6 @@ class TestReflowCPUPlacementMatchesZeroOffload(DistributedTest):
                 def recorded(*args, _phase=phase, _original=original, **kwargs):
                     mask = frozenset(os.sched_getaffinity(0))
                     if _phase == "params":
-                        param_updates[0] += 1
                         param_masks.setdefault(threading.get_native_id(), set()).add(mask)
                     else:
                         state_masks.add(mask)
@@ -1092,14 +1115,25 @@ class TestReflowCPUPlacementMatchesZeroOffload(DistributedTest):
             for right in range(left + 1, len(placements)):
                 shared = placements[left][1] & placements[right][1]
                 assert not shared, {"ranks": (left, right), "shared_worker_cpus": sorted(shared)}
+        # A rank may only use the CPUs of its own GPU's NUMA node, which also catches a planner that
+        # binds a rank to a remote node. Skipped when the launcher pinned the ranks (their affinity
+        # wins by design) or when the GPU/CPU topology is not readable.
+        rank_gpu_nodes = [None] * dist.get_world_size()
+        dist.all_gather_object(rank_gpu_nodes, current_gpu_numa_node())
+        host_nodes = numa_cpus_by_node()
+        rank_nodes = numa_cpus_by_node(set(original_cpus))
+        launcher_pinned = len(set(original_cpus)) < sum(len(cpus) for cpus in host_nodes.values())
+        if not launcher_pinned and all(node in rank_nodes for node in rank_gpu_nodes):
+            for rank, (pinned, used) in enumerate(placements):
+                remote = (pinned | used) - rank_nodes[rank_gpu_nodes[rank]]
+                assert not remote, {"rank": rank, "numa_node": rank_gpu_nodes[rank], "remote_cpus": sorted(remote)}
         if worker_affinity == "task":
             # Round-robin dispatch must hand every worker mask to a task, in order, without skipping one.
             # The masks are private state, and observing the dispatch index sequence is the only way to
             # pin that specific regression, hence the deliberately narrow read here.
             dispatched = [None] * dist.get_world_size()
-            dist.all_gather_object(dispatched,
-                                   (len(declared_masks) if declared_masks else 0, dispatch_order, param_updates[0]))
-            for count, order, _ in dispatched:
+            dist.all_gather_object(dispatched, (len(declared_masks) if declared_masks else 0, dispatch_order))
+            for count, order in dispatched:
                 if not count:
                     continue
                 expected_order = [index % count for index in range(len(order))]
@@ -1111,9 +1145,11 @@ class TestReflowCPUPlacementMatchesZeroOffload(DistributedTest):
             # NUMA node of the host -- they cannot when several GPUs share one node. Every node they do
             # use must, however, be used completely. Expectations come from sysfs, so a planner that
             # drops an eligible CPU cannot satisfy them by construction.
-            # A run that submits fewer bucketwise updates than there are worker masks never reaches the
-            # tail masks, so only the documented case (enough updates) can check completeness.
-            if all(count <= updates for count, _, updates in dispatched if count):
+            # Each dispatched task selects one mask, so `len(order)` is the number of tasks. A run with
+            # fewer tasks than worker masks never reaches the tail masks; only a run with enough tasks
+            # can check completeness. Counting tasks here (not kernel calls, which are per range) keeps
+            # a healthy short run from failing.
+            if all(count <= len(order) for count, order in dispatched if count):
                 busy = all_main | all_used
                 for node_id, node_cpus in numa_cpus_by_node(set(original_cpus)).items():
                     node_groups = [set(group) & node_cpus for group in groups if set(group) & node_cpus]
