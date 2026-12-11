@@ -397,6 +397,24 @@ class TestAutoEPConfig:
         config = parse_autoep_config({**settings, "skip_recompute_combine": True, "moe_layer_pattern": None})
         validate_autoep_config(config, world_size=2, pp_size=1, tp_size=1, sp_size=1)
 
+    def test_row_weighting_in_activation_requires_the_deepep_route(self):
+        deepep = {"comm_backend": "deepep", "comm_max_tokens_per_rank": 4096}
+        rejected = (
+            ({
+                "autoep_size": 2
+            }, 'row_weighting_impl="activation".*comm_backend="comm"'),
+            ({
+                "autoep_size": 1,
+                **deepep
+            }, "autoep_size=1"),
+        )
+        for overrides, match in rejected:
+            config = parse_autoep_config({"enabled": True, "row_weighting_impl": "activation", **overrides})
+            with pytest.raises(ValueError, match=match):
+                validate_autoep_config(config, world_size=2, pp_size=1, tp_size=1, sp_size=1)
+        config = parse_autoep_config({"enabled": True, "autoep_size": 2, "row_weighting_impl": "activation", **deepep})
+        validate_autoep_config(config, world_size=2, pp_size=1, tp_size=1, sp_size=1)
+
     def test_fused_combine_accepts_folded_tensor_parallelism(self):
         config = parse_autoep_config({
             "enabled": True,
@@ -1028,6 +1046,34 @@ class TestAutoEPConfig:
 
         with pytest.raises(RuntimeError, match="outside AutoEP expert"):
             engine.load_module_state_dict(checkpoint, strict=True, allowed_missing_keys=["weight"])
+
+    @pytest.mark.parametrize("ep_rank", [1, 2, 3])
+    def test_autoep_resume_keeps_rank_local_frozen_experts(self, ep_rank):
+        # The shared model checkpoint contains rank-0 frozen fragments. Those
+        # must not overwrite expert tensors restored from this rank's files.
+        layer = object.__new__(AutoEPMoELayer)
+        nn.Module.__init__(layer)
+        layer.experts = GroupedExperts(4, 8, 2, use_grouped_mm=False)
+        model = nn.ModuleDict({"moe": layer, "dense": nn.Linear(4, 4, bias=False)})
+        model.requires_grad_(False)
+        engine = object.__new__(DeepSpeedEngine)
+        object.__setattr__(engine, "module", model)
+        object.__setattr__(engine, "param_names", {p: name for name, p in model.named_parameters()})
+        checkpoint = {
+            "module": {
+                name: torch.full_like(p, ep_rank + 1)
+                for name, p in model.named_parameters()
+            },
+            ds_engine.FROZEN_PARAM_FRAGMENTS: {
+                name: torch.ones_like(p)
+                for name, p in model.named_parameters()
+            },
+        }
+        engine.load_module_state_dict(checkpoint)
+        for parameter in layer.experts.parameters():
+            torch.testing.assert_close(parameter, torch.full_like(parameter, ep_rank + 1))
+        # Non-expert frozen-fragment restoration retains its existing behavior.
+        torch.testing.assert_close(model["dense"].weight, torch.ones_like(model["dense"].weight))
 
     def test_resolve_zero3_param_placement_rejects_pre_partitioned_expert_on_wrong_group(self, monkeypatch):
         engine = object.__new__(DeepSpeedEngine)
@@ -1742,6 +1788,14 @@ class TestRoutingAndLayerSemantics:
             AutoEPMoELayer(_make_spec(model_family="custom_family"), source, ep_size=1, ep_rank=0, config=config)
         layer = AutoEPMoELayer(_make_spec(), source, ep_size=1, ep_rank=0, config=config)
         assert layer.skip_recompute_combine is True
+
+    def test_row_weighting_in_activation_requires_post_score_application(self):
+        source = MockMoEBlock(num_experts=4, ffn_hidden=128, hidden_size=64)
+        config = _runtime_config(enabled=True, autoep_size=1, row_weighting_impl="activation")
+        with pytest.raises(ValueError, match='row_weighting_impl="activation".*"pre"'):
+            AutoEPMoELayer(_make_spec(score_apply="pre"), source, ep_size=1, ep_rank=0, config=config)
+        layer = AutoEPMoELayer(_make_spec(score_apply="post"), source, ep_size=1, ep_rank=0, config=config)
+        assert layer.row_weighting_impl == "activation"
 
     def test_router_cache_does_not_duplicate_model_level_gate_capture(self):
         source = MockMoEBlock(num_experts=4, ffn_hidden=128, hidden_size=64)

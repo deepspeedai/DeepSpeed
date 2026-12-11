@@ -11,7 +11,7 @@ except ImportError:
 
 
 class ReflowCPUOp(CPUOpBuilder):
-    """Host kernels are currently validated only on x86 CPU and CUDA configurations."""
+    """The kernels are host kernels, so the host CPU decides whether they can run."""
 
     def _cpu_flags(self):
         _, flags = _cpu_info()
@@ -27,20 +27,6 @@ class ReflowCPUOp(CPUOpBuilder):
         return width
 
     def is_compatible(self, verbose=False):
-        try:
-            import torch
-        except ImportError:
-            return False
-        try:
-            from accelerator import get_accelerator
-        except ImportError:
-            from deepspeed.accelerator import get_accelerator
-
-        accelerator_name = get_accelerator()._name
-        if accelerator_name not in ('cpu', 'cuda') or (accelerator_name == 'cuda' and torch.version.hip is not None):
-            if verbose:
-                self.warning(f'{self.name} supports only CPU and CUDA accelerator configurations')
-            return False
         simd_width = self.simd_width()
         if simd_width not in ('-D__AVX256__', '-D__AVX512__'):
             if verbose:

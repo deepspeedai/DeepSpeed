@@ -63,13 +63,17 @@ forward. Results remain in the user-requested matrix order.
 HybridEngine Rollout CUDA Graph Decode
 --------------------------------------
 
-``HybridEngineRolloutConfig(use_graph_capture=True)`` captures the decode
-forward pass in a CUDA graph and replays it for every generated token. Only the
-model forward is captured; the next token is chosen from the graph's output
-logits after each replay. Greedy decoding (``temperature <= 0``) takes the
-argmax. Sampling applies the ``temperature``, ``top_k`` and ``top_p`` settings
-of ``SamplingConfig`` with Hugging Face's logits warpers, in the order
-``generate()`` applies them, so both paths sample from the same distribution.
+``HybridEngineRolloutConfig(use_graph_capture=True)`` captures one decode step
+in a CUDA graph and replays it for every generated token. The step is the model
+forward followed by the choice of the next token and the update of the decode
+position, attention mask and output buffer, so replay performs the complete decode
+step without host token processing. Cache backends may optionally perform fixed
+metadata planning immediately before replay. The host checks EOS every 16 steps
+and stops once every row has produced it.
+Greedy decoding (``temperature <= 0``) takes the argmax. Sampling applies the
+``temperature``, ``top_k`` and ``top_p`` settings of ``SamplingConfig`` with
+Hugging Face's logits warpers, in the order ``generate()`` applies them, so both
+paths sample from the same distribution.
 Both greedy decoding and sampling first apply the repetition penalty from the
 model's ``generation_config``, as ``generate()`` does. Other
 ``generation_config`` settings are not applied on the graph path. Continuous
@@ -87,11 +91,12 @@ dtype, parameter layout, training mode and autocast setting. The prompt is still
 prefilled eagerly on every call, so one graph serves all prompt widths with the
 same total length. In-place weight updates, such as an optimizer step, are
 replayed without recapturing. The graph and cache stay allocated between
-rollouts until the shape changes or ``rollout.shutdown()`` releases them. When
-segment kernels are installed on the model, by this rollout's ``use_segki=True``
-or by another rollout over the same model, ``sync_weights()`` and
-``refresh_weights()`` also release them, because the injected kernels cache
-tensors derived from the weights.
+rollouts until the shape changes or ``rollout.shutdown()`` releases them. Because
+captured replays also select the tokens, changing the sampling settings, the
+repetition penalty or the EOS ids captures the graph again. When segment kernels
+are installed on the model, by this rollout's ``use_segki=True`` or by another
+rollout over the same model, ``sync_weights()`` and ``refresh_weights()`` also
+release them, because the injected kernels cache tensors derived from the weights.
 
 Shared Prompt Prefill
 ---------------------
@@ -338,7 +343,10 @@ decode tensor at a stable address, and masks inactive rows while the scheduler
 refills them. Graph state is reused across rollout calls with the same decode
 batch size, cache length, device and dtype, and is rebuilt when one of these
 changes or when a model parameter or buffer changes address, shape, strides,
-dtype or device. Replays read these tensors in place, so in-place optimizer updates between
+dtype or device. The check repeats after each prefill, because the eager prefill
+can re-allocate such a tensor; the widths captured before it are then captured
+again on their next use.
+Replays read these tensors in place, so in-place optimizer updates between
 rollouts are picked up without recapturing. By default, the cache length is the
 prompt width plus ``max_new_tokens``. Set ``continuous_cache_capacity`` to reuse
 one graph across prompt widths that fit within that capacity.
@@ -354,8 +362,8 @@ the ladder: widths must be positive integers no larger than
 ladder captures and stores fewer graphs but pads more rows into a wider replay,
 and a denser ladder trades captures for less padding.
 Under tensor parallelism the capture forwards hold the model-parallel groups'
-collectives, so the decision to capture a width is agreed over those groups once
-per width, before its first capture, and a failed capture fails the rollout
+collectives, so the decision to capture a width is agreed over those groups
+before each capture, not on every replay, and a failed capture fails the rollout
 rather than falling back on one rank alone, which would leave the groups'
 collectives unpaired and hang them. Without such a group, a width whose capture
 fails runs its forwards eagerly for the rest of the rollout.
