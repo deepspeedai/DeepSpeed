@@ -7,6 +7,8 @@ import os
 import torch
 from typing import Any
 
+from deepspeed import comm as dist
+from deepspeed.accelerator import get_accelerator
 from deepspeed.utils import logger
 from deepspeed.utils.tensor_fragment import map_to_flat_opt_states
 from deepspeed.runtime.utils import bwc_tensor_model_parallel_rank, see_memory_usage
@@ -384,8 +386,8 @@ class ZeROOptimizer(DeepSpeedOptimizer):
                                                                resolve_universal_optimizer_step,
                                                                universal_groups_without_moments)
         target_group_param_names = [[self.param_names[lp] for lp in lp_group] for lp_group in lp_groups]
-        matched_param_groups = match_universal_param_groups([set(names) for names in target_group_param_names],
-                                                            optim_sd['param_groups'], optim_sd, checkpoint_dir)
+        matched_param_groups, self.universal_param_group_order = match_universal_param_groups(
+            [set(names) for names in target_group_param_names], optim_sd['param_groups'], optim_sd, checkpoint_dir)
         # Preload only in-memory ZeRO-3 steps here; ZeRO-1/2 sources store step.pt per parameter and
         # read owned steps during fragment loading below, so avoid scanning every step.pt on every rank.
         is_zero3_source = bool(optim_sd.get(OPTIMIZER_STATE_DICT, {}).get('state'))
@@ -393,7 +395,8 @@ class ZeROOptimizer(DeepSpeedOptimizer):
         if is_zero3_source and not optim_sd.get(DS_VERSION):
             raise ValueError(f"{optim_state_path} was converted from ZeRO-3 by a ds_to_universal that did not record "
                              f"{DS_VERSION}; convert the source checkpoint again to load it into ZeRO-1/2.")
-        universal_groups_without_moments(checkpoint_dir, target_group_param_names, global_steps)
+        groups_without_moments = universal_groups_without_moments(checkpoint_dir, target_group_param_names,
+                                                                  global_steps)
 
         self._load_global_state(optim_sd)
 
@@ -413,11 +416,23 @@ class ZeROOptimizer(DeepSpeedOptimizer):
                     steps.append(step)
 
             hp_param = param_group['params'][0]
+            if i in groups_without_moments:
+                # The source never stepped this group; Adam history this optimizer already has is not its own.
+                self.optimizer.state.pop(hp_param, None)
             saved_steps = [step for step in steps if step is not None]
-            if saved_steps and not all(step == saved_steps[0] for step in saved_steps):
+            # Each rank reads the steps of the parameters it owns, yet they share one counter per group across the
+            # data parallel group, so every rank checks the steps of all of them, and all raise or none does.
+            local_steps = [int(step) for step in saved_steps]
+            no_step = -(1 << 62)
+            bounds = torch.tensor([max(local_steps, default=no_step), -min(local_steps, default=-no_step)],
+                                  dtype=torch.long,
+                                  device=get_accelerator().current_device_name())
+            dist.all_reduce(bounds, op=dist.ReduceOp.MAX, group=self.real_dp_process_group[i])
+            largest_step, negated_smallest_step = bounds.tolist()
+            if largest_step != no_step and largest_step != -negated_smallest_step:
                 raise ValueError(
                     "Cannot restore universal checkpoint: parameters sharing one optimizer step counter have "
-                    f"different saved steps ({[int(s) for s in saved_steps]}).")
+                    f"different saved steps (from {-negated_smallest_step} to {largest_step}).")
 
             # Validate ZeRO-3 source steps for the whole group on every rank so parameters with differing
             # saved steps cannot silently collapse onto one flat group counter.

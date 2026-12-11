@@ -372,6 +372,9 @@ def _same_group_settings(group, other):
 def match_universal_param_groups(target_group_param_names, saved_param_groups, optim_sd, checkpoint_dir):
     """Pair each target optimizer parameter group with its saved settings from ``optim_sd``.
 
+    Returns the matched saved groups and, for each target group, the index of the saved group it took its
+    settings from.
+
     When the checkpoint records which parameter names each saved group holds (``PARAM_GROUP_PARAM_NAMES`` from a
     ZeRO-1/2 source, ``ZERO3_SUB_GROUP_PARAMS`` from a ZeRO-3 source), groups are matched by parameter membership
     rather than position so reordered groups keep their own hyperparameters (lr, weight_decay, ...) alongside their
@@ -392,10 +395,11 @@ def match_universal_param_groups(target_group_param_names, saved_param_groups, o
         if len(saved_param_groups) != len(target_group_param_names):
             raise ValueError(f"The universal checkpoint in {checkpoint_dir} has {len(saved_param_groups)} optimizer "
                              f"parameter groups, but this optimizer has {len(target_group_param_names)}.")
-        return list(saved_param_groups)
+        return list(saved_param_groups), list(range(len(saved_param_groups)))
 
     saved_group_names = [set(names) for names in saved_group_names]
     matched = [None] * len(target_group_param_names)
+    matched_indices = [None] * len(target_group_param_names)
     used_saved = set()
     for target_idx, target_names in enumerate(target_group_param_names):
         if not target_names:
@@ -415,15 +419,33 @@ def match_universal_param_groups(target_group_param_names, saved_param_groups, o
             raise ValueError(f"Target optimizer parameter group {target_idx} in {checkpoint_dir} holds parameters "
                              "of saved optimizer parameter groups with different settings.")
         matched[target_idx] = saved_param_groups[candidates[0]]
+        matched_indices[target_idx] = candidates[0]
         used_saved.update(candidates)
 
-    remaining = iter(saved_group for saved_idx, saved_group in enumerate(saved_param_groups)
-                     if saved_idx not in used_saved)
+    remaining = iter(saved_idx for saved_idx in range(len(saved_param_groups)) if saved_idx not in used_saved)
     for target_idx, group in enumerate(matched):
         if group is None:
-            matched[target_idx] = next(remaining)
+            matched_indices[target_idx] = next(remaining)
+            matched[target_idx] = saved_param_groups[matched_indices[target_idx]]
 
-    return matched
+    return matched, matched_indices
+
+
+def reorder_universal_scheduler_state(state, group_order):
+    """The source's learning-rate scheduler ``state`` with its per-group entries in this optimizer's group order.
+
+    A universal load matches optimizer parameter groups by parameter name, so this optimizer may list them in
+    another order than the source did (``group_order[i]`` is the saved group of target group ``i``). A scheduler
+    keeps per-group values (``base_lrs``, ``_last_lr``, ...) as lists by position, which must follow the groups.
+    """
+    if not isinstance(state, dict) or group_order is None or list(group_order) == list(range(len(group_order))):
+        return state
+    reordered = {}
+    for key, value in state.items():
+        if isinstance(value, (list, tuple)) and len(value) == len(group_order):
+            value = type(value)(value[saved_idx] for saved_idx in group_order)
+        reordered[key] = value
+    return reordered
 
 
 def load_hp_checkpoint_state(self, folder, tp_rank, tp_world_size, ep_rank=0, ep_size=1, load_optimizer_states=True):

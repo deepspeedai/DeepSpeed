@@ -4690,6 +4690,14 @@ class DeepSpeedEngine(Module):
 
         if load_zero_checkpoint and not self.zero_nvme_offload_optimizer():
             self._load_zero_checkpoint(load_dir, tag, load_optimizer_states=load_zero_optimizer_states)
+            group_order = getattr(self.optimizer, 'universal_param_group_order', None)
+            if universal and load_lr_scheduler_states and not load_module_only and self.lr_scheduler is not None \
+                    and group_order is not None:
+                # The load matched the optimizer's groups to the saved ones by parameter name, possibly in another
+                # order; the scheduler's per-group entries, restored above by position, must follow them.
+                from deepspeed.checkpoint.universal_checkpoint import reorder_universal_scheduler_state
+                self.lr_scheduler.load_state_dict(
+                    reorder_universal_scheduler_state(self.lr_scheduler.state_dict(), group_order))
 
         if load_zero_checkpoint and self.zero_nvme_offload_optimizer():
             from shutil import copytree, disk_usage

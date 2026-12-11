@@ -370,8 +370,12 @@ def merge_tp_slices(uc_info, dir, slice_dir, tp_degree, name_and_shapes):
     matched_sub_params_shape, matched_sub_params_pattern = get_matched_sub_params_pattern(name)
 
     step_merged = _merge_zero_shards(slice_base_path, "step", tp_degree, per_tp_shapes)
+    step_path = os.path.join(param_base_path, "step.pt")
     if step_merged:
-        _save_checkpoint(os.path.join(param_base_path, "step.pt"), step_merged[0])
+        _save_checkpoint(step_path, step_merged[0])
+    elif os.path.exists(step_path):
+        # Left by an earlier conversion into this folder; it would attach that run's history to these weights.
+        os.remove(step_path)
 
     # How a piece's scale applies to each state. Scaling a parameter by `s` scales its
     # gradient by `1 / s`, so Adam's first moment carries the inverse and its second moment
@@ -384,7 +388,10 @@ def merge_tp_slices(uc_info, dir, slice_dir, tp_degree, name_and_shapes):
 
         if not slices:
             # ZeRO creates Adam state only on the first step, and none for parameters that never
-            # received a gradient, so there may be nothing to merge for this state.
+            # received a gradient, so there may be nothing to merge for this state. A file left by an
+            # earlier conversion into this folder would pass as this run's state.
+            if os.path.exists(final_path):
+                os.remove(final_path)
             continue
 
         ckpt_dict = {}
@@ -1355,7 +1362,9 @@ def main(args):
                     mp_sd[UNIVERSAL_CHECKPOINT_INFO][EXPERT_PARAMETER_PATTERNS] = [r'\.experts\.w[123]$']
                     mp_sd[UNIVERSAL_CHECKPOINT_INFO][AUTOEP_LAYERS_KEY] = autoep_metadata
                 if pipeline_buffers and mp_sd.get('module') is None:
-                    tp_index = mp_index % ds_checkpoint.tp_degree
+                    # A universal load of N files by T model-parallel ranks reads file r * N // T on rank r, so
+                    # file i must hold the buffers of the TP rank that reads it, whatever stage wrote it.
+                    tp_index = mp_index * ds_checkpoint.tp_degree // len(ds_checkpoint.mp_rank_files)
                     mp_sd['module'] = pipeline_buffers.get(tp_index, pipeline_buffers.get(None, {}))
                 out_path = os.path.join(args.output_folder, os.path.basename(f))
                 torch.save(mp_sd, out_path)

@@ -52,6 +52,7 @@ from deepspeed.checkpoint.constants import (
     FP32_FLAT_GROUPS,
     PARAM,
     PARTITION_COUNT,
+    VOCAB_TENSOR,
     ZERO_STAGE,
     LOSS_SCALER,
 )
@@ -4193,8 +4194,8 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
             for param in fp16_group:
                 if param in self.param_names:
                     target_group_param_names[group_id].add(self.param_names[param])
-        matched_param_groups = match_universal_param_groups(target_group_param_names, saved_param_groups, optim_sd,
-                                                            checkpoint_dir)
+        matched_param_groups, self.universal_param_group_order = match_universal_param_groups(
+            target_group_param_names, saved_param_groups, optim_sd, checkpoint_dir)
         for param_group, saved_param_group in zip(self.optimizer.param_groups, matched_param_groups):
             for key, value in saved_param_group.items():
                 if key == 'params':
@@ -4303,6 +4304,15 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
                 loaded_checkpoint_state = self._slice_autoep_universal_expert_param(ckpt_dict, param)
             else:
                 loaded_checkpoint_state = ckpt_dict[PARAM]
+                if ckpt_dict.get(VOCAB_TENSOR, False) and param is not None and len(param.ds_shape) > 0:
+                    from deepspeed.checkpoint.universal_checkpoint import _get_param_uc_restore_meta
+                    rows = param.ds_shape[0]
+                    if not _get_param_uc_restore_meta(param) and loaded_checkpoint_state.shape[0] < rows:
+                        # ds_to_universal strips the vocabulary padding; pad to this run's vocabulary, as the
+                        # ZeRO-1/2 loader does.
+                        padding = rows - loaded_checkpoint_state.shape[0]
+                        loaded_checkpoint_state = torch.nn.functional.pad(
+                            loaded_checkpoint_state, (0, 0) * (loaded_checkpoint_state.dim() - 1) + (0, padding))
         loaded_checkpoint_state = loaded_checkpoint_state.view(-1)
 
         # AutoTP + ZeRO-3: the universal tensor is the FULL weight, but each tensor-parallel

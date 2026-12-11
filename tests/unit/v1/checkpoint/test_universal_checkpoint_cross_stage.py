@@ -7,6 +7,7 @@ The four ZeRO-1/2 <-> ZeRO-3 directions, resuming a pre-first-step checkpoint, a
 resumed as ZeRO-3, and the mismatched or damaged checkpoints the loaders reject.
 """
 
+import glob
 import os
 import re
 import traceback
@@ -20,7 +21,8 @@ import deepspeed.comm as dist
 from deepspeed.checkpoint import UNIVERSAL_CHECKPOINT_INFO
 from deepspeed.checkpoint.affine import AFFINE_MAP_FORMAT_VERSION, contiguous_split_map, replicated_map
 from deepspeed.checkpoint.constants import (AFFINE_MAP, AFFINE_MAP_PARAMS, AFFINE_MAP_VERSION, OPTIMIZER_STATE_DICT,
-                                            PARAMETER_WITH_ROW_PARALLELISM_PATTERNS, TP_REPLICATED_PARAMETER_PATTERNS,
+                                            ORIGINAL_VOCAB_SIZE, PARAMETER_WITH_ROW_PARALLELISM_PATTERNS,
+                                            TP_REPLICATED_PARAMETER_PATTERNS, VOCABULARY_PARAMETER_PATTERNS,
                                             ZERO3_SUB_GROUP_PARAMS)
 from deepspeed.checkpoint.ds_to_universal import main as convert_to_universal
 from deepspeed.checkpoint.universal_checkpoint import _shape_flat_universal_state
@@ -81,6 +83,8 @@ class _ColumnParallelLinear(torch.nn.Module):
         super().__init__()
         self.weight = torch.nn.Parameter(full.weight.detach().chunk(tp_size, dim=0)[tp_rank].clone())
         self.bias = torch.nn.Parameter(full.bias.detach().chunk(tp_size, dim=0)[tp_rank].clone())
+        # A persistent buffer that differs between TP ranks, as a rank-local statistic would.
+        self.register_buffer("tp_marker", torch.tensor(float(tp_rank)))
         self.group = None
 
     def forward(self, x):
@@ -206,9 +210,14 @@ class TestUniversalCheckpointDivergentGroupSteps(DistributedTest):
         generator = torch.Generator().manual_seed(1)
         data = [torch.randn(2, hidden, generator=generator) for _ in range(steps)]
 
+        def schedule(optimizer):
+            # Constant through the source's steps, halved on the first step after the load.
+            return torch.optim.lr_scheduler.LambdaLR(optimizer, lambda step: 1.0 if step <= steps else 0.5)
+
         model, param_groups = build()
         engine, _, _, _ = deepspeed.initialize(model=model,
                                                optimizer=torch.optim.AdamW(param_groups),
+                                               lr_scheduler=schedule,
                                                config_params=_config(source_stage))
         data = [t.to(engine.device) for t in data]
         for batch in data:
@@ -228,6 +237,7 @@ class TestUniversalCheckpointDivergentGroupSteps(DistributedTest):
         model, param_groups = build(load_universal=True)
         engine, _, _, _ = deepspeed.initialize(model=model,
                                                optimizer=torch.optim.AdamW(param_groups),
+                                               lr_scheduler=schedule,
                                                config_params=_config(target_stage, load_universal=True))
         engine.load_checkpoint(tmpdir, tag=universal_tag)
 
@@ -242,6 +252,10 @@ class TestUniversalCheckpointDivergentGroupSteps(DistributedTest):
         assert engine.optimizer.param_groups[0]["weight_decay"] == 0.0
         assert engine.optimizer.param_groups[1]["lr"] == 0.01
         assert engine.optimizer.param_groups[1]["weight_decay"] == 0.02
+        # The scheduler's per-group base learning rates follow the groups too.
+        engine.lr_scheduler.step()
+        lrs = [group["lr"] for group in engine.optimizer.param_groups]
+        assert lrs == [0.025, 0.005], (lrs, engine.lr_scheduler.state_dict())
         engine.destroy()
 
 
@@ -316,8 +330,14 @@ class TestUniversalCheckpointDivergentGroupStepsZeRO3Source(DistributedTest):
             ]
             if reverse_groups:
                 model_groups = [model_groups[1], model_groups[0]]
+
+            def schedule(optimizer):
+                # Constant through the source's steps, halved on the first step after the load.
+                return torch.optim.lr_scheduler.LambdaLR(optimizer, lambda step: 1.0 if step <= steps else 0.5)
+
             engine, _, _, _ = deepspeed.initialize(model=model,
                                                    optimizer=torch.optim.AdamW(model_groups),
+                                                   lr_scheduler=schedule,
                                                    config_params=_config(stage, load_universal))
             return engine
 
@@ -360,6 +380,10 @@ class TestUniversalCheckpointDivergentGroupStepsZeRO3Source(DistributedTest):
         assert target.optimizer.param_groups[0]["weight_decay"] == 0.0
         assert target.optimizer.param_groups[1]["lr"] == 0.01
         assert target.optimizer.param_groups[1]["weight_decay"] == 0.02
+        # The scheduler's per-group base learning rates follow the groups too.
+        target.lr_scheduler.step()
+        lrs = [group["lr"] for group in target.optimizer.param_groups]
+        assert lrs == [0.025, 0.005], (lrs, target.lr_scheduler.state_dict())
         target.destroy()
 
 
@@ -508,6 +532,14 @@ class TestUniversalCheckpointPipelineToZeRO3(DistributedTest):
                 error = [traceback.format_exc()]
         dist.broadcast_object_list(error, src=0)
         assert error[0] is None, f"ds_to_universal failed on rank 0:\n{error[0]}"
+
+        # A universal load by T model-parallel ranks reads model file r * N // T on rank r (engine.py). Keeping TP2
+        # without the pipeline, each rank must find its own TP rank's buffers there, not TP rank 0's.
+        model_files = sorted(glob.glob(os.path.join(cp_dir + "_universal", "mp_rank_*_model_states.pt")))
+        for target_tp_rank in range(tp):
+            module = torch.load(model_files[target_tp_rank * len(model_files) // tp], weights_only=False)["module"]
+            markers = {name: float(buf) for name, buf in module.items() if name.endswith("tp_marker")}
+            assert markers and set(markers.values()) == {float(target_tp_rank)}, markers
 
         dense = _DenseStack(full_layers())
         # One group per source stage, in the other order and with other settings, so the load must match them by
@@ -1140,4 +1172,169 @@ class TestUniversalCheckpointMergedStepConflictRejects(DistributedTest):
         target = build(stage=target_stage, sub_group_size=10000, load_universal=True)
         with pytest.raises(ValueError, match="different saved steps"):
             target.load_checkpoint(tmpdir, tag=universal_tag)
+        target.destroy()
+
+
+class _TwoWeights(torch.nn.Module):
+    """Two equal weights, so one flat ZeRO-1/2 group of both splits between two ranks at the boundary."""
+
+    def __init__(self, hidden):
+        super().__init__()
+        torch.manual_seed(0)
+        self.first = torch.nn.Parameter(torch.randn(hidden, hidden) * 0.1)
+        self.second = torch.nn.Parameter(torch.randn(hidden, hidden) * 0.1)
+
+    def forward(self, x, y):
+        return torch.nn.functional.mse_loss(x @ self.first @ self.second, y)
+
+
+class TestUniversalCheckpointZeRO12SourceStepsAgreeAcrossRanks(DistributedTest):
+    """Parameters owned by different ranks that share one target step counter must agree on their saved steps.
+
+    Each rank reads only the step.pt of the parameters it owns, so a rank-local check let each rank install a
+    different step for the same group.
+    """
+    world_size = 2
+
+    def test_differing_steps_are_rejected_on_every_rank(self, tmpdir):
+        hidden = 4
+
+        def build(groups, load_universal):
+            model = _TwoWeights(hidden)
+            param_groups = [{"params": [getattr(model, name) for name in names], "lr": 0.01} for names in groups]
+            config = {"train_batch_size": 4, "zero_optimization": {"stage": 2}}
+            if load_universal:
+                config["checkpoint"] = {"load_universal": True}
+            engine, _, _, _ = deepspeed.initialize(model=model,
+                                                   optimizer=torch.optim.Adam(param_groups),
+                                                   config_params=config)
+            return engine
+
+        source = build([["first"], ["second"]], load_universal=False)
+        x = torch.randn(2, hidden, device=source.device)
+        for _ in range(2):
+            source.backward(source(x, x))
+            source.step()
+        universal_tag = _save_as_universal(source, tmpdir)
+        if dist.get_rank() == 0:
+            torch.save(torch.tensor(1.0), os.path.join(tmpdir, universal_tag, "zero", "second", "step.pt"))
+        dist.barrier()
+
+        # One target group: rank 0 owns `first` (step 2), rank 1 owns `second` (step 1).
+        target = build([["first", "second"]], load_universal=True)
+        with pytest.raises(ValueError, match="different saved steps"):
+            target.load_checkpoint(tmpdir, tag=universal_tag)
+        target.destroy()
+
+
+class TestUniversalCheckpointUnsteppedSourceIntoTrainedZeRO12(DistributedTest):
+    """A source saved before its first step replaces the target's Adam history, not only its weights."""
+    world_size = 2
+
+    def test_load(self, tmpdir):
+        hidden_dim = 10
+
+        def build(stage, load_universal):
+            ds_config = {"train_batch_size": 2, "zero_optimization": {"stage": stage}}
+            if load_universal:
+                ds_config["checkpoint"] = {"load_universal": True}
+            model = SimpleModel(hidden_dim, nlayers=2)
+            engine, _, _, _ = deepspeed.initialize(config=ds_config,
+                                                   model=model,
+                                                   optimizer=torch.optim.Adam(model.parameters(), lr=0.1))
+            return engine
+
+        universal_tag = _save_as_universal(build(1, load_universal=False), tmpdir)
+
+        target = build(2, load_universal=True)
+        _train(target, hidden_dim, 2)
+        target.load_checkpoint(tmpdir, tag=universal_tag)
+        assert not any(target.optimizer.optimizer.state.values())
+        _train(target, hidden_dim, 1)
+        for state in target.optimizer.optimizer.state.values():
+            assert int(state["step"]) == 1
+        target.destroy()
+
+
+class TestUniversalCheckpointConversionIntoUsedFolder(DistributedTest):
+    """Converting into a folder an earlier conversion used must not keep that conversion's optimizer history."""
+    world_size = 1
+
+    def test_stale_states_are_removed(self, tmpdir):
+        hidden_dim = 10
+
+        def save(tag, steps):
+            model = SimpleModel(hidden_dim, nlayers=1)
+            engine, _, _, _ = deepspeed.initialize(config={
+                "train_batch_size": 1,
+                "zero_optimization": {
+                    "stage": 1
+                }
+            },
+                                                   model=model,
+                                                   optimizer=torch.optim.Adam(model.parameters(), lr=0.1))
+            _train(engine, hidden_dim, steps)
+            engine.save_checkpoint(tmpdir, tag=tag, client_state={UNIVERSAL_CHECKPOINT_INFO: {}})
+            engine.destroy()
+            return os.path.join(tmpdir, tag)
+
+        output = os.path.join(tmpdir, "universal")
+        for input_folder in (save("trained", 2), save("fresh", 0)):
+            convert_to_universal(
+                SimpleNamespace(input_folder=input_folder,
+                                output_folder=output,
+                                num_extract_workers=1,
+                                num_merge_workers=1,
+                                keep_temp_folder=False,
+                                strict=True,
+                                inject_missing_state=False))
+        param_dirs = [d for d in glob.glob(os.path.join(output, "zero", "*")) if os.path.isdir(d)]
+        assert param_dirs
+        for param_dir in param_dirs:
+            assert sorted(os.listdir(param_dir)) == ["fp32.pt"], param_dir
+
+
+class _PaddedVocabulary(torch.nn.Module):
+
+    def __init__(self, vocab, hidden):
+        super().__init__()
+        torch.manual_seed(0)
+        self.embed = torch.nn.Parameter(torch.randn(vocab, hidden) * 0.1)
+
+    def forward(self, x, y):
+        return torch.nn.functional.mse_loss(x @ self.embed.t(), y)
+
+
+class TestUniversalCheckpointVocabularyIntoZeRO3(DistributedTest):
+    """ds_to_universal strips a vocabulary tensor's padding; ZeRO-3 pads it back to its own vocabulary."""
+    world_size = 2
+
+    def test_load(self, tmpdir):
+        vocab, padded_vocab, hidden = 10, 12, 4
+
+        def build(stage, load_universal):
+            model = _PaddedVocabulary(padded_vocab, hidden)
+            config = {"train_batch_size": 4, "zero_optimization": {"stage": stage}}
+            if load_universal:
+                config["checkpoint"] = {"load_universal": True}
+            engine, _, _, _ = deepspeed.initialize(model=model,
+                                                   optimizer=torch.optim.Adam(model.parameters(), lr=0.1),
+                                                   config_params=config)
+            return engine
+
+        source = build(1, load_universal=False)
+        x, y = torch.randn(2, hidden, device=source.device), torch.randn(2, padded_vocab, device=source.device)
+        source.backward(source(x, y))
+        source.step()
+        expected = [state.cpu() for state in _full_optimizer_states(source)["embed"]]
+        universal_tag = _save_and_convert(source, tmpdir, CP_TAG, {
+            VOCABULARY_PARAMETER_PATTERNS: [r"^embed$"],
+            ORIGINAL_VOCAB_SIZE: vocab
+        })
+
+        target = build(3, load_universal=True)
+        target.load_checkpoint(tmpdir, tag=universal_tag)
+        for expected_state, loaded_state in zip(expected, _full_optimizer_states(target)["embed"]):
+            assert torch.equal(loaded_state[:vocab], expected_state[:vocab])
+            assert not loaded_state[vocab:].any()
         target.destroy()
