@@ -11,6 +11,7 @@ import torch
 
 import deepspeed
 import deepspeed.comm as dist
+from deepspeed.accelerator import get_accelerator
 from deepspeed.runtime.pipe.topology import PipeDataParallelTopology
 from deepspeed.runtime.pipe.module import PipelineModule
 from deepspeed.utils import RepeatingLoader
@@ -378,3 +379,163 @@ class TestDualPipeV(DistributedTest):
         fresh_engine.load_checkpoint(tmpdir)
         for name, p in fresh_engine.module.named_parameters():
             assert torch.allclose(p.detach().cpu(), reference_params[name], atol=1e-5), name
+
+
+class TestFrozenPipelineStage(DistributedTest):
+    world_size = 3
+
+    @pytest.mark.parametrize("frozen_stages,filter_params,clip,zero_stage", [
+        ((0, ), True, 0.0, 0),
+        ((1, ), True, 0.0, 0),
+        ((1, 2), True, 0.25, 0),
+        ((1, 2), False, 0.25, 0),
+        ((), True, 0.0, 0),
+        ((1, ), True, 0.25, 1),
+    ])
+    def test_train_and_resume(self, frozen_stages, filter_params, clip, zero_stage, tmpdir):
+        torch.manual_seed(42)
+        layers = nn.Sequential(*(nn.Linear(2, 2) for _ in range(self.world_size)))
+        for stage in frozen_stages:
+            layers[stage].requires_grad_(False)
+        gas = 3
+        config = {
+            "train_micro_batch_size_per_gpu": 1,
+            "gradient_accumulation_steps": gas,
+            "gradient_clipping": clip,
+            "zero_optimization": {
+                "stage": zero_stage
+            },
+            "zero_allow_untested_optimizer": True,
+            "optimizer": {
+                "type": "SGD",
+                "params": {
+                    "lr": 0.1,
+                    "momentum": 0.8
+                }
+            },
+        }
+
+        def scheduler(optimizer):
+            return torch.optim.lr_scheduler.StepLR(optimizer, step_size=1, gamma=0.9)
+
+        def build_engine():
+            model = PipelineModule(layers=list(copy.deepcopy(layers)),
+                                   num_stages=self.world_size,
+                                   partition_method="uniform",
+                                   loss_fn=nn.MSELoss())
+            params = (p for p in model.parameters() if p.requires_grad) if filter_params else model.parameters()
+            return deepspeed.initialize(model=model, model_parameters=params, config=config, lr_scheduler=scheduler)[0]
+
+        engine = build_engine()
+        reference = copy.deepcopy(layers).to(engine.device)
+        optimizer = torch.optim.SGD(reference.parameters(), lr=0.1, momentum=0.8)
+        reference_scheduler = scheduler(optimizer)
+        stage = engine.stage_id
+
+        for step in range(3):
+            if step == 2:
+                engine.save_checkpoint(str(tmpdir), tag="resume")
+                engine = build_engine()
+                load_path, _ = engine.load_checkpoint(str(tmpdir), tag="resume")
+                assert load_path is not None
+                assert engine.global_steps == step
+
+            batches = [(torch.tensor([[1.0 + step, 2.0 + i]]), torch.tensor([[3.0, -1.0 - i]])) for i in range(gas)]
+            optimizer.zero_grad(set_to_none=True)
+            loss = sum(
+                nn.functional.mse_loss(reference(x.to(engine.device)), y.to(engine.device)) for x, y in batches) / gas
+            loss.backward()
+            grads = {}
+
+            def accumulate(name):
+
+                def hook(grad):
+                    grads[name] = grads.get(name, 0) + grad.detach()
+
+                return hook
+
+            hooks = [
+                p.register_hook(accumulate(name)) for name, p in engine.module.named_parameters() if p.requires_grad
+            ]
+            actual_loss = engine.train_batch(data_iter=iter(batches))
+            for hook in hooks:
+                hook.remove()
+            for (name, actual), expected in zip(engine.module.named_parameters(), reference[stage].parameters()):
+                if expected.grad is None:
+                    assert name not in grads and actual.grad is None
+                else:
+                    torch.testing.assert_close(grads[name], expected.grad)
+            if clip:
+                assert nn.utils.clip_grad_norm_(reference.parameters(), clip) > clip
+            optimizer.step()
+            reference_scheduler.step()
+
+            torch.testing.assert_close(actual_loss, loss.detach())
+            for actual, expected in zip(engine.module.parameters(), reference[stage].parameters()):
+                torch.testing.assert_close(actual, expected)
+            assert engine.global_steps == step + 1
+            assert engine.lr_scheduler.last_epoch == reference_scheduler.last_epoch
+
+    def test_bf16_projector_update_and_resume(self, tmpdir):
+        if not get_accelerator().is_bf16_supported():
+            pytest.skip("requires BF16")
+        layers = [nn.Linear(1, 1, bias=False) for _ in range(self.world_size)]
+        for stage, layer in enumerate(layers):
+            nn.init.ones_(layer.weight)
+            layer.requires_grad_(stage == 0)
+        config = {
+            "train_micro_batch_size_per_gpu": 1,
+            "gradient_accumulation_steps": 2,
+            "gradient_clipping": 0.5,
+            "bf16": {
+                "enabled": True
+            },
+            "optimizer": {
+                "type": "SGD",
+                "params": {
+                    "lr": 0.125
+                }
+            },
+        }
+
+        def build_engine():
+            model = PipelineModule(list(copy.deepcopy(layers)),
+                                   num_stages=self.world_size,
+                                   partition_method="uniform",
+                                   loss_fn=lambda output, label: output.float().sum())
+            trainable = (p for p in model.parameters() if p.requires_grad)
+            return deepspeed.initialize(model=model, model_parameters=trainable, config=config)[0]
+
+        engine = build_engine()
+        x = torch.ones(1, 1, dtype=torch.bfloat16)
+        engine.train_batch(iter([(x, x), (x, x)]))
+        engine.save_checkpoint(str(tmpdir), tag="bf16")
+        engine = build_engine()
+        assert engine.load_checkpoint(str(tmpdir), tag="bf16")[0] is not None
+        engine.train_batch(iter([(x, x), (x, x)]))
+        # Each step clips the projector's mean gradient of one to 0.5 before the SGD update.
+        weight = next(engine.module.parameters())
+        expected = 0.875 if engine.is_first_stage() else 1.0
+        torch.testing.assert_close(weight, torch.full_like(weight, expected), rtol=0, atol=0)
+
+    def test_inconsistent_zero_norm_groups(self):
+        layers = [nn.Linear(2, 2) for _ in range(self.world_size)]
+        layers[1].requires_grad_(False)
+        model = PipelineModule(layers, num_stages=self.world_size, partition_method="uniform", loss_fn=nn.MSELoss())
+        params = [p for p in model.parameters() if p.requires_grad]
+        groups = [{"params": [p]} for p in params]
+        config = {
+            "train_micro_batch_size_per_gpu": 1,
+            "zero_optimization": {
+                "stage": 1
+            },
+            "optimizer": {
+                "type": "Adam",
+                "params": {
+                    "lr": 0.01,
+                    "torch_adam": True
+                }
+            },
+        }
+        with pytest.raises(ValueError, match="same number of optimizer groups"):
+            deepspeed.initialize(model=model, model_parameters=groups, config=config)

@@ -467,7 +467,7 @@ def clip_grad_norm_(parameters, max_norm, norm_type=2, mpu=None):
             # to norm_type here. Squaring only matches that for norm_type == 2.
             total_norm = torch.stack(all_norms).pow(norm_type).sum().float()
         else:
-            total_norm = get_accelerator().FloatTensor([0.0])
+            total_norm = torch.zeros((), device=get_accelerator().current_device_name(), dtype=torch.float32)
         total_norm = total_norm.to(get_accelerator().current_device_name())
         # Sum across all model parallel GPUs.
         if mpu is not None:
@@ -493,7 +493,8 @@ def clip_grad_norm_(parameters, max_norm, norm_type=2, mpu=None):
 
         dist.all_reduce(scaled_norm_tensor, group=pg)
         total_norm = scaled_norm_tensor
-        total_norm = total_norm.to(parameters[0].device)
+        if parameters:
+            total_norm = total_norm.to(parameters[0].device)
 
     max_norm = torch.tensor([float(max_norm)], device=total_norm.device)
     clip_coef = max_norm / (total_norm + 1e-6)

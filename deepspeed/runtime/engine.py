@@ -2509,6 +2509,14 @@ class DeepSpeedEngine(Module):
 
     # Configure optimizer
     def _configure_optimizer(self, client_optimizer, model_parameters):
+        # A frozen stage still runs backward on its input and participates in clipping.
+        # Plain torch optimizers accept an empty parameter group, but reject an empty iterable.
+        empty_pipeline_stage = (self.pipeline_parallelism and self.module.num_stages > 1
+                                and self.zero_optimization_stage() <= ZeroStageEnum.optimizer_states
+                                and not self.fp16_enabled() and self.torch_autocast_z0_gradscaler is None
+                                and not any(p.requires_grad for p in self.module.parameters()))
+        if empty_pipeline_stage and not model_parameters:
+            model_parameters = [{"params": []}]
         if client_optimizer is None:
             if self.has_moe_layers:
                 model_parameters = configure_moe_param_groups(model_parameters)
@@ -2529,7 +2537,9 @@ class DeepSpeedEngine(Module):
                     raise ZeRORuntimeException(msg)
 
         reflow_engine.reject_optimizer_without_reflow(self, basic_optimizer)
-        basic_optimizer.param_groups[:] = [pg for pg in basic_optimizer.param_groups if len(pg["params"]) != 0]
+        nonempty_groups = [group for group in basic_optimizer.param_groups if group["params"]]
+        if nonempty_groups or not empty_pipeline_stage:
+            basic_optimizer.param_groups[:] = nonempty_groups
         log_dist("Removing param_group that has no 'params' in the basic Optimizer", ranks=[0])
         # A client optimizer has to become the matching Reflow CPU optimizer; the config-built one already is one.
         if reflow_engine.reflow_enabled(self):
@@ -2898,6 +2908,7 @@ class DeepSpeedEngine(Module):
                 bf16_master_weights_and_gradients=self.bf16_master_weights_and_gradients(),
                 bf16_optimizer_states=self.bf16_optimizer_states(),
                 gradient_accumulation_dtype=gradient_accumulation_dtype,
+                model_dtype=model_dtype,
                 communication_data_type=self.communication_data_type,
                 torch_autocast_enabled=self.torch_autocast_enabled(),
                 torch_autocast_dtype=self.torch_autocast_dtype(),
@@ -5034,7 +5045,11 @@ class DeepSpeedEngine(Module):
                 else:
                     optim_checkpoint = checkpoint
 
-                if self.fp16_enabled() or self.bfloat16_enabled():
+                if (self.pipeline_parallelism and isinstance(self.optimizer, BF16_Optimizer)
+                        and isinstance(optim_checkpoint['optimizer'], dict) and not self.load_universal_checkpoint()):
+                    # The pipeline BF16 optimizer partitions its master weights even without ZeRO.
+                    self._load_zero_checkpoint(load_dir, tag, load_optimizer_states=True)
+                elif self.fp16_enabled() or self.bfloat16_enabled():
                     self.optimizer.load_state_dict(optim_checkpoint['optimizer'],
                                                    load_optimizer_states=load_optimizer_states)
                 else:
