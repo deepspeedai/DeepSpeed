@@ -1743,6 +1743,10 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
                     # Partition the parameter after creating the hook
                     param.partition()
 
+        # From torch 2.8 (pytorch/pytorch#155521), AccumulateGrad also runs post-accumulate-grad hooks for a None
+        # gradient, so the leaf parameters need the tensor hooks below only before 2.8
+        none_grad_tensor_hooks = not required_torch_version(min_version=2.8)
+
         # We delay reduce for all gradients in the leaf modules until the backward pass of the leaf module is done
         for leaf_module, leaf_parameters in self.leaf_parameters.items():
 
@@ -1793,7 +1797,7 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
                         return
                     graph_task_id = torch._C._current_graph_task_id()
                     if graph_task_id == counted_graph_task_id and id(param) in counted_param_ids:
-                        # From torch 2.8 both hooks below run for a None gradient
+                        # Some torch 2.8 pre-releases run both hooks below for a None gradient
                         return
                     if grads_reduced:
                         if reduced_in_backward == self._finished_backward_count:
@@ -1841,7 +1845,8 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
                 if param.requires_grad:
                     accumulated_grad_hook, none_grad_hook = param_grad_hooks(param)
                     self._grad_acc_hooks.append(register_grad_hook(param, accumulated_grad_hook))
-                    self._grad_acc_hooks.append(param.register_hook(none_grad_hook))
+                    if none_grad_tensor_hooks:
+                        self._grad_acc_hooks.append(param.register_hook(none_grad_hook))
 
         self._remaining_grad_acc_hooks = 0
 
