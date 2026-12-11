@@ -421,6 +421,36 @@ class TestDistInferenceAllReduce(DistributedTest):
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("nan_index", [0, 1, 2, 3, 5, 15])
+class TestDistInferenceAllReduceNaN(DistributedTest):
+    device_count = get_accelerator().device_count()
+    if device_count >= 4:
+        world_size = [1, 2, 4]
+    elif device_count >= 2:
+        world_size = [1, 2]
+    else:
+        world_size = [1]
+
+    def test(self, dtype, nan_index):
+        # One NaN on rank 0 must come out as exactly one NaN: the vectorized reduce kernels
+        # convert four to sixteen elements at a time, and the NaN check has to stay per element.
+        num_elements = 16
+        device = get_accelerator().device_name()
+        x = (torch.ones(1, num_elements) * (dist.get_rank() + 1)).to(device)
+        if dist.get_rank() == 0:
+            x[0, nan_index] = float('nan')
+        x = x.to(dtype)
+        dist.inference_all_reduce(x)
+
+        expected_nan = torch.zeros(1, num_elements, dtype=torch.bool, device=device)
+        expected_nan[0, nan_index] = True
+        nan_positions = torch.isnan(x[0]).nonzero().flatten().tolist()
+        assert nan_positions == [nan_index], f"NaN at elements {nan_positions}, expected only [{nan_index}]"
+        sum_of_ranks = (dist.get_world_size() * (dist.get_world_size() + 1)) // 2
+        assert torch.all(x[~expected_nan] == sum_of_ranks)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("forced_level", [0, 1, 2])
 class TestInferenceAllReduceDispatch:
 

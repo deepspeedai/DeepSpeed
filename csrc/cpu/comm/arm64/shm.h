@@ -64,8 +64,10 @@ static inline uint16x4_t cvt_fp32_to_bf16(float32x4_t src)
     // for normal num, ~(src == src) -> 0
     uint32x4_t isnan = vmvnq_u32(vceqq_f32(src, src));
 
-    // Select nan_bf16 if isnan (use 16-bit mask)
-    uint16x4_t mask = vreinterpret_u16_u32(vget_low_u32(isnan));
+    // Select nan_bf16 if isnan. Narrow the four 32-bit lane masks to four 16-bit masks so each
+    // output element follows its own input lane (reinterpreting the low half of isnan would map
+    // input lanes 0 and 1 onto all four outputs and ignore lanes 2 and 3).
+    uint16x4_t mask = vmovn_u32(isnan);
     return vbsl_u16(mask, nan_bf16, bf16);
 }
 
