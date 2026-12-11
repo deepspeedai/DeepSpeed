@@ -83,19 +83,18 @@ buffers) is invisible. This is what makes the arena integration zero-code on
 our side: `param.data = arena_view` just works, and CUDA graphs stay valid
 because in-place writes keep addresses.
 
-### 2.4 The refresh_weights mechanism (PROVISIONAL — see #9109)
+### 2.4 The refresh_weights mechanism
 
 Derived caches (concat groups, conv slices, fp32 gate constants) are keyed by
 weight identity/pointer. In-place syncs keep keys valid while values change.
 The mechanism to drop stale ones is single-trigger, two-tier by which side of
 the opbuilder boundary the cache lives on:
 
-- **Python-side caches** (`_ki_*` module attributes): `segki_refresh()`
-  currently deletes a centralized list of cache attributes while walking
-  `model.modules()`. Module-level refresh callback registration is proposed
-  in #9109 but is not implemented yet. That proposal would co-locate
-  registration with cache creation and tie callback lifetime to the module,
-  avoiding the need to maintain a separate cache-name list.
+- **Python-side caches** (`_ki_*` module attributes): an installer with
+  derived weights calls `_register_refresh(module, fn)`. The function takes
+  the live module as its only argument and drops or recomputes its caches.
+  Register the same unbound function on each install. Reinstalling a module
+  registers it only once; replacing a module removes it from the next scan.
 - **Backend-side caches** (inside the compiled extension): invisible to the
   Python registry by design — reaching in would expose internal state. The
   backend owns them and implements a uniform `refresh_weights()` opbuilder
@@ -109,13 +108,9 @@ the opbuilder boundary the cache lives on:
   cache, own its invalidation.*
 
 `segki_refresh()` (engine entry: `refresh_weights`) is the pure dispatcher
-over both tiers. Known interim flaws, both tracked:
-
-- the current centralized cache-name list vs distributed installers (the bug
-  class #9109 proposes to fix with registered callbacks);
-- continuous-batching graphs bake derived-tensor addresses; the interim fix
-  releases the graph on refresh (option (a)); option (b) — address-stable
-  in-place refill — aligns better with the end state.
+over both tiers. Continuous-batching graphs capture derived-tensor addresses;
+refresh currently releases those graphs. Refilling the tensors in place
+would allow the graphs to survive weight updates.
 
 **End state, two tiers:**
 
@@ -391,10 +386,9 @@ admission, never correctness.
    for compatible model classes; keep model-specific adaptation in adapters
    or registration entries. Do not rely on structural similarity alone.
 2. Installer sets `_ki_*` attributes on the target module.
-3. Until #9109's module-level callback API is implemented, add any new
-   backend-handle attribute to `_INJECTION_MARKERS` and any Python-side
-   derived-weight cache attribute to `segki_refresh()`'s cache-name list.
-   Callback registration is the proposed replacement, not an available API.
+3. Register a refresh function for any Python-side derived weights. For a new
+   backend handle attribute, include it in `_INJECTION_MARKERS` so shared
+   handles receive one `refresh_weights()` call per refresh.
 4. Wire the `hasattr` eager fallback (composite path must keep autograd).
 
 ### Adding a new model

@@ -328,13 +328,13 @@ def test_rollout_without_segki_refreshes_kernels_another_rollout_installed(monke
 
     # Another rollout over the same model installs segment kernels, which cache tensors derived from the weights.
     linear = model[0]
-    linear._ki_attn_op = object()
-    linear._ki_attn_cat_w = (linear.weight, linear.weight.detach().clone())
+    linear.cached_weight = linear.weight.detach().clone()
+    segment_ki._register_refresh(linear, lambda module: delattr(module, "cached_weight"))
     before = signature()
     rollout.refresh_weights()
     assert rollout._static_graph_state is None
     assert rollout._continuous_graph_state is None
-    assert not hasattr(linear, "_ki_attn_cat_w")
+    assert not hasattr(linear, "cached_weight")
     # A refresh through either rollout invalidates graphs that replay the injected kernels.
     assert signature() != before
 
@@ -2711,18 +2711,16 @@ def test_engine_pairs_shared_prefill_cache_tensors():
 
 
 def test_sync_weights_drops_derived_caches():
-    # refresh_weights resolves the module through engine.module; the mock
-    # engine only has to expose it. A fake derived cache on the module
-    # must vanish after the training-step hook fires.
+    from deepspeed.module_inject.segment_ki import _register_refresh
+
     engine = _make_engine()
-    # a real module, not the mock's auto-attribute: segki_refresh walks
-    # .modules() and delattr must actually remove
     engine.module = torch.nn.Identity()
-    engine.module._ki_tp_cat_w = object()  # a derived-weight cache stand-in
+    engine.module.cached_projection = object()
+    _register_refresh(engine.module, lambda module: delattr(module, "cached_projection"))
     rollout = HybridEngineRollout(engine, _make_tokenizer())
     rollout.use_segki = True
     rollout.sync_weights(step=0)
-    assert not hasattr(engine.module, "_ki_tp_cat_w")
+    assert not hasattr(engine.module, "cached_projection")
 
 
 def test_sync_weights_continuous_graph_safe():
