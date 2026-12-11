@@ -6,6 +6,7 @@
 import logging
 import torch
 import re
+import weakref
 from deepspeed import comm as dist
 from deepspeed.comm import pg_utils
 from torch import nn
@@ -1519,6 +1520,9 @@ class _ReplicatedKvGradReducer:
     post-accumulate hook is registered as well. The fallback reduces only the K/V rows added
     since its previous call: reducing the whole accumulated gradient again would scale earlier
     micro-batches once per later backward.
+
+    With deferral, the boundary hook reduces the window's rows once. The fallback reduces each
+    micro-batch whole only when param.grad is not cumulative.
     """
 
     def __init__(self, param, kv_start, group):
@@ -1526,12 +1530,63 @@ class _ReplicatedKvGradReducer:
         self.kv_start = kv_start
         self.group = group
         self._tensor_hook_ran = False
-        self._grad = None
+        self._grad_ref = None
         self._kv = None
+        self._boundary_reduced = False
+        self._accumulation_boundary = True
+        self._defer_allowed = False
+        # Pipelines never publish engine state; their param.grad is cumulative.
+        self._gradient_accumulates = True
+        self._reduced_in_backward = False
+
+    def set_accumulation_state(self, is_boundary, defer_allowed, gradient_accumulates=True):
+        """Record the engine's accumulation state for this backward.
+
+        State lives on each reducer, so two engines in one process do not overwrite each other.
+        Deferred windows drop the snapshot at non-boundary backwards; the fallback keeps it so
+        each row is reduced once. ``gradient_accumulates`` says whether the current context
+        keeps the window in param.grad; it is true for normal cumulative paths and for
+        coalesced reduction.
+        """
+        was_accumulating = self._gradient_accumulates
+        self._accumulation_boundary = is_boundary
+        self._defer_allowed = defer_allowed
+        self._gradient_accumulates = gradient_accumulates
+        self._tensor_hook_ran = False
+        self._reduced_in_backward = False
+        # A fresh non-cumulative backward, a new deferred window, or a switch back to a
+        # cumulative window has no reusable baseline yet.
+        if (not gradient_accumulates or not was_accumulating or (defer_allowed and not is_boundary)):
+            self._grad_ref = None
+            self._kv = None
+        # A new backward starts a new boundary sequence; reentrant hooks set it again.
+        self._boundary_reduced = False
 
     def tensor_hook(self, grad):
         self._tensor_hook_ran = True
+        if self._defer_allowed:
+            return grad
         return _sum_replicated_kv_gradient(grad, self.kv_start, self.group)
+
+    def _save_snapshot(self, grad, kv_grad):
+        # Keep this backward's identity for reentrant hooks without extending the full
+        # gradient's lifetime; a non-cumulative window clears it at the next backward.
+        self._grad_ref = weakref.ref(grad)
+        self._kv = kv_grad.clone()
+
+    def _reduce_new_kv_rows(self, grad, kv_grad, use_delta):
+        grad_snapshot = self._grad_ref() if self._grad_ref is not None else None
+        can_delta = use_delta and grad_snapshot is grad and self._kv is not None
+        if can_delta:
+            delta = kv_grad - self._kv
+        else:
+            delta = kv_grad.clone()
+        _all_reduce_replicated_kv_rows(delta, self.group)
+        if can_delta:
+            kv_grad.copy_(self._kv + delta)
+        else:
+            kv_grad.copy_(delta)
+        self._save_snapshot(grad, kv_grad)
 
     def post_accumulate_hook(self, *_unused):
         # Both hook forms leave the gradient on the parameter; the pre-2.1
@@ -1539,25 +1594,36 @@ class _ReplicatedKvGradReducer:
         grad = self.param.grad
         if grad is None:
             self._tensor_hook_ran = False
-            self._grad = None
+            self._reduced_in_backward = False
+            self._grad_ref = None
             self._kv = None
+            self._boundary_reduced = False
             return
         kv_grad = grad.narrow(0, self.kv_start, grad.shape[0] - self.kv_start)
+        if self._defer_allowed:
+            if not self._accumulation_boundary:
+                # Only the boundary reduces; keep this window's local partial for it.
+                self._tensor_hook_ran = False
+                self._grad_ref = None
+                self._kv = None
+                return
+            # Reentrant checkpoints can run this hook more than once; reduce the delta so each
+            # new contribution counts once.
+            self._reduce_new_kv_rows(grad, kv_grad, use_delta=self._boundary_reduced)
+            self._boundary_reduced = True
+            self._tensor_hook_ran = False
+            return
         if self._tensor_hook_ran:
             # The tensor hook already summed this micro-batch before it was accumulated.
+            # Snapshot it so a later fallback micro-batch subtracts only its own rows.
             self._tensor_hook_ran = False
+            self._save_snapshot(grad, kv_grad)
+            self._reduced_in_backward = True
         else:
-            if self._grad is grad and self._kv is not None:
-                delta = kv_grad - self._kv
-            else:
-                delta = kv_grad.clone()
-            _all_reduce_replicated_kv_rows(delta, self.group)
-            if self._grad is grad and self._kv is not None:
-                kv_grad.copy_(self._kv + delta)
-            else:
-                kv_grad.copy_(delta)
-        self._grad = grad
-        self._kv = kv_grad.clone()
+            # Non-cumulative paths clear or move param.grad every micro-batch, so the first
+            # call reduces it whole; reentrant hooks in the same backward reduce the delta.
+            self._reduce_new_kv_rows(grad, kv_grad, use_delta=self._gradient_accumulates or self._reduced_in_backward)
+            self._reduced_in_backward = True
 
 
 class FusedModuleWrapper:
@@ -1613,6 +1679,7 @@ class fused_LinearLayer(SubParamColumnParallel):
                 reducer = _ReplicatedKvGradReducer(param, kv_start, group)
                 param.register_hook(reducer.tensor_hook)
                 register_grad_hook(param, reducer.post_accumulate_hook)
+                param._ds_replicated_kv_reducer = reducer
 
     def _freeze_partition_sizes(self, total_size):
         super()._freeze_partition_sizes(total_size)
