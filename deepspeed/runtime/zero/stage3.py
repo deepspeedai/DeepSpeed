@@ -564,6 +564,9 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
         ###Calls all gather param
         self._grad_acc_hooks = []
         self._leaf_module_hooks = []
+        # Counts backward_epilogue() calls. A leaf module that reduces from gradient hooks uses it to tell a later
+        # backward over the same graph from another graph task of the same backward.
+        self._finished_backward_count = 0
         self.create_reduce_and_remove_grad_hooks()
 
         # we may have a way of fusing dynamic scale. Do not support for now
@@ -1748,7 +1751,9 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
                 # done. The parameters' gradient hooks then reduce once the backward has accumulated all of them.
                 reduce_from_grad_hooks = False
                 grads_reduced = False
+                reduced_in_backward = None
                 counted_graph_task_id = None
+                counted_param_ids = set()
                 grads_remaining = 0
 
                 def reduce_leaf_module_grads():
@@ -1782,37 +1787,61 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
                     if not reduce_from_grad_hooks:
                         reduce_leaf_module_grads()
 
-                def grad_hook(*notneeded):
-                    nonlocal grads_reduced, counted_graph_task_id, grads_remaining
+                def grad_hook(param):
+                    nonlocal grads_reduced, reduced_in_backward, counted_graph_task_id, grads_remaining
                     if not reduce_from_grad_hooks:
                         return
-                    if grads_reduced:
-                        raise RuntimeError(
-                            f"ZeRO-3 leaf module {type(module).__name__} got a gradient after its gradients were "
-                            "reduced in this backward. This happens when parts of it run in separate autograd graph "
-                            "tasks, such as reentrant activation checkpointing inside the module, while no positional "
-                            "input of the module requires grad. Make an input require grad, e.g. with "
-                            "model.enable_input_require_grads().")
                     graph_task_id = torch._C._current_graph_task_id()
+                    if graph_task_id == counted_graph_task_id and id(param) in counted_param_ids:
+                        # From torch 2.8 both hooks below run for a None gradient
+                        return
+                    if grads_reduced:
+                        if reduced_in_backward == self._finished_backward_count:
+                            raise RuntimeError(
+                                f"ZeRO-3 leaf module {type(module).__name__} got a gradient after its gradients were "
+                                "reduced in this backward. This happens when parts of it run in separate autograd "
+                                "graph tasks, such as reentrant activation checkpointing inside the module, while no "
+                                "positional input of the module requires grad. Make an input require grad, e.g. with "
+                                "model.enable_input_require_grads().")
+                        # A later backward over the same graph, as after backward(retain_graph=True)
+                        grads_reduced = False
                     if graph_task_id != counted_graph_task_id:
                         counted_graph_task_id = graph_task_id
+                        counted_param_ids.clear()
                         grads_remaining = count_used_parameters_in_backward(params)
                         # The hook runs for one of these parameters, so the backward has at least one node to count
                         assert grads_remaining > 0, f"no gradient node of leaf module {type(module).__name__} found"
+                    counted_param_ids.add(id(param))
                     grads_remaining -= 1
                     if grads_remaining == 0:
                         grads_reduced = True
+                        reduced_in_backward = self._finished_backward_count
                         reduce_leaf_module_grads()
 
-                return forward_hook, backward_hook, grad_hook
+                def param_grad_hooks(param):
 
-            forward_hook, backward_hook, grad_hook = make_hooks(leaf_module, leaf_parameters)
+                    def accumulated_grad_hook(*notneeded):
+                        grad_hook(param)
+
+                    # Before torch 2.8, AccumulateGrad runs no post-accumulate-grad hook for a None gradient, which an
+                    # autograd.Function returns for a parameter it computes no gradient for. A tensor hook sees it.
+                    def none_grad_hook(grad):
+                        if grad is None:
+                            grad_hook(param)
+
+                    return accumulated_grad_hook, none_grad_hook
+
+                return forward_hook, backward_hook, param_grad_hooks
+
+            forward_hook, backward_hook, param_grad_hooks = make_hooks(leaf_module, leaf_parameters)
             self._leaf_module_hooks.append(leaf_module.register_forward_hook(forward_hook))
             assert required_torch_version(min_version=1.8), "Leaf module requires PyTorch >= 1.8"
             self._leaf_module_hooks.append(leaf_module.register_full_backward_hook(backward_hook))
             for param in leaf_parameters:
                 if param.requires_grad:
-                    self._grad_acc_hooks.append(register_grad_hook(param, grad_hook))
+                    accumulated_grad_hook, none_grad_hook = param_grad_hooks(param)
+                    self._grad_acc_hooks.append(register_grad_hook(param, accumulated_grad_hook))
+                    self._grad_acc_hooks.append(param.register_hook(none_grad_hook))
 
         self._remaining_grad_acc_hooks = 0
 
@@ -3513,6 +3542,8 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
         # Release params of submodules whose post-backward hook never fired this microbatch
         # (e.g. a checkpointed block fed a no-grad input). No-op when the backward stack is empty.
         self.parameter_offload.release_backward_leftovers()
+
+        self._finished_backward_count += 1
 
     def get_fp32_grad_partitions(self) -> Dict[int, Dict[int, Tensor]]:
         """get fp32 gradient partition dictionary

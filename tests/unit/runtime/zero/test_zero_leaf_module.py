@@ -123,18 +123,33 @@ class FineGrainedBlock(nn.Module):
         return x
 
 
+class LinearNoBiasGrad(torch.autograd.Function):
+    """A linear layer whose backward returns no gradient (None) for the bias, as some fused kernels do."""
+
+    @staticmethod
+    def forward(ctx, x, weight, bias):
+        ctx.save_for_backward(x, weight)
+        return x @ weight.t() + bias
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        x, weight = ctx.saved_tensors
+        return grad_output @ weight, grad_output.t() @ x, None
+
+
 class TokenRoutedMoEBlock(nn.Module):
     """MoE block that sends each token to expert `token_id % num_experts` and scales its output by a learned gate.
 
     The routing is fixed so that a test can choose which experts get no tokens on each rank.
     """
 
-    def __init__(self, hidden_dim, num_experts, return_dict=False, checkpoint_experts=False):
+    def __init__(self, hidden_dim, num_experts, return_dict=False, checkpoint_experts=False, no_bias_grad=False):
         super(TokenRoutedMoEBlock, self).__init__()
         self.gate = nn.Linear(hidden_dim, num_experts, bias=False)
         self.experts = nn.ModuleList([nn.Linear(hidden_dim, hidden_dim) for _ in range(num_experts)])
         self.return_dict = return_dict
         self.checkpoint_experts = checkpoint_experts
+        self.no_bias_grad = no_bias_grad
 
     def forward(self, hidden_states, token_ids):
         states = hidden_states.reshape(-1, hidden_states.shape[-1])
@@ -147,6 +162,8 @@ class TokenRoutedMoEBlock(nn.Module):
                 continue
             if self.checkpoint_experts:
                 expert_out = checkpoint(expert, states[token_idx], use_reentrant=True)
+            elif self.no_bias_grad:
+                expert_out = LinearNoBiasGrad.apply(states[token_idx], expert.weight, expert.bias)
             else:
                 expert_out = expert(states[token_idx])
             out = out.index_add(0, token_idx, expert_out * probs[token_idx, expert_id:expert_id + 1])
@@ -164,10 +181,11 @@ class EmbeddingMoEModel(nn.Module):
                  num_experts,
                  call_with_kwargs=False,
                  return_dict=False,
-                 checkpoint_experts=False):
+                 checkpoint_experts=False,
+                 no_bias_grad=False):
         super(EmbeddingMoEModel, self).__init__()
         self.embedding = nn.Embedding(vocab_size, hidden_dim)
-        self.moe = TokenRoutedMoEBlock(hidden_dim, num_experts, return_dict, checkpoint_experts)
+        self.moe = TokenRoutedMoEBlock(hidden_dim, num_experts, return_dict, checkpoint_experts, no_bias_grad)
         self.head = nn.Linear(hidden_dim, vocab_size)
         self.call_with_kwargs = call_with_kwargs
 
@@ -535,7 +553,8 @@ class TestZ3LeafModuleGradients(DistributedTest):
     world_size = 2
     reuse_dist_env = True
 
-    @pytest.mark.parametrize("case", ["frozen_input", "kwargs_call", "dict_output", "reentrant_checkpoint"])
+    @pytest.mark.parametrize(
+        "case", ["frozen_input", "kwargs_call", "dict_output", "reentrant_checkpoint", "none_grad", "retained_graph"])
     def test_leaf_module_trains_like_data_parallel(self, case):
         vocab_size, hidden_dim, num_experts, lr = 16, 8, 2, 0.1
         world_size = dist.get_world_size()
@@ -552,9 +571,10 @@ class TestZ3LeafModuleGradients(DistributedTest):
                                   num_experts,
                                   call_with_kwargs=case == "kwargs_call",
                                   return_dict=case == "dict_output",
-                                  checkpoint_experts=case == "reentrant_checkpoint")
+                                  checkpoint_experts=case == "reentrant_checkpoint",
+                                  no_bias_grad=case == "none_grad")
         # A frozen embedding means no input of the leaf requires grad, as in expert-only fine-tuning.
-        model.embedding.weight.requires_grad_(case != "frozen_input")
+        model.embedding.weight.requires_grad_(case in ["kwargs_call", "dict_output", "reentrant_checkpoint"])
         reference = copy.deepcopy(model)
         set_z3_leaf_modules(model, [TokenRoutedMoEBlock])
 
@@ -580,12 +600,22 @@ class TestZ3LeafModuleGradients(DistributedTest):
 
         for step in range(2):
             loss = engine(make_batch(step, dist.get_rank()).to(engine.device))
-            engine.backward(loss)
+            if case == "retained_graph":
+                # Two backward calls over one forward graph, as for two losses, reduced together at the end
+                with engine.coalesce_grad_reduction():
+                    engine.backward(loss, retain_graph=True)
+                    engine.backward(2 * loss)
+            else:
+                engine.backward(loss)
             engine.step()
 
             # Data-parallel reference on one process: the mean of every rank's loss.
             reference_loss = sum(reference(make_batch(step, r)) for r in range(world_size)) / world_size
-            reference_loss.backward()
+            if case == "retained_graph":
+                reference_loss.backward(retain_graph=True)
+                (2 * reference_loss).backward()
+            else:
+                reference_loss.backward()
             reference_optimizer.step()
             reference_optimizer.zero_grad()
 
@@ -595,6 +625,39 @@ class TestZ3LeafModuleGradients(DistributedTest):
             expected = reference.get_parameter(name).detach()
             torch_assert_close(actual, expected, msg=lambda default_msg: f"{name}: {default_msg}")
 
+        engine.destroy()
+
+
+class TestZ3LeafModuleGraphTasks(DistributedTest):
+    world_size = 1
+
+    def test_gradients_in_separate_graph_tasks_raise(self):
+        # Reentrant checkpointing inside a leaf called with keyword arguments: the gate's gradient and the experts'
+        # gradients arrive in separate autograd graph tasks of one backward, which the gradient hooks can't count.
+        model = EmbeddingMoEModel(vocab_size=16,
+                                  hidden_dim=8,
+                                  num_experts=2,
+                                  call_with_kwargs=True,
+                                  checkpoint_experts=True)
+        set_z3_leaf_modules(model, [TokenRoutedMoEBlock])
+        config_dict = {
+            "train_micro_batch_size_per_gpu": 2,
+            "optimizer": {
+                "type": "SGD",
+                "params": {
+                    "lr": 0.1
+                }
+            },
+            "zero_allow_untested_optimizer": True,
+            "zero_optimization": {
+                "stage": 3,
+                "stage3_param_persistence_threshold": 0,
+            }
+        }
+        engine, _, _, _ = deepspeed.initialize(model=model, model_parameters=model.parameters(), config=config_dict)
+        loss = engine(torch.arange(8).view(2, 4).to(engine.device))
+        with pytest.raises(RuntimeError, match="separate autograd graph tasks"):
+            engine.backward(loss)
         engine.destroy()
 
 
