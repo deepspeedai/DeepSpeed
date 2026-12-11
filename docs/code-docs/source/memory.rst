@@ -430,6 +430,13 @@ continue to use the device-independent ``mlock`` buffer. If registration fails,
 DeepSpeed logs a warning and retains the valid ``mlock`` allocation for CPU and
 AIO use.
 
+On Ascend NPUs, ``DS_PIN_MEMORY_BACKEND=native`` (also ``aclrt`` or
+``aclrt_mapped``) allocates host-pinned memory with ``aclrtMallocHost`` and
+registers the aligned range with ``ACL_HOST_REG_MAPPED`` through the NPU
+accelerator; unpin/GC unregisters and calls ``aclrtFreeHost``. The NPU
+accelerator owns this backend, so the generic pin-memory dispatcher needs
+no platform-specific code.
+
 Requirements for native
 =======================
 

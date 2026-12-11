@@ -2,8 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # DeepSpeed Team
+import ctypes
 import importlib
 import inspect
+import os
 
 from .abstract_accelerator import DeepSpeedAccelerator
 # During setup stage torch may not be installed, pass on no torch will
@@ -40,6 +42,69 @@ def _npu_host_copy_funcs():
         return (npurt.npuHostRegister, npurt.npuHostUnregister), None
     except RuntimeError:
         return None, "torch.npu.npurt() failed to initialize the NPU runtime"
+
+
+_ACL_HOST_ALLOC_FUNCS = None
+_ACL_HOST_ALLOC_LIB = None
+
+
+def _acl_host_alloc_funcs():
+    """Resolve aclrtMallocHost/aclrtFreeHost from libascendcl, or (None, None)."""
+    global _ACL_HOST_ALLOC_FUNCS, _ACL_HOST_ALLOC_LIB
+    if _ACL_HOST_ALLOC_FUNCS is None:
+        try:
+            lib = ctypes.CDLL("libascendcl.so")
+            malloc_host = lib.aclrtMallocHost
+            malloc_host.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t]
+            malloc_host.restype = ctypes.c_int
+            free_host = lib.aclrtFreeHost
+            free_host.argtypes = [ctypes.c_void_p]
+            free_host.restype = ctypes.c_int
+            _ACL_HOST_ALLOC_LIB = lib
+            _ACL_HOST_ALLOC_FUNCS = (malloc_host, free_host)
+        except (OSError, AttributeError):
+            _ACL_HOST_ALLOC_FUNCS = (None, None)
+    return _ACL_HOST_ALLOC_FUNCS
+
+
+class _AclrtHostAllocHandle(object):
+    # NativePinnedMemory-compatible handle backed by DeepSpeed-owned ACL host
+    # allocations. Pinned ranges/registration/lifetime tracking are inherited
+    # from NativePinnedMemory, matching the CUDA/XPU native path.
+    def __init__(self):
+        self._malloc_host, self._free_host = _acl_host_alloc_funcs()
+        if self._malloc_host is None:
+            raise RuntimeError("aclrtMallocHost/aclrtFreeHost are unavailable in libascendcl")
+        self._allocations = set()
+
+    def new_cpu_locked_tensor(self, numel, example):
+        import torch
+        nbytes = numel * example.element_size()
+        if nbytes == 0:
+            return torch.empty(0, dtype=example.dtype)
+        ptr = ctypes.c_void_p()
+        rc = self._malloc_host(ctypes.byref(ptr), nbytes)
+        if rc != ACL_SUCCESS or not ptr.value:
+            raise RuntimeError(f"aclrtMallocHost failed with rc={rc}")
+        buf = (ctypes.c_uint8 * nbytes).from_address(ptr.value)
+        root = torch.frombuffer(buf, dtype=torch.uint8)
+        base = root.view(example.dtype)
+        base._ds_pin_buf = buf
+        base._ds_pin_root = root
+        self._allocations.add(int(ptr.value))
+        return base
+
+    def free_cpu_locked_tensor_by_ptr(self, address):
+        address = int(address)
+        if address == 0:
+            return True
+        if address not in self._allocations:
+            return False
+        rc = self._free_host(address)
+        if rc != ACL_SUCCESS:
+            raise RuntimeError(f"aclrtFreeHost failed with rc={rc}")
+        self._allocations.discard(address)
+        return True
 
 
 class NPU_Accelerator(DeepSpeedAccelerator):
@@ -179,6 +244,59 @@ class NPU_Accelerator(DeepSpeedAccelerator):
 
     def available_memory(self, device_index=None):
         return self.total_memory(device_index) - self.memory_allocated(device_index)
+
+    # Host memory pinning. The NPU accelerator owns the aclrtMapped path so the
+    # generic pin_memory dispatcher does not need platform-specific code.
+    def _use_aclrt_mapped_pin(self):
+        backend = os.environ.get("DS_PIN_MEMORY_BACKEND", "torch").strip().lower()
+        return backend in ("native", "aclrt", "aclrt_mapped")
+
+    def _get_aclrt_pins(self):
+        pins = getattr(self, "_aclrt_pins", None)
+        if pins is None:
+            from deepspeed.utils.pin_memory import NativePinnedMemory
+            pins = NativePinnedMemory.__new__(NativePinnedMemory)
+            pins._handle = _AclrtHostAllocHandle()
+            pins._ranges = {}
+            pins._finalizers = {}
+            pins._device_registered = set()
+            self._aclrt_pins = pins
+        return pins
+
+    def pin_memory(self, tensor, make_copy=True, match_shape=True):
+        if self._use_aclrt_mapped_pin():
+            from deepspeed.utils.pin_memory_tracker import track_pinned_memory
+            track_pinned_memory(tensor.nbytes)
+            return self._get_aclrt_pins().pin(tensor, make_copy=make_copy, match_shape=match_shape)
+        return super().pin_memory(tensor, make_copy=make_copy, match_shape=match_shape)
+
+    def _pin_fresh(self, template, shape):
+        if self._use_aclrt_mapped_pin():
+            from deepspeed.utils.pin_memory_tracker import track_pinned_memory
+            track_pinned_memory(self._shape_numel(shape) * template.element_size())
+            return self._get_aclrt_pins().pin_empty(template, shape)
+        return super()._pin_fresh(template, shape)
+
+    def is_pinned(self, tensor):
+        pins = getattr(self, "_aclrt_pins", None)
+        if pins is not None and pins.is_pinned(tensor):
+            return True
+        if self._use_aclrt_mapped_pin():
+            # In aclrt mode all accelerator-managed pins are tracked by the
+            # NPU manager; do not fall back to torch's pinned metadata, which
+            # can outlive our unregistration.
+            if pins is not None:
+                return False
+            return bool(self._torch_is_pinned(tensor))
+        return super().is_pinned(tensor)
+
+    def unpin_memory(self, tensor):
+        pins = getattr(self, "_aclrt_pins", None)
+        if pins is not None and pins.unpin(tensor):
+            return True
+        if self._use_aclrt_mapped_pin():
+            return False
+        return super().unpin_memory(tensor)
 
     # Host memory registration
     def pin_memory_alignment(self):
