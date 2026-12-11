@@ -5,9 +5,11 @@
 
 import glob
 import os
+import re
 
 import deepspeed
 import deepspeed.comm as dist
+from deepspeed.moe.layer import MoE
 from deepspeed.moe.utils import split_params_into_different_moe_groups_for_optimizer
 from deepspeed.utils.torch import required_torch_version
 
@@ -90,13 +92,38 @@ class TestMoECheckpoint(DistributedTest):
                                             dtype=torch.float16)
 
 
+class _TiedExpert(torch.nn.Module):
+
+    def __init__(self, hidden_dim):
+        super().__init__()
+        self.left = torch.nn.Linear(hidden_dim, hidden_dim)
+        self.right = torch.nn.Linear(hidden_dim, hidden_dim)
+        self.right.weight = self.left.weight
+
+    def forward(self, x):
+        return self.right(self.left(x))
+
+
+class _MoEModel(torch.nn.Module):
+
+    def __init__(self, hidden_dim, num_experts, ep_size, expert):
+        super().__init__()
+        self.linear = torch.nn.Linear(hidden_dim, hidden_dim)
+        self.moe = MoE(hidden_size=hidden_dim, expert=expert, num_experts=num_experts, ep_size=ep_size, k=1)
+
+    def forward(self, x, y):
+        output, _, _ = self.moe(self.linear(x))
+        return output.float().pow(2).mean()
+
+
 class TestMoEZeroToFP32(DistributedTest):
     world_size = 4
 
-    # ZeRO-1 checkpoints don't store frozen params at all, so frozen experts are only checked with ZeRO-2.
-    @pytest.mark.parametrize("zero_stage, freeze_expert_bias", [(1, False), (2, False), (2, True)])
+    # ZeRO-1 checkpoints don't store frozen params at all, so the frozen cases only run with ZeRO-2.
+    @pytest.mark.parametrize("zero_stage, variant", [(1, "plain"), (2, "plain"), (2, "frozen_bias"),
+                                                     (2, "frozen_experts_excluded"), (2, "tied")])
     @pytest.mark.parametrize("ep_size", [2, 4])
-    def test_zero_to_fp32_moe(self, tmpdir, zero_stage, freeze_expert_bias, ep_size):
+    def test_zero_to_fp32_moe(self, tmpdir, zero_stage, variant, ep_size):
         from deepspeed.utils.zero_to_fp32 import get_fp32_state_dict_from_zero_checkpoint
 
         config_dict = {
@@ -113,11 +140,16 @@ class TestMoEZeroToFP32(DistributedTest):
             }
         }
         hidden_dim = 16
-        model = SimpleMoEModel(hidden_dim=hidden_dim, num_experts=4, ep_size=ep_size)
-        if freeze_expert_bias:
-            for name, param in model.named_parameters():
-                if "deepspeed_experts" in name and name.endswith("bias"):
-                    param.requires_grad_(False)
+        num_experts = 8
+        expert = _TiedExpert(hidden_dim) if variant == "tied" else torch.nn.Linear(hidden_dim, hidden_dim)
+        model = _MoEModel(hidden_dim, num_experts, ep_size, expert)
+        for name, param in model.named_parameters():
+            if variant == "frozen_bias" and "deepspeed_experts" in name and name.endswith("bias"):
+                param.requires_grad_(False)
+            # Only local expert 0 trains on each expert parallel rank, so the others leave no trace in
+            # the optimizer state or, with exclude_frozen_parameters, in the model states.
+            if variant == "frozen_experts_excluded" and "deepspeed_experts" in name and ".deepspeed_experts.0." not in name:
+                param.requires_grad_(False)
         param_group = {'params': [p for p in model.parameters() if p.requires_grad], 'name': 'random-unique-name'}
         params = split_params_into_different_moe_groups_for_optimizer(param_group)
         optimizer = torch.optim.AdamW(params=params)
@@ -133,7 +165,8 @@ class TestMoEZeroToFP32(DistributedTest):
             model.step()
 
         save_dir = str(tmpdir)
-        model.save_checkpoint(save_dir, tag="step")
+        exclude_frozen = variant == "frozen_experts_excluded"
+        model.save_checkpoint(save_dir, tag="step", exclude_frozen_parameters=exclude_frozen)
         dist.barrier()
 
         # Training is in fp32, so the fp32 master weights match the module weights. The engine saves
@@ -141,6 +174,13 @@ class TestMoEZeroToFP32(DistributedTest):
         expected = {name: p for name, p in model.module.state_dict().items() if "deepspeed_experts" not in name}
         for file in glob.glob(os.path.join(save_dir, "step", "layer_*_expert_*_model_states.pt")):
             expected.update(torch.load(file, weights_only=False))
+        if exclude_frozen:
+            # The frozen experts are the ones that aren't local expert 0 on their expert parallel rank.
+            num_local_experts = num_experts // ep_size
+            for name in list(expected):
+                m = re.search(r"\.deepspeed_experts\.(\d+)\.", name)
+                if m is not None and int(m.group(1)) % num_local_experts != 0:
+                    del expected[name]
 
         state_dict = get_fp32_state_dict_from_zero_checkpoint(save_dir, tag="step")
         assert sorted(state_dict.keys()) == sorted(expected.keys())

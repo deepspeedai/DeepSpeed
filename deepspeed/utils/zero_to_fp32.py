@@ -358,11 +358,14 @@ def _has_callable(obj, fn):
     return callable(attr)
 
 
-def _num_local_experts(zero_model_state):
-    """Return, per MoE layer prefix, how many experts each expert parallel rank holds.
+def _expert_layout(zero_model_state, world_size, partition_counts, expert_files):
+    """Return, per MoE layer prefix, how many experts each expert parallel rank holds and how many
+    expert parallel ranks there are.
 
-    Every expert parallel rank has the same module structure, so rank 0's names are enough: each
-    local expert shows up in them as a trainable param, a frozen param or a buffer.
+    A layer whose params are in an expert param group gets its expert parallel size from that group's
+    partition count, and its expert count from the expert files, which hold every expert of the layer.
+    Rank 0's names alone can undercount: a local expert that is entirely frozen and was saved with
+    exclude_frozen_parameters leaves no name there. Other layers fall back to rank 0's names.
     """
     names = [name for shapes in zero_model_state.param_shapes for name in shapes]
     names += list((zero_model_state.frozen_param_shapes or {}).keys())
@@ -372,7 +375,28 @@ def _num_local_experts(zero_model_state):
         m = EXPERT_NAME_PATTERN.match(name)
         if m is not None:
             local_ids.setdefault(m.group(1), set()).add(int(m.group(2)))
-    return {prefix: len(ids) for prefix, ids in local_ids.items()}
+    num_local_experts = {prefix: len(ids) for prefix, ids in local_ids.items()}
+
+    global_ids = {}
+    for file in expert_files:
+        expert_state = torch.load(file, map_location=device, mmap=True, weights_only=False)
+        for name in expert_state:
+            m = EXPERT_NAME_PATTERN.match(name)
+            if m is not None:
+                global_ids.setdefault(m.group(1), set()).add(int(m.group(2)))
+
+    ep_sizes = {}
+    for shapes, partition_count in zip(zero_model_state.param_shapes, partition_counts):
+        for name in shapes:
+            m = EXPERT_NAME_PATTERN.match(name)
+            if m is not None and m.group(1) in global_ids:
+                ep_sizes[m.group(1)] = world_size // partition_count
+                num_local_experts[m.group(1)] = len(global_ids[m.group(1)]) // ep_sizes[m.group(1)]
+
+    for prefix, num_local in num_local_experts.items():
+        if prefix not in ep_sizes:
+            ep_sizes[prefix] = len(global_ids.get(prefix, ())) // num_local or 1
+    return num_local_experts, ep_sizes
 
 
 def _global_expert_name(name, ep_rank, num_local_experts):
@@ -406,7 +430,8 @@ def _zero2_merge_trainable_params(state_dict,
                                   fp32_flat_groups,
                                   zero_model_states,
                                   param_alignment_paddings=None,
-                                  partition_counts=None):
+                                  partition_counts=None,
+                                  num_local_experts=None):
     param_shapes = zero_model_states[0].param_shapes
     if partition_counts is None:
         partition_counts = [world_size] * len(param_shapes)
@@ -423,7 +448,6 @@ def _zero2_merge_trainable_params(state_dict,
             for j in range(len(fp32_flat_groups[0])):
                 print(f"{FP32_FLAT_GROUPS}[{i}][{j}].shape={fp32_flat_groups[i][j].shape}")
 
-    num_local_experts = _num_local_experts(zero_model_states[0])
     ds_config = zero_model_states[0].ds_config or {}
     data_before_expert_parallel = ds_config.get(USE_DATA_BEFORE_EXPERT_PARALLEL, False)
 
@@ -500,7 +524,8 @@ def _zero2_merge_trainable_params(state_dict,
     print(f"Reconstructed fp32 state dict with {total_params} params {total_numel} elements")
 
 
-def _zero2_merge_expert_files(state_dict, expert_files, zero_model_states, exclude_frozen_parameters):
+def _zero2_merge_expert_files(state_dict, expert_files, zero_model_states, exclude_frozen_parameters,
+                              num_local_experts):
     """Add the expert buffers and frozen expert params, which only the expert files hold.
 
     The optimizer partitions only carry trainable params, and the main model states file leaves the
@@ -509,7 +534,6 @@ def _zero2_merge_expert_files(state_dict, expert_files, zero_model_states, exclu
     if not expert_files:
         return
 
-    num_local_experts = _num_local_experts(zero_model_states[0])
     frozen_names = set((zero_model_states[0].frozen_param_shapes or {}).keys())
     buffer_names = set(zero_model_states[0].buffer_names or [])
 
@@ -554,15 +578,29 @@ def _get_fp32_state_dict_from_zero2_checkpoint(world_size,
     if not exclude_frozen_parameters:
         _zero2_merge_frozen_params(state_dict, zero_model_states)
 
-    _zero2_merge_trainable_params(state_dict, world_size, fp32_flat_groups, zero_model_states,
-                                  param_alignment_paddings, partition_counts)
+    if partition_counts is None:
+        partition_counts = [world_size] * len(zero_model_states[0].param_shapes)
+    if expert_files is None:
+        expert_files = []
+    num_local_experts, ep_sizes = _expert_layout(zero_model_states[0], world_size, partition_counts, expert_files)
 
-    _zero2_merge_expert_files(state_dict, expert_files, zero_model_states, exclude_frozen_parameters)
+    _zero2_merge_trainable_params(state_dict, world_size, fp32_flat_groups, zero_model_states,
+                                  param_alignment_paddings, partition_counts, num_local_experts)
+
+    _zero2_merge_expert_files(state_dict, expert_files, zero_model_states, exclude_frozen_parameters,
+                              num_local_experts)
 
     # recover shared parameters
-    for pair in zero_model_states[0].shared_params:
-        if pair[1] in state_dict:
-            state_dict[pair[0]] = state_dict[pair[1]]
+    for alias, source in zero_model_states[0].shared_params:
+        # The saved pairs use rank 0's local expert names. Every expert parallel rank has the same ties,
+        # so an expert's pair is replayed for the experts of every expert parallel rank.
+        m = EXPERT_NAME_PATTERN.match(alias)
+        num_ep_ranks = ep_sizes.get(m.group(1), 1) if m is not None else 1
+        for ep_rank in range(num_ep_ranks):
+            alias_name = _global_expert_name(alias, ep_rank, num_local_experts)
+            source_name = _global_expert_name(source, ep_rank, num_local_experts)
+            if source_name in state_dict:
+                state_dict[alias_name] = state_dict[source_name]
 
     return state_dict
 
