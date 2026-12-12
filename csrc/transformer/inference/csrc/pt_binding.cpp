@@ -3,8 +3,11 @@
 
 // DeepSpeed Team
 
+#include <c10/core/DeviceGuard.h>
 #include <c10/cuda/CUDAStream.h>
 #include <torch/extension.h>
+#include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 #include "inference_context.h"
@@ -669,6 +672,7 @@ at::Tensor ds_bias_residual(at::Tensor& input, at::Tensor& residual, at::Tensor&
 
 #define DISPATCH_LAYER_NORM(T_TYPE, C_TYPE)                               \
     if (input.options().dtype() == torch::T_TYPE) {                       \
+        auto output = at::empty_like(input);                              \
         launch_fused_ln((C_TYPE*)output.data_ptr(),                       \
                         (const C_TYPE*)input.data_ptr(),                  \
                         (const C_TYPE*)gamma.data_ptr(),                  \
@@ -677,21 +681,53 @@ at::Tensor ds_bias_residual(at::Tensor& input, at::Tensor& residual, at::Tensor&
                         rows,                                             \
                         elems_per_row,                                    \
                         InferenceContext::Instance().GetCurrentStream()); \
+        return output;                                                    \
     }
 
 at::Tensor ds_layer_norm(at::Tensor& input, at::Tensor& gamma, at::Tensor& beta, float epsilon)
 {
-    const int rows = input.size(0) * input.size(1);
-    const int elems_per_row = input.size(2);
-    auto output = at::empty_like(input);
-
-    DISPATCH_LAYER_NORM(kFloat, float);
-    DISPATCH_LAYER_NORM(kHalf, __half);
+    const auto elems_per_row = gamma.size(0);
+    // The fused kernel uses aligned 16-byte loads and supports up to four 4096-element steps.
+    const auto vectorizable = [&input](const at::Tensor& tensor) {
+        return tensor.device() == input.device() && tensor.scalar_type() == input.scalar_type() &&
+               tensor.is_contiguous() &&
+               reinterpret_cast<std::uintptr_t>(tensor.data_ptr()) % 16 == 0;
+    };
+    if (input.is_cuda() && input.dim() == 3 && input.size(2) == elems_per_row && gamma.dim() == 1 &&
+        beta.sizes() == gamma.sizes() && elems_per_row > 0 && elems_per_row <= 16384 &&
+        elems_per_row * input.element_size() % 16 == 0 &&
+        input.numel() <= std::numeric_limits<int>::max() && vectorizable(input) &&
+        vectorizable(gamma) && vectorizable(beta)) {
+        const c10::DeviceGuard guard(input.device());
+        const int rows = input.size(0) * input.size(1);
+        DISPATCH_LAYER_NORM(kFloat, float);
+        DISPATCH_LAYER_NORM(kHalf, __half);
 #ifdef BF16_AVAILABLE
-    DISPATCH_LAYER_NORM(kBFloat16, __nv_bfloat16);
+        DISPATCH_LAYER_NORM(kBFloat16, __nv_bfloat16);
 #endif
+    }
 
-    return output;
+    return at::layer_norm(input.to(at::kFloat),
+                          {elems_per_row},
+                          gamma.to(at::kFloat),
+                          beta.to(at::kFloat),
+                          epsilon)
+        .to(gamma.scalar_type());
+}
+
+// launch_rms_norm moves whole 16-byte vectors, so each row must be a whole number of them.
+static bool rms_norm_vectorizable(const at::Tensor& input, int elems_per_row)
+{
+    return elems_per_row * input.element_size() % 16 == 0;
+}
+
+static at::Tensor rms_norm_reference(const at::Tensor& input,
+                                     const at::Tensor& gamma,
+                                     float epsilon)
+{
+    const auto input_f = input.to(at::kFloat);
+    const auto variance = input_f.pow(2).mean(-1, true);
+    return (input_f * at::rsqrt(variance + epsilon)).to(gamma.scalar_type()) * gamma;
 }
 
 #define DISPATCH_RMS_NORM(T_TYPE, C_TYPE)                                 \
@@ -713,6 +749,10 @@ at::Tensor ds_rms_norm(at::Tensor& input, at::Tensor& gamma, float epsilon)
     int num_dims = input.dim();
     const int rows = (num_dims == 2) ? input.size(0) : input.size(0) * input.size(1);
     const int elems_per_row = (num_dims == 2) ? input.size(1) : input.size(2);
+
+    if (!rms_norm_vectorizable(input, elems_per_row)) {
+        return rms_norm_reference(input, gamma, epsilon);
+    }
 
     auto output = at::empty_like(input);
 
@@ -747,6 +787,11 @@ std::vector<at::Tensor> ds_pre_rms_norm(at::Tensor& input,
     int num_dims = input.dim();
     const int rows = (num_dims == 2) ? input.size(0) : input.size(0) * input.size(1);
     const int elems_per_row = (num_dims == 2) ? input.size(1) : input.size(2);
+
+    if (!rms_norm_vectorizable(input, elems_per_row)) {
+        const auto res_sum = input.to(at::kFloat) + residual.to(at::kFloat);
+        return {rms_norm_reference(res_sum, gamma, epsilon), res_sum.to(residual.scalar_type())};
+    }
 
     auto output = at::empty_like(input);
     auto res_out = at::empty_like(residual);
@@ -2031,6 +2076,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     // The following functions handle type dispatching internally
     m.def("gated_activation", &ds_gated_activation, "DeepSpeed Bias GEGLU (CUDA)");
     m.def("layer_norm", &ds_layer_norm, "DeepSpeed layer norm (CUDA)");
+    m.def("layer_norm_fp16", &ds_layer_norm, "DeepSpeed layer norm fp16 (CUDA)");
+    m.def("layer_norm_fp32", &ds_layer_norm, "DeepSpeed layer norm fp32 (CUDA)");
     m.def(
         "_layer_norm_residual", &ds_layer_norm_residual, "DeepSpeed layer norm + residual (CUDA)");
     m.def("layer_norm_residual_store_pre_ln_res",
