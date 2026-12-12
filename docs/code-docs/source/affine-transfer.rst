@@ -116,6 +116,47 @@ copied. ``schedule_transfers`` cannot see buffers, so pass the window's
 locations per plan as ``window_locations`` to leave those operations out of the
 rounds it reports.
 
+A window whose group spans hosts needs torch symmetric memory from the
+accelerator's communication backend (NCCL on CUDA), since its puts go through
+the group's communicator; elsewhere such a window is refused on every process.
+That backend is process-wide, so create the window before any other symmetric
+memory in the process. The backend then reports which windows each process has mapped:
+processes that map each other -- on one host, or on hosts that share a
+device-link domain such as NVLink -- still copy in place, and the window's ``hosts`` names
+the first process of each such domain. Operations between domains are staged.
+With ``TransferWindow(..., puts=True)``, an operation between domains whose
+source and target are both packed regions of window shards is instead a
+one-sided \*CCL put from the source. Chunks adjacent on both sides are coalesced
+into one put, all of a process's puts are issued in one \*CCL group call so they
+proceed to every peer at once, and the target waits for one signal per put
+before the closing barrier. Puts are faster than staging when a process sends
+a large volume, or many small parameters, to one peer on another domain, since
+one put covers parameters that lie next to each other in both windows while
+staging packs each. Sending little to one peer, staging is faster, because a
+run with puts pays group barriers that a staged run does not; when every process
+sends to many peers, neither wins consistently. This is why puts are opt-in. Issuing the puts in one
+group call rather than one by one matters most when a process puts to many
+peers. ``puts='auto'`` therefore puts only from
+a process whose operations between domains all go to one peer and carry at
+least ``TransferWindow.AUTO_PUT_BYTES`` (256 MiB) or
+``TransferWindow.AUTO_PUT_PARAMETERS`` (64) parameters, and stages everything
+else; every process decides from the whole batch, so they agree. A put cannot
+be rolled back: an error after one is issued may leave its target partly
+written, and \*CCL treats it as fatal to the communicator.
+
+Operations between domains that are not direct puts -- typically a strided
+region such as rows sent to a column split -- can also skip the staged rounds
+with ``TransferWindow(..., puts=True, pack_bytes=N)``. Every window then keeps
+an ``N``-byte reserve after its shard at the same offset. Each pair of
+processes on different domains gets one slot in both reserves while they fit:
+the sender packs all its operations to that peer into its slot, puts the slot
+in one piece into the receiver's slot, and the receiver unpacks it after the
+signal. Pairs that do not fit are staged. Packing a strided transfer into one
+put per pair is usually faster than staging it, and faster than putting only
+the packed pieces and staging the rest. Pass the window's ``hosts``,
+``puts`` and ``pack_bytes`` to ``schedule_transfers`` as ``window_hosts``,
+``window_puts`` and ``window_pack_bytes``.
+
 Planning a sync with replica policies
 -------------------------------------
 
