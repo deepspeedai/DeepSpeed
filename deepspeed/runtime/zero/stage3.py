@@ -70,6 +70,18 @@ PARTIAL_OFFLOAD_NO_BIAS_CORRECTION = ("offload_optimizer.ratio < 1 steps the sub
                                       "supported.")
 
 
+def _full_backward_hook_follows_backward(args, output):
+    """Whether PyTorch runs a module's full backward hook after the module's backward for this forward call.
+
+    It does only when a positional input and the output (a tensor, or a tensor in a tuple) require grad. Otherwise it
+    runs the hook on the output gradients, before the module's backward, or not at all.
+    """
+    outputs = output if isinstance(output, tuple) else (output, )
+    input_requires_grad = any(torch.is_tensor(arg) and arg.requires_grad for arg in args)
+    output_requires_grad = any(torch.is_tensor(out) and out.requires_grad for out in outputs)
+    return input_requires_grad and output_requires_grad
+
+
 def print_rank_0(message, debug=False, force=False):
     rank = dist.get_rank()
     if rank == 0 and (debug or force):
@@ -1739,9 +1751,15 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
         # We delay reduce for all gradients in the leaf modules until the backward pass of the leaf module is done
         for leaf_module, leaf_parameters in self.leaf_parameters.items():
 
-            def make_hook(params):
+            def make_hooks(module, params):
+                # Set by a forward call after which the full backward hook can't tell when the module's backward is
+                # done. The parameters' gradient hooks then reduce once the backward has accumulated all of them.
+                reduce_from_grad_hooks = False
+                grads_reduced = False
+                counted_graph_task_id = None
+                grads_remaining = 0
 
-                def reduce_leaf_module_grads(module, grad_input, grad_output):
+                def reduce_leaf_module_grads():
                     # Evaluate refresh condition before reenter_backward_if_needed()
                     refresh_expected = self.should_refresh_expected_hook_count()
                     self.reenter_backward_if_needed()
@@ -1759,10 +1777,50 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
                         current_expected = self._max_expected_hooks_seen
                     self.update_hook_state_and_maybe_run_epilogue(current_expected)
 
-                return reduce_leaf_module_grads
+                def forward_hook(module, args, output):
+                    nonlocal reduce_from_grad_hooks, grads_reduced
+                    if not torch.is_grad_enabled():
+                        return
+                    if grads_reduced:
+                        reduce_from_grad_hooks = grads_reduced = False
+                    if not _full_backward_hook_follows_backward(args, output):
+                        reduce_from_grad_hooks = True
 
+                def backward_hook(module, grad_input, grad_output):
+                    if not reduce_from_grad_hooks:
+                        reduce_leaf_module_grads()
+
+                def grad_hook(*notneeded):
+                    nonlocal grads_reduced, counted_graph_task_id, grads_remaining
+                    if not reduce_from_grad_hooks:
+                        return
+                    if grads_reduced:
+                        raise RuntimeError(
+                            f"ZeRO-3 leaf module {type(module).__name__} got a gradient after its gradients were "
+                            "reduced in this backward. This happens when parts of it run in separate autograd graph "
+                            "tasks, such as reentrant activation checkpointing inside the module, while no positional "
+                            "input of the module requires grad. Make an input require grad, e.g. with "
+                            "model.enable_input_require_grads().")
+                    graph_task_id = torch._C._current_graph_task_id()
+                    if graph_task_id != counted_graph_task_id:
+                        counted_graph_task_id = graph_task_id
+                        grads_remaining = count_used_parameters_in_backward(params)
+                        # The hook runs for one of these parameters, so the backward has at least one node to count
+                        assert grads_remaining > 0, f"no gradient node of leaf module {type(module).__name__} found"
+                    grads_remaining -= 1
+                    if grads_remaining == 0:
+                        grads_reduced = True
+                        reduce_leaf_module_grads()
+
+                return forward_hook, backward_hook, grad_hook
+
+            forward_hook, backward_hook, grad_hook = make_hooks(leaf_module, leaf_parameters)
+            self._leaf_module_hooks.append(leaf_module.register_forward_hook(forward_hook))
             assert required_torch_version(min_version=1.8), "Leaf module requires PyTorch >= 1.8"
-            self._leaf_module_hooks.append(leaf_module.register_full_backward_hook(make_hook(leaf_parameters)))
+            self._leaf_module_hooks.append(leaf_module.register_full_backward_hook(backward_hook))
+            for param in leaf_parameters:
+                if param.requires_grad:
+                    self._grad_acc_hooks.append(register_grad_hook(param, grad_hook))
 
         self._remaining_grad_acc_hooks = 0
 
