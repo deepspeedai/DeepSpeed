@@ -157,7 +157,7 @@ class PipelineEngine(DeepSpeedEngine):
                              and not self.fp16_enabled() and not self.using_bf16_optimizer)
         if check_norm_groups:
             group_count = len(self.optimizer.param_groups)
-            counts.extend([int(num_params == 0), group_count, group_count * group_count])
+            counts.extend([group_count, group_count * group_count])
         params_tensor = torch.tensor(counts, dtype=torch.long, device=self.device)
         dist.all_reduce(params_tensor, group=self.grid.get_model_parallel_group())
         counts = params_tensor.tolist()
@@ -166,11 +166,12 @@ class PipelineEngine(DeepSpeedEngine):
         # graph to traverse after it receives the gradient from the next stage.
         self._frozen_input_stage = self.is_first_stage() and num_params == 0 and total_params > 0
         if check_norm_groups:
-            frozen_stages, group_sum, group_square_sum = counts[2:]
+            group_sum, group_square_sum = counts[2:]
             # The variance is zero exactly when every rank has the same group count.
-            if frozen_stages and self.grid.get_model_parallel_world_size() * group_square_sum != group_sum**2:
-                raise ValueError("ZeRO-1 pipeline stages must have the same number of optimizer groups for gradient "
-                                 "norm reduction. Supply matching empty parameter groups on the frozen stage.")
+            if self.grid.get_model_parallel_world_size() * group_square_sum != group_sum**2:
+                raise ValueError(
+                    "ZeRO-1 pipeline stages must have the same number of optimizer groups for gradient "
+                    "norm reduction. Supply matching empty parameter groups on stages without those parameters.")
         if self.grid.data_parallel_id == 0:
             logger.info(f'RANK={self.global_rank} '
                         f'STAGE={self.stage_id} '

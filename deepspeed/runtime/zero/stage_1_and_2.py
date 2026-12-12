@@ -3524,11 +3524,13 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
         if self.elastic_checkpoint:
             state_dict[BASE_OPTIMIZER_STATE] = self._get_base_optimizer_state()
 
-            if "step" in self.optimizer.param_groups[0]:
-                # Assuming "step" is the only item that changes through training iterations
-                assert all(group["step"] == self.optimizer.param_groups[0]["step"]
-                           for group in self.optimizer.param_groups), "All param groups must have the same step value"
-                state_dict[BASE_OPTIMIZER_STATE_STEP] = self.optimizer.param_groups[0]["step"]
+            # Empty groups never step. Only active groups can supply the shared step required on load.
+            steps = [
+                group.get("step", 0) for group, params in zip(self.optimizer.param_groups, self.bit16_groups) if params
+            ]
+            step = steps[0] if steps else 0
+            assert all(s == step for s in steps), "All param groups must have the same step value"
+            state_dict[BASE_OPTIMIZER_STATE_STEP] = step
         else:
             state_dict[BASE_OPTIMIZER_STATE] = self.optimizer.state_dict()
 
@@ -3735,14 +3737,11 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
         if type(base_optimizer_group_states) == dict:
             base_optimizer_group_states = base_optimizer_group_states['state']
 
-        saved_keys = base_optimizer_group_states[0].keys()
-
         for i, group in enumerate(self.optimizer.param_groups):
             p = group['params'][0]
             padding = 0 if group_paddings is None else group_paddings[i]
-            for key in saved_keys:
-                saved = base_optimizer_group_states[i][key]
-
+            # A frozen group has no state even when other groups carry momentum.
+            for key, saved in base_optimizer_group_states[i].items():
                 if torch.is_tensor(saved):
                     if key in self.optimizer.state[p]:
                         dst_tensor = self.optimizer.state[p][key]

@@ -2511,11 +2511,11 @@ class DeepSpeedEngine(Module):
     def _configure_optimizer(self, client_optimizer, model_parameters):
         # A frozen stage still runs backward on its input and participates in clipping.
         # Plain torch optimizers accept an empty parameter group, but reject an empty iterable.
-        empty_pipeline_stage = (self.pipeline_parallelism and self.module.num_stages > 1
-                                and self.zero_optimization_stage() <= ZeroStageEnum.optimizer_states
-                                and not self.fp16_enabled() and self.torch_autocast_z0_gradscaler is None
-                                and not any(p.requires_grad for p in self.module.parameters()))
-        if empty_pipeline_stage and not model_parameters:
+        preserve_pipeline_groups = (self.pipeline_parallelism and self.module.num_stages > 1
+                                    and self.zero_optimization_stage() <= ZeroStageEnum.optimizer_states
+                                    and not self.fp16_enabled() and self.torch_autocast_z0_gradscaler is None)
+        if preserve_pipeline_groups and not model_parameters and not any(p.requires_grad
+                                                                         for p in self.module.parameters()):
             model_parameters = [{"params": []}]
         if client_optimizer is None:
             if self.has_moe_layers:
@@ -2537,10 +2537,10 @@ class DeepSpeedEngine(Module):
                     raise ZeRORuntimeException(msg)
 
         reflow_engine.reject_optimizer_without_reflow(self, basic_optimizer)
-        nonempty_groups = [group for group in basic_optimizer.param_groups if group["params"]]
-        if nonempty_groups or not empty_pipeline_stage:
-            basic_optimizer.param_groups[:] = nonempty_groups
-        log_dist("Removing param_group that has no 'params' in the basic Optimizer", ranks=[0])
+        # A slot that is empty on this stage can have gradients on a peer in the same norm reduction.
+        if not preserve_pipeline_groups:
+            basic_optimizer.param_groups[:] = [group for group in basic_optimizer.param_groups if group["params"]]
+            log_dist("Removing param_group that has no 'params' in the basic Optimizer", ranks=[0])
         # A client optimizer has to become the matching Reflow CPU optimizer; the config-built one already is one.
         if reflow_engine.reflow_enabled(self):
             basic_optimizer = reflow_engine.maybe_remap_client_optimizer(self, basic_optimizer)
@@ -5027,7 +5027,12 @@ class DeepSpeedEngine(Module):
                 self.optimizer.refresh_fp32_params()
         else:
             has_zero_optimizer_state = self.zero_optimization()
-            if load_optimizer_states and self.optimizer is not None and not has_zero_optimizer_state:
+            # Pipeline BF16 partitions its master weights even at Stage 0. They must be restored
+            # independently of whether the caller wants to resume momentum and other optimizer state.
+            load_bf16_shards = (self.pipeline_parallelism and isinstance(self.optimizer, BF16_Optimizer)
+                                and not self.load_universal_checkpoint())
+            if (self.optimizer is not None and not has_zero_optimizer_state
+                    and (load_optimizer_states or load_bf16_shards)):
                 if self.has_moe_layers:
                     largest_group_name = groups._get_max_expert_size_name()
                     expp_rank = groups._get_expert_parallel_rank(largest_group_name)
@@ -5045,10 +5050,12 @@ class DeepSpeedEngine(Module):
                 else:
                     optim_checkpoint = checkpoint
 
-                if (self.pipeline_parallelism and isinstance(self.optimizer, BF16_Optimizer)
-                        and isinstance(optim_checkpoint['optimizer'], dict) and not self.load_universal_checkpoint()):
-                    # The pipeline BF16 optimizer partitions its master weights even without ZeRO.
-                    self._load_zero_checkpoint(load_dir, tag, load_optimizer_states=True)
+                if load_bf16_shards and isinstance(optim_checkpoint.get('optimizer'), dict):
+                    self._load_zero_checkpoint(load_dir, tag, load_optimizer_states=load_optimizer_states)
+                elif not load_optimizer_states:
+                    # A weights-only checkpoint has no optimizer partitions to read.
+                    self.optimizer.refresh_fp32_params()
+                    optim_checkpoint = None
                 elif self.fp16_enabled() or self.bfloat16_enabled():
                     self.optimizer.load_state_dict(optim_checkpoint['optimizer'],
                                                    load_optimizer_states=load_optimizer_states)
