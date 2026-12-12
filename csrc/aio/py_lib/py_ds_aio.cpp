@@ -142,10 +142,26 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
              "tensor"_a,
              py::call_guard<py::gil_scoped_release>())
 
+        .def("new_cpu_io_tensor",
+             &deepspeed_aio_handle_t::new_cpu_io_tensor,
+             "Allocate a page-aligned CPU tensor for direct I/O, page-locked only as `lock` asks.",
+             "num_elem"_a,
+             "example_tensor"_a,
+             "lock"_a = "none",
+             "huge_pages"_a = "system",
+             "populate"_a = false,
+             py::call_guard<py::gil_scoped_release>())
+
+        .def("free_cpu_io_tensor",
+             &deepspeed_aio_handle_t::free_cpu_locked_tensor,
+             "Free a CPU tensor from new_cpu_io_tensor.",
+             "tensor"_a,
+             py::call_guard<py::gil_scoped_release>())
+
         .def("is_pinned",
              &deepspeed_aio_handle_t::is_pinned,
-             "Whether the buffer is directly usable for DeepNVMe I/O (torch-pinned or "
-             "page-locked by the DeepNVMe pinned-tensor manager).",
+             "Whether the buffer is torch-pinned or page-locked by the DeepNVMe pinned-tensor "
+             "manager.",
              "buffer"_a)
 
         .def("wait",
