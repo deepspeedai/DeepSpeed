@@ -374,18 +374,44 @@ class HybridEngineRollout(RolloutEngine):
                 return self._generate_continuous(request, sampling, sampling.continuous_batch_size)
             return self._generate_batched(request, sampling)
 
+    def _tensor_parallel_groups(self):
+        from deepspeed.utils import groups
+        for candidate in (self.engine, getattr(self.engine, "module", None)):
+            mpu = getattr(candidate, "mpu", None)
+            if isinstance(mpu, groups.TensorParallelGroups):
+                return mpu
+            if isinstance(candidate, torch.nn.Module):
+                tp_group = groups.get_module_handle(candidate, "_ds_autotp_group")
+                if tp_group is not None:
+                    dp_group = groups.get_module_handle(candidate, "_ds_autotp_dp_group")
+                    return groups.TensorParallelGroups(dp_group, tp_group, process_wide=False)
+        return groups
+
+    def _configured_autotp_size(self):
+        for candidate in (self.engine, getattr(self.engine, "module", None)):
+            autotp_size = getattr(candidate, "autotp_size", None)
+            if callable(autotp_size):
+                autotp_size = autotp_size()
+            if isinstance(autotp_size, int):
+                return autotp_size
+            if isinstance(candidate, torch.nn.Module):
+                autotp_size = candidate.__dict__.get("ds_autotp_size")
+                if isinstance(autotp_size, int):
+                    return autotp_size
+                # A plain data parallel engine's model: another engine's process-wide TP groups are not its own.
+                if candidate.__dict__.get("_ds_autotp_tp_world_size") == 1:
+                    return 1
+        return None
+
     def _tensor_parallel_size(self):
         """Return the AutoTP size from the engine, or from DeepSpeed's tensor-parallel group for wrapped engines."""
-        autotp_size = getattr(self.engine, "autotp_size", None)
-        if callable(autotp_size):
-            size = autotp_size()
-            if isinstance(size, int):
-                return size
+        size = self._configured_autotp_size()
+        if size is not None:
+            return size
         if not dist.is_initialized():
             return 1
-        from deepspeed.utils import groups
         try:
-            size = groups.get_tensor_model_parallel_world_size()
+            size = self._tensor_parallel_groups().get_tensor_model_parallel_world_size()
         except AssertionError:
             return 1
         logger.warning_once("HybridEngineRollout: the engine does not report autotp_size(); using the size of "
@@ -396,13 +422,12 @@ class HybridEngineRollout(RolloutEngine):
         """Share the random state across each AutoTP group, so that its ranks sample the same tokens."""
         if self._tensor_parallel_size() <= 1:
             return
-        from deepspeed.utils import groups
-
+        tp_groups = self._tensor_parallel_groups()
         accelerator = get_accelerator()
         state = accelerator.get_rng_state().to(accelerator.current_device_name())
         dist.broadcast(state,
-                       groups.get_tensor_model_parallel_src_rank(),
-                       group=groups.get_tensor_model_parallel_group())
+                       tp_groups.get_tensor_model_parallel_src_rank(),
+                       group=tp_groups.get_tensor_model_parallel_group())
         accelerator.set_rng_state(state.cpu())
 
     def _generation_kwargs(self, sampling, attention_mask, pad_token_id, module=None):
@@ -1449,12 +1474,10 @@ class HybridEngineRollout(RolloutEngine):
     def _capture_groups(self, module=None):
         """The tensor-parallel groups whose collectives a decode forward runs."""
         capture_groups = []
-        autotp_size = getattr(self.engine, "autotp_size", None)
-        if callable(autotp_size):
-            autotp_size = autotp_size()
-        if isinstance(autotp_size, int) and autotp_size > 1:
-            from deepspeed.utils import groups
-            capture_groups.append(groups.get_tensor_model_parallel_group())
+        # The group _sync_rng_across_tp shares the random state over, found the same way, so that its ranks
+        # agree whether to capture.
+        if self._tensor_parallel_size() > 1:
+            capture_groups.append(self._tensor_parallel_groups().get_tensor_model_parallel_group())
         # DeepSpeedHybridEngine with inference_tp_size > 1 shards the inference
         # containers over its own mp_group, separate from the AutoTP group.
         from deepspeed.runtime.hybrid_engine import DeepSpeedHybridEngine
