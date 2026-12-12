@@ -334,6 +334,24 @@ int64_t get_io_memory_alignment(const int fd)
     return alignment;
 }
 
+int64_t get_io_offset_alignment(const int fd)
+{
+    const auto flags = fcntl(fd, F_GETFL);
+    if (flags == -1 || !(flags & O_DIRECT)) { return 1; }
+
+    // File offsets and request lengths must be multiples of the logical block size: 512 or 4096
+    // on NVMe. Without a kernel report, assume 512 as elsewhere in DeepNVMe.
+    int64_t alignment = 512;
+#if defined(STATX_DIOALIGN)
+    struct statx stx;
+    if (statx(fd, "", AT_EMPTY_PATH, STATX_DIOALIGN, &stx) == 0 &&
+        (stx.stx_mask & STATX_DIOALIGN) && stx.stx_dio_offset_align > 0) {
+        alignment = stx.stx_dio_offset_align;
+    }
+#endif
+    return alignment;
+}
+
 int regular_read(const char* filename, std::vector<char>& buffer)
 {
     const auto fd = open(filename, O_RDONLY, 0600);

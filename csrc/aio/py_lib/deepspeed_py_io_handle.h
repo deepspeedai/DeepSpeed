@@ -40,6 +40,8 @@ struct deepspeed_io_handle_t {
     const bool get_overlap_events() const;
     const int get_intra_op_parallelism() const;
     const int get_alignment() const;
+    // The alignment of buffer sizes and file offsets that parallel I/O on fd needs.
+    int64_t get_alignment(const int fd) const;
 
     int read(torch::Tensor& buffer,
              const char* filename,
@@ -91,6 +93,14 @@ struct deepspeed_io_handle_t {
     int _wait_locked();
 
     bool _is_valid_parallel_aio_op(const bool read_op, const int64_t num_bytes);
+
+    // `direct_buffer` means the I/O reads or writes the buffer itself rather than a bounce buffer.
+    bool _is_valid_io_alignment(const bool read_op,
+                                const torch::Tensor& buffer,
+                                const int fd,
+                                const int64_t file_offset,
+                                const int num_threads,
+                                const bool direct_buffer) const;
 
     int _pread(const torch::Tensor& buffer,
                const int fd,
