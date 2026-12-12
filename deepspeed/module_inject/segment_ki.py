@@ -27,7 +27,7 @@ gate_proj/up_proj/down_proj.
 """
 
 from dataclasses import dataclass
-from typing import List
+from typing import Callable, List
 
 import torch
 import torch.nn.functional as F
@@ -41,6 +41,13 @@ from deepspeed.module_inject.layers import LinearAllreduce, SubParamLinearAllred
 # automatically (e.g., Yuan_LinearAllreduce and Conv_LinearALlreduce are
 # caught via LinearAllreduce). Do not add subclasses to this tuple.
 _ALLREDUCE_LAYERS = (LinearAllreduce, SubParamLinearAllreduce)
+
+
+def _register_refresh(module: torch.nn.Module, fn: Callable[[torch.nn.Module], None]) -> None:
+    """Register an injector's unbound refresh function once on the module that owns the cache."""
+    callbacks = module.__dict__.get("_ki_refresh_fns", ())
+    if fn not in callbacks:
+        module._ki_refresh_fns = (*callbacks, fn)
 
 
 def carries_collective(module: torch.nn.Module) -> bool:
@@ -584,6 +591,11 @@ def _fla_recurrent_inplace(query, key, value, **kw):
     return o, None  # None: the state is already in the cache slot
 
 
+def _refresh_gdn(module: torch.nn.Module) -> None:
+    for name in ("_ki_tp_cat_w", "_ki_conv_w_local", "_ki_gates_cache"):
+        module.__dict__.pop(name, None)
+
+
 def _install_gdn_segment(seg: GDNSegment) -> bool:
     """Wire the fused forward onto a GDN block, binding its original helpers.
 
@@ -745,6 +757,7 @@ def _install_gdn_segment(seg: GDNSegment) -> bool:
     parent._ki_gdn_scan = scan
     fwd = _fused_gdn_forward.__get__(parent, type(parent))
 
+    _register_refresh(parent, _refresh_gdn)
     parent.forward = fwd
     return True
 
@@ -770,7 +783,8 @@ def segki_injected(model: torch.nn.Module) -> bool:
     # The markers are plain attributes, so they live in __dict__. hasattr would
     # route every miss through nn.Module.__getattr__, which is ~5x slower on
     # the common uninjected scan.
-    return any(any(marker in module.__dict__ for marker in _INJECTION_MARKERS) for module in model.modules())
+    return any("_ki_refresh_fns" in module.__dict__ or any(marker in module.__dict__ for marker in _INJECTION_MARKERS)
+               for module in model.modules())
 
 
 def segki_refresh(model: torch.nn.Module) -> None:
@@ -784,15 +798,9 @@ def segki_refresh(model: torch.nn.Module) -> None:
     Call this after every in-place weight update; a fresh injection rebuilds
     the same state automatically.
 
-    Two tiers: Python-side ``_ki_*`` module attributes are deleted here;
-    backend-side caches are left to each injected opbuilder, reached only
-    through its ``refresh_weights()`` contract method (see segki_design.md
-    §2.4). No backend-internal hook names appear in this file.
-
-    NOTE: this explicit-call contract is PROVISIONAL — the final
-    weight-sync handshake (automatic detection vs explicit call vs a
-    redesigned cache scheme) is still under design; expect this entry
-    point to change.
+    Each injector registers its Python cache refresh on the owning module.
+    Distinct backend handles refresh their own caches via refresh_weights().
+    Callers must release graphs that captured old cache addresses before refreshing.
     """
     global _BACKEND_GENERATION
 
@@ -800,15 +808,8 @@ def segki_refresh(model: torch.nn.Module) -> None:
     model._ki_refresh_generation = getattr(model, "_ki_refresh_generation", 0) + 1
     backend_ops = []
     for module in model.modules():
-        for attr in ("_ki_tp_cat_w", "_ki_attn_cat_w", "_ki_conv_w_local", "_ki_gates_cache"):
-            if hasattr(module, attr):
-                delattr(module, attr)
-        for cache_attr, norm_attr in (("_ki_q_norm_w", "q_norm"), ("_ki_k_norm_w", "k_norm")):
-            if module.__dict__.get(cache_attr) is not None:
-                norm = getattr(module, norm_attr, None)
-                norm_weight = getattr(norm, "weight", None)
-                if isinstance(norm_weight, torch.Tensor):
-                    setattr(module, cache_attr, (1.0 + norm_weight.detach().float()).contiguous())
+        for refresh in module.__dict__.get("_ki_refresh_fns", ()):
+            refresh(module)
         for attr in _INJECTION_MARKERS:
             backend_op = getattr(module, attr, None)
             if backend_op is not None and backend_op not in backend_ops:
@@ -1139,6 +1140,16 @@ except ImportError:
     pass
 
 
+def _refresh_decode_attention(module: torch.nn.Module) -> None:
+    module.__dict__.pop("_ki_attn_cat_w", None)
+    # A missing scale means fusion for that side was disabled at installation.
+    for cache_attr, norm_attr in (("_ki_q_norm_w", "q_norm"), ("_ki_k_norm_w", "k_norm")):
+        if module.__dict__.get(cache_attr) is not None:
+            norm_weight = getattr(getattr(module, norm_attr, None), "weight", None)
+            if isinstance(norm_weight, torch.Tensor):
+                setattr(module, cache_attr, (1.0 + norm_weight.detach().float()).contiguous())
+
+
 def install_decode_attention(model: torch.nn.Module,
                              write_pos: torch.Tensor,
                              kernel_op,
@@ -1197,6 +1208,7 @@ def install_decode_attention(model: torch.nn.Module,
         module._ki_rope = apply_rotary_pos_emb
         module._ki_num_q_heads = num_q_heads
         module._ki_num_kv_heads = num_kv_heads
+        _register_refresh(module, _refresh_decode_attention)
         module.forward = _decode_attn_forward.__get__(module, type(module))
         patched += 1
     return patched
