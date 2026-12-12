@@ -149,11 +149,29 @@ class PipelineEngine(DeepSpeedEngine):
                 if self.global_rank != min(d['ranks']):
                     tied_params += sum(p.numel() for p in d['module'].parameters())
             unique_params -= tied_params
-        params_tensor = torch.LongTensor(data=[num_params, unique_params]).to(self.device)
+        counts = [num_params, unique_params]
+        # ZeRO-1 reduces norms once per optimizer group. A frozen stage must enter the
+        # same collectives as its peers. Check the group counts using the existing reduction.
+        check_norm_groups = (self.num_stages > 1 and self.zero_optimization_stage() == ZeroStageEnum.optimizer_states
+                             and self.optimizer is not None and self.zero_compute_grad_norm()
+                             and not self.fp16_enabled() and not self.using_bf16_optimizer)
+        if check_norm_groups:
+            group_count = len(self.optimizer.param_groups)
+            counts.extend([group_count, group_count * group_count])
+        params_tensor = torch.tensor(counts, dtype=torch.long, device=self.device)
         dist.all_reduce(params_tensor, group=self.grid.get_model_parallel_group())
-        params_tensor = params_tensor.tolist()
-        total_params = params_tensor[0]
-        unique_params = params_tensor[1]
+        counts = params_tensor.tolist()
+        total_params, unique_params = counts[:2]
+        # Raw input batches are detached. A frozen input stage may have no autograd
+        # graph to traverse after it receives the gradient from the next stage.
+        self._frozen_input_stage = self.is_first_stage() and num_params == 0 and total_params > 0
+        if check_norm_groups:
+            group_sum, group_square_sum = counts[2:]
+            # The variance is zero exactly when every rank has the same group count.
+            if self.grid.get_model_parallel_world_size() * group_square_sum != group_sum**2:
+                raise ValueError(
+                    "ZeRO-1 pipeline stages must have the same number of optimizer groups for gradient "
+                    "norm reduction. Supply matching empty parameter groups on stages without those parameters.")
         if self.grid.data_parallel_id == 0:
             logger.info(f'RANK={self.global_rank} '
                         f'STAGE={self.stage_id} '
@@ -847,8 +865,9 @@ class PipelineEngine(DeepSpeedEngine):
                 assert len(out_tensors) == len(grad_tensors)
                 # For multiple tensors, use retain_graph for all but the last
                 for i, (out, grad) in enumerate(zip(out_tensors, grad_tensors)):
-                    out.backward(gradient=grad, retain_graph=(i < len(out_tensors) - 1))
-            else:
+                    if not self._frozen_input_stage or out.requires_grad:
+                        out.backward(gradient=grad, retain_graph=(i < len(out_tensors) - 1))
+            elif not self._frozen_input_stage or outputs.requires_grad:
                 outputs.backward(gradient=grad_tensors)
         finally:
             self._running_engine_backward = False

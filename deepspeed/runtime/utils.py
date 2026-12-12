@@ -453,21 +453,21 @@ def clip_grad_norm_(parameters, max_norm, norm_type=2, mpu=None):
             dist.all_reduce(total_norm, op=dist.ReduceOp.MAX, group=mpu.get_model_parallel_group())
     else:
         total_norm = 0
+        # Every pipeline stage owns distinct gradients. Exclude only tied copies and TP replicas.
+        tensor_mp_rank = bwc_tensor_model_parallel_rank(mpu=mpu)
         for p in norm_parameters:
-            if mpu is not None:
-                if (mpu.get_model_parallel_rank() == 0) or is_model_parallel_parameter(p):
-                    param_norm = p.grad.data.detach().float().norm(norm_type)
-                    all_norms.append(param_norm)
-            else:
-                param_norm = p.grad.data.detach().float().norm(norm_type)
-                all_norms.append(param_norm)
+            if getattr(p, PIPE_REPLICATED, False):
+                continue
+            if tensor_mp_rank != 0 and not is_model_parallel_parameter(p):
+                continue
+            all_norms.append(p.grad.data.detach().float().norm(norm_type))
         if len(all_norms) > 0:
             # The p-norm over every gradient is (sum_i ||g_i||_p ** p) ** (1/p), and the
             # 1/norm_type root is taken below, so each per-parameter norm has to be raised
             # to norm_type here. Squaring only matches that for norm_type == 2.
             total_norm = torch.stack(all_norms).pow(norm_type).sum().float()
         else:
-            total_norm = get_accelerator().FloatTensor([0.0])
+            total_norm = torch.zeros((), device=get_accelerator().current_device_name(), dtype=torch.float32)
         total_norm = total_norm.to(get_accelerator().current_device_name())
         # Sum across all model parallel GPUs.
         if mpu is not None:
@@ -493,7 +493,8 @@ def clip_grad_norm_(parameters, max_norm, norm_type=2, mpu=None):
 
         dist.all_reduce(scaled_norm_tensor, group=pg)
         total_norm = scaled_norm_tensor
-        total_norm = total_norm.to(parameters[0].device)
+        if parameters:
+            total_norm = total_norm.to(parameters[0].device)
 
     max_norm = torch.tensor([float(max_norm)], device=total_norm.device)
     clip_coef = max_norm / (total_norm + 1e-6)
