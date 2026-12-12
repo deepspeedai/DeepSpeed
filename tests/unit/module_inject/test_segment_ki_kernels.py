@@ -978,7 +978,7 @@ class TestSegkiRefreshDispatcher:
 class TestGdnWeightRefresh(DistributedTest):
     world_size = 2
 
-    def test_refresh_rebuilds_local_convolution(self):
+    def test_refresh_rebuilds_local_convolution_and_projection(self):
         from unittest.mock import patch
         hf = pytest.importorskip("transformers.models.qwen3_5.modeling_qwen3_5")
         from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
@@ -1011,6 +1011,14 @@ class TestGdnWeightRefresh(DistributedTest):
             before = block(x)
             assert torch.count_nonzero(before) > 0
             block.conv1d.weight.zero_()
+            segki_refresh(block)
+            torch.testing.assert_close(block(x), torch.zeros_like(before), atol=0, rtol=0)
+
+            # Rebuild a nonzero projection cache before changing only the QKV weights.
+            block.conv1d.weight.fill_(1)
+            segki_refresh(block)
+            torch.testing.assert_close(block(x), before)
+            block.in_proj_qkv.weight.zero_()
             segki_refresh(block)
             torch.testing.assert_close(block(x), torch.zeros_like(before), atol=0, rtol=0)
         decode_conv.assert_not_called()

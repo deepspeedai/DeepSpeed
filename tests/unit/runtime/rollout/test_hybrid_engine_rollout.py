@@ -306,7 +306,8 @@ def test_graph_signature_tracks_inference_mode_attention_and_segki_backend(monke
     assert signature() != base
 
 
-def test_rollout_without_segki_refreshes_kernels_another_rollout_installed(monkeypatch):
+@pytest.mark.parametrize("registration", ["callback", "backend"])
+def test_rollout_without_segki_refreshes_kernels_another_rollout_installed(monkeypatch, registration):
     from deepspeed.module_inject import segment_ki
     monkeypatch.setattr(segment_ki, "_BACKEND_GENERATION", segment_ki._BACKEND_GENERATION)
     model = torch.nn.Sequential(torch.nn.Linear(2, 2))
@@ -329,7 +330,10 @@ def test_rollout_without_segki_refreshes_kernels_another_rollout_installed(monke
     # Another rollout over the same model installs segment kernels, which cache tensors derived from the weights.
     linear = model[0]
     linear.cached_weight = linear.weight.detach().clone()
-    segment_ki._register_refresh(linear, lambda module: delattr(module, "cached_weight"))
+    if registration == "callback":
+        segment_ki._register_refresh(linear, lambda module: delattr(module, "cached_weight"))
+    else:
+        linear._ki_dual_op = SimpleNamespace(refresh_weights=lambda: delattr(linear, "cached_weight"))
     before = signature()
     rollout.refresh_weights()
     assert rollout._static_graph_state is None
