@@ -17,7 +17,7 @@ def init_autosp(config):
     register_long_context_checkpointing()
 
     def backend_fn(gm: GraphModule, real_inputs):
-        apply_autosp(gm, real_inputs, debug=False, sp_size=sp_size, dp_size=dp_size)
+        apply_autosp(gm, real_inputs, debug=config.compile_config.debug_log, sp_size=sp_size, dp_size=dp_size)
         return torch._inductor.compile(gm, real_inputs)
 
     return backend_fn
