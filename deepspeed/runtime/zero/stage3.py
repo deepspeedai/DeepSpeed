@@ -8,6 +8,7 @@ import gc
 import collections
 import itertools
 import re
+import weakref
 from typing import Deque, Dict, Set, List, Container, Optional
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -35,8 +36,8 @@ from deepspeed.runtime.zero.offload_config import OffloadDeviceEnum, OffloadStat
 from deepspeed.runtime.zero.parameter_offload import DeepSpeedZeRoOffload
 import deepspeed.runtime.zenflow.engine_stage3 as zf_engine_stage3
 from deepspeed.runtime.zero.utils import (ZeRORuntimeException, get_mapping_to_flat_buffer, defragment, get_norm_dtype,
-                                          is_quantized_partition, should_quantize_nontrainable_partition,
-                                          QUANT_SCALE_ATTR)
+                                          is_quantized_partition, is_zero_param,
+                                          should_quantize_nontrainable_partition, QUANT_SCALE_ATTR)
 from deepspeed.runtime.zero.offload_states import (offload_adam_states, reload_adam_states,
                                                    unpin_offloaded_optimizer_states)
 from deepspeed.ops.adam import DeepSpeedCPUAdam
@@ -80,6 +81,59 @@ def _full_backward_hook_follows_backward(args, output):
     input_requires_grad = any(torch.is_tensor(arg) and arg.requires_grad for arg in args)
     output_requires_grad = any(torch.is_tensor(out) and out.requires_grad for out in outputs)
     return input_requires_grad and output_requires_grad
+
+
+def _keyword_inputs_requiring_grad(args, kwargs):
+    """Names of the keyword tensor inputs that require grad, for a call in which no positional input does.
+
+    PyTorch's full backward hook watches only positional inputs, so ZeRO-3 watches these itself. A ZeRO-3 parameter
+    passed by keyword stays as it is.
+    """
+    if any(torch.is_tensor(arg) and arg.requires_grad for arg in args):
+        return []
+    return [
+        name for name, value in kwargs.items()
+        if torch.is_tensor(value) and value.requires_grad and not is_zero_param(value)
+    ]
+
+
+class _KeywordInputsBackwardHook(torch.autograd.Function):
+    """Identity on a module's keyword tensor inputs that calls `hook` once their gradients are computed, which is after
+    the module's backward, as PyTorch's full backward hook does for positional inputs."""
+
+    @staticmethod
+    def forward(ctx, hook, *tensors):
+        ctx.hook = hook
+        return tensors
+
+    @staticmethod
+    def backward(ctx, *grads):
+        ctx.hook()
+        return (None, *grads)
+
+
+def _full_backward_hook_input_node(args):
+    """The autograd node through which PyTorch's full backward hook passes a module's positional inputs that require
+    grad, or None. Forward hooks get those inputs, and autograd runs this node after the module's backward."""
+    for arg in args:
+        if torch.is_tensor(arg) and arg.grad_fn is not None and arg.grad_fn.name() == "BackwardHookFunctionBackward":
+            return arg.grad_fn
+    return None
+
+
+class _GraphLifetime:
+    """Held only by hooks on the autograd nodes of a forward call's outputs, so it is freed with their graph."""
+
+
+def _tensors_in(value):
+    if torch.is_tensor(value):
+        yield value
+    elif isinstance(value, (tuple, list)):
+        for item in value:
+            yield from _tensors_in(item)
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _tensors_in(item)
 
 
 def print_rank_0(message, debug=False, force=False):
@@ -1751,9 +1805,13 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
         for leaf_module, leaf_parameters in self.leaf_parameters.items():
 
             def make_hooks(module, params):
-                # Set by a forward call after which the full backward hook can't tell when the module's backward is
-                # done. The parameters' gradient hooks then reduce once the backward has accumulated all of them.
-                reduce_from_grad_hooks = False
+                # Forward calls in which no input requires grad, so that nothing on the inputs' side runs after the
+                # module's backward. Each stays while its output's autograd graph lives, so a call whose output is
+                # dropped stops counting. While any is left, the parameters' gradient hooks reduce instead, once the
+                # backward has accumulated all of them.
+                grad_hook_calls = set()
+                # A call whose output holds tensors these hooks can't find, kept until the next reduce
+                untracked_grad_hook_call = False
                 grads_reduced = False
                 reduced_in_backward = None
                 counted_graph_task_id = None
@@ -1778,22 +1836,64 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
                         current_expected = self._max_expected_hooks_seen
                     self.update_hook_state_and_maybe_run_epilogue(current_expected)
 
-                def forward_hook(module, args, output):
-                    nonlocal reduce_from_grad_hooks, grads_reduced
+                def reduce_from_grad_hooks():
+                    return untracked_grad_hook_call or bool(grad_hook_calls)
+
+                def module_backward_done():
+                    # Runs after the module's backward for a call with an input that requires grad
+                    if not reduce_from_grad_hooks():
+                        reduce_leaf_module_grads()
+
+                def keyword_inputs_backward_done():
+                    module_backward_done()
+                    # ZeRO-3 releases the gathered parameters after the backward only for positional inputs
+                    self.parameter_offload.post_sub_module_backward_function(module)
+
+                @torch.compiler.disable
+                def forward_pre_hook(module, args, kwargs):
+                    names = _keyword_inputs_requiring_grad(args, kwargs) if torch.is_grad_enabled() else []
+                    if not names:
+                        return None
+                    tensors = _KeywordInputsBackwardHook.apply(keyword_inputs_backward_done,
+                                                               *(kwargs[name] for name in names))
+                    return args, {**kwargs, **dict(zip(names, tensors))}
+
+                @torch.compiler.disable
+                def forward_hook(module, args, kwargs, output):
+                    nonlocal untracked_grad_hook_call, grads_reduced
                     if not torch.is_grad_enabled():
                         return
                     if grads_reduced:
-                        reduce_from_grad_hooks = grads_reduced = False
-                    if not _full_backward_hook_follows_backward(args, output):
-                        reduce_from_grad_hooks = True
+                        untracked_grad_hook_call = grads_reduced = False
+                    if _full_backward_hook_follows_backward(args, output):
+                        return
+                    if _keyword_inputs_requiring_grad(args, kwargs):
+                        return  # forward_pre_hook passed them through a node that runs after the module's backward
+                    input_node = _full_backward_hook_input_node(args)
+                    if input_node is not None:
+                        # A positional input requires grad, but the output isn't a tensor or a tuple, so PyTorch won't
+                        # run the full backward hook. The node it passes the inputs through still runs.
+                        input_node.register_hook(lambda grad_inputs, grad_outputs: module_backward_done())
+                        return
+                    grad_tensors = [tensor for tensor in _tensors_in(output) if tensor.requires_grad]
+                    if (any(tensor.grad_fn is None for tensor in grad_tensors)
+                            or not isinstance(output, (torch.Tensor, tuple, list, dict, type(None)))):
+                        untracked_grad_hook_call = True
+                    elif grad_tensors:
+                        call = _GraphLifetime()
+                        grad_hook_calls.add(weakref.ref(call, grad_hook_calls.discard))
+                        for node in {tensor.grad_fn for tensor in grad_tensors}:
+                            node.register_prehook(lambda grad_outputs, call=call: None)
 
                 def backward_hook(module, grad_input, grad_output):
-                    if not reduce_from_grad_hooks:
-                        reduce_leaf_module_grads()
+                    # When no positional input requires grad, PyTorch runs this before the module's backward instead,
+                    # with no input gradients
+                    if any(grad is not None for grad in grad_input):
+                        module_backward_done()
 
                 def grad_hook(param):
                     nonlocal grads_reduced, reduced_in_backward, counted_graph_task_id, grads_remaining
-                    if not reduce_from_grad_hooks:
+                    if not reduce_from_grad_hooks():
                         return
                     graph_task_id = torch._C._current_graph_task_id()
                     if graph_task_id == counted_graph_task_id and id(param) in counted_param_ids:
@@ -1805,7 +1905,7 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
                                 f"ZeRO-3 leaf module {type(module).__name__} got a gradient after its gradients were "
                                 "reduced in this backward. This happens when parts of it run in separate autograd "
                                 "graph tasks, such as reentrant activation checkpointing inside the module, while no "
-                                "positional input of the module requires grad. Make an input require grad, e.g. with "
+                                "input of the module requires grad. Make an input require grad, e.g. with "
                                 "model.enable_input_require_grads().")
                         # A later backward over the same graph, as after backward(retain_graph=True)
                         grads_reduced = False
@@ -1835,10 +1935,11 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
 
                     return accumulated_grad_hook, none_grad_hook
 
-                return forward_hook, backward_hook, param_grad_hooks
+                return forward_pre_hook, forward_hook, backward_hook, param_grad_hooks
 
-            forward_hook, backward_hook, param_grad_hooks = make_hooks(leaf_module, leaf_parameters)
-            self._leaf_module_hooks.append(leaf_module.register_forward_hook(forward_hook))
+            forward_pre_hook, forward_hook, backward_hook, param_grad_hooks = make_hooks(leaf_module, leaf_parameters)
+            self._leaf_module_hooks.append(leaf_module.register_forward_pre_hook(forward_pre_hook, with_kwargs=True))
+            self._leaf_module_hooks.append(leaf_module.register_forward_hook(forward_hook, with_kwargs=True))
             assert required_torch_version(min_version=1.8), "Leaf module requires PyTorch >= 1.8"
             self._leaf_module_hooks.append(leaf_module.register_full_backward_hook(backward_hook))
             for param in leaf_parameters:
