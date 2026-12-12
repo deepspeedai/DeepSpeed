@@ -1158,6 +1158,9 @@ class TiledFusedLogitsLoss(torch.autograd.Function):
         y = y.reshape(-1, *y.shape[2:])
         if mask is not None:
             mask = mask.reshape(-1)
+        x_shards = list(torch.chunk(x, chunks=shards, dim=0))
+        # torch.chunk may return fewer pieces than the requested shard count.
+        shards = len(x_shards)
         incoming_grad = torch.tensor(1.0, dtype=x.dtype, device=x.device)
 
         # we are faking the incoming gradient, and since we perform a reduction outside of `autograd.backward` below we need to pre-adjust the incoming gradient. in the case of "sum" the gradient is 1.0, in the case of "mean" it's 1.0/num_elements, which in this case is 1/shards.
@@ -1166,7 +1169,6 @@ class TiledFusedLogitsLoss(torch.autograd.Function):
 
         # XXX: deal with the use case of running in inference mode, where we don't need backward
         x_grad = torch.zeros_like(x) if x_requires_grad else None
-        x_shards = list(torch.chunk(x, chunks=shards, dim=0))
         y_shards = list(torch.chunk(y, chunks=shards, dim=0))
         if mask is not None:
             mask_shards = list(torch.chunk(mask, chunks=shards, dim=0))
