@@ -2450,6 +2450,15 @@ class DeepSpeedEngine(Module):
                                          "created by the engine transform instead of wrapping AutoEPMoELayer modules "
                                          "directly in zero.Init.")
                 if actual_group is not None:
+                    if (dist.get_world_size(group=actual_group) != dist.get_world_size(group=partition_group)
+                            and dist.get_world_size(group=partition_group) == 1):
+                        # When the engine's DP group is a singleton (e.g. AutoTP consumes
+                        # every rank), parameters created under zero.Init before TP groups
+                        # existed still carry the wider world partition group. Unshard them
+                        # once and re-tag them to the singleton group so ZeRO-3 does not
+                        # issue cross-rank collectives on the same communicator as TP.
+                        self._unshard_param_for_singleton_dp(param, partition_group)
+                        actual_group = partition_group
                     # Keep placement metadata consistent with the actual
                     # partitioning rather than the freshly resolved target.
                     partition_group = actual_group
@@ -2459,6 +2468,27 @@ class DeepSpeedEngine(Module):
             param.ds_zero_partition_process_group = partition_group
             param.ds_zero_partition_rank = dist.get_rank(group=partition_group)
             param.ds_zero_partition_world_size = dist.get_world_size(group=partition_group)
+
+    @staticmethod
+    def _unshard_param_for_singleton_dp(param, partition_group):
+        from deepspeed.runtime.zero.partition_parameters import _quantize_nontrainable_partition
+
+        old_ds_tensor = getattr(param, "ds_tensor", None)
+        was_nvme = (getattr(old_ds_tensor, "final_location", None) == OffloadDeviceEnum.nvme
+                    and getattr(param, "nvme_swapper", None) is not None)
+        was_quantized = is_quantized_partition(old_ds_tensor)
+
+        with torch.no_grad():
+            param.all_gather()
+        if was_nvme:
+            # Release the swap-in buffer holding the pre-unshard partition before
+            # rebuilding a full-size NVMe shard under the singleton group.
+            param.nvme_swapper.remove_partition_and_release_buffers([param])
+        param.ds_process_group = partition_group
+        param.ds_tensor = None
+        param.partition(has_been_updated=True)
+        if was_quantized and not is_quantized_partition(param.ds_tensor):
+            _quantize_nontrainable_partition(param, param.ds_tensor, True)
 
     # check if parameters are duplicated in optimizer param_groups
     def _check_for_duplicates(self, optimizer):
