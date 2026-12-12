@@ -2046,7 +2046,8 @@ class Init(InsertPostInitMethodToModuleSubClasses):
             local_tensors.append(param.ds_tensor.to(get_accelerator().device_name()))
             if quantize:
                 quantize_scale_sizes.append(param.ds_tensor.ds_quant_scale.numel())
-                quantize_scale_tensors.append(param.ds_tensor.ds_quant_scale.to(get_accelerator().device_name()))
+                quantize_scale_tensors.append(
+                    param.ds_tensor.ds_quant_scale.to(get_accelerator().device_name()).reshape(-1))
         # allocate memory for allgather params
         allgather_params = []
         if quantize:
@@ -2162,7 +2163,7 @@ class Init(InsertPostInitMethodToModuleSubClasses):
                                 async_op=False)
 
             if is_quantized_partition(param.ds_tensor):
-                scale = getattr(param.ds_tensor, QUANT_SCALE_ATTR)
+                scale = getattr(param.ds_tensor, QUANT_SCALE_ATTR).reshape(-1)
                 scale_size = scale.numel()
                 scale_tensor_size = scale_size * partition_world_size
                 flat_scale_tensor = torch.empty(scale_tensor_size, dtype=scale.dtype, device=self.local_device)
