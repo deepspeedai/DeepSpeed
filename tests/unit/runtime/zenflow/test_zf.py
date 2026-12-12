@@ -7,6 +7,7 @@ import copy
 
 import pytest
 import torch
+from torch.utils.checkpoint import checkpoint
 import deepspeed.comm as dist
 from deepspeed.accelerator import get_accelerator
 from deepspeed.runtime.zenflow.zenflow_stage_1_and_2 import _num_selected_columns
@@ -199,6 +200,20 @@ class _ExternalWeightModel(torch.nn.Module):
         return self.projection(value).square().mean()
 
 
+class _CheckpointedFrozenWeightModel(torch.nn.Module):
+
+    def __init__(self, use_reentrant):
+        super().__init__()
+        self.frozen = torch.nn.Linear(8, 4, bias=False)
+        self.frozen.requires_grad_(False)
+        self.projection = torch.nn.Linear(4, 2, bias=False)
+        self.use_reentrant = use_reentrant
+
+    def forward(self, value):
+        value = checkpoint(self.frozen, value, use_reentrant=self.use_reentrant)
+        return self.projection(value).square().mean()
+
+
 class TestZenFlowExternalParameter(DistributedTest, BaseZenFlowTest):
     world_size = 1
 
@@ -239,6 +254,53 @@ class TestZenFlowExternalParameter(DistributedTest, BaseZenFlowTest):
 
             expected_loss.backward()
             engine.backward(loss)
+            engine.step()
+            reference_optimizer.step()
+            reference_optimizer.zero_grad()
+            with deepspeed.zero.GatheredParameters(list(engine.module.parameters())):
+                for parameter, expected in zip(engine.module.parameters(), reference.parameters()):
+                    torch.testing.assert_close(parameter, expected.t())
+
+        assert engine.global_steps == 3
+        engine.destroy()
+
+    @pytest.mark.parametrize("param_persistence_threshold", [0, 32])
+    @pytest.mark.parametrize("use_reentrant", [False, True])
+    @pytest.mark.parametrize("requires_grad_input", [False, True])
+    def test_checkpointed_frozen_weight_preserves_layout(self, param_persistence_threshold, use_reentrant,
+                                                         requires_grad_input):
+        """Frozen checkpoint retention must not suppress compute layout or leak it past backward cleanup."""
+        if get_accelerator().device_name() == "cpu":
+            pytest.skip("ZenFlow integration requires an accelerator")
+
+        torch.manual_seed(42)
+        reference = _CheckpointedFrozenWeightModel(use_reentrant).to(get_accelerator().current_device_name())
+        model = copy.deepcopy(reference)
+        reference_optimizer = torch.optim.AdamW(reference.parameters(), lr=1e-4, weight_decay=0)
+        config = self.get_config_dict(3, False, "step", 10, 1, 10)
+        config.pop("bf16", None)
+        config["zero_optimization"]["stage3_param_persistence_threshold"] = param_persistence_threshold
+        config["zero_optimization"]["stage3_prefetch_bucket_size"] = 0
+        config["zero_optimization"]["stage3_max_reuse_distance"] = 0
+        engine, _, _, _ = deepspeed.initialize(model=model, model_parameters=model.parameters(), config=config)
+
+        for parameter in engine.module.parameters():
+            if parameter.ds_persist:
+                parameter.all_gather()
+
+        for microstep in range(3):
+            value = torch.arange(32, device=engine.device, dtype=torch.float32).reshape(4, 8) / 32
+            value = (value + microstep / 100).requires_grad_(requires_grad_input)
+            reference_value = value.detach().clone().requires_grad_(requires_grad_input)
+            # The reference uses ordinary PyTorch layers, without checkpointing or ZeRO hooks.
+            expected_loss = reference.projection(reference.frozen(reference_value)).square().mean()
+            loss = engine(value)
+            torch.testing.assert_close(loss, expected_loss)
+
+            expected_loss.backward()
+            engine.backward(loss)
+            if requires_grad_input:
+                torch.testing.assert_close(value.grad, reference_value.grad)
             engine.step()
             reference_optimizer.step()
             reference_optimizer.zero_grad()
