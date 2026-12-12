@@ -15,7 +15,8 @@ from transformers.cache_utils import Cache
 import deepspeed
 import deepspeed.comm as dist
 from deepspeed.accelerator import get_accelerator
-from deepspeed.runtime.rollout.base import RolloutRequest, SamplingConfig
+from deepspeed.runtime.rollout.base import FinishState, RolloutRequest, SamplingConfig
+from deepspeed.runtime.rollout import hybrid_engine_rollout
 from deepspeed.runtime.rollout.hybrid_engine_rollout import HybridEngineRollout, HybridEngineRolloutConfig
 from deepspeed.utils.static_cache import DeepSpeedStaticCache
 from unit.common import DistributedTest
@@ -954,6 +955,7 @@ def test_continuous_graph_generation_refills_a_fixed_slot_on_cuda():
     eager_rollout = HybridEngineRollout(
         SimpleNamespace(module=CacheClassModel().to(device)),
         SimpleNamespace(pad_token_id=0, eos_token_id=2),
+        cfg=HybridEngineRolloutConfig(),
     )
     request = RolloutRequest(
         torch.tensor([[1, 2, 3], [1, 2, 4], [3, 3, 3]], device=device),
@@ -1013,7 +1015,7 @@ def test_continuous_rollout_matches_native_llama_generation_on_accelerator(attn_
     request = RolloutRequest(prompt_ids, attention_mask)
     sampling = SamplingConfig(max_new_tokens=5, temperature=0, continuous_batch_size=2)
     tokenizer = SimpleNamespace(pad_token_id=0, eos_token_id=None)
-    eager_rollout = HybridEngineRollout(SimpleNamespace(module=model), tokenizer)
+    eager_rollout = HybridEngineRollout(SimpleNamespace(module=model), tokenizer, cfg=HybridEngineRolloutConfig())
     graph_rollout = HybridEngineRollout(SimpleNamespace(module=model),
                                         tokenizer,
                                         cfg=HybridEngineRolloutConfig(use_graph_capture=True))
@@ -1131,7 +1133,9 @@ def test_continuous_graph_matches_pretrained_model_when_enabled():
     graph_model.load_state_dict(eager_model.state_dict())
 
     sampling = SamplingConfig(max_new_tokens=32, temperature=0, continuous_batch_size=1)
-    eager_rollout = HybridEngineRollout(SimpleNamespace(module=eager_model), tokenizer)
+    eager_rollout = HybridEngineRollout(SimpleNamespace(module=eager_model),
+                                        tokenizer,
+                                        cfg=HybridEngineRolloutConfig())
     graph_rollout = HybridEngineRollout(
         SimpleNamespace(module=graph_model),
         tokenizer,
@@ -1475,6 +1479,10 @@ def test_every_path_stops_on_a_generation_config_eos_id(use_graph_capture, conti
                                output.attention_mask[:, prompt_len:].tolist(), expected):
         assert row[:len(want)] == want
         assert not any(mask[len(want):])
+    assert output.response_lengths.tolist() == [len(want) for want in expected]
+    assert output.finish_reasons.tolist() == [
+        FinishState.EXIT if eos in want else FinishState.TRUNCATED for want in expected
+    ]
 
 
 def test_continuous_graph_recaptures_only_when_tensor_layout_changes():
@@ -1499,14 +1507,16 @@ def test_continuous_graph_recaptures_only_when_tensor_layout_changes():
     graph_model = LlamaForCausalLM(config).to(device).eval()
     graph_model.load_state_dict(eager_model.state_dict())
     tokenizer = SimpleNamespace(pad_token_id=0, eos_token_id=-1)
-    eager_rollout = HybridEngineRollout(SimpleNamespace(module=eager_model), tokenizer)
+    eager_rollout = HybridEngineRollout(SimpleNamespace(module=eager_model),
+                                        tokenizer,
+                                        cfg=HybridEngineRolloutConfig())
     # A pinned capacity keeps the decode shape fixed across prompt widths.
     graph_rollout = HybridEngineRollout(
         SimpleNamespace(module=graph_model),
         tokenizer,
         cfg=HybridEngineRolloutConfig(use_graph_capture=True, continuous_cache_capacity=24),
     )
-    eager_sampling = SamplingConfig(max_new_tokens=8, temperature=0)
+    eager_sampling = SamplingConfig(max_new_tokens=8, temperature=0, continuous_batch_size=2)
     graph_sampling = SamplingConfig(max_new_tokens=8, temperature=0, continuous_batch_size=2)
     generator = torch.Generator().manual_seed(1)
     short_prompts = torch.randint(1, 64, (3, 8), generator=generator).to(device)
@@ -1551,6 +1561,159 @@ def test_continuous_graph_recaptures_only_when_tensor_layout_changes():
     allocated = accelerator.memory_allocated()
     graph_rollout.shutdown()
     assert accelerator.memory_allocated() <= allocated - cache_bytes
+
+
+_ALL_PATHS = [(False, None), (True, None), (True, 8), (False, 8)]
+
+
+def _require_cuda():
+    accelerator = get_accelerator()
+    if not accelerator.is_available() or accelerator.device_name() != "cuda":
+        pytest.skip("CUDA is required for CUDA graph decode coverage")
+    return torch.device(accelerator.device_name())
+
+
+@pytest.mark.parametrize("use_graph_capture, continuous_batch_size", _ALL_PATHS)
+def test_every_path_gives_each_row_its_own_budget(use_graph_capture, continuous_batch_size):
+    device = _require_cuda()
+    model = _tiny_llama(device)
+    request = _random_request(batch_size=8, prompt_len=8, device=device)
+    budgets = [3, 16, 1, 8, 5, 16, 2, 11]
+    with torch.no_grad():
+        expected = model.generate(request.prompt_ids,
+                                  attention_mask=request.prompt_attention_mask,
+                                  max_new_tokens=max(budgets),
+                                  do_sample=False,
+                                  eos_token_id=None,
+                                  pad_token_id=0)[:, 8:].tolist()
+
+    output = _rollout(model, use_graph_capture).generate(
+        request, SamplingConfig(max_new_tokens=budgets, temperature=0.0, continuous_batch_size=continuous_batch_size))
+
+    assert output.response_lengths.tolist() == budgets
+    assert output.finish_reasons.tolist() == [FinishState.TRUNCATED] * len(budgets)
+    for row, budget in enumerate(budgets):
+        assert output.input_ids[row, 8:8 + budget].tolist() == expected[row][:budget]
+        assert int(output.attention_mask[row, 8:].sum()) == budget
+
+
+@pytest.mark.parametrize("use_graph_capture", [False, True])
+def test_continuous_rows_that_each_fit_share_a_wider_cache_on_accelerator(use_graph_capture):
+    # 2 + 24 and 120 + 6 fit in 128 positions, but the padded width plus the largest budget, 120 + 24, does not.
+    device = _require_cuda()
+    model = _tiny_llama(device)
+    generator = torch.Generator().manual_seed(1)
+    prompt_ids = torch.randint(1, 64, (2, 120), generator=generator).to(device)
+    prompt_mask = torch.ones_like(prompt_ids)
+    prompt_ids[0, :118] = 0
+    prompt_mask[0, :118] = 0
+    budgets = [24, 6]
+
+    output = _rollout(model, use_graph_capture).generate(
+        RolloutRequest(prompt_ids, prompt_mask),
+        SamplingConfig(max_new_tokens=budgets, temperature=0.0, continuous_batch_size=2))
+
+    assert output.response_lengths.tolist() == budgets
+    for row, budget in enumerate(budgets):
+        prompt = prompt_ids[row:row + 1, prompt_mask[row].bool()]
+        with torch.no_grad():
+            expected = model.generate(prompt,
+                                      max_new_tokens=budget,
+                                      do_sample=False,
+                                      eos_token_id=None,
+                                      pad_token_id=0)[0, prompt.shape[1]:]
+        assert output.input_ids[row, 120:120 + budget].tolist() == expected.tolist()
+
+
+def test_static_graph_warns_when_the_batch_passes_max_positions(monkeypatch):
+    device = _require_cuda()
+    model = _tiny_llama(device)
+    warnings = []
+    monkeypatch.setattr(hybrid_engine_rollout.logger, "warning_once", warnings.append)
+    request = _random_request(batch_size=2, prompt_len=8, device=device)
+
+    # 8 + 124 positions pass the model's 128, as generate() would warn; each row still stops at its own budget.
+    output = _rollout(model, use_graph_capture=True).generate(request,
+                                                              SamplingConfig(max_new_tokens=[124, 4], temperature=0.0))
+
+    assert any("maximum length (128)" in warning for warning in warnings)
+    assert output.response_lengths.tolist() == [124, 4]
+    assert int(output.attention_mask[1, 8:].sum()) == 4
+
+
+@pytest.mark.parametrize("use_graph_capture, continuous_batch_size", _ALL_PATHS)
+@pytest.mark.parametrize("temperature", [0.0, 0.7])
+@pytest.mark.parametrize("dtype, atol", [(torch.float32, 1e-4), (torch.bfloat16, 2e-2)])
+def test_log_probs_match_a_training_forward(dtype, atol, temperature, use_graph_capture, continuous_batch_size):
+    device = _require_cuda()
+    if dtype is torch.bfloat16 and not get_accelerator().is_bf16_supported():
+        pytest.skip("bf16 is not supported")
+    model = _tiny_llama(device)
+    # Unscaled logits keep log-probs near their training values in bf16, whose error grows with logit size.
+    with torch.no_grad():
+        model.lm_head.weight.div_(30)
+    model = model.to(dtype)
+    request = _random_request(batch_size=8, prompt_len=8, device=device)
+    request.prompt_ids[:4, :3] = 0
+    request.prompt_attention_mask[:4, :3] = 0
+    rollout = HybridEngineRollout(SimpleNamespace(module=model),
+                                  SimpleNamespace(pad_token_id=0, eos_token_id=-1),
+                                  cfg=HybridEngineRolloutConfig(use_graph_capture=use_graph_capture,
+                                                                return_log_probs=True))
+
+    torch.manual_seed(2)
+    output = rollout.generate(
+        request,
+        SamplingConfig(max_new_tokens=16,
+                       temperature=temperature,
+                       top_k=0,
+                       top_p=1.0,
+                       continuous_batch_size=continuous_batch_size))
+
+    mask = output.attention_mask
+    position_ids = (mask.cumsum(dim=-1) - 1).clamp(min=0)
+    with torch.no_grad():
+        logits = model(output.input_ids, attention_mask=mask, position_ids=position_ids).logits.float()
+    # Greedy decoding is scored at temperature 1.
+    scale = temperature if temperature > 0 else 1.0
+    expected = torch.log_softmax(logits[:, 7:-1] / scale, dim=-1).gather(-1, output.input_ids[:, 8:, None])[..., 0]
+    response = mask[:, 8:].bool()
+    torch.testing.assert_close(output.rollout_log_probs[response], expected[response], atol=atol, rtol=0)
+    assert not output.rollout_log_probs[~response].any()
+
+
+@pytest.mark.parametrize("use_graph_capture, continuous_batch_size", _ALL_PATHS)
+def test_continuing_rows_in_a_second_call_matches_one_call(use_graph_capture, continuous_batch_size):
+    # The caller continues each row by appending its response to its context and passing what is left of its
+    # budget; the engine prefills the whole context again.
+    device = _require_cuda()
+    model = _tiny_llama(device)
+    request = _random_request(batch_size=4, prompt_len=8, device=device)
+    rollout = _rollout(model, use_graph_capture)
+    total, first_budgets = 12, [4, 6, 2, 5]
+
+    whole = rollout.generate(
+        request, SamplingConfig(max_new_tokens=total, temperature=0.0, continuous_batch_size=continuous_batch_size))
+    first = rollout.generate(
+        request,
+        SamplingConfig(max_new_tokens=first_budgets, temperature=0.0, continuous_batch_size=continuous_batch_size))
+    contexts = [first.input_ids[row][first.attention_mask[row].bool()] for row in range(4)]
+    width = max(len(context) for context in contexts)
+    prompt_ids = torch.zeros((4, width), dtype=torch.long, device=device)
+    prompt_mask = torch.zeros_like(prompt_ids)
+    for row, context in enumerate(contexts):
+        prompt_ids[row, width - len(context):] = context
+        prompt_mask[row, width - len(context):] = 1
+    second = rollout.generate(
+        RolloutRequest(prompt_ids, prompt_mask),
+        SamplingConfig(max_new_tokens=[total - budget for budget in first_budgets],
+                       temperature=0.0,
+                       continuous_batch_size=continuous_batch_size))
+
+    for row, budget in enumerate(first_budgets):
+        continued = first.input_ids[row, 8:8 + budget].tolist() + second.input_ids[row, width:width + total -
+                                                                                   budget].tolist()
+        assert continued == whole.input_ids[row, 8:8 + total].tolist()
 
 
 def test_graph_capture_falls_back_for_zero3_partitioned_weights(monkeypatch):
