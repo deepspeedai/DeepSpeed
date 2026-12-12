@@ -431,20 +431,44 @@ def match_universal_param_groups(target_group_param_names, saved_param_groups, o
     return matched, matched_indices
 
 
-def reorder_universal_scheduler_state(state, group_order):
-    """The source's learning-rate scheduler ``state`` with its per-group entries in this optimizer's group order.
+# The entries of PyTorch's learning-rate schedulers that hold one value per optimizer parameter group. Other
+# lists in a scheduler's state, such as OneCycleLR's phases, are not per group.
+SCHEDULER_PER_GROUP_KEYS = ("base_lrs", "_last_lr", "lr_lambdas", "max_lrs", "min_lrs", "base_momentums",
+                            "max_momentums")
+
+
+def merge_scheduler_states(stage_states):
+    """One learning-rate scheduler state for the parameter groups of every pipeline stage, in stage order.
+
+    Each stage's scheduler holds per-group entries for its own optimizer's groups only; the saved optimizer
+    groups list every stage's in this same order. Other entries are taken from the first stage.
+    """
+    merged = dict(stage_states[0])
+    for key in SCHEDULER_PER_GROUP_KEYS:
+        if key in merged:
+            merged[key] = [value for state in stage_states for value in state[key]]
+    return merged
+
+
+def reorder_universal_scheduler_state(state, group_order, saved_group_count):
+    """The source's learning-rate scheduler ``state`` with its per-group entries in this optimizer's groups.
 
     A universal load matches optimizer parameter groups by parameter name, so this optimizer may list them in
-    another order than the source did (``group_order[i]`` is the saved group of target group ``i``). A scheduler
-    keeps per-group values (``base_lrs``, ``_last_lr``, ...) as lists by position, which must follow the groups.
+    another order than the source did, or take several saved groups into one; ``group_order[i]`` is the saved
+    group of target group ``i``, out of ``saved_group_count``.
     """
-    if not isinstance(state, dict) or group_order is None or list(group_order) == list(range(len(group_order))):
+    if not isinstance(state, dict):
         return state
-    reordered = {}
-    for key, value in state.items():
-        if isinstance(value, (list, tuple)) and len(value) == len(group_order):
-            value = type(value)(value[saved_idx] for saved_idx in group_order)
-        reordered[key] = value
+    reordered = dict(state)
+    for key in SCHEDULER_PER_GROUP_KEYS:
+        value = state.get(key)
+        if not isinstance(value, (list, tuple)):
+            continue
+        if len(value) != saved_group_count:
+            raise ValueError(f"The learning-rate scheduler state holds {len(value)} values of {key} for "
+                             f"{saved_group_count} saved optimizer parameter groups, so they cannot be matched to "
+                             "this optimizer's groups; load the checkpoint with load_lr_scheduler_states=False.")
+        reordered[key] = type(value)(value[saved_idx] for saved_idx in group_order)
     return reordered
 
 

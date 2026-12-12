@@ -145,8 +145,9 @@ class TestUniversalCheckpointDivergentGroupSteps(DistributedTest):
     """
     world_size = 2
 
+    @pytest.mark.parametrize("scheduler", ["lambda", "one_cycle"])
     @pytest.mark.parametrize("source_stage", [1, 2])
-    def test_steps_restore_per_group(self, tmpdir, source_stage):
+    def test_steps_restore_per_group(self, tmpdir, source_stage, scheduler):
         hidden = 4
         target_stage = 3  # the ZeRO-3 target is where one shared step was broadcast to every sub-group
 
@@ -211,8 +212,23 @@ class TestUniversalCheckpointDivergentGroupSteps(DistributedTest):
         data = [torch.randn(2, hidden, generator=generator) for _ in range(steps)]
 
         def schedule(optimizer):
-            # Constant through the source's steps, halved on the first step after the load.
-            return torch.optim.lr_scheduler.LambdaLR(optimizer, lambda step: 1.0 if step <= steps else 0.5)
+            if scheduler == "lambda":
+                # Constant through the source's steps, halved on the first step after the load.
+                return torch.optim.lr_scheduler.LambdaLR(optimizer, lambda step: 1.0 if step <= steps else 0.5)
+            # Per-group peaks, and a state that also holds lists that are not per group (its phases).
+            return torch.optim.lr_scheduler.OneCycleLR(optimizer,
+                                                       max_lr=[group["lr"] for group in optimizer.param_groups],
+                                                       total_steps=2 * steps)
+
+        def reference_lrs(scheduler_steps):
+            """The rates of the source's groups after ``scheduler_steps`` steps, in the target's (reversed) order."""
+            _, param_groups = build()
+            optimizer = torch.optim.AdamW(param_groups)
+            reference = schedule(optimizer)
+            for _ in range(scheduler_steps):
+                optimizer.step()
+                reference.step()
+            return [group["lr"] for group in reversed(optimizer.param_groups)]
 
         model, param_groups = build()
         engine, _, _, _ = deepspeed.initialize(model=model,
@@ -248,14 +264,13 @@ class TestUniversalCheckpointDivergentGroupSteps(DistributedTest):
         assert scalar_step == steps - 1, f"scalar group restored step {scalar_step}, expected {steps - 1}"
         assert trunk_steps and set(trunk_steps) == {steps}, f"trunk group steps {trunk_steps}"
         # Group settings follow parameter membership too: target group 0 holds head, group 1 holds trunk.
-        assert engine.optimizer.param_groups[0]["lr"] == 0.05
         assert engine.optimizer.param_groups[0]["weight_decay"] == 0.0
-        assert engine.optimizer.param_groups[1]["lr"] == 0.01
         assert engine.optimizer.param_groups[1]["weight_decay"] == 0.02
-        # The scheduler's per-group base learning rates follow the groups too.
+        assert [group["lr"] for group in engine.optimizer.param_groups] == pytest.approx(reference_lrs(steps))
+        # The scheduler's per-group state follows the groups too, and only that.
         engine.lr_scheduler.step()
         lrs = [group["lr"] for group in engine.optimizer.param_groups]
-        assert lrs == [0.025, 0.005], (lrs, engine.lr_scheduler.state_dict())
+        assert lrs == pytest.approx(reference_lrs(steps + 1)), (lrs, engine.lr_scheduler.state_dict())
         engine.destroy()
 
 
@@ -440,10 +455,17 @@ class TestUniversalCheckpointPipelineToZeRO3(DistributedTest):
                 "activation_checkpoint_interval": 0
             },
         }
+
+        def schedule(optimizer):
+            # Each stage's scheduler holds only its own group's base rate, from which it sets that group's rate at
+            # every step, so the target must get every stage's base rate, each for its own group.
+            return torch.optim.lr_scheduler.LambdaLR(optimizer, lambda step: 1.0)
+
         source, _, _, _ = deepspeed.initialize(config=config,
                                                model=model,
                                                optimizer=torch.optim.Adam(model.parameters(),
-                                                                          lr=stage_lrs[coord.pipe]))
+                                                                          lr=stage_lrs[coord.pipe]),
+                                               lr_scheduler=schedule)
         device = source.device
         loader = iter([(x.to(device), y.to(device)) for x, y in batches])
         for _ in range(steps_before_save):
@@ -559,7 +581,8 @@ class TestUniversalCheckpointPipelineToZeRO3(DistributedTest):
             },
         },
                                                model=dense,
-                                               optimizer=torch.optim.Adam(target_groups))
+                                               optimizer=torch.optim.Adam(target_groups),
+                                               lr_scheduler=schedule)
         target.load_checkpoint(tmpdir, tag=f"{CP_TAG}_universal")
 
         # Evaluation uses BatchNorm's running statistics, so it matches the source only if they were restored.
@@ -606,6 +629,7 @@ class TestUniversalCheckpointPipelineToZeRO3(DistributedTest):
                                                msg=lambda m: f"step {step + 1}, {name} {kind}: {m}")
         for state in target.optimizer.optimizer.state.values():
             assert int(state["step"]) == steps_before_save + steps_after_load
+        assert [group["lr"] for group in target.optimizer.param_groups] == [stage_lrs[1], stage_lrs[0]]
         target.destroy()
 
 
@@ -1279,13 +1303,14 @@ class TestUniversalCheckpointConversionIntoUsedFolder(DistributedTest):
             return os.path.join(tmpdir, tag)
 
         output = os.path.join(tmpdir, "universal")
-        for input_folder in (save("trained", 2), save("fresh", 0)):
+        # The earlier conversion keeps its temp folder, whose fragments must not be merged into the later one.
+        for input_folder, keep_temp_folder in ((save("trained", 2), True), (save("fresh", 0), False)):
             convert_to_universal(
                 SimpleNamespace(input_folder=input_folder,
                                 output_folder=output,
                                 num_extract_workers=1,
                                 num_merge_workers=1,
-                                keep_temp_folder=False,
+                                keep_temp_folder=keep_temp_folder,
                                 strict=True,
                                 inject_missing_state=False))
         param_dirs = [d for d in glob.glob(os.path.join(output, "zero", "*")) if os.path.isdir(d)]

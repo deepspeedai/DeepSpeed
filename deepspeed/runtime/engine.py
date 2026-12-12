@@ -4697,7 +4697,8 @@ class DeepSpeedEngine(Module):
                 # order; the scheduler's per-group entries, restored above by position, must follow them.
                 from deepspeed.checkpoint.universal_checkpoint import reorder_universal_scheduler_state
                 self.lr_scheduler.load_state_dict(
-                    reorder_universal_scheduler_state(self.lr_scheduler.state_dict(), group_order))
+                    reorder_universal_scheduler_state(self.lr_scheduler.state_dict(), group_order,
+                                                      self.optimizer.universal_saved_param_group_count))
 
         if load_zero_checkpoint and self.zero_nvme_offload_optimizer():
             from shutil import copytree, disk_usage

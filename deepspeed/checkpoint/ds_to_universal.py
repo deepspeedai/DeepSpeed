@@ -1067,6 +1067,24 @@ def _get_pipeline_layer_buffers(input_folder, mp_rank_files):
     return buffers
 
 
+def _get_pipeline_scheduler_state(ds_checkpoint):
+    """The learning-rate scheduler state of every pipeline stage merged in saved optimizer group order, or None.
+
+    Each stage steps its own scheduler over its own optimizer's groups, while a universal load reads the state
+    from one model file and matches its groups against every stage's saved ones.
+    """
+    if ds_checkpoint.pp_degree <= 1:
+        return None
+    stage_states = []
+    for pp_index in range(ds_checkpoint.pp_degree):
+        mp_file = ds_checkpoint.mp_rank_files[pp_index * ds_checkpoint.tp_degree]
+        stage_states.append(torch.load(mp_file, map_location='cpu', weights_only=False).get('lr_scheduler'))
+    if any(state is None for state in stage_states):
+        return None
+    from deepspeed.checkpoint.universal_checkpoint import merge_scheduler_states
+    return merge_scheduler_states(stage_states)
+
+
 def _save_optimizer_state(args, ds_checkpoint, extracted_groups):
     sharded_states = [BASE_OPTIMIZER_STATE, PARAM_SLICE_MAPPINGS, SINGLE_PARTITION_OF_FP32_GROUPS]
     sd = ds_checkpoint.get_zero_checkpoint_state(pp_index=0, tp_index=0, dp_index=0)
@@ -1276,6 +1294,8 @@ def main(args):
         # which matters for uneven TP splits.
         slice_shapes = _group_per_tp_shapes(slice_shapes_by_tp, ds_checkpoint.pp_degree, ds_checkpoint.tp_degree)
         temp_dir = os.path.join(args.output_folder, 'tmp')
+        # Fragments a kept temp folder holds from an earlier conversion would be merged as this one's.
+        shutil.rmtree(temp_dir, ignore_errors=True)
 
         from deepspeed.checkpoint.autoep_universal import (consolidate_autoep_zero12_expert_states,
                                                            get_autoep_zero12_fp32_fallback_param_names,
@@ -1349,11 +1369,12 @@ def main(args):
             shutil.rmtree(temp_dir, ignore_errors=True)
 
         pipeline_buffers = _get_pipeline_layer_buffers(args.input_folder, ds_checkpoint.mp_rank_files)
+        pipeline_scheduler = _get_pipeline_scheduler_state(ds_checkpoint)
 
         # Copy mp* files into output folder, injecting AutoEP metadata into UNIVERSAL_CHECKPOINT_INFO and a
         # pipeline checkpoint's persistent buffers into the module state, where a universal load reads them.
         for mp_index, f in enumerate(ds_checkpoint.mp_rank_files):
-            if autoep_metadata is not None or pipeline_buffers:
+            if autoep_metadata is not None or pipeline_buffers or pipeline_scheduler is not None:
                 # Load -> update -> save
                 mp_sd = torch.load(f, map_location=torch.device('cpu'), weights_only=False)
                 if autoep_metadata is not None:
@@ -1361,6 +1382,8 @@ def main(args):
                         mp_sd[UNIVERSAL_CHECKPOINT_INFO] = {}
                     mp_sd[UNIVERSAL_CHECKPOINT_INFO][EXPERT_PARAMETER_PATTERNS] = [r'\.experts\.w[123]$']
                     mp_sd[UNIVERSAL_CHECKPOINT_INFO][AUTOEP_LAYERS_KEY] = autoep_metadata
+                if pipeline_scheduler is not None:
+                    mp_sd['lr_scheduler'] = pipeline_scheduler
                 if pipeline_buffers and mp_sd.get('module') is None:
                     # A universal load of N files by T model-parallel ranks reads file r * N // T on rank r, so
                     # file i must hold the buffers of the TP rank that reads it, whatever stage wrote it.
@@ -1406,6 +1429,8 @@ def main(args):
             _validate_autotp_conversion_support(uc_info)
 
         temp_dir = os.path.join(args.output_folder, 'tmp')
+        # Fragments a kept temp folder holds from an earlier conversion would be merged as this one's.
+        shutil.rmtree(temp_dir, ignore_errors=True)
 
         print('*** 1. Extracting ZeRO fragments')
         _extract_zero_shard_files_stage3(args,

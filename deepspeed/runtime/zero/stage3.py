@@ -4196,6 +4196,7 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
                     target_group_param_names[group_id].add(self.param_names[param])
         matched_param_groups, self.universal_param_group_order = match_universal_param_groups(
             target_group_param_names, saved_param_groups, optim_sd, checkpoint_dir)
+        self.universal_saved_param_group_count = len(saved_param_groups)
         for param_group, saved_param_group in zip(self.optimizer.param_groups, matched_param_groups):
             for key, value in saved_param_group.items():
                 if key == 'params':
