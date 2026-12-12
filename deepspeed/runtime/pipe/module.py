@@ -83,6 +83,27 @@ class TiedLayerSpec(LayerSpec):
         self.tied_weight_attr = [tied_weight_attr] if type(tied_weight_attr) == str else tied_weight_attr
 
 
+class _TiedLayerForward(partial):
+
+    @classmethod
+    def wrap(cls, forward, module):
+        tied_forward = cls(forward)
+        tied_forward.module = module
+        return tied_forward
+
+
+def _unwrap_tied_forward(layer):
+    return layer.module if isinstance(layer, _TiedLayerForward) else layer
+
+
+def _has_grad_tensor(obj):
+    if torch.is_tensor(obj):
+        return obj.requires_grad
+    if isinstance(obj, (tuple, list)):
+        return any(_has_grad_tensor(item) for item in obj)
+    return False
+
+
 class PipelineModule(nn.Module):
     """Modules to be parallelized with pipeline parallelism.
 
@@ -265,7 +286,9 @@ class PipelineModule(nn.Module):
                     self.forward_funcs.append(self.tied_modules[layer.key])
                 else:
                     # User specified fn with args (module, input)
-                    self.forward_funcs.append(partial(layer.forward_fn, self.tied_modules[layer.key]))
+                    module = self.tied_modules[layer.key]
+                    forward = partial(layer.forward_fn, module)
+                    self.forward_funcs.append(_TiedLayerForward.wrap(forward, module))
 
             # LayerSpec objects contain an nn.Module that should be allocated now.
             elif isinstance(layer, LayerSpec):
@@ -386,7 +409,7 @@ class PipelineModule(nn.Module):
                 if not isinstance(x, tuple):
                     x = (x, )
 
-                if is_checkpointable_result:
+                if is_checkpointable_result and self._can_checkpoint_inputs(x):
                     x = self.activation_checkpoint_func(exec_range_func(start_idx, end_idx), *x)
                 else:
                     x = exec_range_func(start_idx, end_idx)(*x)
@@ -625,6 +648,7 @@ class PipelineModule(nn.Module):
         should_clone = checkpoint_engine.preserves_storage_sharing()
         for idx, layer in enumerate(layer_list):
             model_ckpt_path = self.ckpt_layer_path(save_dir, start + idx)
+            layer = _unwrap_tied_forward(layer)
             if not hasattr(layer, 'state_dict'):
                 continue
 
@@ -639,12 +663,20 @@ class PipelineModule(nn.Module):
 
     def load_state_dir(self, load_dir, checkpoint_engine, strict=True):
         for idx, layer in enumerate(self.forward_funcs):
+            layer = _unwrap_tied_forward(layer)
             # Functions, etc. will not have state_dicts
             if not hasattr(layer, 'load_state_dict'):
                 continue
 
             # get all checkpoint files for the layer.
             model_ckpt_list = self.ckpt_layer_path_list(load_dir, idx)
+            tied_weight_attrs = None
+            if not model_ckpt_list:
+                layer_idx = self._local_start + idx
+                spec = self._layer_specs[layer_idx]
+                if isinstance(spec, TiedLayerSpec):
+                    model_ckpt_list, tied_weight_attrs = self._find_legacy_tied_checkpoint(load_dir, layer_idx, spec)
+
             mp_rank = self._grid.get_slice_parallel_rank()
             mp_world_size = self._grid.get_slice_parallel_world_size()
 
@@ -653,11 +685,49 @@ class PipelineModule(nn.Module):
                                                       checkpoint_engine=checkpoint_engine)
             load_path, checkpoint, _ = sd_loader.load(mp_world_size, mp_rank, module_key=None, is_pipe_parallel=True)
 
-            layer.load_state_dict(checkpoint, strict=strict)
+            if tied_weight_attrs is not None:
+                checkpoint = {name: checkpoint[name] for name in tied_weight_attrs if name in checkpoint}
+                if strict:
+                    missing_tied = [name for name in tied_weight_attrs if name not in checkpoint]
+                    if missing_tied:
+                        raise RuntimeError(
+                            f"Error(s) in loading state_dict for {layer.__class__.__name__}:\n"
+                            f"\tMissing key(s) in state_dict: {', '.join(repr(k) for k in missing_tied)}.")
+                incompatible = layer.load_state_dict(checkpoint, strict=False)
+                if strict and incompatible.unexpected_keys:
+                    raise RuntimeError(
+                        f"Error(s) in loading state_dict for {layer.__class__.__name__}:\n"
+                        f"\tUnexpected key(s) in state_dict: {', '.join(repr(k) for k in incompatible.unexpected_keys)}."
+                    )
+            else:
+                layer.load_state_dict(checkpoint, strict=strict)
 
         self._synchronize_tied_weights()
 
+    def _find_legacy_tied_checkpoint(self, load_dir, layer_idx, spec):
+        # Older checkpoints skipped custom forwards. Prefer another occurrence of the same local
+        # module since only the tied weights are shared with other ranks.
+        tied_indices = [
+            i for i, layer in enumerate(self._layer_specs)
+            if i != layer_idx and isinstance(layer, TiedLayerSpec) and layer.key == spec.key
+        ]
+        tied_indices.sort(key=lambda i: self.stage_owner(i) != self.stage_id)
+        for tied_idx in tied_indices:
+            checkpoint_files = self.ckpt_layer_path_list(load_dir, tied_idx - self._local_start)
+            if checkpoint_files:
+                weight_attrs = None if self.stage_owner(tied_idx) == self.stage_id else spec.tied_weight_attr
+                return checkpoint_files, weight_attrs
+        raise FileNotFoundError(f"No checkpoint for tied layer {layer_idx} (key '{spec.key}') in {load_dir}")
+
+    def _can_checkpoint_inputs(self, inputs):
+        # Reentrant checkpointing runs forward under no_grad and only attaches a backward
+        # edge when an input requires grad; otherwise parameter gradients are lost.
+        if self.activation_checkpoint_func is checkpointing.non_reentrant_checkpoint:
+            return True
+        return _has_grad_tensor(inputs)
+
     def _is_checkpointable(self, funcs):
+        funcs = [_unwrap_tied_forward(f) for f in funcs]
 
         if self.activation_checkpoint_func is not checkpointing.non_reentrant_checkpoint:
             # This hook excludes the embedding layer
@@ -691,4 +761,6 @@ class PipelineModule(nn.Module):
                 layer.compile(*args, **kwargs)
             else:
                 new_layer = torch.compile(layer, *args, **kwargs)
+                if isinstance(layer, _TiedLayerForward):
+                    new_layer = _TiedLayerForward.wrap(new_layer, layer.module)
                 self.forward_funcs[idx] = new_layer
