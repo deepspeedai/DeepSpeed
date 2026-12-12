@@ -356,7 +356,8 @@ def test_fused_norm_native_child_grad_enabled_fallback_and_graph_capture():
 
     device = accelerator.device_name()
     gpu_model = Qwen3_5ForCausalLM(cfg).to(device=device, dtype=torch.bfloat16).eval()
-    rollout = HybridEngineRollout(SimpleNamespace(module=gpu_model), SimpleNamespace(pad_token_id=0, eos_token_id=None),
+    rollout = HybridEngineRollout(SimpleNamespace(module=gpu_model), SimpleNamespace(pad_token_id=0,
+                                                                                     eos_token_id=None),
                                   HybridEngineRolloutConfig(use_graph_capture=True, use_segki=True))
     prompt = torch.randint(5, 100, (2, 8), device=device)
     req = RolloutRequest(prompt_ids=prompt, prompt_attention_mask=torch.ones_like(prompt))
