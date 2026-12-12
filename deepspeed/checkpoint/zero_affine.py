@@ -159,10 +159,6 @@ def zero_param_storage_shard(param):
     return param.data.view(-1)
 
 
-def _zero3_optimizer_offloaded(param):
-    return param._z3_optimizer.offload_optimizer
-
-
 def zero_optimizer_storage_affine_maps(params):
     """Describe where ZeRO keeps the fp32 master copy and optimizer states of each of ``params``.
 
@@ -173,7 +169,8 @@ def zero_optimizer_storage_affine_maps(params):
     per group: every rank must pass the same parameters in the same order. Under ZeRO-3 the
     partitions follow the parameter's own, and no communication is needed.
 
-    Offloaded optimizer states are not supported, since their shards would not be device tensors.
+    CPU-offloaded optimizer states are supported: their shards are host CPU tensors, described by
+    the same maps. NVMe-offloaded optimizer states are not supported.
     """
     params = list(params)
     maps = [None] * len(params)
@@ -185,30 +182,28 @@ def zero_optimizer_storage_affine_maps(params):
             # ZeRO-3 keeps no fp32 copy of a frozen parameter.
             if not hasattr(param, '_z3_optimizer') or not param.requires_grad:
                 continue
-            if _zero3_optimizer_offloaded(param):
-                raise NotImplementedError('Offloaded ZeRO-3 optimizer states have no affine storage map.')
+            if getattr(param._z3_optimizer, 'swap_optimizer', False):
+                raise NotImplementedError('NVMe-swapped ZeRO-3 optimizer states have no affine storage map.')
             maps[position] = zero_param_storage_affine_map(param)
         elif getattr(param, '_dp_group', None) is not None:
             by_group.setdefault(param._dp_group, []).append(position)
 
     device = torch.device(get_accelerator().current_device_name())
     for group, positions in by_group.items():
-        # Each rank reports (start, length, offloaded) for every parameter; a rank without a range of a
-        # parameter reports an empty one. Offload is reported rather than checked locally so that every
-        # rank raises together instead of leaving its peers in the all-gather.
-        local = torch.zeros(len(positions), 3, dtype=torch.int64, device=device)
+        # Each rank reports (start, length) for every parameter; a rank without a range of a parameter
+        # reports an empty one. ZeRO-1/2 offload keeps the optimizer state on the host, which the map
+        # describes the same way, so the fragments alone decide it.
+        local = torch.zeros(len(positions), 2, dtype=torch.int64, device=device)
         for row, position in enumerate(positions):
             mapping = params[position]._hp_mapping
             if mapping is not None:
                 address = mapping.lp_fragment_address
-                local[row] = torch.tensor([address.start, address.numel, int(mapping.use_offload)])
+                local[row] = torch.tensor([address.start, address.numel])
         world_size = dist.get_world_size(group=group)
         # Gloo wants the output stacked along the input's first axis, not along a new one.
-        gathered = torch.empty(world_size * len(positions), 3, dtype=torch.int64, device=device)
+        gathered = torch.empty(world_size * len(positions), 2, dtype=torch.int64, device=device)
         dist.all_gather_into_tensor(gathered, local, group=group)
-        gathered = gathered.view(world_size, len(positions), 3).cpu()
-        if bool(gathered[:, :, 2].any()):
-            raise NotImplementedError('Offloaded ZeRO optimizer states have no affine storage map.')
+        gathered = gathered.view(world_size, len(positions), 2).cpu()
         ranks = _global_ranks(group)
         for row, position in enumerate(positions):
             fragments = [(rank, int(gathered[index, row, 0]), int(gathered[index, row, 1]))
@@ -221,14 +216,26 @@ def zero_optimizer_storage_shard(param, optim_state_key=None):
     """This rank's shard of the fp32 master copy of ``param``, or of its ``optim_state_key`` state.
 
     The shard is a flat view of ZeRO's storage, laid out as ``zero_optimizer_storage_affine_maps``
-    describes it, so writing it updates the optimizer. Returns ``None`` where that has no map.
+    describes it, so writing it updates the optimizer. A CPU-offloaded shard is a host tensor; the
+    view targets the offloaded partition itself, so a write lands in the optimizer without a device
+    replica. Returns ``None`` where that has no map.
     """
     if hasattr(param, 'ds_id'):
         if not hasattr(param, '_z3_optimizer') or not param.requires_grad:
             return None
-        if _zero3_optimizer_offloaded(param):
-            raise NotImplementedError('Offloaded ZeRO-3 optimizer states have no affine storage map.')
-        shard = param._z3_optimizer.get_local_fp32_param(param, optim_state_key)
+        z3_optimizer = param._z3_optimizer
+        if getattr(z3_optimizer, 'swap_optimizer', False):
+            raise NotImplementedError('NVMe-swapped ZeRO-3 optimizer states have no affine storage map.')
+        if optim_state_key is not None:
+            # ZeRO links the optimizer states to the flat partitions at the first optimizer step.
+            group_idx = z3_optimizer.grad_position[z3_optimizer.get_param_id(param)][0]
+            fp32_param = z3_optimizer.fp32_partitioned_groups_flat[group_idx]
+            if optim_state_key not in z3_optimizer.optimizer.state.get(fp32_param, {}):
+                raise RuntimeError('ZeRO links optimizer states to parameters at the first optimizer step; '
+                                   f'call this after it to read {optim_state_key!r}.')
+        shard, _ = z3_optimizer._get_fp32_opt_state_partition(param,
+                                                              release_swap_buffers=False,
+                                                              optim_state_key=optim_state_key)
         return shard.view(-1).narrow(0, 0, _zero3_local_numel(param))
 
     if getattr(param, '_dp_group', None) is None:
@@ -237,8 +244,6 @@ def zero_optimizer_storage_shard(param, optim_state_key=None):
     if mapping is None:
         # The rank holds no range of this parameter.
         return torch.empty(0, dtype=torch.float32, device=get_accelerator().current_device_name())
-    if mapping.use_offload:
-        raise NotImplementedError('Offloaded ZeRO optimizer states have no affine storage map.')
     if optim_state_key is not None and mapping.optim_fragment is None:
         raise RuntimeError('ZeRO links optimizer states to parameters at the first optimizer step; '
                            f'call this after it to read {optim_state_key!r}.')

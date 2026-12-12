@@ -47,6 +47,16 @@ and ``copy_`` for every region by default: graphs and overlap change the schedul
 a first version of a data mover should be perturbing. A prepared transfer may replace how a round's
 copies run (``prepare_transfers(..., copier=affine_transfer_copy.fused_copies)``), never which regions it
 copies or how rounds are ordered.
+
+Host residency is the one thing the wire never sees. A buffer may live in host memory -- a CPU-offloaded
+optimizer state -- next to a transport on the device. A region in host memory is then staged through the
+peer-direction arena like any other region, and the copies that fill or empty the arena cross the bus:
+out of the host into the arena before a send, out of the arena into the host after a receive. The arena
+is the only staging there is, and the budget bounds it, so the host crossing allocates no host memory and
+never holds more than ``bytes_per_peer`` per active peer per direction; the copies themselves are
+``copy_`` without ``non_blocking``, which orders them on the caller's stream and returns only when the
+host buffer may be reused again. A host transport (a CPU device or a process group on the host) sends
+host regions in place like any other.
 """
 
 import contextlib
@@ -59,7 +69,7 @@ import zlib
 from bisect import bisect_right
 from dataclasses import dataclass
 from itertools import count, product
-from typing import AbstractSet, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import AbstractSet, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import torch
 from deepspeed.accelerator import get_accelerator
@@ -333,7 +343,9 @@ def _validate_buffers(plan: TransferPlan, source_buffers: Mapping[int, torch.Ten
             if bindings.get(location) != rank:
                 raise AffineTransferExecutionError(f'{which} location {location} is not owned by this process')
             _flat(location, buffers, dtype)
-            if buffer.device != device:
+            # A host buffer is legal next to a device transport: it is an offloaded optimizer state,
+            # staged through the device arena, never put on the wire itself.
+            if buffer.device != device and buffer.device.type != 'cpu':
                 raise AffineTransferExecutionError(
                     f'{which} location {location}: buffer is on {buffer.device}, transport is on {device}')
     for segment in plan.segments:
@@ -360,18 +372,21 @@ def _buffers_alias(requests: Sequence[TransferRequest]) -> bool:
     """Whether a target buffer shares storage with a source or with another target of the batch.
 
     Usually none does, and then no region can alias. Otherwise ``_validate_aliases`` decides from the
-    regions this process actually reads and writes."""
+    regions this process actually reads and writes. Ranges in different address spaces -- a host
+    buffer and a device buffer -- are never compared."""
     sources = [
         _data_range(buffer) for request in requests for buffer in request.source_buffers.values() if buffer.numel()
     ]
     targets = [
         _data_range(buffer) for request in requests for buffer in request.target_buffers.values() if buffer.numel()
     ]
-    for low, high in targets:
-        if any(low < source_high and source_low < high for source_low, source_high in sources):
+    for device, low, high in targets:
+        if any(target_device == device and low < source_high and source_low < high
+               for target_device, source_low, source_high in sources):
             return True
-    for index, (low, high) in enumerate(targets):
-        if any(low < other_high and other_low < high for other_low, other_high in targets[:index]):
+    for index, (device, low, high) in enumerate(targets):
+        if any(target_device == device and low < other_high and other_low < high
+               for target_device, other_low, other_high in targets[:index]):
             return True
     return False
 
@@ -395,10 +410,11 @@ def _validate_aliases(
     counts as read and a target region here as written.
     """
 
-    def extent(buffers, location, offset, shape, strides) -> Tuple[int, int]:
-        start = buffers[location].data_ptr()
+    def extent(buffers, location, offset, shape, strides) -> Tuple[torch.device, int, int]:
+        buffer = buffers[location]
+        start = buffer.data_ptr()
         low, high = address_range(offset, shape, strides)
-        return start + low * element_size, start + (high + 1) * element_size
+        return buffer.device, start + low * element_size, start + (high + 1) * element_size
 
     def source_extent(item, operation):
         return extent(requests[item].source_buffers, operation.segment.source_rank, operation.source_offset,
@@ -412,7 +428,7 @@ def _validate_aliases(
     for item, operation in lane.local_copies:
         read, write = source_extent(item, operation), target_extent(item, operation)
         reads.append(read)
-        in_place = read[0] == write[0] and all(size <= 1 or source == target for size, source, target in zip(
+        in_place = read == write and all(size <= 1 or source == target for size, source, target in zip(
             operation.chunk_shape, operation.segment.source_strides, operation.segment.target_strides))
         if not in_place:
             writes.append(write)
@@ -427,14 +443,22 @@ def _validate_aliases(
         if operation.to_process == rank:
             writes.append(target_extent(item, operation))
 
+    # Host and device pointers name different address spaces, so regions are compared within one
+    # device only: host buffers staged to a device arena and device shards never alias each other.
     writes.sort()
-    for (_, high), (low, _) in zip(writes, writes[1:]):
-        if low < high:
+    for (device, _, high), (next_device, low, _) in zip(writes, writes[1:]):
+        if device == next_device and low < high:
             raise AffineTransferExecutionError('two targets overlap within the transfer batch')
-    highs = [high for _, high in writes]
-    for low, high in reads:
+    written: Dict[torch.device, List[Tuple[int, int]]] = {}
+    for device, low, high in writes:
+        written.setdefault(device, []).append((low, high))
+    for device, low, high in reads:
+        spans = written.get(device)
+        if not spans:
+            continue
+        highs = [span_high for _, span_high in spans]
         index = bisect_right(highs, low)
-        if index < len(writes) and writes[index][0] < high:
+        if index < len(spans) and spans[index][0] < high:
             raise AffineTransferExecutionError('a source and a target overlap within the transfer batch')
     return copies
 
@@ -485,14 +509,19 @@ def _is_packed(shape: Sequence[int], strides: Sequence[int]) -> bool:
     return True
 
 
-def _round_is_direct(entries, source: bool, registered: Optional[AbstractSet] = None) -> bool:
+def _round_is_direct(entries,
+                     source: bool,
+                     registered: Optional[AbstractSet] = None,
+                     host: Optional[AbstractSet] = None) -> bool:
     # A view can replace staging only when the transport sees the same packed element order, and only
-    # when it is not window memory; see _registered_locations.
+    # when it is not window memory or host memory; see _registered_locations and _host_locations.
     if len(entries) != 1:
         return False
     item, operation, _ = entries[0]
     location = operation.segment.source_rank if source else operation.segment.target_rank
     if registered is not None and (item, source, location) in registered:
+        return False
+    if host is not None and (item, source, location) in host:
         return False
     return _is_packed(operation.chunk_shape,
                       operation.segment.source_strides if source else operation.segment.target_strides)
@@ -554,6 +583,23 @@ def _window_offsets(requests: Sequence[TransferRequest], window: TransferWindow)
                     if offset is not None:
                         offsets[(request.key, side, location)] = offset
     return offsets
+
+
+def _host_locations(requests: Sequence[TransferRequest]) -> AbstractSet[Tuple[int, bool, int]]:
+    """``(item, source?, location)`` of this process's buffers that live in host memory.
+
+    A transport on the device cannot put host memory on the wire, so a region in a host buffer --
+    an offloaded optimizer state -- is always staged through the arena on this side, whatever the
+    peer does with its own side. The caller decides with its transport device whether the set
+    forces staging.
+    """
+    found = set()
+    for item, request in enumerate(requests):
+        for source, buffers in ((True, request.source_buffers), (False, request.target_buffers)):
+            for location, buffer in buffers.items():
+                if isinstance(buffer, torch.Tensor) and buffer.device.type == 'cpu':
+                    found.add((item, source, location))
+    return found
 
 
 def _registered_locations(requests: Sequence[TransferRequest]) -> Optional[AbstractSet[Tuple[int, bool, int]]]:
@@ -644,10 +690,12 @@ def _lanes(indexed: Sequence[Tuple[int, _Operation]],
            processes: Sequence[int],
            max_elements: int,
            window_locations: Optional[_WindowLocations],
-           registered: Optional[Dict[int, AbstractSet]] = None) -> Dict[int, _Lane]:
+           registered: Optional[Union[Dict[int, Optional[AbstractSet]], AbstractSet]] = None,
+           host_locations: Optional[Union[Dict[int, Optional[AbstractSet]], AbstractSet]] = None) -> Dict[int, _Lane]:
     """Each process's local copies and staged rounds; ``registered`` gives, per process asked for, the
     regions of that process's buffers in window memory, which only its own process knows; see
-    _registered_locations. ``schedule_transfers`` is only asked for this process's own, and so passes
+    _registered_locations. ``host_locations`` is the same for the buffers in host memory; see
+    _host_locations. ``schedule_transfers`` is only asked for this process's own, and so passes
     one entry; a single set passed for the whole group works unchanged."""
     local = {process: [] for process in processes}
     incoming: Dict[int, Dict[int, List[Tuple[int, _Operation]]]] = {process: {} for process in processes}
@@ -678,14 +726,16 @@ def _lanes(indexed: Sequence[Tuple[int, _Operation]],
         # A window buffer is only its owner's business, so each process reads its own entry, or, for a
         # flat set, whatever the caller supplied for every process.
         own = None if registered is None else registered.get(process) if isinstance(registered, dict) else registered
+        own_host = None if host_locations is None else host_locations.get(process) if isinstance(
+            host_locations, dict) else host_locations
         recv_rounds = {peer: _packed_rounds(ops, max_elements) for peer, ops in incoming[process].items()}
         send_rounds = {peer: _packed_rounds(ops, max_elements) for peer, ops in outgoing[process].items()}
         recv_direct = {
-            peer: [_round_is_direct(entries, False, own) for entries, _ in rounds]
+            peer: [_round_is_direct(entries, False, own, own_host) for entries, _ in rounds]
             for peer, rounds in recv_rounds.items()
         }
         send_direct = {
-            peer: [_round_is_direct(entries, True, own) for entries, _ in rounds]
+            peer: [_round_is_direct(entries, True, own, own_host) for entries, _ in rounds]
             for peer, rounds in send_rounds.items()
         }
         lanes[process] = _Lane(local[process], recv_rounds, send_rounds, recv_direct, send_direct,
@@ -733,13 +783,15 @@ def _scheduled_rounds(rounds_by_peer, direct_by_peer) -> Dict[int, Tuple[Schedul
     }
 
 
-def schedule_transfers(plans: Sequence[TransferPlan],
-                       endpoints: TransferEndpoints,
-                       budget: StagingBudget,
-                       element_size: int,
-                       process: Optional[int] = None,
-                       window_locations: Optional[_WindowLocations] = None,
-                       window_registered: Optional[Dict[int, AbstractSet]] = None) -> Dict[int, ProcessSchedule]:
+def schedule_transfers(
+        plans: Sequence[TransferPlan],
+        endpoints: TransferEndpoints,
+        budget: StagingBudget,
+        element_size: int,
+        process: Optional[int] = None,
+        window_locations: Optional[_WindowLocations] = None,
+        window_registered: Optional[Dict[int, AbstractSet]] = None,
+        host_locations: Optional[Dict[int, Optional[AbstractSet]]] = None) -> Dict[int, ProcessSchedule]:
     """The schedule ``execute_transfers`` would run for a batch, without buffers or communication.
 
     ``plans`` are the batch's plans in request order, since that order fixes how chunks are packed
@@ -760,7 +812,9 @@ def schedule_transfers(plans: Sequence[TransferPlan],
     location)`` of that process's buffers that lie in a window -- pass ``_registered_locations``
     with the same requests and process. A message that starts or ends in such memory is staged
     through the arena on that side, exactly as the executor stages it, so this schedule reports
-    ``direct=False`` and the arena the executor allocates for it.
+    ``direct=False`` and the arena the executor allocates for it. ``host_locations`` is the same
+    for the buffers in host memory -- pass ``_host_locations`` -- but only when the transport
+    device is not the host, which the executor decides from its device.
     """
     if not isinstance(element_size, int) or isinstance(element_size, bool) or element_size <= 0:
         raise AffineTransferExecutionError('element_size must be a positive integer')
@@ -783,7 +837,8 @@ def schedule_transfers(plans: Sequence[TransferPlan],
         for process in processes
     }
     schedules = {}
-    lanes = _lanes(indexed, processes, budget.bytes_per_peer // element_size, window_locations, registered)
+    lanes = _lanes(indexed, processes, budget.bytes_per_peer // element_size, window_locations, registered,
+                   host_locations)
     for member, lane in lanes.items():
         queues = list(lane.recv_rounds.values()) + list(lane.send_rounds.values())
         schedules[member] = ProcessSchedule(process=member,
@@ -808,7 +863,10 @@ def execute_transfers(requests: Sequence[TransferRequest],
     """Move a frozen parameter batch with collective preflight and bounded peer messages.
 
     Each direction stages at most ``bytes_per_peer`` per active peer. All requests and staging
-    allocations are checked before payload, including read/write aliases between parameters.
+    allocations are checked before payload, including read/write aliases between parameters,
+    compared per device so a host buffer and a device buffer are never judged against each other's
+    pointers. Buffers may live in host memory; a host region is staged through the device arena and
+    the host copies it crosses are synchronous, so the payload itself always leaves the device.
     The caller stream's final unpack and local copies complete before this function returns.
     With a ``window`` (the same one on every process), operations touching window shards are copied
     in place and the call ends with a group barrier, so no peer reads or writes them after return.
@@ -992,7 +1050,8 @@ def _agree(requests: Sequence[TransferRequest],
         paused = _collector_paused() if keep else contextlib.nullcontext()
         with paused:
             lane = _lanes(indexed, [rank], budget.bytes_per_peer // element_size, window_locations,
-                          _registered_locations(requests))[rank]
+                          _registered_locations(requests),
+                          None if device.type == 'cpu' else _host_locations(requests))[rank]
             # A local copy whose source and target are the same memory moves nothing. It is dropped here,
             # before the agreement, for a one-shot move and for every run of a prepared handle.
             if aliased:
@@ -1529,11 +1588,11 @@ def _buffer_layout(requests: Sequence[TransferRequest]) -> Tuple:
     return tuple(layout)
 
 
-def _data_range(buffer: torch.Tensor) -> Tuple[int, int]:
-    """Byte extent a tensor's elements occupy in storage."""
+def _data_range(buffer: torch.Tensor) -> Tuple[torch.device, int, int]:
+    """Byte extent a tensor's elements occupy in storage, tagged with its device."""
     start = buffer.data_ptr()
     span = buffer.numel() * buffer.element_size()
-    return start, start + span
+    return buffer.device, start, start + span
 
 
 def _flat(location: int, buffers: Mapping[int, torch.Tensor], dtype: torch.dtype) -> torch.Tensor:
