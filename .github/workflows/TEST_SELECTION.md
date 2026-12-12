@@ -74,7 +74,8 @@ the reusable `check-paths.yml` gate. Disabled legacy workflows are left unchange
 
 The shared gate also skips root `version.txt` changes on both PRs and merge queue
 entries, including diffs mixing version and documentation changes. Any other
-changed path still requires CI unless explicitly excluded for that workflow.
+changed path still requires CI unless explicitly excluded for that workflow or
+outside its `paths` list.
 The Modal selector already selects no tests for a version-only diff.
 
 The optional `mps-torch-latest` and `no-torch` workflows rely on their PR trigger
@@ -103,6 +104,12 @@ fails or exceeds its 10-minute limit, the required jobs fail instead of skipping
 Callers may pass `pr-ignore` (files, or directories ending in `/`, such as
 `deepspeed/inference/v2/`) to skip more paths on pull requests only; merge queue
 entries use only the shared documentation and root `version.txt` exclusions.
+Callers may also pass `paths` (same format) so that only changes to those paths
+need CI, on pull requests and merge queue entries alike. `nv-pre-compile-ops`
+lists the inputs of its native-op build this way; its nightly run still builds,
+catching inputs missing from the list. An entry missing from the checkout, such
+as a renamed directory or one written without its trailing `/`, fails the gate,
+so CI runs.
 Preview the decision with
 `python ci/check_paths.py --base "$(git merge-base origin/master HEAD)"`.
 

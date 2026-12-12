@@ -19,9 +19,19 @@ jobs:
     name: nv-pre-compile-ops / check paths
     uses: ./.github/workflows/check-paths.yml
     with:
-      pr-ignore: |
-        deepspeed/inference/v2/
-        tests/unit/inference/v2/
+      # Pull requests and merge queue entries build only when they change an input of the build below.
+      # The nightly run always builds, catching inputs missing from this list.
+      paths: |
+        csrc/
+        op_builder/
+        accelerator/
+        deepspeed/inference/v2/kernels/
+        deepspeed/inference/v2/ragged/csrc/
+        deepspeed/inference/v2/ragged/includes/
+        setup.py
+        requirements/requirements.txt
+        .github/workflows/nv-pre-compile-ops.yml
+        .github/workflows/check-paths.yml
 
   unit-tests:
     name: nv-pre-compile-ops / precompile ops
