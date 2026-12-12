@@ -84,6 +84,9 @@ def clone_tensors_for_torch_save(item, device=torch.device('cpu')):
             return item.detach().clone()
         else:
             return item.detach().to(device)
+    elif isinstance(item, torch.Size):
+        # A torch.Size holds no tensors, and rebuilding it below would turn it into a plain tuple.
+        return item
     elif isinstance(item, list):
         return [clone_tensors_for_torch_save(v, device) for v in item]
     elif isinstance(item, tuple):

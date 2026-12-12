@@ -23,6 +23,7 @@ import os
 import re
 import gc
 import json
+import base64
 import numpy as np
 from tqdm import tqdm
 from collections import OrderedDict
@@ -35,7 +36,8 @@ from deepspeed.checkpoint.constants import (DS_VERSION, OPTIMIZER_STATE_DICT, SI
                                             FP32_FLAT_GROUPS, ZERO_STAGE, PARTITION_COUNT, PARAM_SHAPES, BUFFER_NAMES,
                                             FROZEN_PARAM_SHAPES, FROZEN_PARAM_FRAGMENTS, AUTOEP_LAYERS_KEY,
                                             AUTOEP_LAYERS_KEY_LEGACY, AUTOEP_ZERO3_EXPERT_STATE_FORMAT_KEY,
-                                            AUTOEP_ZERO3_PARTITIONED_EXPERT_STATE_FORMAT, PARAM_ALIGNMENT_PADDINGS)
+                                            AUTOEP_ZERO3_PARTITIONED_EXPERT_STATE_FORMAT, PARAM_ALIGNMENT_PADDINGS,
+                                            CHECKPOINT_PARALLEL_DIMS, PARAM_SLICE_MAPPINGS)
 
 
 @dataclass
@@ -46,6 +48,11 @@ class zero_model_state:
     ds_version: int
     frozen_param_shapes: dict()
     frozen_param_fragments: dict()
+    buffer_names: list = None
+    ds_config: dict = None
+    tp_degree: int = 1
+    pp_degree: int = 1
+    dp_world_size: int = None
 
 
 debug = 0
@@ -117,8 +124,33 @@ def get_optim_files(checkpoint_dir):
     return get_checkpoint_files(checkpoint_dir, "*_optim_states.pt")
 
 
+# Native DeepSpeed MoE layers save each expert next to the model states, as
+# layer_<L>_expert_<E>_mp_rank_<M>_model_states.pt (expert_<E>_... in old checkpoints).
+EXPERT_FILE_PATTERN = re.compile(r"(?:layer_\d+_)?expert_\d+_mp_rank_\d+_model_states\.pt")
+
+# Expert parameter names look like <layer>.deepspeed_moe.experts.deepspeed_experts.<id>.<param>, with no
+# <layer>. when the model itself is the MoE module. In the optimizer partitions <id> is the expert's index
+# on its expert parallel rank; the expert files use the global index, ep_rank * num_local_experts + local index.
+EXPERT_NAME_PATTERN = re.compile(r"^((?:.*\.)?deepspeed_moe\.experts\.deepspeed_experts\.)(\d+)(\..*)$")
+
+# Config key for the D + E expert topology, see deepspeed.runtime.constants.
+USE_DATA_BEFORE_EXPERT_PARALLEL = "use_data_before_expert_parallelism"
+
+
 def get_model_state_files(checkpoint_dir):
-    return get_checkpoint_files(checkpoint_dir, "*_model_states.pt")
+    files = get_checkpoint_files(checkpoint_dir, "*_model_states.pt")
+    return [f for f in files if not EXPERT_FILE_PATTERN.fullmatch(os.path.basename(f))]
+
+
+def get_expert_state_files(checkpoint_dir):
+    files = sorted(glob.glob(os.path.join(checkpoint_dir, "*_model_states.pt")), key=natural_keys)
+    return [f for f in files if EXPERT_FILE_PATTERN.fullmatch(os.path.basename(f))]
+
+
+def _load_expert_file(file):
+    expert_state = torch.load(file, map_location=device, mmap=True, weights_only=False)
+    # The keys of a top level MoE module are saved with a leading dot.
+    return {name[1:] if name.startswith('.') else name: value for name, value in expert_state.items()}
 
 
 def _has_autoep_zero3_partitioned_metadata(state_dict):
@@ -152,6 +184,10 @@ def parse_model_states(files):
     for file in files:
         state_dict = torch.load(file, map_location=device, weights_only=False)
         _raise_if_autoep_zero3_partitioned_state(state_dict)
+        if state_dict.get(AUTOEP_LAYERS_KEY) or state_dict.get(AUTOEP_LAYERS_KEY_LEGACY):
+            # AutoEP experts are fused w1/w2/w3 tensors, which the native MoE handling below can't place.
+            raise NotImplementedError("zero_to_fp32 does not support AutoEP checkpoints. "
+                                      "Use ds_to_universal.py for expert-aware conversion.")
 
         if BUFFER_NAMES not in state_dict:
             raise ValueError(f"{file} is not a model state checkpoint")
@@ -186,18 +222,27 @@ def parse_model_states(files):
 
         frozen_param_fragments = state_dict.get(FROZEN_PARAM_FRAGMENTS, None)
 
+        parallel_dims = state_dict.get(CHECKPOINT_PARALLEL_DIMS) or {}
+        tp_degree = parallel_dims.get('tp_degree', state_dict.get('mp_world_size', 1)) or 1
+        pp_degree = parallel_dims.get('pp_degree', 1) or 1
+
         z_model_state = zero_model_state(buffers=buffers,
                                          param_shapes=param_shapes,
                                          shared_params=shared_params,
                                          ds_version=ds_version,
                                          frozen_param_shapes=frozen_param_shapes,
-                                         frozen_param_fragments=frozen_param_fragments)
+                                         frozen_param_fragments=frozen_param_fragments,
+                                         buffer_names=buffer_names,
+                                         ds_config=state_dict.get('ds_config'),
+                                         tp_degree=tp_degree,
+                                         pp_degree=pp_degree,
+                                         dp_world_size=state_dict.get('dp_world_size'))
         zero_model_states.append(z_model_state)
 
     return zero_model_states
 
 
-def parse_optim_states(files, ds_checkpoint_dir):
+def parse_optim_states(files, ds_checkpoint_dir, dp_world_size=None):
     total_files = len(files)
     state_dicts = []
     for f in tqdm(files, desc='Loading checkpoint shards'):
@@ -218,6 +263,10 @@ def parse_optim_states(files, ds_checkpoint_dir):
 
     if type(world_size) is list:
         world_size = max(world_size)
+        # When only expert params train, every group is partitioned over an expert data parallel group,
+        # which is smaller than the data parallel world size.
+        if dp_world_size is not None:
+            world_size = max(world_size, dp_world_size)
 
     if world_size != total_files:
         raise ValueError(
@@ -238,6 +287,35 @@ def parse_optim_states(files, ds_checkpoint_dir):
     return zero_stage, world_size, fp32_flat_groups, param_alignment_paddings
 
 
+def get_partition_counts(optim_file):
+    """Return how many ranks each param group is partitioned over.
+
+    Expert param groups of native MoE layers are only partitioned over their expert data parallel group,
+    so this can be smaller than the data parallel world size.
+    """
+    optim_state = torch.load(optim_file, map_location=device, mmap=True, weights_only=False)[OPTIMIZER_STATE_DICT]
+    partition_counts = optim_state[PARTITION_COUNT]
+    if type(partition_counts) is not list:
+        num_groups = len(optim_state[SINGLE_PARTITION_OF_FP32_GROUPS])
+        partition_counts = [partition_counts] * num_groups
+    return partition_counts
+
+
+def get_partition_param_names(optim_files):
+    """Per rank and param group, the names of the params that have a fragment in the rank's partition.
+
+    Returns None for checkpoints that don't record them.
+    """
+    names = []
+    for file in optim_files:
+        optim_state = torch.load(file, map_location=device, mmap=True, weights_only=False)[OPTIMIZER_STATE_DICT]
+        mappings = optim_state.get(PARAM_SLICE_MAPPINGS)
+        if mappings is None:
+            return None
+        names.append([set(group) for group in mappings])
+    return names
+
+
 def _get_fp32_state_dict_from_zero_checkpoint(ds_checkpoint_dir, exclude_frozen_parameters):
     """
     Returns fp32 state_dict reconstructed from ds checkpoint
@@ -256,12 +334,23 @@ def _get_fp32_state_dict_from_zero_checkpoint(ds_checkpoint_dir, exclude_frozen_
 
     optim_files = get_optim_files(ds_checkpoint_dir)
     zero_stage, world_size, fp32_flat_groups, param_alignment_paddings = parse_optim_states(
-        optim_files, ds_checkpoint_dir)
+        optim_files, ds_checkpoint_dir, dp_world_size=zero_model_states[0].dp_world_size)
     print(f"Detected checkpoint of type zero stage {zero_stage}, world_size: {world_size}")
 
     if zero_stage <= 2:
-        return _get_fp32_state_dict_from_zero2_checkpoint(world_size, fp32_flat_groups, zero_model_states,
-                                                          exclude_frozen_parameters, param_alignment_paddings)
+        partition_counts = get_partition_counts(optim_files[0])
+        expert_files = get_expert_state_files(ds_checkpoint_dir)
+        partition_param_names = None
+        if any(_is_expert_group(shapes) for shapes in zero_model_states[0].param_shapes):
+            partition_param_names = get_partition_param_names(optim_files)
+        return _get_fp32_state_dict_from_zero2_checkpoint(world_size,
+                                                          fp32_flat_groups,
+                                                          zero_model_states,
+                                                          exclude_frozen_parameters,
+                                                          param_alignment_paddings,
+                                                          partition_counts=partition_counts,
+                                                          expert_files=expert_files,
+                                                          partition_param_names=partition_param_names)
     elif zero_stage == 3:
         return _get_fp32_state_dict_from_zero3_checkpoint(world_size, fp32_flat_groups, zero_model_states,
                                                           exclude_frozen_parameters)
@@ -275,11 +364,11 @@ def _zero2_merge_frozen_params(state_dict, zero_model_states):
     frozen_param_fragments = zero_model_states[0].frozen_param_fragments
 
     if debug:
-        num_elem = sum(s.numel() for s in frozen_param_shapes.values())
+        num_elem = sum(math.prod(s) for s in frozen_param_shapes.values())
         print(f'rank 0: {FROZEN_PARAM_SHAPES}.numel = {num_elem}')
 
         wanted_params = len(frozen_param_shapes)
-        wanted_numel = sum(s.numel() for s in frozen_param_shapes.values())
+        wanted_numel = sum(math.prod(s) for s in frozen_param_shapes.values())
         avail_numel = sum([p.numel() for p in frozen_param_fragments.values()])
         print(f'Frozen params: Have {avail_numel} numels to process.')
         print(f'Frozen params: Need {wanted_numel} numels in {wanted_params} params')
@@ -288,7 +377,8 @@ def _zero2_merge_frozen_params(state_dict, zero_model_states):
     total_numel = 0
     for name, shape in frozen_param_shapes.items():
         total_params += 1
-        unpartitioned_numel = shape.numel()
+        # Shapes can be plain tuples: the native MoE save path used to turn torch.Size into tuple.
+        unpartitioned_numel = math.prod(shape)
         total_numel += unpartitioned_numel
 
         state_dict[name] = frozen_param_fragments[name]
@@ -304,48 +394,140 @@ def _has_callable(obj, fn):
     return callable(attr)
 
 
+def _expert_layout(zero_model_state, world_size, partition_counts, expert_files):
+    """Return, per MoE layer prefix, how many experts each expert parallel rank holds and how many
+    expert parallel ranks there are.
+
+    A layer whose params are in an expert param group gets its expert parallel size from that group's
+    partition count, and its expert count from the expert files, which hold every expert of the layer.
+    Rank 0's names alone can undercount: a local expert that is entirely frozen and was saved with
+    exclude_frozen_parameters leaves no name there. Other layers fall back to rank 0's names.
+    """
+    names = [name for shapes in zero_model_state.param_shapes for name in shapes]
+    names += list((zero_model_state.frozen_param_shapes or {}).keys())
+    names += list(zero_model_state.buffer_names or [])
+    local_ids = {}
+    for name in names:
+        m = EXPERT_NAME_PATTERN.match(name)
+        if m is not None:
+            local_ids.setdefault(m.group(1), set()).add(int(m.group(2)))
+    num_local_experts = {prefix: len(ids) for prefix, ids in local_ids.items()}
+
+    global_ids = {}
+    for file in expert_files:
+        for name in _load_expert_file(file):
+            m = EXPERT_NAME_PATTERN.match(name)
+            if m is not None:
+                global_ids.setdefault(m.group(1), set()).add(int(m.group(2)))
+
+    ep_sizes = {}
+    for shapes, partition_count in zip(zero_model_state.param_shapes, partition_counts):
+        for name in shapes:
+            m = EXPERT_NAME_PATTERN.match(name)
+            if m is not None and m.group(1) in global_ids:
+                prefix = m.group(1)
+                ep_sizes[prefix] = world_size // partition_count
+                ids = global_ids[prefix]
+                # A missing expert file would otherwise shift every global expert id after it.
+                if ids != set(range(len(ids))) or len(ids) % ep_sizes[prefix] or \
+                        len(ids) // ep_sizes[prefix] <= max(local_ids[prefix]):
+                    raise ValueError(f"The expert files of {prefix[:-1]} hold experts {sorted(ids)}, which can't be "
+                                     f"split over {ep_sizes[prefix]} expert parallel ranks. "
+                                     "Is one of the layer_*_expert_*_model_states.pt files missing?")
+                num_local_experts[prefix] = len(ids) // ep_sizes[prefix]
+
+    for prefix, num_local in num_local_experts.items():
+        if prefix not in ep_sizes:
+            ep_sizes[prefix] = len(global_ids.get(prefix, ())) // num_local or 1
+    return num_local_experts, ep_sizes
+
+
+def _global_expert_name(name, ep_rank, num_local_experts):
+    m = EXPERT_NAME_PATTERN.match(name)
+    # A layer left out entirely by exclude_frozen_parameters has no layout and nothing to rename.
+    if m is None or m.group(1) not in num_local_experts:
+        return name
+    prefix, local_id, suffix = m.groups()
+    return f"{prefix}{ep_rank * num_local_experts[prefix] + int(local_id)}{suffix}"
+
+
+def _is_expert_group(shapes):
+    return any(EXPERT_NAME_PATTERN.match(name) for name in shapes)
+
+
+def _expert_group_ranks(world_size, partition_count, data_before_expert_parallel):
+    """For each expert parallel rank, the ranks that hold its partitions, in partition order.
+
+    Mirrors the groups built by deepspeed.utils.groups._create_expert_and_data_parallel without
+    tensor or pipeline parallelism. The default E + D topology puts expert parallel ranks next to
+    each other ([0, 1], [2, 3] for ep_size 2), so the partitions of ep_rank e live on ranks e, e + ep_size,
+    ... The D + E topology (use_data_before_expert_parallelism) puts them on a contiguous range.
+    """
+    ep_size = world_size // partition_count
+    if data_before_expert_parallel:
+        return [[ep_rank * partition_count + i for i in range(partition_count)] for ep_rank in range(ep_size)]
+    return [[ep_rank + i * ep_size for i in range(partition_count)] for ep_rank in range(ep_size)]
+
+
+def _data_before_expert_parallel(ds_config):
+    """Read use_data_before_expert_parallelism from the saved config, or return None if it can't be read.
+
+    Older checkpoints save the config as it was passed to deepspeed.initialize, which can be a path to
+    a json file or a base64 encoded json string instead of a dict.
+    """
+    if ds_config is None:
+        return False
+    if isinstance(ds_config, str):
+        try:
+            if os.path.isfile(ds_config):
+                with open(ds_config) as f:
+                    ds_config = json.load(f)
+            else:
+                ds_config = json.loads(base64.urlsafe_b64decode(ds_config).decode('utf-8'))
+        except (OSError, ValueError, UnicodeDecodeError):
+            return None
+    if not isinstance(ds_config, dict):
+        return None
+    return bool(ds_config.get(USE_DATA_BEFORE_EXPERT_PARALLEL, False))
+
+
 def _zero2_merge_trainable_params(state_dict,
                                   world_size,
                                   fp32_flat_groups,
                                   zero_model_states,
-                                  param_alignment_paddings=None):
+                                  param_alignment_paddings=None,
+                                  partition_counts=None,
+                                  num_local_experts=None,
+                                  partition_param_names=None):
     param_shapes = zero_model_states[0].param_shapes
+    if partition_counts is None:
+        partition_counts = [world_size] * len(param_shapes)
 
     # Reconstruction protocol:
     #
-    # XXX: document this
+    # Each rank's optimizer state holds one flat fp32 partition per param group. Concatenating the
+    # partitions of a group in rank order gives back the group's params, in param_shapes order. For a
+    # native MoE expert group every expert parallel rank holds different experts, so its partitions are
+    # only concatenated with the other ranks of its expert data parallel group.
 
     if debug:
         for i in range(world_size):
             for j in range(len(fp32_flat_groups[0])):
                 print(f"{FP32_FLAT_GROUPS}[{i}][{j}].shape={fp32_flat_groups[i][j].shape}")
 
-    # XXX: memory usage doubles here (zero2)
-    num_param_groups = len(fp32_flat_groups[0])
-    merged_single_partition_of_fp32_groups = []
-    for i in range(num_param_groups):
-        merged_partitions = [sd[i] for sd in fp32_flat_groups]
-        full_single_fp32_vector = torch.cat(merged_partitions, 0)
-        merged_single_partition_of_fp32_groups.append(full_single_fp32_vector)
-    avail_numel = sum(
-        [full_single_fp32_vector.numel() for full_single_fp32_vector in merged_single_partition_of_fp32_groups])
+    data_before_expert_parallel = _data_before_expert_parallel(zero_model_states[0].ds_config)
 
     if debug:
         wanted_params = sum([len(shapes) for shapes in param_shapes])
-        wanted_numel = sum([sum(shape.numel() for shape in shapes.values()) for shapes in param_shapes])
-        # not asserting if there is a mismatch due to possible padding
-        print(f"Have {avail_numel} numels to process.")
-        print(f"Need {wanted_numel} numels in {wanted_params} params.")
+        wanted_numel = sum([sum(math.prod(shape) for shape in shapes.values()) for shapes in param_shapes])
+        print(f"Need {wanted_numel} numels in {wanted_params} params per expert parallel rank.")
 
     # params
     # XXX: for huge models that can't fit into the host's RAM we will have to recode this to support
     # out-of-core computing solution
     total_numel = 0
     total_params = 0
-    for group_idx, (shapes,
-                    full_single_fp32_vector) in enumerate(zip(param_shapes, merged_single_partition_of_fp32_groups)):
-        offset = 0
-        avail_numel = full_single_fp32_vector.numel()
+    for group_idx, shapes in enumerate(param_shapes):
         group_alignment_paddings = None
         if param_alignment_paddings is not None:
             group_alignment_paddings = param_alignment_paddings[group_idx]
@@ -353,49 +535,118 @@ def _zero2_merge_trainable_params(state_dict,
                 raise ValueError(f"Expected {len(shapes)} parameter alignment paddings for group {group_idx}, "
                                  f"but found {len(group_alignment_paddings)}")
 
-        for param_idx, (name, shape) in enumerate(shapes.items()):
+        expert_group = _is_expert_group(shapes)
+        if expert_group:
+            if zero_model_states[0].tp_degree > 1 or zero_model_states[0].pp_degree > 1:
+                raise NotImplementedError("zero_to_fp32 cannot rebuild MoE expert params from a checkpoint that "
+                                          "also uses tensor or pipeline parallelism")
+            partition_count = partition_counts[group_idx]
+            # The rank order only matters with both expert parallel and expert data parallel ranks.
+            if data_before_expert_parallel is None and 1 < partition_count < world_size:
+                raise ValueError("Can't tell the expert parallel topology: the ds_config saved in the checkpoint "
+                                 f"is neither a dict nor a readable json path or base64 string. Make "
+                                 f"'{USE_DATA_BEFORE_EXPERT_PARALLEL}' readable from it and run again.")
+            rank_lists = _expert_group_ranks(world_size, partition_count, bool(data_before_expert_parallel))
+        else:
+            rank_lists = [list(range(world_size))]
 
-            unpartitioned_numel = shape.numel() if _has_callable(shape, 'numel') else math.prod(shape)
-            total_numel += unpartitioned_numel
-            total_params += 1
+        for ep_rank, ranks in enumerate(rank_lists):
+            # Only rank 0's param names are saved, so every expert parallel rank has to train the same
+            # local expert params for them to apply.
+            if expert_group and partition_param_names is not None:
+                held = set().union(*(partition_param_names[rank][group_idx] for rank in ranks))
+                if held != set(shapes):
+                    raise NotImplementedError(f"Expert parallel rank {ep_rank} trains different expert params than "
+                                              f"rank 0 in param group {group_idx}, so they can't be placed with "
+                                              "rank 0's param names.")
+            # XXX: memory usage doubles here (zero2)
+            full_single_fp32_vector = torch.cat([fp32_flat_groups[rank][group_idx] for rank in ranks], 0)
+            avail_numel = full_single_fp32_vector.numel()
+            offset = 0
+            for param_idx, (name, shape) in enumerate(shapes.items()):
+
+                unpartitioned_numel = shape.numel() if _has_callable(shape, 'numel') else math.prod(shape)
+                total_numel += unpartitioned_numel
+                total_params += 1
+
+                if expert_group:
+                    name = _global_expert_name(name, ep_rank, num_local_experts)
+                if debug:
+                    print(f"{name} full shape: {shape} unpartitioned numel {unpartitioned_numel} ")
+                state_dict[name] = full_single_fp32_vector.narrow(0, offset, unpartitioned_numel).view(shape)
+                offset += unpartitioned_numel
+                if group_alignment_paddings is not None:
+                    offset += group_alignment_paddings[param_idx]
+
+            # Z2 started to align to 2*world_size to improve nccl performance. Therefore both offset and
+            # avail_numel can differ by anywhere between 0..2*world_size. Due to two unrelated complex
+            # paddings performed in the code it's almost impossible to predict the exact numbers w/o the
+            # live optimizer object, so we are checking that the numbers are within the right range.
+            # The world size here is the number of ranks the group is partitioned over.
+            align_to = 2 * len(ranks)
+
+            def zero2_align(x):
+                return align_to * math.ceil(x / align_to)
 
             if debug:
-                print(f"{name} full shape: {shape} unpartitioned numel {unpartitioned_numel} ")
-            state_dict[name] = full_single_fp32_vector.narrow(0, offset, unpartitioned_numel).view(shape)
-            offset += unpartitioned_numel
-            if group_alignment_paddings is not None:
-                offset += group_alignment_paddings[param_idx]
+                print(f"original offset={offset}, avail_numel={avail_numel}")
 
-        # Z2 started to align to 2*world_size to improve nccl performance. Therefore both offset and
-        # avail_numel can differ by anywhere between 0..2*world_size. Due to two unrelated complex
-        # paddings performed in the code it's almost impossible to predict the exact numbers w/o the
-        # live optimizer object, so we are checking that the numbers are within the right range
-        align_to = 2 * world_size
+            offset = zero2_align(offset)
+            avail_numel = zero2_align(avail_numel)
 
-        def zero2_align(x):
-            return align_to * math.ceil(x / align_to)
+            if debug:
+                print(f"aligned  offset={offset}, avail_numel={avail_numel}")
 
-        if debug:
-            print(f"original offset={offset}, avail_numel={avail_numel}")
-
-        offset = zero2_align(offset)
-        avail_numel = zero2_align(avail_numel)
-
-        if debug:
-            print(f"aligned  offset={offset}, avail_numel={avail_numel}")
-
-        # Sanity check
-        if offset != avail_numel:
-            raise ValueError(f"consumed {offset} numels out of {avail_numel} - something is wrong")
+            # Sanity check
+            if offset != avail_numel:
+                raise ValueError(f"consumed {offset} numels out of {avail_numel} - something is wrong")
 
     print(f"Reconstructed fp32 state dict with {total_params} params {total_numel} elements")
+
+
+def _zero2_merge_expert_files(state_dict, expert_files, zero_model_states, exclude_frozen_parameters,
+                              num_local_experts):
+    """Add the expert buffers and frozen expert params, which only the expert files hold.
+
+    The optimizer partitions only carry trainable params, and the main model states file leaves the
+    experts out of its module state and describes only rank 0's experts.
+    """
+    if not expert_files:
+        return
+
+    frozen_names = set((zero_model_states[0].frozen_param_shapes or {}).keys())
+    buffer_names = set(zero_model_states[0].buffer_names or [])
+
+    total_entries = 0
+    for file in expert_files:
+        for name, value in _load_expert_file(file).items():
+            if name in state_dict:
+                continue
+            m = EXPERT_NAME_PATTERN.match(name)
+            if m is None or m.group(1) not in num_local_experts:
+                continue
+            prefix, global_id, suffix = m.groups()
+            local_name = f"{prefix}{int(global_id) % num_local_experts[prefix]}{suffix}"
+            if local_name in buffer_names:
+                state_dict[name] = value.float() if value.is_floating_point() else value
+            elif local_name in frozen_names and not exclude_frozen_parameters:
+                state_dict[name] = value
+            else:
+                continue
+            total_entries += 1
+
+    if total_entries:
+        print(f"Added {total_entries} expert buffers and frozen expert params from {len(expert_files)} expert files")
 
 
 def _get_fp32_state_dict_from_zero2_checkpoint(world_size,
                                                fp32_flat_groups,
                                                zero_model_states,
                                                exclude_frozen_parameters,
-                                               param_alignment_paddings=None):
+                                               param_alignment_paddings=None,
+                                               partition_counts=None,
+                                               expert_files=None,
+                                               partition_param_names=None):
     state_dict = OrderedDict()
 
     # buffers
@@ -407,13 +658,29 @@ def _get_fp32_state_dict_from_zero2_checkpoint(world_size,
     if not exclude_frozen_parameters:
         _zero2_merge_frozen_params(state_dict, zero_model_states)
 
+    if partition_counts is None:
+        partition_counts = [world_size] * len(zero_model_states[0].param_shapes)
+    if expert_files is None:
+        expert_files = []
+    num_local_experts, ep_sizes = _expert_layout(zero_model_states[0], world_size, partition_counts, expert_files)
+
     _zero2_merge_trainable_params(state_dict, world_size, fp32_flat_groups, zero_model_states,
-                                  param_alignment_paddings)
+                                  param_alignment_paddings, partition_counts, num_local_experts, partition_param_names)
+
+    _zero2_merge_expert_files(state_dict, expert_files, zero_model_states, exclude_frozen_parameters,
+                              num_local_experts)
 
     # recover shared parameters
-    for pair in zero_model_states[0].shared_params:
-        if pair[1] in state_dict:
-            state_dict[pair[0]] = state_dict[pair[1]]
+    for alias, source in zero_model_states[0].shared_params:
+        # The saved pairs use rank 0's local expert names. Every expert parallel rank has the same ties,
+        # so an expert's pair is replayed for the experts of every expert parallel rank.
+        m = EXPERT_NAME_PATTERN.match(alias)
+        num_ep_ranks = ep_sizes.get(m.group(1), 1) if m is not None else 1
+        for ep_rank in range(num_ep_ranks):
+            alias_name = _global_expert_name(alias, ep_rank, num_local_experts)
+            source_name = _global_expert_name(source, ep_rank, num_local_experts)
+            if source_name in state_dict:
+                state_dict[alias_name] = state_dict[source_name]
 
     return state_dict
 
