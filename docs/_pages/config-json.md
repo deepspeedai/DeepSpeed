@@ -1850,6 +1850,7 @@ Example of <i>**comms_logger**</i> configuration for logging specific operations
 "checkpoint": {
     "tag_validation"="Warn",
     "load_universal"=false,
+    "universal_skip_expert_fp32"=true,
     "use_node_local_storage"=false,
     "parallel_write":{
         "pipeline_stage": false
@@ -1869,6 +1870,12 @@ Example of <i>**comms_logger**</i> configuration for logging specific operations
 | -------------------------------------- | ------- |
 | Load the latest checkpoint for all.    | `false` |
 
+<i>**universal_skip_expert_fp32**</i>: [boolean]
+
+| Description | Default |
+| ----------- | ------- |
+| Read by `ds_to_universal` from the `ds_config` saved in the checkpoint it converts. For AutoEP models, the conversion consolidates the fp32 copy of every expert weight from the optimizer states, so it does not also write the fp32 copy of the expert stack held in the model-states file, which would be overwritten. Set to `false` to write it anyway. | `true` |
+
 <i>**use_node_local_storage**</i>: [boolean]
 
 | Description                                                                                                                                                               | Default |
@@ -1880,6 +1887,31 @@ Example of <i>**comms_logger**</i> configuration for logging specific operations
 | Description                                                   | Default |
 | ------------------------------------------------------------- | ------- |
 | Use pipeline stages to parallelize the writing of checkpoints.| `false` |
+
+<i>**writer**</i>: [dictionary]
+
+Selects how checkpoint files are written. Without a `writer` entry, checkpoints are written with `torch.save`.
+
+```json
+"checkpoint": {
+    "writer": {
+        "type": "FAST",
+        "io_buffer_size": 67108864,
+        "io_buffer_double": true,
+        "show_statistics": false
+    }
+}
+```
+
+| Option | Description | Default |
+| ------ | ----------- | ------- |
+| `type` | `FAST` writes through a pinned host buffer with DeepNVMe, `PYTHON` through Python file I/O, and `MOCK` writes nothing (for benchmarking). | `FAST` |
+| `io_buffer_size` | Size in bytes of the pinned buffer the `FAST` writer stages data in. Two halves are used, one filled while the other is written. | 64 MiB |
+| `io_buffer_double` | Use double buffering with the `FAST` writer. | `true` |
+| `show_statistics` | Print the writer's I/O statistics when a file is closed. | `false` |
+| `data_parallel` | Lets the data-parallel ranks write their state in parallel, each writer to a file of its own named `<file>-<writer>.<number of writers>`, where the number of writers is the number of data-parallel ranks times `io_multiplier`. `replica`, `socket` or `machine` is the unit the writers are assigned by. DeepSpeed's checkpoint-name lookup only matches file names that end in `.pt`, so `load_checkpoint` does not find files written with this option; load them by name. | unset |
+
+With the `FAST` writer every file is an ordinary `torch.save` checkpoint: for the default zip format it is byte-identical to `torch.save(obj, file)` and loads with `torch.load`. The speedup, which comes from computing checksums on a thread pool and overlapping them with DeepNVMe writes, needs stock PyTorch with `torch.serialization.skip_data` and the `async_io` op, and a pinned host buffer. The legacy format (`"checkpoint_serialization": false`), a GDS device buffer, and any object or PyTorch version that fails DeepSpeed's check of the zip layout, are written through a plain stream without the speedup.
 
 ### AutoSP options
 

@@ -3,7 +3,6 @@
 
 # DeepSpeed Team
 
-import copy
 import os
 import re
 import stat
@@ -97,7 +96,7 @@ from deepspeed.checkpoint.autoep_zero3_metadata import (
 )
 from deepspeed.checkpoint.affine import AFFINE_MAP_FORMAT_VERSION
 from deepspeed.checkpoint.autoep_affine import autoep_experts_for_rank
-from deepspeed.checkpoint.utils import clone_tensors_for_torch_save
+from deepspeed.checkpoint.utils import clone_tensors_for_torch_save, copy_state_except, detach_tensors
 from deepspeed.checkpoint.ds_to_universal import dp_index_to_str
 from deepspeed.runtime.sparse_tensor import SparseTensor
 
@@ -5004,7 +5003,7 @@ class DeepSpeedEngine(Module):
             # The model-states file may be memory-mapped. Tensors outside the module weights outlive this load, in
             # the lr scheduler or in the returned client state, and must not depend on the file, which a later save
             # to the same tag truncates.
-            checkpoint = {key: value if key == 'module' else copy.deepcopy(value) for key, value in checkpoint.items()}
+            checkpoint = copy_state_except(checkpoint, 'module')
 
         self.loaded_checkpoint_dp_world_size = checkpoint['dp_world_size']
 
@@ -5963,7 +5962,9 @@ class DeepSpeedEngine(Module):
                 zero_partition_count=dist.get_world_size(group=self.optimizer.dp_process_group),
                 param_families=self._autoep_zero_optimizer_param_families(),
             )
-        self.checkpoint_engine.save(zero_sd, zero_checkpoint_name)
+        # The fp32 master partitions require grad so that the base optimizer steps them; save them without it, from the
+        # device they are on, as every checkpoint engine saved them before.
+        self.checkpoint_engine.save(detach_tensors(zero_sd), zero_checkpoint_name)
 
         if self.global_rank == 0:
             self._copy_recovery_script(save_path)
