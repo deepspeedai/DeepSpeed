@@ -88,6 +88,10 @@ def _fp32_logits(hidden, weight, bias=None, row_offset=None):
         else:
             logits = torch.mm(hidden, weight.t(), out_dtype=torch.float32)
         return logits if row_offset is None else logits.add_(row_offset)
+    if hidden.dtype == torch.float16:
+        # Without an fp32-output GEMM, fp16 products past 65504 would round to inf before the upcast.
+        hidden, weight = hidden.float(), weight.float()
+        bias = None if bias is None else bias.float()
     # Add the bias inside the GEMM as F.linear does, so a large product that the bias cancels
     # does not overflow a low-precision output first.
     logits = torch.nn.functional.linear(hidden, weight, bias).float()
