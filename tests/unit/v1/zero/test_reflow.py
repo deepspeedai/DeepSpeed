@@ -106,6 +106,56 @@ def cpu_siblings(cpu):
         pytest.skip("requires readable Linux CPU topology")
 
 
+def numa_cpus_by_node(cpus=None):
+    """Return {numa_node_id: cpus}, read from sysfs and clipped to `cpus` when one is given.
+
+    This is an oracle independent of reflow's plan. A rank may only own the CPUs local to its GPU, so
+    the test has to know the real node boundaries; deriving them from the plan under test would make
+    a planner that drops or borrows CPUs verify itself. Kernels built without CONFIG_NUMA expose no
+    nodes, and the whole CPU set is then treated as a single node.
+    """
+    base = "/sys/devices/system/node"
+    try:
+        names = sorted(name for name in os.listdir(base) if name.startswith("node") and name[4:].isdigit())
+    except OSError:
+        names = []
+    nodes = {}
+    for name in names:
+        try:
+            with open(f"{base}/{name}/cpulist") as handle:
+                node_cpus = set(parse_range_list(handle.read().strip()))
+        except (OSError, ValueError):
+            return {0: set(cpus)} if cpus is not None else {}
+        if cpus is not None:
+            node_cpus &= cpus
+        if node_cpus:
+            nodes[int(name[4:])] = node_cpus
+    if nodes:
+        return nodes
+    return {0: set(cpus)} if cpus is not None else {}
+
+
+def gpu_numa_node(device_index):
+    """NUMA node of the GPU at `device_index`, read from PCI sysfs; None when unreadable."""
+    try:
+        props = torch.cuda.get_device_properties(device_index)  #ignore-cuda
+        bdf = (f"{int(props.pci_domain_id):04x}:{int(props.pci_bus_id):02x}:"
+               f"{int(props.pci_device_id):02x}.0")
+        with open(f"/sys/bus/pci/devices/{bdf}/numa_node") as handle:
+            node = int(handle.read().strip())
+    except (OSError, ValueError, AttributeError, AssertionError, RuntimeError):
+        return None
+    return node if node >= 0 else None
+
+
+def current_gpu_numa_node():
+    """NUMA node of the GPU this rank runs on, or None when the topology is not readable."""
+    try:
+        return gpu_numa_node(get_accelerator().current_device())
+    except (AttributeError, AssertionError, RuntimeError):
+        return None
+
+
 def available_physical_cpus():
     if not hasattr(os, "sched_getaffinity"):
         pytest.skip("requires Linux CPU affinity")
@@ -996,11 +1046,27 @@ class TestReflowCPUPlacementMatchesZeroOffload(DistributedTest):
         pinned_cpus = set()
         originals = {}
         native = None
+        # Expected CPU placement must come from topology, not from reflow's plan, so the only state
+        # recorded here is how the masks were dispatched (see the dispatch-order assertion below).
+        declared_masks = None
+        dispatch_order = []
 
         def observe(engine):
-            nonlocal native
+            nonlocal native, declared_masks
             pinned_cpus.update(os.sched_getaffinity(0))
             native = engine.optimizer.optimizer.ds_opt_adam
+            masks = getattr(engine.optimizer, "_bucketwise_worker_cpu_affinity_masks", None)
+            if masks is not None:
+                declared_masks = [frozenset(mask) for mask in masks]
+                order = dispatch_order
+
+                class _RecordingMasks(list):
+
+                    def __getitem__(self, index):
+                        order.append(index)
+                        return super().__getitem__(index)
+
+                engine.optimizer._bucketwise_worker_cpu_affinity_masks = _RecordingMasks(list(masks))
             for phase in ("params", "state"):
                 name = f"reflow_adam_update_{phase}_halfgrad"
                 original = getattr(native, name)
@@ -1042,11 +1108,61 @@ class TestReflowCPUPlacementMatchesZeroOffload(DistributedTest):
         all_main = set().union(*(main for main, _ in placements))
         all_used = set().union(*(used for _, used in placements))
         assert {cpu_siblings(cpu) for cpu in all_main}.isdisjoint({cpu_siblings(cpu) for cpu in all_used})
+        # Worker cores are exclusive per rank. Comparing the union across ranks would hide a rank that
+        # pins its workers onto another rank's cores, which is how a placement regression oversubscribes
+        # a CPU, so compare the gathered placements pairwise.
+        for left in range(len(placements)):
+            for right in range(left + 1, len(placements)):
+                shared = placements[left][1] & placements[right][1]
+                assert not shared, {"ranks": (left, right), "shared_worker_cpus": sorted(shared)}
+        # A rank may only use the CPUs of its own GPU's NUMA node, which also catches a planner that
+        # binds a rank to a remote node. Skipped when the launcher pinned the ranks (their affinity
+        # wins by design) or when the GPU/CPU topology is not readable.
+        rank_gpu_nodes = [None] * dist.get_world_size()
+        dist.all_gather_object(rank_gpu_nodes, current_gpu_numa_node())
+        host_nodes = numa_cpus_by_node()
+        rank_nodes = numa_cpus_by_node(set(original_cpus))
+        launcher_pinned = len(set(original_cpus)) < sum(len(cpus) for cpus in host_nodes.values())
+        if not launcher_pinned and all(node in rank_nodes for node in rank_gpu_nodes):
+            for rank, (pinned, used) in enumerate(placements):
+                remote = (pinned | used) - rank_nodes[rank_gpu_nodes[rank]]
+                assert not remote, {"rank": rank, "numa_node": rank_gpu_nodes[rank], "remote_cpus": sorted(remote)}
         if worker_affinity == "task":
-            remaining = set(original_cpus) - all_main
-            if worker_type == "physical":
-                remaining = {min(set(group) & remaining) for group in groups if set(group) & remaining}
-            assert all_used == remaining
+            # Round-robin dispatch must hand every worker mask to a task, in order, without skipping one.
+            # The masks are private state, and observing the dispatch index sequence is the only way to
+            # pin that specific regression, hence the deliberately narrow read here.
+            dispatched = [None] * dist.get_world_size()
+            dist.all_gather_object(dispatched, (len(declared_masks) if declared_masks else 0, dispatch_order))
+            for count, order in dispatched:
+                if not count:
+                    continue
+                expected_order = [index % count for index in range(len(order))]
+                assert order == expected_order, {
+                    "skipped_masks": sorted(set(range(count)) - set(order)),
+                    "dispatch_order": order
+                }
+            # A rank owns only the CPUs local to its GPU, so the ranks are not required to cover every
+            # NUMA node of the host -- they cannot when several GPUs share one node. Every node they do
+            # use must, however, be used completely. Expectations come from sysfs, so a planner that
+            # drops an eligible CPU cannot satisfy them by construction.
+            # Each dispatched task selects one mask, so `len(order)` is the number of tasks. A run with
+            # fewer tasks than worker masks never reaches the tail masks; only a run with enough tasks
+            # can check completeness. Counting tasks here (not kernel calls, which are per range) keeps
+            # a healthy short run from failing.
+            if all(count <= len(order) for count, order in dispatched if count):
+                busy = all_main | all_used
+                for node_id, node_cpus in numa_cpus_by_node(set(original_cpus)).items():
+                    node_groups = [set(group) & node_cpus for group in groups if set(group) & node_cpus]
+                    if not any(group & busy for group in node_groups):
+                        continue  # the job does not use this node at all
+                    # One physical core is covered by its worker representative (physical placement) or
+                    # by both of its SMT threads (logical placement).
+                    for group in node_groups:
+                        covered = group & busy
+                        if worker_type == "physical":
+                            assert covered, {"numa_node": node_id, "unused_core": sorted(group)}
+                        else:
+                            assert covered == group, {"numa_node": node_id, "unused_cpus": sorted(group - covered)}
         for want, got in zip(expected["losses"], actual["losses"]):
             assert torch.equal(got, want)
         for want, got in zip(expected["fp32_params"], actual["fp32_params"]):
