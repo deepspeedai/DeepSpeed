@@ -5,7 +5,7 @@
 
 import sys
 import torch
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from deepspeed.utils import z3_leaf_module, set_z3_leaf_module
 from deepspeed.runtime.utils import see_memory_usage
 from deepspeed.runtime.zero.utils import apply_to_tensors_only, is_zero_param
@@ -73,6 +73,9 @@ class ZeROOrderedDict(OrderedDict):
         if hasattr(param, "ds_status") and is_eager_forward:
             from deepspeed.compile.z3_eager_fallback import get_active_z3_eager_fallback, is_dynamo_guard_evaluation
             fallback = get_active_z3_eager_fallback()
+            if fallback is None and FWD_MODULE_STACK[-1] is not self._parent_module:
+                # Discover external dependencies independently of their current residency.
+                register_external_parameter(FWD_MODULE_STACK[-1], param)
             if (fallback is not None and param.ds_status == ZeroParamStatus.AVAILABLE
                     and not is_dynamo_guard_evaluation()):
                 fallback.record_param_access(param)
@@ -85,7 +88,6 @@ class ZeROOrderedDict(OrderedDict):
                     fallback.record_guard_suppressed_param(param)
                     return param
                 if fallback is None:
-                    register_external_parameter(FWD_MODULE_STACK[-1], param)
                     param.all_gather()
                 else:
                     param.all_gather()
@@ -164,6 +166,9 @@ class DeepSpeedZeRoOffload(object):
         self.module = module
         self.timers = timers
         self.zenflow = zenflow
+        if self.zenflow:
+            # Recompute retention owners do not imply that a parameter is in compute layout.
+            self._zenflow_compute_owners = {}
         self.dtype = list(module.parameters())[0].dtype
         self.dp_process_group = dp_process_group
         self.offload_device = None
@@ -239,6 +244,8 @@ class DeepSpeedZeRoOffload(object):
         """Partitioning Parameters that were not partitioned usually if parameters
         of modules whose input parameters do not require grad computation do not
         trigger post call and will therefore will remain unpartitioned"""
+        if self.zenflow:
+            self._reset_zenflow_compute_layout()
         self.get_param_coordinator().release_and_reset_all(self.module)
         for param in iter_params(self.module, recurse=True):
             if param.ds_status != ZeroParamStatus.NOT_AVAILABLE:
@@ -247,6 +254,8 @@ class DeepSpeedZeRoOffload(object):
     def release_backward_leftovers(self):
         """Release params of submodules whose post-backward hook never fired (e.g. modules
         fed a no-grad input). Cheap no-op when the backward stack is already empty."""
+        if self.zenflow:
+            self._reset_zenflow_compute_layout()
         self.get_param_coordinator().release_backward_leftovers()
 
     def get_param_coordinator(self):
@@ -279,6 +288,8 @@ class DeepSpeedZeRoOffload(object):
                      zero_quantized_nontrainable_weights=self.zero_quantized_nontrainable_weights)
 
     def destroy(self):
+        if self.zenflow:
+            self._reset_zenflow_compute_layout()
         self._remove_module_hooks()
         # setup_zero_stage3_hooks() pushed the top module onto this process-wide stack; without
         # popping it, every destroyed model (and the engine its hooks reference) stays alive.
@@ -525,6 +536,35 @@ class DeepSpeedZeRoOffload(object):
         self.backward_hooks.append(module.register_forward_pre_hook(_post_backward_module_hook))
 
     @torch.no_grad()
+    def _acquire_zenflow_compute_layout(self, sub_module):
+        for param in set(iter_params(sub_module, recurse=z3_leaf_module(sub_module))):
+            owners = self._zenflow_compute_owners.get(param)
+            if owners is None:
+                param.data = param.data.t() if len(param.ds_shape) != 1 else param.data
+                owners = Counter()
+                self._zenflow_compute_owners[param] = owners
+            owners[sub_module.ds_id] += 1
+
+    @torch.no_grad()
+    def _release_zenflow_compute_layout(self, sub_module):
+        for param in set(iter_params(sub_module, recurse=z3_leaf_module(sub_module))):
+            owners = self._zenflow_compute_owners.get(param)
+            if owners is None or not owners[sub_module.ds_id]:
+                continue
+            owners[sub_module.ds_id] -= 1
+            if not owners[sub_module.ds_id]:
+                del owners[sub_module.ds_id]
+            if not owners:
+                param.data = param.data.t() if len(param.ds_shape) != 1 else param.data
+                del self._zenflow_compute_owners[param]
+
+    @torch.no_grad()
+    def _reset_zenflow_compute_layout(self):
+        for param in self._zenflow_compute_owners:
+            param.data = param.data.t() if len(param.ds_shape) != 1 else param.data
+        self._zenflow_compute_owners.clear()
+
+    @torch.no_grad()
     def pre_sub_module_forward_function(self, sub_module):
         see_memory_usage(
             f"Before sub module forward function {sub_module.__class__.__name__} {sub_module.ds_id=} before fetch",
@@ -540,9 +580,7 @@ class DeepSpeedZeRoOffload(object):
         param_coordinator.fetch_sub_module(sub_module, forward=True)
 
         if self.zenflow:
-            params_to_fetch = set(iter_params(sub_module, recurse=z3_leaf_module(sub_module)))
-            for param in params_to_fetch:
-                param.data = param.data.t() if len(param.ds_shape) != 1 else param.data
+            self._acquire_zenflow_compute_layout(sub_module)
 
         see_memory_usage(
             f"Before sub module forward function {sub_module.__class__.__name__} {sub_module.ds_id=} after fetch",
@@ -555,9 +593,7 @@ class DeepSpeedZeRoOffload(object):
             force=False)
 
         if self.zenflow:
-            params_to_fetch = set(iter_params(sub_module, recurse=z3_leaf_module(sub_module)))
-            for param in params_to_fetch:
-                param.data = param.data.t() if len(param.ds_shape) != 1 else param.data
+            self._release_zenflow_compute_layout(sub_module)
 
         param_coordinator = self.get_param_coordinator()
         param_coordinator.release_sub_module(sub_module, forward=True)
@@ -579,9 +615,7 @@ class DeepSpeedZeRoOffload(object):
         param_coordinator.fetch_sub_module(sub_module, forward=False)
 
         if self.zenflow:
-            params_to_fetch = set(iter_params(sub_module, recurse=z3_leaf_module(sub_module)))
-            for param in params_to_fetch:
-                param.data = param.data.t() if len(param.ds_shape) != 1 else param.data
+            self._acquire_zenflow_compute_layout(sub_module)
 
         see_memory_usage(
             f"Before sub module backward function {sub_module.__class__.__name__} {sub_module.ds_id=} after fetch",
@@ -594,9 +628,7 @@ class DeepSpeedZeRoOffload(object):
             force=False)
 
         if self.zenflow:
-            params_to_fetch = set(iter_params(sub_module, recurse=z3_leaf_module(sub_module)))
-            for param in params_to_fetch:
-                param.data = param.data.t() if len(param.ds_shape) != 1 else param.data
+            self._release_zenflow_compute_layout(sub_module)
 
         self.get_param_coordinator().release_sub_module(sub_module, forward=False)
 
