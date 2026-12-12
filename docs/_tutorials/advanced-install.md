@@ -172,7 +172,7 @@ To pre-compile ops, list the GPU architectures to build for in `PYTORCH_ROCM_ARC
 DS_BUILD_OPS=1 PYTORCH_ROCM_ARCH="gfx942;gfx950" pip install --no-build-isolation deepspeed
 ```
 
-Ops that do not support ROCm are skipped; run `ds_report` afterwards to see which ops were installed. `async_io` needs the `libaio-dev` package, and is skipped without it. The kernels are compiled for one wavefront size, so build separately for CDNA GPUs (gfx9, 64-lane wavefronts) and RDNA GPUs (gfx10 and newer, 32-lane wavefronts). On a build machine without a GPU, also set `DS_ACCELERATOR=cuda`, since DeepSpeed otherwise detects the CPU accelerator.
+Ops that do not support ROCm are skipped; run `ds_report` afterwards to see which ops were installed. `async_io` needs the `libaio-dev` package, and is skipped without it. The kernels are compiled for one wavefront size, so build separately for CDNA GPUs (gfx9, 64-lane wavefronts) and RDNA GPUs (gfx10 and newer, 32-lane wavefronts). On a build machine without a GPU, also set `DS_ACCELERATOR=hip`, since DeepSpeed otherwise detects the CPU accelerator.
 
 ## CUDA version mismatch
 

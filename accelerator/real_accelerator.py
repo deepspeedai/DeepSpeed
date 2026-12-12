@@ -20,7 +20,7 @@ try:
 except ImportError as e:
     dsa2 = None
 
-SUPPORTED_ACCELERATOR_LIST = ['cuda', 'cpu', 'xpu', 'npu', 'mps', 'hpu', 'mlu', 'sdaa', 'supa', 'klxpu']
+SUPPORTED_ACCELERATOR_LIST = ['cuda', 'hip', 'cpu', 'xpu', 'npu', 'mps', 'hpu', 'mlu', 'sdaa', 'supa', 'klxpu']
 
 ds_accelerator = None
 
@@ -67,6 +67,13 @@ def get_accelerator():
                 raise ValueError(f"XPU_Accelerator requires PyTorch with XPU support: {e}")
         elif accelerator_name == "cpu":
             pass
+        elif accelerator_name == "hip":
+            try:
+                import torch
+                assert getattr(torch.version, 'hip', None) is not None, \
+                    "HIP_Accelerator requires the ROCm build of PyTorch (torch.version.hip)."
+            except (ImportError, AssertionError) as e:
+                raise ValueError(f"HIP_Accelerator requires PyTorch with ROCm support: {e}")
         elif accelerator_name == "npu":
             try:
                 import torch_npu  # noqa: F401 # type: ignore
@@ -196,6 +203,15 @@ def get_accelerator():
             try:
                 import torch
 
+                if (getattr(torch.version, 'hip', None) is not None and torch.cuda.device_count() > 0  #ignore-cuda
+                        and torch.cuda.is_available()):  #ignore-cuda
+                    accelerator_name = "hip"
+            except (RuntimeError, ImportError) as e:
+                pass
+        if accelerator_name is None:
+            try:
+                import torch
+
                 # Determine if we are on a GPU or x86 CPU with torch.
                 # "torch.cuda.is_available()" provides a stronger guarantee,     #ignore-cuda
                 # ensuring that we are free from CUDA initialization errors.
@@ -222,6 +238,10 @@ def get_accelerator():
         from .cuda_accelerator import CUDA_Accelerator
 
         ds_accelerator = CUDA_Accelerator()
+    elif accelerator_name == "hip":
+        from .hip_accelerator import HIP_Accelerator
+
+        ds_accelerator = HIP_Accelerator()
     elif accelerator_name == "cpu":
         from .cpu_accelerator import CPU_Accelerator
 
