@@ -242,23 +242,34 @@ class TestGroupedExpertsActivation:
                     dw_staging=MoeDeferredDwStaging(2, 4),
                     row_weights=torch.ones(4))
 
-    def test_empty_expert_grad_rows_are_cleared_without_copying_a_full_grad(self):
+    def test_empty_expert_grad_rows_are_zeroed(self):
         # grouped GEMM can leave a zero-token expert's weight gradient undefined. The guard must
-        # clear those rows in the grad it was given, and must return that same buffer when every
-        # expert received tokens instead of allocating a masked copy.
+        # zero those rows and leave the live rows untouched.
         weight = torch.arange(24, dtype=torch.float32).reshape(4, 2, 3).requires_grad_(True)
         guarded = _zero_empty_expert_grad(weight, torch.tensor([2, 0, 1, 3]))
         upstream = torch.ones_like(guarded)
         (grad, ) = torch.autograd.grad(guarded, weight, upstream)
-        assert grad.data_ptr() == upstream.data_ptr()
         assert grad[1].eq(0).all()
         assert grad[0].eq(1).all() and grad[2].eq(1).all() and grad[3].eq(1).all()
 
+        # All-live path: grad passes through unchanged.
         live = torch.arange(24, dtype=torch.float32).reshape(4, 2, 3).requires_grad_(True)
         live_out = _zero_empty_expert_grad(live, torch.tensor([1, 1, 1, 1]))
         live_upstream = torch.randn_like(live_out)
         (live_grad, ) = torch.autograd.grad(live_out, live, live_upstream)
-        assert live_grad.data_ptr() == live_upstream.data_ptr()
+        assert torch.equal(live_grad, live_upstream)
+
+    def test_empty_expert_grad_does_not_mutate_grad_output(self):
+        # Regression test for #9262: backward must not mutate the grad_output tensor
+        # in place, because autograd may share it across sibling branches.
+        weight = torch.arange(24, dtype=torch.float32).reshape(4, 2, 3).requires_grad_(True)
+        counts = torch.tensor([2, 0, 1, 3])
+        guarded = _zero_empty_expert_grad(weight, counts)
+        upstream = torch.ones_like(guarded)
+        upstream_clone = upstream.clone()
+        torch.autograd.grad(guarded, weight, upstream)
+        # upstream must be unmodified — the backward must not zero it in place.
+        assert torch.equal(upstream, upstream_clone), ("backward mutated grad_output in place (bug #9262)")
 
     @pytest.mark.parametrize("activation", tuple(EXPERT_ACTIVATIONS))
     def test_for_loop_matches_dense_reference(self, activation):
