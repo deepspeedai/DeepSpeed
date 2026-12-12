@@ -70,6 +70,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 import deepspeed.comm as dist
+from deepspeed.sequence._autosp_gather import _gather_sequence
 
 # Default image placeholder token ID used by LLaVA-style models.
 _DEFAULT_IMAGE_TOKEN_ID = -200
@@ -119,6 +120,7 @@ class ModalityFusionSPAdapter(nn.Module):
         visual_features:
             Raw visual features from the ViT encoder.
             Shape: ``[bs, local_visual_tokens, vit_hidden]``.
+            The projection must produce the same number of tokens on every SP rank.
         text_embeds:
             Full text token embeddings (not sharded yet).
             Shape: ``[bs, text_seq_len, lm_hidden]``.
@@ -135,9 +137,10 @@ class ModalityFusionSPAdapter(nn.Module):
         visual_embeds = self.projection(visual_features)  # [bs, local_v, lm_hidden]
 
         # 2. All-gather visual slices from all SP ranks
-        parts = [torch.zeros_like(visual_embeds) for _ in range(self.world_size)]
-        dist.all_gather(parts, visual_embeds.contiguous(), group=self.process_group)
-        full_visual = torch.cat(parts, dim=1)  # [bs, total_visual_tokens, lm_hidden]
+        rank = dist.get_rank(self.process_group)
+        local_visual_len = visual_embeds.shape[1]
+        lengths = (local_visual_len, ) * self.world_size
+        full_visual = _gather_sequence(visual_embeds, self.process_group, lengths, rank * local_visual_len)
 
         # 3. Splice visual tokens into text embedding sequence
         fused = self._splice_visual_into_text(text_embeds, full_visual, input_ids)  # [bs, fused_len, lm_hidden]
@@ -148,7 +151,6 @@ class ModalityFusionSPAdapter(nn.Module):
         if pad > 0:
             fused = F.pad(fused, (0, 0, 0, pad))
 
-        rank = dist.get_rank(self.process_group)
         local_len = fused.shape[1] // self.world_size
         return fused[:, rank * local_len:(rank + 1) * local_len, :].contiguous()
 
@@ -304,6 +306,7 @@ class Qwen2VLFusionAdapter(nn.Module):
         visual_features:
             Raw visual features from the ViT encoder.
             Shape: ``[bs, local_visual_tokens, vit_hidden]``.
+            The projection must produce the same number of tokens on every SP rank.
         text_embeds:
             Full text token embeddings (not sharded yet).
             Shape: ``[bs, text_seq_len, lm_hidden]``.
@@ -320,9 +323,10 @@ class Qwen2VLFusionAdapter(nn.Module):
         visual_embeds = self.projection(visual_features)  # [bs, local_v, lm_hidden]
 
         # 2. All-gather visual slices from all SP ranks.
-        parts = [torch.zeros_like(visual_embeds) for _ in range(self.world_size)]
-        dist.all_gather(parts, visual_embeds.contiguous(), group=self.process_group)
-        full_visual = torch.cat(parts, dim=1)  # [bs, total_visual_tokens, lm_hidden]
+        rank = dist.get_rank(self.process_group)
+        local_visual_len = visual_embeds.shape[1]
+        lengths = (local_visual_len, ) * self.world_size
+        full_visual = _gather_sequence(visual_embeds, self.process_group, lengths, rank * local_visual_len)
 
         # 3. Replace placeholder positions in text with visual tokens (length-preserving).
         fused = self._splice_visual_into_text(text_embeds, full_visual, input_ids)
@@ -333,7 +337,6 @@ class Qwen2VLFusionAdapter(nn.Module):
         if pad > 0:
             fused = F.pad(fused, (0, 0, 0, pad))
 
-        rank = dist.get_rank(self.process_group)
         local_len = fused.shape[1] // self.world_size
         return fused[:, rank * local_len:(rank + 1) * local_len, :].contiguous()
 
