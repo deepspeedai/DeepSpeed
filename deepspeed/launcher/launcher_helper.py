@@ -101,7 +101,9 @@ def main(args=None):
     logger.info(f"launcher_helper cmd = {' '.join(cmd)}")
 
     result = subprocess.Popen(cmd, env=env, close_fds=False)
-    result.wait()
+    returncode = result.wait()
+    if returncode != 0:
+        sys.exit(returncode)
 
 
 if __name__ == "__main__":
