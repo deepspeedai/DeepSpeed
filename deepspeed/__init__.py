@@ -38,6 +38,13 @@ def __getattr__(name):
     if name == "HAS_TRITON":
         globals()["HAS_TRITON"] = _has_triton()
         return globals()["HAS_TRITON"]
+    # HAS_HELION mirrors HAS_TRITON for the optional Helion backend (ops/helion_ops).
+    # Unlike Triton ops, the Helion path is enabled by design on ROCm (AMD-first) and
+    # everywhere Helion is importable; assigning deepspeed.HAS_HELION = False turns it off.
+    if name == "HAS_HELION":
+        from .ops.helion_ops._helion import is_helion_available
+        globals()["HAS_HELION"] = is_helion_available()
+        return globals()["HAS_HELION"]
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
