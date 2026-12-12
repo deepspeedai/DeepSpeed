@@ -49,6 +49,7 @@ from deepspeed.checkpoint.constants import (
     EP_NUM_EXPERTS,
     OPTIMIZER_STATE_DICT,
     FP32_FLAT_GROUPS,
+    FP32_SUBGROUP_LAYOUT,
     PARAM,
     PARTITION_COUNT,
     ZERO_STAGE,
@@ -3837,6 +3838,7 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
             for fp32_param in backup_state_params:
                 del self.optimizer.state[fp32_param]
         state_dict[FP32_FLAT_GROUPS] = self.fp32_partitioned_groups_flat
+        state_dict[FP32_SUBGROUP_LAYOUT] = self._fp32_subgroup_layout()
         self._clear_fp32_optimizer_param_groups()
 
         return state_dict
@@ -3928,12 +3930,24 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
                     self.optimizer_swapper.release_swap_buffers(parameter=fp32_partition)
                     fp32_partition.grad = None
 
+    def _fp32_subgroup_layout(self):
+        # Subgroups are usually filled to the same size, so sizes alone cannot tell two of them apart.
+        return [[(self.param_names[param], param.ds_tensor.ds_numel) for param in sub_group]
+                for sub_group in self.fp16_groups]
+
     def load_module_only_nvme_checkpoint(self, state_dict, checkpoint_swap_folder):
         from shutil import copyfile
 
         saved_groups = state_dict[FP32_FLAT_GROUPS]
         if len(saved_groups) != len(self.fp32_partitioned_groups_flat):
             raise RuntimeError("NVMe module-only checkpoint load requires matching optimizer subgroups")
+        # Checkpoints written before the layout was recorded keep the size checks below.
+        saved_layout = state_dict.get(FP32_SUBGROUP_LAYOUT)
+        if saved_layout is not None:
+            for sub_group_id, (current, saved) in enumerate(zip(self._fp32_subgroup_layout(), saved_layout)):
+                if current != saved:
+                    raise RuntimeError(f"NVMe module-only checkpoint load requires matching optimizer subgroup "
+                                       f"layout: subgroup {sub_group_id} holds different parameters")
         # The engine has matched the ordered parameter names and shapes. IDs address each engine's own swap files.
         source_paths = {}
         for sub_group_id, (current, saved) in enumerate(zip(self.fp32_partitioned_groups_flat, saved_groups)):
