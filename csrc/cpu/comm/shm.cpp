@@ -414,6 +414,9 @@ void parallel_memcpy(void* to, void* from, size_t n_bytes)
 #if TARGET_RISCV
     size_t vl = __riscv_vsetvl_e8m1(n_bytes);
     vector_length_in_bytes = vl;
+#elif TARGET_ARM
+    // VLOAD_U8/VSTORE_U8 move 16 bytes; the bf16 and fp16 reducers leave 8 here.
+    vector_length_in_bytes = 16;
 #endif
     auto aligned_bytes = n_bytes - (n_bytes % vector_length_in_bytes);
     // process aligned part
