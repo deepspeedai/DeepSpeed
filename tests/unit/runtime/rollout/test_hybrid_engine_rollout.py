@@ -276,6 +276,33 @@ def test_disable_autocast_weight_cache_restores_previous_setting(monkeypatch):
     assert state[0] is True
 
 
+def test_graph_signature_distinguishes_recycled_segki_storage():
+    from deepspeed.module_inject.segment_ki import _register_refresh
+
+    module = torch.nn.Linear(2, 2, bias=False)
+    module.config = PretrainedConfig()
+    rollout = HybridEngineRollout(SimpleNamespace(module=module), _make_tokenizer())
+    # Another rollout can install kernels that read derived weights.
+    _register_refresh(module, lambda _: None)
+    memory = bytearray(16)
+
+    def weight():
+        # Separate storage owners over the same bytes simulate allocator reuse.
+        return torch.frombuffer(memory, dtype=torch.float32).view(2, 2)
+
+    def signature():
+        return rollout._graph_signature(module, 1, 8, torch.device("cpu"), torch.float32)
+
+    module.weight.data = weight()
+    original = signature()
+    address = module.weight.data_ptr()
+    module.weight.data = module.weight.detach().view_as(module.weight)
+    assert signature() == original
+    module.weight.data = weight()
+    assert module.weight.data_ptr() == address
+    assert signature() != original
+
+
 def test_graph_signature_tracks_inference_mode_attention_and_segki_backend(monkeypatch):
     from deepspeed.module_inject import segment_ki
     # segki_refresh below advances the process-wide generation; keep it from leaking into other tests.
