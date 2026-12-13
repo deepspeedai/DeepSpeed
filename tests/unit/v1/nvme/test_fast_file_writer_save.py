@@ -107,13 +107,15 @@ def _check_plan_in_windows(obj, window, piece):
     assert bytes(out) == _reference(obj)
 
 
-# Plan reads the layout of a zip file from torch.save(..., skip_data); a torch without it uses the stream path, which
-# test_save_without_the_zip_plan_is_byte_identical covers.
-needs_skip_data = pytest.mark.skipif(not hasattr(torch.serialization, "skip_data"),
-                                     reason="needs torch.serialization.skip_data")
+# Plan needs torch.serialization.skip_data and a torch.save that installs its persistent_id on a subclass of
+# pickle_module.Pickler, as torch 2.6 and later do, so the self-check must pass there. Where it fails, save takes the
+# stream path, which test_save_without_the_zip_plan_is_byte_identical covers, and the tests of the plan are skipped.
+expects_zip_plan = pytest.mark.skipif(not required_torch_version(min_version=2.6), reason="needs torch 2.6 or later")
+needs_zip_plan = pytest.mark.skipif(not fast_file_writer._zip_plan_works(),
+                                    reason="the zip plan does not work with this torch")
 
 
-@needs_skip_data
+@expects_zip_plan
 def test_selfcheck():
     assert plan_selfcheck()
 
@@ -126,7 +128,7 @@ def test_crc32_combine(a_len, b_len):
     assert crc32_combine(zlib.crc32(a), zlib.crc32(b), len(b)) == zlib.crc32(a + b)
 
 
-@needs_skip_data
+@needs_zip_plan
 @pytest.mark.parametrize("piece", [1 << 26, 1000])
 @pytest.mark.parametrize("window", [97, 4096, 12345, 1 << 30])
 @pytest.mark.parametrize("name", list(_objects()))
@@ -264,6 +266,7 @@ class _FailingWrites:
 
 
 @pytest.mark.sequential
+@needs_zip_plan
 def test_save_raises_when_a_write_fails(tmp_path):
     aio = _handle()
     pinned = aio.new_cpu_locked_tensor(8 * aio.get_alignment(), torch.empty(0, dtype=torch.uint8))
@@ -374,7 +377,7 @@ def test_factory_writers_save(tmp_path, monkeypatch, writer_type, zip_serializat
         assert path.read_bytes() == _reference(obj, zip_serialization)
 
 
-@needs_skip_data  # without the zip plan ``save`` takes the stream path, which ignores ``source``
+@needs_zip_plan  # without the zip plan ``save`` takes the stream path, which ignores ``source``
 @pytest.mark.sequential
 @pytest.mark.parametrize("pinned_units", [2, 6])
 def test_save_reads_tensors_of_a_mapped_file_from_the_file(tmp_path, pinned_units):
@@ -417,6 +420,8 @@ def test_reader_read_ranges_and_tensors(tmp_path):
     assert torch.equal(copy, data)
     assert reader.read_tensors([torch.arange(5)], str(path)) == [None]
     reader.close()
+
+
 @pytest.mark.skipif(get_accelerator().device_name() != "cuda", reason="FastFileWriter needs CUDA pinned memory")
 @pytest.mark.skipif(not AsyncIOBuilder().is_compatible(), reason="needs the async_io op")
 @pytest.mark.parametrize("zero_stage", [0, 2])
