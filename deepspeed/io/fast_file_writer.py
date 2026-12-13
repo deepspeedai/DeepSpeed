@@ -89,11 +89,11 @@ class FastFileWriter(BaseFileWriter):
         it falls back to the stream path (``use_zipfile=False``, a GDS device buffer, a torch without ``skip_data``, or
         an object the plan cannot lay out), the file is complete only after ``close``, as with
         ``torch.save(obj, writer)``."""
-        if not use_zipfile or self._pinned_tensor.device.type != 'cpu':
-            return super(FastFileWriter, self).save(obj, use_zipfile)
         if self._stats[WRITE_BYTES_KEY] != 0:
             raise RuntimeError(
                 f'FastFileWriter.save needs an empty file; {self._stats[WRITE_BYTES_KEY]} bytes already written')
+        if not use_zipfile or self._pinned_tensor.device.type != 'cpu':
+            return super(FastFileWriter, self).save(obj, use_zipfile)
         plan = None
         if _zip_plan_works():
             try:
