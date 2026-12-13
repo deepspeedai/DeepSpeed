@@ -9,12 +9,13 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
+from deepspeed.utils import logger
 from .constants import *
 from .base_file_writer import BaseFileWriter
 from .single_io_buffer import Single_IO_Buffer
 from .double_io_buffer import Double_IO_Buffer
 
-from .utils import (tensor_to_bytes, bytes_to_tensor)
+from .utils import tensor_to_bytes, bytes_to_tensor
 from .zip_plan import PIECE_BYTES, Plan, plan_selfcheck
 
 _selfcheck = None
@@ -99,11 +100,11 @@ class FastFileWriter(BaseFileWriter):
             try:
                 plan = Plan(obj, piece=self._piece_bytes())
             except ValueError as e:
-                print(f'[FastFileWriter] {self._file_path} is saved through the stream path: {e}', flush=True)
+                logger.warning(f'[FastFileWriter] {self._file_path} is saved through the stream path, without the '
+                               f'zip fast path: {e}')
         else:
-            print(
-                f'[FastFileWriter] zip self-check failed for torch {torch.__version__}; saving through the stream path',
-                flush=True)
+            logger.warning(f'[FastFileWriter] the zip self-check failed for torch {torch.__version__}; saving through '
+                           'the stream path, without the zip fast path')
         if plan is None:
             return super(FastFileWriter, self).save(obj, use_zipfile)
         self._save_plan(plan)
