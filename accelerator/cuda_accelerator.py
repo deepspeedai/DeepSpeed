@@ -381,13 +381,11 @@ class CUDA_Accelerator(DeepSpeedAccelerator):
         torch.cuda.check_error(result)
 
     def op_builder_dir(self):
-        try:
-            # is op_builder from deepspeed or a 3p version? this should only succeed if it's deepspeed
-            # if successful this also means we're doing a local install and not JIT compile path
-            from op_builder import __deepspeed__  # noqa: F401 # type: ignore
-            return "op_builder"
-        except ImportError:
+        # Use the op_builder package that sits next to this module: the top-level one when setup.py loads the source
+        # tree, deepspeed.ops.op_builder at runtime. Mixing them gives a process two copies of each builder and cache.
+        if __name__.startswith("deepspeed."):
             return "deepspeed.ops.op_builder"
+        return "op_builder"
 
     # dict that holds class name <--> class type mapping i.e.
     # 'FusedAdamBuilder': <class 'op_builder.fused_adam.FusedAdamBuilder'>

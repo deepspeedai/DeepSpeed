@@ -228,12 +228,11 @@ class SUPA_Accelerator(DeepSpeedAccelerator):
         return device_str.startswith('supa:')
 
     def op_builder_dir(self):
-        try:
-            # Local install: op_builder is a top-level package
-            from op_builder import __deepspeed__  # noqa: F401 # type: ignore
-            return "op_builder.supa"
-        except ImportError:
+        # Use the op_builder package that sits next to this module: the top-level one when setup.py loads the source
+        # tree, deepspeed.ops.op_builder at runtime. Mixing them gives a process two copies of each builder and cache.
+        if __name__.startswith("deepspeed."):
             return "deepspeed.ops.op_builder.supa"
+        return "op_builder.supa"
 
     # dict that holds class name <--> class type mapping i.e.
     # 'FusedAdamBuilder': <class 'op_builder.supa.fused_adam.FusedAdamBuilder'>

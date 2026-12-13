@@ -447,13 +447,11 @@ class CPU_Accelerator(DeepSpeedAccelerator):
         return tensor.new_empty(shape)
 
     def op_builder_dir(self):
-        try:
-            # is op_builder from deepspeed or a 3p version? this should only succeed if it's deepspeed
-            # if successful this also means we're doing a local install and not JIT compile path
-            from op_builder import __deepspeed__  # noqa: F401 # type: ignore
-            return "op_builder.cpu"
-        except ImportError:
+        # Use the op_builder package that sits next to this module: the top-level one when setup.py loads the source
+        # tree, deepspeed.ops.op_builder at runtime. Mixing them gives a process two copies of each builder and cache.
+        if __name__.startswith("deepspeed."):
             return "deepspeed.ops.op_builder.cpu"
+        return "op_builder.cpu"
 
     def on_accelerator(self, tensor):
         device_str = str(tensor.device)
@@ -471,13 +469,11 @@ class CPU_Accelerator(DeepSpeedAccelerator):
 
     # return an op builder class, name specified by class_name
     def get_op_builder(self, class_name):
-        try:
-            # is op_builder from deepspeed or a 3p version? this should only succeed if it's deepspeed
-            # if successful this also means we're doing a local install and not JIT compile path
-            from op_builder import __deepspeed__  # noqa: F401 # type: ignore
-            from op_builder.cpu import AsyncIOBuilder, CCLCommBuilder, ShareMemCommBuilder, FusedAdamBuilder, CPUAdamBuilder, CPUAdagradBuilder, CPULionBuilder, ReflowCPUAdamBuilder, ReflowCPULionBuilder, PinMemoryBuilder, NotImplementedBuilder
-        except ImportError:
+        # The same package pairing as op_builder_dir().
+        if __name__.startswith("deepspeed."):
             from deepspeed.ops.op_builder.cpu import AsyncIOBuilder, CCLCommBuilder, ShareMemCommBuilder, FusedAdamBuilder, CPUAdamBuilder, CPUAdagradBuilder, CPULionBuilder, ReflowCPUAdamBuilder, ReflowCPULionBuilder, PinMemoryBuilder, NotImplementedBuilder
+        else:
+            from op_builder.cpu import AsyncIOBuilder, CCLCommBuilder, ShareMemCommBuilder, FusedAdamBuilder, CPUAdamBuilder, CPUAdagradBuilder, CPULionBuilder, ReflowCPUAdamBuilder, ReflowCPULionBuilder, PinMemoryBuilder, NotImplementedBuilder
 
         if class_name == "CCLCommBuilder":
             return CCLCommBuilder
