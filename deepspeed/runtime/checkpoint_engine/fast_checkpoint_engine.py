@@ -20,6 +20,7 @@ class FastCheckpointEngine(CheckpointEngine):
         self.name = 'FastCheckpointEngine'
         self.serialization_enabled = config_params.checkpoint_config[CHECKPOINT_SERIALIZATION]
         self.optimize_dp_state = optimize_dp_state
+        self._model_states = dp_writer_config is not None and dp_writer_config.model_states
         if dp_writer_config is None:
             self._writer = None
         else:
@@ -47,4 +48,5 @@ class FastCheckpointEngine(CheckpointEngine):
         return True
 
     def is_data_parallel_writer(self, dp_rank):
-        return self._writer is not None
+        # A rank may hold a writer only for its own ZeRO state; the model and expert files are written by the others.
+        return self._writer is not None and self._model_states

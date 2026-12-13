@@ -16,6 +16,9 @@ class DataParallelWriterConfig(object):
     global_rank: int
     local_rank: int
     pure_dp: bool
+    # False for a rank that writes only its own ZeRO state: the files of the model and the experts belong to the
+    # ranks the writer assignment selected.
+    model_states: bool = True
 
 
 class DataParallelWriterFactory(object):
@@ -39,16 +42,17 @@ class DataParallelWriterFactory(object):
             writer_config = self._get_data_parallel_config()
 
         if writer_config is None and zero_stage >= ZeroStageEnum.optimizer_states:
-            return self._create_config(1, 0)
+            return self._create_config(1, 0, model_states=False)
 
         return writer_config
 
-    def _create_config(self, world_size, rank):
+    def _create_config(self, world_size, rank, model_states=True):
         return DataParallelWriterConfig(world_size=world_size,
                                         rank=rank,
                                         global_rank=self._uni_parallel_info.global_rank,
                                         local_rank=self._uni_parallel_info.local_rank,
-                                        pure_dp=self._uni_parallel_info.pure_dp)
+                                        pure_dp=self._uni_parallel_info.pure_dp,
+                                        model_states=model_states)
 
     def _get_expert_data_parallel_config(self):
         ep_info = self._uni_parallel_info.ep_info

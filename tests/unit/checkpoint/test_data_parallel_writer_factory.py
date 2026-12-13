@@ -46,3 +46,13 @@ def test_data_parallel_unset_with_mpu_follows_the_mpu_data_parallel_rank(dp_rank
     factory = DataParallelWriterFactory(_parallel_info(global_rank=2 * dp_rank, mpu_info=mpu_info), None)
     config = factory.create_config(ZeroStageEnum.disabled, has_moe_layers=False)
     assert (config is not None) == (dp_rank == 0)
+
+
+@pytest.mark.parametrize("zero_stage", [ZeroStageEnum.optimizer_states, ZeroStageEnum.gradients])
+@pytest.mark.parametrize("global_rank", [0, 1, 3])
+def test_data_parallel_unset_with_zero_1_2_writes_the_model_states_from_rank_0_only(zero_stage, global_rank):
+    """Every rank writes its own ZeRO shard, but only rank 0 writes the model states."""
+    factory = DataParallelWriterFactory(_parallel_info(global_rank), None)
+    config = factory.create_config(zero_stage, has_moe_layers=False)
+    assert (config.world_size, config.rank) == (1, 0)
+    assert config.model_states == (global_rank == 0)

@@ -82,6 +82,7 @@ class DecoupledCheckpointEngine(CheckpointEngine):
         super().__init__(config_params)
         self.name = ENGINE_NAME
         self.dp_writer_config = dp_writer_config
+        self._model_states = dp_writer_config is not None and dp_writer_config.model_states
         self.commit_info = None
         self.checkpoint_size = CheckpointSize()
         self.global_rank = dist.get_rank()
@@ -235,4 +236,5 @@ class DecoupledCheckpointEngine(CheckpointEngine):
             self.save_queue = None
 
     def is_data_parallel_writer(self, dp_rank):
-        return self.ckpt_process is not None
+        # A rank may hold a writer only for its own ZeRO state; the model and expert files are written by the others.
+        return self.ckpt_process is not None and self._model_states
