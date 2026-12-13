@@ -88,6 +88,9 @@ def _objects():
             "n": _PickledByTorchSave(torch.arange(1000, dtype=torch.float32)),
             "t": torch.ones(10)
         },
+        "quantized": {
+            "q": torch.quantize_per_tensor(torch.arange(100, dtype=torch.float32) / 10, 0.1, 3, torch.qint8)
+        },
     }
 
 
