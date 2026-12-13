@@ -68,6 +68,23 @@ def test_bf16_hp_grad_update_uses_folded_correction_before_hp_buffer(monkeypatch
     torch.testing.assert_close(hp_grad, torch.full((2, ), 2.0))
     assert optimizer.fp32_groups_has_gradients[0][0] is True
     assert lp.ds_autoep_folding_grad_corrected is True
+    torch.testing.assert_close(lp.grad, torch.full_like(lp.grad, 2.0))
+
+
+def test_bf16_hp_grad_update_does_not_write_back_skipped_correction():
+    lp = torch.nn.Parameter(torch.ones(2, dtype=torch.bfloat16))
+    lp.model_parallel = True
+    lp.grad = torch.full_like(lp, 4.0)
+    hp_grad = torch.zeros(2, dtype=torch.float32)
+    optimizer = _bf16_optimizer_stub(lp, hp_grad)
+    original_version = lp.grad._version
+
+    optimizer._update_hp_grad(lp, group_idx=0, param_idx=0, clear_lp_grads=False)
+
+    torch.testing.assert_close(hp_grad, torch.full_like(hp_grad, 4.0))
+    torch.testing.assert_close(lp.grad, torch.full_like(lp.grad, 4.0))
+    assert lp.grad._version == original_version
+    assert not is_autoep_folding_gradient_corrected(lp)
 
 
 @pytest.mark.parametrize("micro_batches", [1, 2])
@@ -84,11 +101,13 @@ def test_bf16_immediate_grad_update_corrects_every_consumed_gradient(monkeypatch
         expected = 0.0
         for micro_batch in range(micro_batches):
             value = 6.0 + 2 * step + 2 * micro_batch
-            lp.grad = torch.full((2, ), value, dtype=torch.bfloat16)
+            original_grad = torch.full((2, ), value, dtype=torch.bfloat16)
+            lp.grad = original_grad
             optimizer.accumulate_hp_grads_and_remove_lp(lp, group_idx=0, param_idx=0)
             expected += value / 2
             torch.testing.assert_close(hp_grad, torch.full_like(hp_grad, expected))
             assert lp.grad is None
+            torch.testing.assert_close(original_grad, torch.full_like(original_grad, value))
             # A consumed gradient must not mark the next micro-batch or step as already corrected.
             assert not is_autoep_folding_gradient_corrected(lp)
         hp_grad.zero_()
