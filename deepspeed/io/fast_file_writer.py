@@ -59,7 +59,8 @@ class FastFileWriter(BaseFileWriter):
 
     def __init__(self, file_path, config, num_threads=None):
         super(FastFileWriter, self).__init__(file_path)
-        self._aio_fd = os.open(self._file_path, flags=os.O_DIRECT | os.O_CREAT | os.O_WRONLY)
+        # The writer owns the whole file: an earlier, longer file must not leave a tail after the new bytes.
+        self._aio_fd = os.open(self._file_path, flags=os.O_DIRECT | os.O_CREAT | os.O_TRUNC | os.O_WRONLY)
         self._dnvme_handle = config.dnvme_handle
         self._file_offset = 0
         io_buffer_type = Double_IO_Buffer if config.double_buffer else Single_IO_Buffer
