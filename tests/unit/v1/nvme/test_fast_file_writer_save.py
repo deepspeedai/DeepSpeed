@@ -47,6 +47,22 @@ def _reference(obj, zip_serialization=True):
     return stream.getvalue()
 
 
+def _from_torch_save(data):
+    return _PickledByTorchSave(torch.load(io.BytesIO(data)))
+
+
+class _PickledByTorchSave:
+    """Pickles as the output of a nested ``torch.save``, as some objects' ``__reduce__`` does."""
+
+    def __init__(self, tensor):
+        self.tensor = tensor
+
+    def __reduce__(self):
+        stream = io.BytesIO()
+        torch.save(self.tensor, stream)
+        return _from_torch_save, (stream.getvalue(), )
+
+
 def _objects():
     base = torch.arange(300001, dtype=torch.float32)
     return {
@@ -67,6 +83,10 @@ def _objects():
         "no_tensor": {
             "step": 3,
             "name": "x"
+        },
+        "nested_save": {
+            "n": _PickledByTorchSave(torch.arange(1000, dtype=torch.float32)),
+            "t": torch.ones(10)
         },
     }
 

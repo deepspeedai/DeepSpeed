@@ -18,6 +18,7 @@ Nothing is guessed at run time: ``Plan`` raises ``ValueError`` if the zip is not
 """
 
 import bisect
+import contextlib
 import functools
 import pickle
 import struct
@@ -248,12 +249,17 @@ class _SparseSink:
             out[a - lo:b - lo] = np.frombuffer(run, np.uint8, b - a, a - s)
 
 
-def _recording_pickle(found):
+def _recording_pickle(found, pickled):
     """A ``pickle_module`` for ``torch.save`` that records which storage each persistent id ``('storage', type, key,
-    ...)`` stands for. ``torch`` subclasses ``pickle_module.Pickler`` to install its ``persistent_id``; wrapping that
-    subclass's method leaves the pickle itself as ``torch.save`` makes it."""
+    ...)`` stands for, and calls ``pickled()`` once the pickle is made, before ``torch`` writes the tensor records.
+    ``torch`` subclasses ``pickle_module.Pickler`` to install its ``persistent_id``; wrapping that subclass's method
+    leaves the pickle itself as ``torch.save`` makes it."""
 
     class Pickler(pickle.Pickler):
+
+        def dump(self, obj):
+            super().dump(obj)
+            pickled()
 
         def __init_subclass__(cls, **kwargs):
             super().__init_subclass__(**kwargs)
@@ -311,8 +317,11 @@ class Plan:
         self.piece = piece
         found = {}
         sink = _SparseSink()
-        with torch.serialization.skip_data():
-            torch.save(obj, sink, pickle_module=_recording_pickle(found))
+        # The data is skipped only once the pickle is made: a torch.save made while pickling (by an object's
+        # __reduce__, say) puts its whole output, data included, in the pickle.
+        with contextlib.ExitStack() as stack:
+            skip_data = functools.partial(stack.enter_context, torch.serialization.skip_data())
+            torch.save(obj, sink, pickle_module=_recording_pickle(found, skip_data))
         entries = central_directory(sink, sink.end)
         self.sink, self.n = sink, sink.end
         n = self.n
