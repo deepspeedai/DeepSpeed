@@ -162,6 +162,108 @@ def test_zero12_consolidation_uses_expert_file_fallback_for_missing_master_rank(
     assert torch.equal(_load_consolidated(output_dir, param_name)[PARAM], expected)
 
 
+def test_zero12_fallback_is_not_needed_when_a_rank_holds_the_whole_weight_and_its_peers_are_empty(tmp_path):
+    # With two data-parallel ranks per EP group ZeRO-1/2 can put a whole weight in one partition, so the group's other
+    # rank has no fragment file. The master is complete; per-expert files must not stand in for it.
+    param_name = "layer.experts.w1"
+    full = torch.arange(8, dtype=torch.float32).view(4, 2) + 10
+    fragments_dir = str(tmp_path / "fragments")
+    _write_zero12_fragments(fragments_dir, param_name, {0: full[:2], 1: full[2:]})  # dp ranks 2 and 3 are empty
+    info = {param_name: {'num_experts': 4, 'num_local_experts': 2, 'ep_size': 2, 'expert_placement': None}}
+    slice_shapes = {param_name: (2, 2)}
+
+    assert get_autoep_zero12_fp32_fallback_param_names(fragments_dir, info, slice_shapes, 4, False) == set()
+
+    consolidate_autoep_zero12_expert_states(fragments_dir, str(tmp_path / "output"), info, slice_shapes, 4, 1, False)
+    assert torch.equal(_load_consolidated(str(tmp_path / "output"), param_name)[PARAM], full)
+
+    os.remove(_zero12_fragment_path(fragments_dir, param_name, "fp32", 1))  # now EP rank 1 has no master at all
+    assert get_autoep_zero12_fp32_fallback_param_names(fragments_dir, info, slice_shapes, 4, False) == {param_name}
+
+
+def test_zero12_fallback_counts_the_elements_of_pointer_file_fragments(tmp_path, monkeypatch):
+    # The DeepNVMe extract leaves fp32 fragments in the ZeRO shards and writes pointer files in their place.
+    param_name = "layer.experts.w1"
+    shard = tmp_path / "zero_pp_rank_0_mp_rank_00_optim_states.pt"
+    shard.write_bytes(bytes(64))
+    fragments_dir = str(tmp_path / "fragments")
+    info = {param_name: {'num_experts': 4, 'num_local_experts': 2, 'ep_size': 2, 'expert_placement': None}}
+    slice_shapes = {param_name: (2, 2)}  # 4 elements per EP rank
+    monkeypatch.setattr(aio_io, "enabled", lambda: True)
+
+    # Each EP rank's group is two ranks: rank 0 holds EP rank 0's whole weight, rank 1 and 3 each half of EP rank 1's.
+    aio_io.write_pointers(str(shard), [(0, 16, _zero12_fragment_path(fragments_dir, param_name, "fp32", 0))])
+    aio_io.write_pointers(str(shard), [(16, 8, _zero12_fragment_path(fragments_dir, param_name, "fp32", 1)),
+                                       (24, 8, _zero12_fragment_path(fragments_dir, param_name, "fp32", 3))])
+    assert get_autoep_zero12_fp32_fallback_param_names(fragments_dir, info, slice_shapes, 4, False) == set()
+
+    aio_io.write_pointers(str(shard), [(24, 4, _zero12_fragment_path(fragments_dir, param_name, "fp32", 3))])  # short
+    assert get_autoep_zero12_fp32_fallback_param_names(fragments_dir, info, slice_shapes, 4, False) == {param_name}
+
+
+def test_zero12_fallback_names_report_a_malformed_fragment(tmp_path):
+    param_name = "layer.experts.w1"
+    fragments_dir = str(tmp_path / "fragments")
+    _write_zero12_fragments(fragments_dir, param_name, {0: torch.zeros(4), 1: torch.zeros(4)})
+    torch.save({"not": "a tensor"}, _zero12_fragment_path(fragments_dir, param_name, "fp32", 1))
+    info = {param_name: {'num_experts': 4, 'num_local_experts': 2, 'ep_size': 2, 'expert_placement': None}}
+
+    with pytest.raises(RuntimeError, match="is not a tensor"):
+        get_autoep_zero12_fp32_fallback_param_names(fragments_dir, info, {param_name: (2, 2)}, 2, False)
+
+
+@pytest.mark.parametrize("dtype, loads", [(torch.float32, True), (torch.bfloat16, False)])
+def test_expert_file_fallback_never_replaces_fp32_masters_with_lower_precision_weights(tmp_path, dtype, loads):
+    checkpoint_dir = tmp_path / "checkpoint"
+    output_dir = tmp_path / "output"
+    checkpoint_dir.mkdir()
+    for expert_id in range(2):
+        state = {
+            f"layer.experts.{weight}.{expert_id}": torch.full((2, 2), expert_id, dtype=dtype)
+            for weight in ("w1", "w2", "w3")
+        }
+        torch.save(state, checkpoint_dir / f"layer_0_expert_{expert_id}_mp_rank_00_model_states.pt")
+    layers = [{"moe_layer_id": 0, "num_experts": 2, "expert_key_prefix": "layer.experts"}]
+
+    def consolidate():
+        consolidate_autoep_expert_files(str(checkpoint_dir),
+                                        str(output_dir),
+                                        layers,
+                                        fp32_fallback_param_names={"layer.experts.w1"},
+                                        fp32_fallback_dir=str(tmp_path / "fallback"))
+
+    if loads:
+        consolidate()
+        assert (tmp_path / "fallback" / "layer.experts.w1" / "fp32.pt").exists()
+    else:
+        # The message names the reason (precision), which a different correct guard would also give.
+        with pytest.raises(RuntimeError, match="cannot replace fp32 masters"):
+            consolidate()
+        assert not (tmp_path / "fallback" / "layer.experts.w1" / "fp32.pt").exists()
+
+
+def test_expert_file_consolidation_without_fallback_ignores_the_precision_of_expert_files(tmp_path):
+    # Weights whose fp32 masters are complete are not stacked, so their bf16 files are only key-checked.
+    checkpoint_dir = tmp_path / "checkpoint"
+    checkpoint_dir.mkdir()
+    for expert_id in range(2):
+        state = {
+            f"layer.experts.{weight}.{expert_id}": torch.zeros(2, 2, dtype=torch.bfloat16)
+            for weight in ("w1", "w2", "w3")
+        }
+        torch.save(state, checkpoint_dir / f"layer_0_expert_{expert_id}_mp_rank_00_model_states.pt")
+
+    consolidate_autoep_expert_files(str(checkpoint_dir),
+                                    str(tmp_path / "output"), [{
+                                        "moe_layer_id": 0,
+                                        "num_experts": 2,
+                                        "expert_key_prefix": "layer.experts"
+                                    }],
+                                    fp32_fallback_param_names=set())
+
+    assert not (tmp_path / "output" / "zero" / "layer.experts.w1" / "fp32.pt").exists()
+
+
 def test_expert_file_consolidation_can_skip_fp32_output(tmp_path):
     checkpoint_dir = tmp_path / "checkpoint"
     output_dir = tmp_path / "output"

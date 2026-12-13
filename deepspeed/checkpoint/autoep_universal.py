@@ -258,9 +258,32 @@ def _autoep_zero12_dp_ranks(ep_rank, dp_degree, ep_size, use_data_before_expert_
     return range(ep_rank, dp_degree, ep_size)
 
 
+def _zero12_fragment_numel(path):
+    """Element count of one ZeRO-1/2 fragment, read from its pointer file or the header of its ``torch.save`` file."""
+    pointer = aio_io.read_pointer(path) if aio_io.enabled() else None
+    if pointer is not None:
+        return pointer["numel"]
+    try:
+        fragment = torch_load_mmap(path, map_location='cpu', weights_only=False)
+    except Exception as e:
+        raise RuntimeError(f"Cannot read AutoEP fp32 fragment {path}: {e}") from e
+    # Report a malformed fragment here, as the merge would: counted as empty it would send the weight to the fallback,
+    # whose own error (or the per-expert load) would hide the cause.
+    if not torch.is_tensor(fragment):
+        raise RuntimeError(f"AutoEP fp32 fragment is not a tensor: {path}")
+    if fragment.dtype != torch.float32:
+        raise RuntimeError(f"AutoEP fp32 fragment must be FP32, got {fragment.dtype} in {path}.")
+    return fragment.numel()
+
+
 def get_autoep_zero12_fp32_fallback_param_names(temp_dir, expert_param_info, slice_shapes, dp_degree,
                                                 use_data_before_expert_parallel):
-    """Find parameters that need per-expert weights as a fallback for missing master fragments."""
+    """Find parameters whose fp32 master fragments do not cover an EP rank's weights, so that per-expert weights are
+    needed in their place.
+
+    A rank may legitimately have no fragment file: when the expert-data-parallel group is larger than one, ZeRO-1/2 can
+    place a whole parameter in one rank's partition and leave the others empty. Only a shortfall of elements counts, as
+    in the merge that consumes the fallback."""
     fallback_param_names = set()
     for param_name, metadata in expert_param_info.items():
         if param_name not in slice_shapes:
@@ -275,11 +298,13 @@ def get_autoep_zero12_fp32_fallback_param_names(temp_dir, expert_param_info, sli
 
         for ep_rank in range(ep_size):
             expected_shape = affine_map.shard_shapes[ep_rank] if affine_map is not None else local_shape
-            if torch.Size(expected_shape).numel() == 0:
+            expected_numel = torch.Size(expected_shape).numel()
+            if expected_numel == 0:
                 continue
             dp_ranks = _autoep_zero12_dp_ranks(ep_rank, dp_degree, ep_size, use_data_before_expert_parallel)
-            if any(not os.path.isfile(_zero12_fragment_path(temp_dir, param_name, "fp32", dp_rank))
-                   for dp_rank in dp_ranks):
+            fragment_paths = [_zero12_fragment_path(temp_dir, param_name, "fp32", dp_rank) for dp_rank in dp_ranks]
+            fragment_numel = sum(_zero12_fragment_numel(path) for path in fragment_paths if os.path.isfile(path))
+            if fragment_numel < expected_numel:
                 fallback_param_names.add(param_name)
                 break
 
@@ -860,7 +885,8 @@ def consolidate_autoep_expert_files(checkpoint_dir,
         checkpoint_dir: Path to DeepSpeed checkpoint directory.
         output_dir: Path to universal checkpoint output directory.
         autoep_layers_metadata: AutoEP metadata list from main checkpoint.
-        fp32_fallback_param_names: Parameters whose ZeRO FP32 fragments are incomplete.
+        fp32_fallback_param_names: Parameters whose ZeRO FP32 fragments are incomplete; their per-expert weights
+            must be float32. ``None`` means the per-expert files are the only source: every weight is stacked as is.
         fp32_fallback_dir: Temporary directory for fallback tensors consumed by ZeRO consolidation.
 
     Raises:
@@ -918,6 +944,16 @@ def consolidate_autoep_expert_files(checkpoint_dir,
                 if key not in sd:
                     raise RuntimeError(f"Expected key '{key}' not found in {ckpt_path}")
                 if wname in expert_tensors:
+                    if fp32_fallback_param_names is not None:
+                        # The fallback stands in for fp32 masters; values rounded to a lower precision are not them.
+                        if not torch.is_tensor(sd[key]):
+                            raise RuntimeError(f"Expected a tensor for key '{key}' in {ckpt_path}, "
+                                               f"got {type(sd[key]).__name__}.")
+                        if sd[key].dtype != torch.float32:
+                            raise RuntimeError(
+                                f"The fp32 master fragments of {prefix}.{wname} do not cover every expert, and "
+                                f"{ckpt_path} holds {sd[key].dtype} values, which cannot replace fp32 masters. "
+                                "Convert a checkpoint whose optimizer states hold every fp32 master of this weight.")
                     expert_tensors[wname].append(sd[key])
             del sd
 
