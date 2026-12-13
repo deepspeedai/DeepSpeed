@@ -95,11 +95,11 @@ class FastFileWriter(BaseFileWriter):
         ahead and ``collect(token)`` for the window being filled, which returns one array (or None, meaning take that
         piece from memory) per piece; after an error, ``collect`` is also called for a window already requested. It is
         ignored on the stream path."""
-        if not use_zipfile or self._pinned_tensor.device.type != 'cpu':
-            return super(FastFileWriter, self).save(obj, use_zipfile)
         if self._stats[WRITE_BYTES_KEY] != 0:
             raise RuntimeError(
                 f'FastFileWriter.save needs an empty file; {self._stats[WRITE_BYTES_KEY]} bytes already written')
+        if not use_zipfile or self._pinned_tensor.device.type != 'cpu':
+            return super(FastFileWriter, self).save(obj, use_zipfile)
         plan = None
         if _zip_plan_works():
             try:
