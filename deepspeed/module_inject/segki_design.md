@@ -87,30 +87,36 @@ because in-place writes keep addresses.
 
 Derived caches (concat groups, conv slices, fp32 gate constants) are keyed by
 weight identity/pointer. In-place syncs keep keys valid while values change.
-The mechanism to drop stale ones is single-trigger, two-tier by which side of
-the opbuilder boundary the cache lives on:
+After binding a kernel, its installer registers an unbound function with
+`_register_refresh(module, fn)` on the module that owns the derived state.
 
-- **Python-side caches** (`_ki_*` module attributes): an installer with
-  derived weights calls `_register_refresh(module, fn)`. The function takes
-  the live module as its only argument and drops or recomputes its caches.
-  Register the same unbound function on each install. Reinstalling a module
-  registers it only once; replacing a module removes it from the next scan.
-- **Backend-side caches** (inside the compiled extension): invisible to the
-  Python registry by design — reaching in would expose internal state. The
-  backend owns them and implements a uniform `refresh_weights()` opbuilder
-  method; what it clears and how is private knowledge (the FusedGLU
-  backend's `refresh_weights` drops its concat cache via a file-private
-  helper — nothing non-contractual is exported). `segki_refresh()` walks the
-  injected modules, collects the backend handles listed in
-  `_INJECTION_MARKERS`, and calls `refresh_weights()` once per distinct
-  handle. It names no backend-internal hook. A stateless backend simply
-  does not implement it (hasattr discovery): *no derived state, no refresh obligation; own a
-  cache, own its invalidation.*
+- **Python-side caches.** Register on every successful install. The callback
+  takes the live module as its only argument, drops or recomputes its caches
+  and optionally returns an iterable of its current backend handles. A
+  Python-only callback can return `None`.
+- **Backend-only caches.** Register only when the bound backend exposes
+  `refresh_weights()`. On a successful rebind to a stateless backend or a
+  composite fallback, pass `enabled=False` to remove just that installer's
+  callback. A rejected install that leaves the old binding intact also
+  leaves its callback intact.
 
-`segki_refresh()` (engine entry: `refresh_weights`) is the pure dispatcher
-over both tiers. Continuous-batching graphs capture derived-tensor addresses;
-refresh currently releases those graphs. Refilling the tensors in place
-would allow the graphs to survive weight updates.
+Use `_bind_backend` to replace a handle. A detached backend could be
+reused after missing an in-place update. Clear its caches before detaching,
+once per distinct handle in that installation pass. Reinstalling the same
+handle leaves its cache and the backend generation unchanged.
+
+Register the same function on each install. Registration is idempotent.
+Read handles from the module at refresh time so replacing a module or
+rebinding a kernel cannot leave an old handle in a separate registry.
+`segki_refresh()` walks the live modules, runs their callbacks and calls
+`refresh_weights()` once per distinct backend object, even if several
+callbacks return the same handle. The backend owns its cache internals.
+
+`segki_injected(model)` checks for these registrations across all rollouts
+sharing the model. Static and continuous decode graphs can capture derived
+tensor addresses. Rollout refresh releases those graphs and the graph
+signature tracks model and backend generations. With no registered state,
+graphs read live parameters and survive in-place updates at fixed addresses.
 
 **End state, two tiers:**
 
@@ -386,9 +392,9 @@ admission, never correctness.
    for compatible model classes; keep model-specific adaptation in adapters
    or registration entries. Do not rely on structural similarity alone.
 2. Installer sets `_ki_*` attributes on the target module.
-3. Register a refresh function for any Python-side derived weights. For a new
-   backend handle attribute, include it in `_INJECTION_MARKERS` so shared
-   handles receive one `refresh_weights()` call per refresh.
+3. Register a refresh function for any derived weights (§2.4). Return live
+   backend handles from the same function. For backend-only installers,
+   set `enabled` according to the backend actually bound by the installer.
 4. Wire the `hasattr` eager fallback (composite path must keep autograd).
 
 ### Adding a new model

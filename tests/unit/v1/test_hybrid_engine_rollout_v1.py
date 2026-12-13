@@ -644,12 +644,24 @@ def test_static_graph_matches_native_llama_generation(attn_implementation):
     assert output.input_ids.tolist() == expected.tolist()
 
 
-def test_segki_graphs_recapture_after_refresh_or_a_shared_model_reinstall(monkeypatch):
+@pytest.mark.parametrize("stateful", [False, True])
+def test_segki_graphs_recapture_after_refresh_or_a_shared_model_reinstall(monkeypatch, stateful):
     accelerator = get_accelerator()
     if not accelerator.is_available() or accelerator.create_graph() is None:
         pytest.skip("requires graph capture")
 
     from transformers import LlamaConfig, LlamaForCausalLM
+
+    from deepspeed.module_inject import segment_ki
+    from deepspeed.module_inject.kernel_reference import grouped_linear
+
+    # This FP32 Llama only binds the GLU backend. Exercise both contracts even
+    # on graph-capable devices that cannot load the native BF16 kernels.
+    op = segment_ki._load_native_op() if stateful else None
+    if stateful and not (hasattr(op, "grouped_linear") and callable(getattr(op, "refresh_weights", None))):
+        op = SimpleNamespace(grouped_linear=grouped_linear, refresh_weights=lambda: None)
+    monkeypatch.setattr(segment_ki, "_load_native_op", lambda: op)
+    monkeypatch.setattr("deepspeed.ops.module_inject.get_fused_glu_op", lambda: op)
 
     torch.manual_seed(4321)
     config = LlamaConfig(vocab_size=64,
@@ -658,20 +670,32 @@ def test_segki_graphs_recapture_after_refresh_or_a_shared_model_reinstall(monkey
                          num_hidden_layers=2,
                          num_attention_heads=4,
                          num_key_value_heads=2,
-                         max_position_embeddings=64)
+                         max_position_embeddings=64,
+                         eos_token_id=None)
     config._attn_implementation = "sdpa"
     device = torch.device(accelerator.device_name())
     model = LlamaForCausalLM(config).to(device).eval()
     prompt_ids = torch.randint(1, 64, (2, 8), generator=torch.Generator().manual_seed(2)).to(device)
     attention_mask = torch.ones_like(prompt_ids)
     sampling = SamplingConfig(max_new_tokens=8, temperature=0)
+
+    # Compute both references before injection. Permuting the vocabulary rows
+    # changes the greedy tokens without changing any parameter addresses.
+    def greedy():
+        return model.generate(prompt_ids,
+                              attention_mask=attention_mask,
+                              max_new_tokens=8,
+                              do_sample=False,
+                              pad_token_id=0)
+
     with torch.no_grad():
-        expected = model.generate(prompt_ids,
-                                  attention_mask=attention_mask,
-                                  max_new_tokens=8,
-                                  do_sample=False,
-                                  eos_token_id=None,
-                                  pad_token_id=0)
+        expected = greedy()
+        original = model.lm_head.weight.clone()
+        updated = original.roll(1, dims=0)
+        model.lm_head.weight.copy_(updated)
+        after_update = greedy()
+        model.lm_head.weight.copy_(original)
+        assert not torch.equal(expected, after_update)
 
     original_capture_to_graph = accelerator.capture_to_graph
     capture_count = 0
@@ -689,11 +713,15 @@ def test_segki_graphs_recapture_after_refresh_or_a_shared_model_reinstall(monkey
                                    cfg=HybridEngineRolloutConfig(use_graph_capture=True, use_segki=True))
 
     first, second = make_rollout(), make_rollout()
-    # first, first (replay), second (reinstalls the model's decode kernels), first (must recapture),
-    # then a refresh, after which first must recapture once more and replay again.
-    for rollout, captures in ((first, 1), (first, 1), (second, 2), (first, 3), (first, 3), ("refresh", 4), (first, 4)):
-        if rollout == "refresh":
+    # Each rollout captures once. Only cached weights require recapture
+    # after a shared model reinstall or an in-place weight sync.
+    expected_captures = (1, 1, 2, 3, 3, 4, 4) if stateful else (1, 1, 2, 2, 2, 2, 2)
+    for rollout, captures in zip((first, first, second, first, first, None, first), expected_captures):
+        if rollout is None:
+            with torch.no_grad():
+                model.lm_head.weight.copy_(updated)
             first.refresh_weights()
+            expected = after_update
             rollout = first
         output = rollout.generate(RolloutRequest(prompt_ids, attention_mask), sampling)
         assert output.input_ids.tolist() == expected.tolist()

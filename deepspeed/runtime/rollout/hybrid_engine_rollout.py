@@ -324,10 +324,9 @@ class HybridEngineRollout(RolloutEngine):
         cost: that rollout re-captures each ladder bucket it uses, so up
         to one capture per width in ``graph_capture_batch_sizes``; remove
         when refresh refills the derived tensors in place and graphs
-        survive by construction. When no segment kernels run in the model
-        (this rollout and every other rollout sharing it run without
-        segKI), the graphs read only the parameters, which an in-place
-        update keeps at their captured addresses, so they are kept.
+        survive by construction. Composite fallbacks and stateless kernels
+        read the live parameters directly, so in-place updates preserve
+        their graphs when no other installer holds derived weights.
 
         Installed modules refresh their registered weight caches, and each
         shared backend with derived state is refreshed once.
@@ -335,17 +334,17 @@ class HybridEngineRollout(RolloutEngine):
         from deepspeed.module_inject.segment_ki import segki_injected, segki_refresh
         # Resolve through the engine like every other module access; unit
         # tests hand us SimpleNamespace(module=...) engines.
-        module = getattr(self.engine, "module", None) or getattr(self, "module", None)
+        module = getattr(self.engine, "module", None)
+        if module is None:
+            module = getattr(self, "module", None)
         # Another rollout over the same model may have installed the kernels.
-        if not self.use_segki and (module is None or not segki_injected(module)):
+        if module is None or not segki_injected(module):
             return
 
         if self._continuous_graph_state is not None or self._static_graph_state is not None:
             get_accelerator().synchronize()
             self._continuous_graph_state = None
             self._static_graph_state = None
-        if module is None:
-            return
         segki_refresh(module)
 
     def _apply_segki(self):
@@ -1436,7 +1435,7 @@ class HybridEngineRollout(RolloutEngine):
         # kernels may have been installed by another rollout sharing the model.
         from deepspeed.module_inject.segment_ki import segki_backend_generation, segki_injected
         segki_generation = 0
-        if self.use_segki or segki_injected(module):
+        if segki_injected(module):
             segki_generation = (getattr(module, "_ki_refresh_generation", 0), segki_backend_generation())
         # Persistent buffers made under inference mode cannot be updated in place outside it, and
         # decode replays the attention implementation (and its mask format) chosen at capture.

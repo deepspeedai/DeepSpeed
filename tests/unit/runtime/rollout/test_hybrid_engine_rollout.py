@@ -284,7 +284,8 @@ def test_graph_signature_tracks_inference_mode_attention_and_segki_backend(monke
     module.config = PretrainedConfig()
     module.config._attn_implementation = "sdpa"
     rollout = HybridEngineRollout(SimpleNamespace(module=module), _make_tokenizer())
-    rollout.use_segki = True
+    backend = SimpleNamespace(refresh_weights=lambda: None)
+    segment_ki._register_refresh(module, lambda mod: (backend, ))
     device = torch.device("cpu")
 
     def signature():
@@ -300,10 +301,51 @@ def test_graph_signature_tracks_inference_mode_attention_and_segki_backend(monke
 
     # Refreshing another model empties the backend's process-wide GLU cache, which this model's graph may read.
     other = torch.nn.Linear(2, 2)
-    other._ki_dual_op = SimpleNamespace(refresh_weights=lambda: None)
-    from deepspeed.module_inject.segment_ki import segki_refresh
-    segki_refresh(other)
+    segment_ki._register_refresh(other, lambda mod: (backend, ))
+    segment_ki.segki_refresh(other)
     assert signature() != base
+
+
+@pytest.mark.parametrize("mode", ["composite", "unsupported", "stateless"])
+def test_stateless_segki_keeps_graphs_across_weight_updates(monkeypatch, mode):
+    from deepspeed.module_inject import segment_ki
+    from deepspeed.module_inject.kernel_reference import grouped_linear
+
+    backend = None
+    if mode == "unsupported":
+        backend = SimpleNamespace(refresh_weights=lambda: None)
+    elif mode == "stateless":
+        backend = SimpleNamespace(grouped_linear=grouped_linear)
+    monkeypatch.setattr(segment_ki, "_load_native_op", lambda: backend)
+    monkeypatch.setattr(segment_ki, "_BACKEND_GENERATION", 0)
+    model = torch.nn.Module()
+    model.config = PretrainedConfig()
+    model.gate_proj = torch.nn.Linear(2, 2, bias=False)
+    model.up_proj = torch.nn.Linear(2, 2, bias=False)
+    model.down_proj = torch.nn.Linear(2, 2, bias=False)
+    model.act_fn = torch.nn.SiLU()
+    rollout = HybridEngineRollout(SimpleNamespace(module=model), _make_tokenizer(),
+                                  HybridEngineRolloutConfig(use_segki=True))
+    assert rollout._segki_report["fused_glu"]["segments_replaced"] == 1
+    assert not segment_ki.segki_injected(model)
+
+    def signature():
+        return rollout._graph_signature(model, 1, 8, torch.device("cpu"), torch.float32)
+
+    before = signature()
+    rollout._static_graph_state = static = object()
+    rollout._continuous_graph_state = continuous = object()
+    with torch.no_grad():
+        model.gate_proj.weight.add_(1)
+    rollout.refresh_weights()
+    assert rollout._static_graph_state is static
+    assert rollout._continuous_graph_state is continuous
+    assert not hasattr(model, "_ki_refresh_generation")
+    # An unrelated model clearing a process-wide cache cannot invalidate these graphs.
+    other = torch.nn.Module()
+    segment_ki._register_refresh(other, lambda module: (SimpleNamespace(refresh_weights=lambda: None), ))
+    segment_ki.segki_refresh(other)
+    assert signature() == before
 
 
 @pytest.mark.parametrize("registration", ["callback", "backend"])
@@ -333,7 +375,8 @@ def test_rollout_without_segki_refreshes_kernels_another_rollout_installed(monke
     if registration == "callback":
         segment_ki._register_refresh(linear, lambda module: delattr(module, "cached_weight"))
     else:
-        linear._ki_dual_op = SimpleNamespace(refresh_weights=lambda: delattr(linear, "cached_weight"))
+        backend = SimpleNamespace(refresh_weights=lambda: delattr(linear, "cached_weight"))
+        segment_ki._register_refresh(linear, lambda module: (backend, ))
     before = signature()
     rollout.refresh_weights()
     assert rollout._static_graph_state is None
