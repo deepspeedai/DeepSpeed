@@ -90,8 +90,10 @@ class FP16_UnfusedOptimizer(DeepSpeedOptimizer):
                 for fp16_param, fp32_param in zip(self.fp16_groups[i], fp32_group):
                     state = self.optimizer.state.pop(fp16_param)
                     for key, value in state.items():
-                        # Keep scalar counters and metadata in their original dtype and device.
-                        if torch.is_tensor(value) and value.dtype == fp16_param.dtype:
+                        # The eager accumulator may predate the engine's move/cast of the model.
+                        # It must follow the master even when it already has FP32 dtype.
+                        if torch.is_tensor(value) and (key == "sum" or
+                                                       (key != "step" and value.dtype == fp16_param.dtype)):
                             state[key] = value.to(device=fp32_param.device, dtype=fp32_param.dtype)
                     self.optimizer.state[fp32_param] = state
             param_group['params'] = self.fp32_groups[i]
