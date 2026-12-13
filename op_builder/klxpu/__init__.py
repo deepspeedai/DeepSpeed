@@ -9,3 +9,5 @@ from .no_impl import NotImplementedBuilder, FusedLambBuilder, FusedLionBuilder, 
 from .cpu_adam import CPUAdamBuilder
 from .cpu_lion import CPULionBuilder
 from .cpu_adagrad import CPUAdagradBuilder
+from .reflow_cpu_adam import ReflowCPUAdamBuilder
+from .reflow_cpu_lion import ReflowCPULionBuilder

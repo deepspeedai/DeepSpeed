@@ -1,0 +1,381 @@
+Affine Shard Transfers
+======================
+
+AutoTP and AutoEP both describe the shards they create with affine maps from
+``deepspeed.checkpoint.affine``. ``deepspeed.checkpoint.affine_transfer``
+plans how to move a parameter from one such sharding to another, and
+``deepspeed.checkpoint.affine_transfer_executor`` executes that plan directly
+into existing packed target shards without reconstructing the full logical
+tensor. Neither depends on which parallelism produced the maps.
+
+Executing affine transfers
+--------------------------
+
+Endpoint mappings use transport-group ranks and distinguish source locations
+from target locations::
+
+    from deepspeed.checkpoint.affine_transfer import plan_transfer
+    from deepspeed.checkpoint.affine_transfer_executor import (
+        StagingBudget, TransferEndpoints, execute_transfer)
+
+    plan = plan_transfer(target_map, source_map)
+    execute_transfer(plan, local_sources, local_targets,
+                     TransferEndpoints(source_bindings, target_bindings),
+                     dtype, StagingBudget(bytes_per_peer=8 << 20))
+
+Use ``execute_transfers`` with uniquely keyed ``TransferRequest`` objects to pack
+multiple parameters into peer messages. Each process supplies only its own
+contiguous buffers; strided plan regions and buffer storage offsets are retained.
+Conjugate and negative views are refused; pass them resolved.
+All participants must agree on requests, endpoints, dtype and staging budget.
+Preflight refusal leaves targets untouched. Return guarantees target readiness;
+a transport failure after payload begins can leave partially written targets.
+The budget applies to each peer direction, not total device memory. Weights must
+remain frozen during transfer; optimizer migration and live AutoEP swaps are outside
+this API. Maintenance contact: ``@0z5a``.
+
+Repeated transfers
+------------------
+
+A weight sync moves the same batch every step. ``prepare_transfers`` does
+everything ``execute_transfers`` does before data moves -- validation, the
+schedule agreement, the staging arenas and a view of every region each round
+packs, unpacks or copies locally -- once, and returns a handle whose ``run`` only
+moves data::
+
+    from deepspeed.checkpoint.affine_transfer_executor import prepare_transfers
+
+    prepared = prepare_transfers(build_requests(), endpoints, dtype, budget)
+    for step in steps:
+        ...  # update the source buffers in place
+        prepared.run(build_requests())
+
+Here ``build_requests`` stands for building the requests from the live state,
+for example with fresh ``zero_param_storage_shard`` views.
+``prepare_transfers`` is collective and refuses a batch exactly as
+``execute_transfers`` does; ``execute_transfers`` runs the same preflight but
+builds each round's views only when it reaches that round, and keeps none of
+them. The handle keeps the buffers it was prepared with and its arenas stay
+allocated, so buffers must stay where they are and every process must run the
+handle the same number of times. By default ``run`` checks both before any data
+moves, with one small all-gather: if a buffer moved or changed shape on any
+process, or the processes are not running the same handle for the same time,
+every process raises and the batch has to be prepared again. Aliases between
+buffers are decided at prepare as well, including which local copies are dropped
+because source and target are the same memory, as a relay band held as a view
+of its own destination is; a moved buffer is refused rather than run on that
+decision.
+
+``run(requests)`` checks the requests it is given; ``run()`` checks the tensors
+the handle holds, which catches a buffer re-pointed in place (``.data = ...``)
+but not a view taken before its storage moved. ``zero_param_storage_shard``
+returns such a view, and ZeRO-3 ``reload_states`` re-points the partition behind
+it, so a handle over these views needs the rebuilt requests to notice the move.
+The handle also keeps every buffer it holds allocated: drop it before
+``offload_states`` if the partitions' memory should be freed, and prepare the
+batch again after ``reload_states``. ``run(check=False)`` skips the all-gather,
+so every process must pass the same ``check``.
+
+Each round packs and unpacks many small strided regions, one ``copy_`` per
+region by default. ``prepare_transfers(..., copier=fused_copies)`` from
+``deepspeed.checkpoint.affine_transfer_copy`` instead builds, at prepare time, a
+table of every region a copy list touches and moves the whole list with one
+Triton launch per alignment class. It applies to CUDA and XPU tensors whose
+elements are 1, 2, 4 or 8 bytes when Triton is available and otherwise falls
+back to ``copy_``; the copies are
+bitwise, so the result matches the default copier exactly. Building the table
+compiles the kernel once, which makes prepare slower, so it pays off only for
+handles that run many times.
+
+Symmetric-memory windows
+------------------------
+
+Processes whose devices can address each other's memory (one node over PCIe,
+NVLink or Xe Link) can skip staging altogether. A ``TransferWindow`` is a
+symmetric-memory pool, created collectively once; shards carved from it with
+``window.tensor(shape, dtype)`` are published to the group by
+``prepare_transfers``. An operation between two processes whose source or
+target lies in a window is then copied in place by one of them -- the target
+pulls, or the source pushes; ``direction`` decides when both lie in a window --
+with no message, arena or budget. Everything else runs as before::
+
+    from deepspeed.checkpoint.affine_transfer_executor import TransferWindow
+
+    window = TransferWindow(nbytes, group=group, direction='pull')
+    prepared = prepare_transfers(requests, endpoints, dtype, budget, group, window=window)
+
+Every process must pass the same window. Windows that disagree, a window passed
+on some processes and not on others, and a process that cannot allocate its
+window memory are refused on every process. A failure inside the symmetric-memory
+rendezvous itself is not, and leaves the others waiting. The
+handle keeps a view of each
+region it copies, peer memory included. A run with window copies anywhere in
+the group ends with a group barrier, so no peer touches a window shard while
+another copies it, and ``TransferStats.mapped_bytes`` reports what this process
+copied. ``schedule_transfers`` cannot see buffers, so pass the window's
+locations per plan as ``window_locations`` to leave those operations out of the
+rounds it reports.
+
+Planning a sync with replica policies
+-------------------------------------
+
+``plan_transfers`` plans every parameter of one sync and hands one replica policy every request at
+once, so a cost-aware policy can balance load over all of it::
+
+    from deepspeed.checkpoint.affine_replica_policy import local_first_least_loaded
+    from deepspeed.checkpoint.affine_transfer import plan_transfers
+
+    plans = plan_transfers(pairs,
+                           source_processes=source_processes,
+                           target_processes=target_processes,
+                           element_size=element_size,
+                           min_split_bytes=1 << 20,
+                           replica_policy=local_first_least_loaded)
+
+``pairs`` maps a parameter name to its ``(target_map, source_map)``. Every pair is validated as in
+``plan_transfer``, and ``limits`` applies to each parameter on its own.
+
+The policy receives one ``ReplicaRequest`` per intersection of a target piece with a source
+region, in a fixed order, and returns one answer per request. A request names the parameter, the
+target location, the region's ``logical_origin``, ``shape``, target offset and strides, and every
+validated holder as a ``ReplicaCandidate``. ``source_processes`` and ``target_processes`` map plan
+locations to processes, so a policy can tell a local copy from a transfer; without them the
+process fields are ``None``. ``element_size`` gives bytes per element for every parameter in
+``pairs``, which fills ``bytes`` and is required by ``min_split_bytes``; a missing or non-positive
+entry is refused before the policy runs.
+
+An answer is the location of one validated holder, or ``ReplicaPart`` objects that cut the region
+along axis 0 and name a holder for each cut. The planner refuses an answer unless there is one per
+request, every location is a validated holder of that request, and the parts tile the request
+exactly along axis 0; a split is also refused when a part is under ``min_split_bytes``, and a
+parameter is refused when its parts exceed ``PlanBudget.max_pair_checks``. Such refusals raise
+``InvalidReplicaPolicyError`` before any segment is emitted.
+
+``deepspeed.checkpoint.affine_replica_policy`` provides ``first_holder`` (``plan_transfer``'s
+default), ``local_first_least_loaded`` (the default here) and ``per_request``, which runs a
+per-request ``replica_selector`` as a batch policy. Every rank must return the same answers, so
+cost inputs must come from data every rank shares, such as a link calibration gathered across
+ranks, never from a rank-local measurement.
+
+Several layouts as one source
+-----------------------------
+
+A parameter can be held in two layouts at once, such as a trainer's ZeRO-3
+partitions and an inference shard that is still current.
+``union_affine_maps`` from ``deepspeed.checkpoint.affine`` merges their maps into
+one source map, so the planner can read each block from any layout that holds
+it. Each layout uses its own locations, one per buffer, and
+``TransferEndpoints`` may bind several locations to one process::
+
+    from deepspeed.checkpoint.affine import union_affine_maps
+    from deepspeed.checkpoint.affine_transfer import PlanBudget, plan_transfer
+
+    source_map = union_affine_maps([zero3_storage_map, surviving_shard_map])
+    # A union is cut at every layout's edges, so it has more pieces than either layout.
+    plan = plan_transfer(target_map, source_map, PlanBudget(max_pieces_per_map=1 << 16))
+
+Pieces are cut where the layouts' blocks meet and keep their strides, so each
+buffer is read as it is stored. A ZeRO-3 block that a column edge cuts across
+several rows keeps its row-major strides and is read as a strided flat shard.
+
+The union's piece count grows with the number of partitions times the edges
+each one crosses, so it can exceed the default ``PlanBudget``, which allows
+4,096 pieces per map. For a (4096, 4096) parameter, ZeRO-3 partitions plus an
+8-way row split give 1,196 pieces at 200 partitions and 5,996 at 1,000; with
+an 8-way column split, 6,782 and 33,976. Raise ``max_pieces_per_map`` to fit.
+At 1,000 partitions with a column split, a plan into a column-split target also
+needs a larger ``max_merge_checks``. Maintenance contact: ``@Achyuthan-S``.
+
+Transport and staging
+---------------------
+
+The staging arena and ``StagingBudget`` belong to the current transport, not to
+affine transfer itself. Torch point-to-point operations move one contiguous
+tensor per peer per message, so a round whose regions are strided or
+come from several segments is packed through a per-peer arena; a round that is
+one region already contiguous in its buffer is sent or received in place. A
+zero-copy transport such as GPUDirect RDMA would instead take each round's
+``(offset, length)`` pairs as a scatter/gather list over registered memory. That
+removes the arena copy but needs a registration lifetime this API has no place
+for, so the wire contract (one packed message per peer per round) is expected to
+change when such a path lands.
+
+Inspecting a schedule
+---------------------
+
+``schedule_transfers`` returns the schedule ``execute_transfers`` would run for
+a batch, without buffers or communication, so a replica policy or cost model can
+price a plan before running it::
+
+    from deepspeed.checkpoint.affine_transfer_executor import schedule_transfers
+
+    schedules = schedule_transfers([request.plan for request in requests],
+                                   endpoints, budget, element_size)
+
+Pass the plans in request order, since that order fixes how chunks are packed
+into rounds. Each ``ProcessSchedule`` lists, per peer and direction, the rounds
+with their element and chunk counts and whether the round is sent or received in
+place, the staging arena each peer direction allocates, the local copies, and the
+round count that ``TransferStats.rounds`` reports. ``execute_transfers`` and
+``prepare_transfers`` build their rounds and arenas from the same computation,
+so the two cannot drift apart.
+The schedule follows the current transport described above and changes with it.
+
+Analyzing a plan
+----------------
+
+``analyze_transfers`` reports what an ``execute_transfers`` batch will do,
+without running it or communicating. It takes the same plans, endpoints,
+element size and ``StagingBudget`` and reads the schedule from
+``schedule_transfers``, so it can be called on one process, for example to
+compare two candidate plans or budgets before choosing one::
+
+    from deepspeed.checkpoint.affine_transfer_analysis import (analyze_transfers, expected_stats,
+                                                                report_to_dict)
+    from deepspeed.checkpoint.affine_transfer_calibration import node_path_of
+    from deepspeed.checkpoint.affine_transfer_executor import StagingBudget
+
+    report = analyze_transfers(plans, endpoints, element_size=2, budget=StagingBudget(256 << 20),
+                               path_of=node_path_of(processes_per_node=8))
+    summary = report_to_dict(report)
+
+The report covers volume (logical, moved, local-copy and remote bytes), the
+number of chunks, the distribution of segment and message sizes, the number of rounds, every
+process's sent and received bytes, peers, messages, pack and unpack bytes and
+staging arena size, and bytes per process pair and per path label. Each message
+is labelled with ``path_of(from_process, to_process)``, and each process's local
+copies with ``path_of(process, process)``, the same hook ``calibrate_links``
+uses, so per-path totals can be priced with ``fit_links`` results. ``expected_stats(report, process)`` gives the ``TransferStats`` that
+process will return, which makes the prediction checkable after a run. Every
+field is exact except ``local_copy_bytes``, which is an upper bound: the report
+sees no buffers, so it also counts local copies that ``execute_transfers`` drops
+as in place (source and target the same memory at the same strides). A smaller
+``local_copy_bytes`` after a run is that known difference, not a prediction
+error.
+
+Processes are the transport-group ranks ``TransferEndpoints`` binds, and the
+summary records that as ``process_numbering``. Its pair and per-process figures
+join with ``fit_links`` results only when ``calibrate_links`` measured the same
+group, so pass the transfer's group to both.
+
+The report only describes a plan. It does not choose replicas, rank plans or
+estimate time; those decisions belong to the caller.
+
+Calibrating links
+-----------------
+
+``calibrate_links`` measures what moving bytes costs between the processes of
+a process group, the default group unless ``group`` is given, so that a cost
+model or replica policy can price a plan's
+messages with numbers from the machine it runs on. It only measures; it does not
+plan, choose replicas, or fit anything by itself. Every process calls it and
+receives the same raw samples::
+
+    from deepspeed.checkpoint.affine_transfer_calibration import (calibrate_links, fit_links,
+                                                                   node_path_of)
+
+    calibration = calibrate_links(path_of=node_path_of(processes_per_node=8), fan_width=[1, 2, 4, 7])
+    fits = fit_links(calibration)
+    fits['peer_pairs'][(0, 1)]       # the link from process 0 to process 1 alone
+    fits['peer_both_ways_pairs'][(0, 1)]  # the pair's completion time while 0 and 1 send to each other
+    fits['relay'][('intra_node', 'inter_node')]      # receiving within a node while sending out of it
+    fits['fan_in'][(0, (1, 2, 3, 4))]['inter_node']  # per-link cost while 1-4 send to 0 at once
+    fits['receive'][(0, (1, 2, 3, 4))]               # process 0's aggregate rate receiving from 1-4
+
+Five patterns are sampled at every size, 4 KiB to 256 MiB by default:
+
+- ``local``: a device-local copy on each process, labeled ``path_of(process, process)``.
+- ``peer``: each process pair alone (1 to 1), one way, and both ways at once
+  (``both_ways``), as when a process sends and receives together in colocated
+  resharding. A two-way exchange gives a sample per direction, labelled with
+  that direction's path.
+- ``relay``: every process receives from ``process - shift`` while sending to
+  ``process + shift``, for every shift, as in a pipelined relay or the
+  all-gather stage of one. Each sample is one process's time, labelled with
+  both its ``receive_path`` and its ``send_path``.
+- ``fan_out``: one root sends to ``width`` peers at once (1 to N).
+- ``fan_in``: ``width`` peers send to one root at once (N to 1), measuring
+  receiver contention.
+
+``fan_width`` takes one width or a list of them; each fan sample records its
+``width``. It defaults to one less than the fewest processes on any node, and at
+least 1, so the default fans fit in a node however large the job is. A root's
+default peers are taken from ``root + 1`` onwards, those on its node (by host
+name) first. ``fan_peers(root, width)`` picks other peers, for example the
+senders behind one PCIe switch or across a socket, and must return the same
+peers on every process.
+
+Each message is labelled with ``path_of(from_process, to_process)``. The default
+labels only ``local`` and ``peer``; ``node_path_of`` splits ``peer`` into
+``intra_node`` and ``inter_node``, and any callable can be used, for example one
+that tells NVLink from PCIe pairs. ``fit_links`` pools the samples per label and
+fits ``alpha + bytes / bandwidth`` to the median at each size, and
+``peer_pairs`` fits each ordered pair alone, both from one-way samples;
+``peer_both_ways`` and ``peer_both_ways_pairs`` do the same for the two-way
+samples. Both directions of a two-way sample carry the pair's completion time,
+so ``(a, b)`` and ``(b, a)`` fit the same; comparing them with the slower of the
+two one-way ``peer_pairs`` fits shows what a link loses when both directions are
+busy. ``relay`` is fitted per
+``(receive_path, send_path)``. Fan fits are keyed by
+``(root, peers)``, with the peers sorted; the width is ``len(peers)``. ``send``
+and ``receive`` fit each root's own time against all the bytes it moved, giving
+the root's aggregate rate with those peers, which is what a plan's per-process
+sent and received bytes are priced against.
+
+A fan finishes when the busiest resource it crosses does: a peer's link, the
+root, or a link the peers share. Behind PCIe switches that depends on *which*
+peers share a process more than on how many, which is why fans are not keyed by
+width alone.
+
+There, use ``peer_pairs``, label paths by topology, and choose the sender sets
+to measure with ``fan_peers``; to compare several sets of one width, calibrate
+once per set and concatenate the ``fan_out`` and ``fan_in`` samples before
+fitting. On a uniform fabric, fits of one width can be pooled by
+``len(peers)``.
+
+Processes here are ranks of ``group``; pass the group the transfer runs on. A
+plan's source and target locations are
+mapped to processes by ``TransferEndpoints``, so translate through it before
+joining a plan's messages with these labels. The pair and relay sweeps make
+``(1.5 * world_size + 1) * (world_size - 1)`` barriered samples per size and repeat, and each
+process holds up to ``(2 + max(widths)) * max(sizes)`` bytes, 2.25 GiB with the
+default width at 8 processes per node and 256 MiB, so pass shorter
+``sizes`` or smaller fan widths on large jobs. The numbers describe the
+transport used for the measurement (torch point-to-point) on that topology.
+
+Choosing between plans
+----------------------
+
+Plans that move the same data can differ in time by more than 5x, for example
+when a node's copy crosses the network once and is then exchanged over NVLink
+instead of being sent to every rank. ``affine_transfer_cost`` prices each way
+of running a move from its schedule and keeps the cheapest::
+
+    from deepspeed.checkpoint.affine_transfer_cost import (TransferCostModel, TransferStage,
+                                                           cheapest, node_route)
+
+    model = TransferCostModel(node_route(node_of_process, intra_node=('device_pair', )),
+                              {'network_send': 68.4e9, 'network_receive': 23.4e9,
+                               'device_pair': 52.1e9})
+    choice = cheapest({'direct': [TransferStage(plans, endpoints, element_size)],
+                       'relay': [TransferStage(fetch_plans, fetch_endpoints, element_size),
+                                 TransferStage(spread_plans, node_endpoints, element_size)]},
+                      model)
+
+Each candidate is a list of stages, one ``execute_transfers`` call each, run one
+after another. Within a call, each round costs its most loaded resource's bytes
+over that resource's capacity, plus ``seconds_per_round``. The host's copy
+launches, ``seconds_per_region`` for each staged or local region, overlap the
+bytes rather than adding to them, so the larger of the two counts, and each call
+adds ``seconds_per_call``. ``node_route`` sends a message between nodes through
+the sender's ``network_send`` and the receiver's ``network_receive``, and within
+a node through ``device_send`` and ``device_receive`` (each GPU's own link, as on
+NVSwitch) or ``device_pair`` (NVLink between two GPUs); any callable that names
+a message's resources can replace it. ``choice.name`` is the cheapest candidate
+and ``choice.seconds`` holds every estimate. A tie goes to the name that sorts
+first.
+
+The capacities and costs are calibrated for each machine, transport
+configuration and executor. Every rank must build the same model and the same
+candidates, so that every rank chooses the same plan. A plan's one-time
+preparation, and overlap between two stages, are not priced yet.
