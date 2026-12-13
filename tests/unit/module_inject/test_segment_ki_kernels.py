@@ -1670,15 +1670,18 @@ class TestAmpereGlueReferences:
         expected = ref_grouped_linear(x.float(), [w.float() for w in weights], True)[0]
         torch.testing.assert_close(actual.float(), expected, atol=5e-3, rtol=5e-3)
 
+    @pytest.mark.parametrize("transpose", [0, 1], ids=["gate", "up"])
     @torch.no_grad()
-    def test_glu_shared_storage_with_different_strides(self):
+    def test_glu_shared_storage_with_different_strides(self, transpose):
         """A transpose can preserve both the pointer and the shape."""
         op = _op()
-        x = torch.ones(64, 128, device=DEV, dtype=torch.bfloat16)
+        # Stay above the two-tile WMMA range, which requires contiguous weights.
+        # Backends that cache the concatenation still use it for this batch size.
+        x = torch.ones(128, 128, device=DEV, dtype=torch.bfloat16)
         weights = [torch.full((128, 128), 1 / 128, device=DEV, dtype=x.dtype) for _ in range(2)]
-        weights[1][0].neg_()
+        weights[transpose][0].neg_()
         op.grouped_linear(x, weights, True)
-        weights[1] = weights[1].t()
+        weights[transpose] = weights[transpose].t()
         actual = op.grouped_linear(x, weights, True)[0]
         expected = ref_grouped_linear(x.float(), [w.float() for w in weights], True)[0]
         torch.testing.assert_close(actual.float(), expected, atol=5e-3, rtol=5e-3)
