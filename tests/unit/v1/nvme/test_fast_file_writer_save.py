@@ -294,7 +294,6 @@ def test_each_parallel_writer_writes_a_complete_zip(tmp_path):
         assert (tmp_path / f"ckpt.pt-{rank}.2").read_bytes() == _reference(obj)
 
 
-@pytest.mark.sequential
 @pytest.mark.skipif(get_accelerator().device_name() != "cuda", reason="needs a GPU")
 def test_save_from_device_memory(tmp_path):
     base = torch.arange(300001, dtype=torch.float32, device="cuda")
@@ -311,7 +310,6 @@ def test_save_from_device_memory(tmp_path):
     assert (tmp_path / "ckpt.pt").read_bytes() == _reference(obj)
 
 
-@pytest.mark.sequential
 @pytest.mark.skipif(get_accelerator().device_name() != "cuda", reason="needs a GPU")
 def test_save_waits_for_the_callers_stream(tmp_path):
     # The whole file fits one window, so its two records are copied by pool threads, which run on the default stream,
