@@ -19,6 +19,7 @@ from deepspeed.runtime.rollout.base import RolloutRequest, SamplingConfig
 from deepspeed.runtime.rollout.hybrid_engine_rollout import HybridEngineRollout, HybridEngineRolloutConfig
 from deepspeed.utils.static_cache import DeepSpeedStaticCache
 from unit.common import DistributedTest
+from unit.util import set_fused_glu_builder
 
 
 class _LocalKVModel(torch.nn.Module):
@@ -652,15 +653,12 @@ def test_segki_graphs_recapture_after_refresh_or_a_shared_model_reinstall(monkey
 
     from transformers import LlamaConfig, LlamaForCausalLM
 
-    from deepspeed.module_inject import segment_ki
     from deepspeed.module_inject.kernel_reference import grouped_linear
 
-    # This FP32 Llama only binds the GLU backend. Exercise both contracts even
-    # on graph-capable devices that cannot load the native BF16 kernels.
-    op = segment_ki._load_native_op() if stateful else None
-    if stateful and not (hasattr(op, "grouped_linear") and callable(getattr(op, "refresh_weights", None))):
-        op = SimpleNamespace(grouped_linear=grouped_linear, refresh_weights=lambda: None)
-    monkeypatch.setattr(segment_ki, "_load_native_op", lambda: op)
+    # Use the same backend contract for the initial GLU install and the
+    # rollout's later decode installs, independent of the local JIT setup.
+    op = SimpleNamespace(grouped_linear=grouped_linear, refresh_weights=lambda: None) if stateful else None
+    set_fused_glu_builder(monkeypatch, op)
     monkeypatch.setattr("deepspeed.ops.module_inject.get_fused_glu_op", lambda: op)
 
     torch.manual_seed(4321)

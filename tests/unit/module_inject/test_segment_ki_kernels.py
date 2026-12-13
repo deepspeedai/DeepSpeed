@@ -31,6 +31,7 @@ from deepspeed.module_inject.kernel_reference import gdn_gates as ref_gdn_gates
 from deepspeed.module_inject.kernel_reference import gated_norm as ref_gated_norm
 from deepspeed.module_inject.kernel_reference import grouped_linear as ref_grouped_linear
 from unit.common import DistributedTest
+from unit.util import set_fused_glu_builder
 
 DEV = get_accelerator().device_name()
 
@@ -946,7 +947,7 @@ class TestSegkiRefreshDispatcher:
 
         def install(op):
             if installer == "glu":
-                monkeypatch.setattr(ki, "_load_native_op", lambda: op)
+                set_fused_glu_builder(monkeypatch, op)
                 assert ki.apply_segment_ki(model)["fused_glu"]["segments_replaced"] == 1
             elif installer == "lm_head":
                 assert ki.install_lm_head(model, op) == 1
@@ -987,7 +988,7 @@ class TestSegkiRefreshDispatcher:
             return ref_grouped_linear(x, cache[key], glu)
 
         op = SimpleNamespace(grouped_linear=grouped_linear, refresh_weights=cache.clear)
-        monkeypatch.setattr(ki, "_load_native_op", lambda: op)
+        set_fused_glu_builder(monkeypatch, op)
         ki.apply_segment_ki(model)
         callbacks = []
         ki._register_refresh(model[0], lambda module: callbacks.append(module))
@@ -995,7 +996,7 @@ class TestSegkiRefreshDispatcher:
         with torch.no_grad():
             before = [layer(x) for layer in model]
             assert len(cache) == 2
-            monkeypatch.setattr(ki, "_load_native_op", lambda: None)
+            set_fused_glu_builder(monkeypatch, None)
             ki.apply_segment_ki(model)
             assert ki.segki_backend_generation() == 1
             assert not cache
@@ -1005,7 +1006,7 @@ class TestSegkiRefreshDispatcher:
             assert callbacks == [model[0]]
             assert ki.segki_backend_generation() == 1
             expected = [layer(x) for layer in model]
-            monkeypatch.setattr(ki, "_load_native_op", lambda: op)
+            set_fused_glu_builder(monkeypatch, op)
             ki.apply_segment_ki(model)
             for layer, old, fresh in zip(model, before, expected):
                 assert not torch.equal(old, fresh)
@@ -1064,26 +1065,29 @@ def test_segki_refresh_rebuilds_gdn_gate_constants(monkeypatch):
     block.chunk_gated_delta_rule = hf.torch_chunk_gated_delta_rule
     monkeypatch.setattr(ki, "_BACKEND_GENERATION", 0)
     op = SimpleNamespace(grouped_linear=ref_grouped_linear, gdn_gates=ref_gdn_gates, refresh_weights=Mock())
-    load = Mock(return_value=op)
-    monkeypatch.setattr(ki, "_load_native_op", load)
+    set_fused_glu_builder(monkeypatch, op)
     monkeypatch.setattr(hf, "causal_conv1d_fn", lambda x, weight, bias, **kwargs: x)
     monkeypatch.setattr(hf, "causal_conv1d_update", lambda *args: None)
     assert ki.apply_segment_ki(block)["fused_gdn"]["segments_replaced"] == 1
-    load.assert_called_once_with()
 
     x = torch.randn(1, 3, 32, dtype=torch.bfloat16, device=DEV)
     with torch.no_grad():
-        block(x)
-        assert block._ki_gates_cache is not None
-        block.A_log.add_(1)
-        block.dt_bias.add_(2)
+        block.A_log.fill_(-4)
+        block.dt_bias.fill_(-2)
+        before = block(x)
+        block.A_log.fill_(2)
+        block.dt_bias.fill_(2)
         ki.segki_refresh(block)
-        assert not hasattr(block, "_ki_gates_cache")
         op.refresh_weights.assert_called_once_with()
-        block(x)
-        _, a_log, dt_bias = block._ki_gates_cache
-        assert torch.equal(a_log, block.A_log.float())
-        assert torch.equal(dt_bias, block.dt_bias.float())
+        actual = block(x)
+
+        fresh = hf.Qwen3_5GatedDeltaNet(cfg, layer_idx=0).bfloat16().to(DEV).eval()
+        fresh.chunk_gated_delta_rule = hf.torch_chunk_gated_delta_rule
+        fresh.load_state_dict(block.state_dict())
+        ki.apply_segment_ki(fresh)
+        expected = fresh(x)
+        assert not torch.equal(before, expected)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 class TestGdnWeightRefresh(DistributedTest):

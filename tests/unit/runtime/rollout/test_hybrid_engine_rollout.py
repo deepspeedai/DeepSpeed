@@ -34,6 +34,7 @@ from deepspeed.runtime.rollout.hybrid_engine_rollout import (
 )
 from deepspeed.utils.static_cache import DeepSpeedStaticCache
 from unit.common import DistributedTest
+from unit.util import set_fused_glu_builder
 
 
 def _make_engine():
@@ -316,7 +317,7 @@ def test_stateless_segki_keeps_graphs_across_weight_updates(monkeypatch, mode):
         backend = SimpleNamespace(refresh_weights=lambda: None)
     elif mode == "stateless":
         backend = SimpleNamespace(grouped_linear=grouped_linear)
-    monkeypatch.setattr(segment_ki, "_load_native_op", lambda: backend)
+    set_fused_glu_builder(monkeypatch, backend)
     monkeypatch.setattr(segment_ki, "_BACKEND_GENERATION", 0)
     model = torch.nn.Module()
     model.config = PretrainedConfig()

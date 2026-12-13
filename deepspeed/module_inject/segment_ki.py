@@ -636,11 +636,7 @@ def _refresh_gdn(module: torch.nn.Module):
     return (getattr(module, "_ki_gdn_op", None), )
 
 
-# An explicit None means the shared load already selected the composite path.
-_UNSET = object()
-
-
-def _install_gdn_segment(seg: GDNSegment, kernel_op=_UNSET, retired=None) -> bool:
+def _install_gdn_segment(seg: GDNSegment, kernel_op, retired) -> bool:
     """Wire the fused forward onto a GDN block, binding its original helpers.
 
     The conv/scan callables are captured from the transformers module so the
@@ -795,9 +791,7 @@ def _install_gdn_segment(seg: GDNSegment, kernel_op=_UNSET, retired=None) -> boo
                                fr"r'.*\.linear_attn\.in_proj_qkv\.weight$', "
                                f"partition_type=skip).")
 
-    if kernel_op is _UNSET:
-        kernel_op = _load_native_op()
-    _bind_backend(parent, "_ki_gdn_op", kernel_op, {} if retired is None else retired)
+    _bind_backend(parent, "_ki_gdn_op", kernel_op, retired)
     parent._ki_gdn_conv_update = conv_update_with_weights
     parent._ki_gdn_conv_fn = conv_fn_with_weights
     parent._ki_gdn_scan = scan
