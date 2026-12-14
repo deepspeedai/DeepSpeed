@@ -9,6 +9,7 @@ import torch
 import deepspeed.comm as dist
 import deepspeed
 from datetime import timedelta
+from unittest import mock
 from deepspeed.comm.torch import TorchBackend
 from deepspeed.comm import pg_utils
 
@@ -586,22 +587,29 @@ class TestMultiRankDeviceId(DistributedTest):
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
 class TestDistInferenceAllReduceLarge(DistributedTest):
     """Messages over 1 MiB take the sliced path of the CPU shm all-reduce."""
-    device_count = get_accelerator().device_count()
-    if device_count >= 4:
-        world_size = [2, 4]
-    elif device_count >= 2:
-        world_size = [2]
-    else:
-        world_size = [1]
+    world_size = [2, 4] if get_accelerator().device_count() >= 4 else 2
+
+    def _launch_procs(self, num_procs, init_method):
+        # device_count() is the NUMA node count on CPU and would skip these ranks on a one-node host.
+        with mock.patch.dict(os.environ, {'LOCAL_SIZE': str(num_procs)}):
+            super()._launch_procs(num_procs, init_method)
 
     def test(self, dtype):
+        backend = dist.comm.cdb
+        required_level = 1 if dtype == torch.float32 else 2
+        if (backend.shm_comm_op is None or backend.shm_vector_kernel_level < required_level
+                or 'inference_all_reduce' in getattr(backend, 'available_coll', ())):
+            pytest.skip("inference_all_reduce does not take the CPU shm path for this dtype here")
         num_elements, guard = 1024 * 1024 + 6, 64
         values = torch.arange(num_elements, device=get_accelerator().device_name()) % 31
         # a non-zero fill, so that a stray write of zeros past the tensor is visible too
         buffer = torch.full((num_elements + guard, ), 7, dtype=dtype, device=values.device)
         x = buffer[:num_elements]
         x.copy_(values + dist.get_rank())
-        dist.inference_all_reduce(x)
+        shm_op = torch.ops.deepspeed.inference_all_reduce_
+        with mock.patch.object(torch.ops.deepspeed, 'inference_all_reduce_', wraps=shm_op) as shm_spy:
+            dist.inference_all_reduce(x)
+        shm_spy.assert_called_once()
         world_size = dist.get_world_size()
         expected = world_size * values + sum(range(world_size))
         assert torch.all(buffer[num_elements:] == 7), "wrote past the end of the tensor"
