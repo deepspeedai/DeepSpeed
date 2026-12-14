@@ -6,6 +6,7 @@
 import copy
 import os
 import re
+import socket
 import stat
 import torch
 import hashlib
@@ -5072,6 +5073,25 @@ class DeepSpeedEngine(Module):
 
         return load_path, client_state
 
+    def _wait_for_zero_checkpoint_turn(self):
+        # Resolve both peers before any rank blocks. Device count is not worker
+        # count, and same-node workers need not have consecutive global ranks.
+        node = ('hostname', socket.gethostname())
+        for name in ('GROUP_RANK', 'CROSS_RANK'):
+            if name in os.environ:
+                node = (name, os.environ[name])
+                break
+        rank = dist.get_rank()
+        nodes = [None] * dist.get_world_size()
+        dist.all_gather_object(nodes, node)
+        local_ranks = [peer for peer, peer_node in enumerate(nodes) if peer_node == node]
+        position = local_ranks.index(rank)
+        token = torch.zeros(1, device=self.device)
+        if position > 0:
+            dist.recv(tensor=token, src=local_ranks[position - 1])
+        next_rank = local_ranks[position + 1] if position + 1 < len(local_ranks) else None
+        return token, next_rank
+
     def _load_zero_checkpoint(self, load_dir, tag, load_optimizer_states=True):
 
         load_serial = None
@@ -5097,14 +5117,10 @@ class DeepSpeedEngine(Module):
                 raise ZeRORuntimeException(f"Unable to load ZeRO checkpoint from {os.path.join(load_dir, tag)}. "
                                            "Saved fp32 weights are required for this checkpoint load.")
 
-        # When use loading checkpoint serial, checkpoint loading start from local rank 0,
-        # all other local rank would be paused, waiting for its rank-1 peer ready and its notification.
         if pipeline_loading:
             assert self.zero_optimization_stage(
             ) == ZeroStageEnum.weights, "Only stage3 support for pipeline checkpoint loading"
-            load_serial = torch.zeros(1).to(self.device)
-            if dist.get_local_rank() != 0:
-                dist.recv(tensor=load_serial, src=dist.get_rank() - 1)
+            load_serial = self._wait_for_zero_checkpoint_turn()
 
         if universal:
             zero_sd_list = None
