@@ -348,6 +348,16 @@ def test_stateless_segki_keeps_graphs_across_weight_updates(monkeypatch, mode):
     segment_ki.segki_refresh(other)
     assert signature() == before
 
+    # Replacing a stateless forward changes captured kernels, even though
+    # no weights need refreshing. Reinstalling the same binding is a no-op.
+    replacement = SimpleNamespace(grouped_linear=grouped_linear)
+    set_fused_glu_builder(monkeypatch, replacement)
+    segment_ki.apply_segment_ki(model)
+    rebound = signature()
+    assert rebound != before
+    segment_ki.apply_segment_ki(model)
+    assert signature() == rebound
+
 
 @pytest.mark.parametrize("registration", ["callback", "backend"])
 def test_rollout_without_segki_refreshes_kernels_another_rollout_installed(monkeypatch, registration):
@@ -2771,14 +2781,12 @@ def test_sync_weights_drops_derived_caches():
     assert not hasattr(engine.module, "cached_projection")
 
 
-def test_sync_weights_continuous_graph_safe():
-    """Continuous graph + weight sync must not replay freed derived tensors.
-
-    The retained continuous graph captures the derived tensors' addresses
-    (GLU concat cache, attention cat weights); a refresh that drops them
-    while the graph survives leaves replays reading freed memory. The
-    graph must be released across a sync (interim contract) until refresh
-    refills derived tensors in place."""
+@pytest.mark.parametrize("stateful", [False, True])
+def test_sync_weights_continuous_graph_safe(monkeypatch, stateful):
+    """Sync releases graphs that read derived weights and preserves direct reads."""
+    from deepspeed.module_inject.kernel_reference import grouped_linear
+    op = SimpleNamespace(grouped_linear=grouped_linear, refresh_weights=lambda: None) if stateful else None
+    set_fused_glu_builder(monkeypatch, op)
     pytest.importorskip("transformers")
     from deepspeed.accelerator import get_accelerator
     accelerator = get_accelerator()
@@ -2805,13 +2813,8 @@ def test_sync_weights_continuous_graph_safe():
         for p in model.parameters():
             p.mul_(3.0)
     rollout.sync_weights(step=0)
-    # interim contract: the sync must release the retained graph. It captures
-    # the derived tensors' addresses wherever they exist (TP>1 cat weights,
-    # Ampere/Hopper GLU concat cache, GDN gates); refresh drops those tensors,
-    # so a surviving graph would replay freed memory. On configs without any
-    # derived tensor the replay would stay correct by luck -- pin the release
-    # so every config is safe by construction.
-    assert rollout._continuous_graph_state is None, "sync must release the retained continuous graph"
+    assert (rollout._continuous_graph_state is None) == stateful, \
+        "only a graph that depends on a derived-weight cache must be released"
     synced = rollout.generate(RolloutRequest(prompt, torch.ones_like(prompt)), sampling)
 
     fresh = make_rollout().generate(RolloutRequest(prompt, torch.ones_like(prompt)), sampling)

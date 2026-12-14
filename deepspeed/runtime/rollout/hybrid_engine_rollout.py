@@ -341,11 +341,12 @@ class HybridEngineRollout(RolloutEngine):
         if module is None or not segki_injected(module):
             return
 
-        if self._continuous_graph_state is not None or self._static_graph_state is not None:
-            get_accelerator().synchronize()
+        # The shared refresh drains outstanding reads before releasing any tensors.
+        try:
+            segki_refresh(module)
+        finally:
             self._continuous_graph_state = None
             self._static_graph_state = None
-        segki_refresh(module)
 
     def _apply_segki(self):
         """Apply segment-KI kernel injection to the wrapped module.
@@ -1433,9 +1434,10 @@ class HybridEngineRollout(RolloutEngine):
         # a graph captured before it would still read, and also empties the
         # backend's process-wide GLU cache that other models' graphs read. The
         # kernels may have been installed by another rollout sharing the model.
-        from deepspeed.module_inject.segment_ki import segki_backend_generation, segki_injected
+        from deepspeed.module_inject.segment_ki import segki_backend_generation, segki_graph_bindings
+        bindings, has_cache = segki_graph_bindings(module)
         segki_generation = 0
-        if segki_injected(module):
+        if has_cache:
             segki_generation = (getattr(module, "_ki_refresh_generation", 0), segki_backend_generation())
         # Persistent buffers made under inference mode cannot be updated in place outside it, and
         # decode replays the attention implementation (and its mask format) chosen at capture.
@@ -1443,7 +1445,7 @@ class HybridEngineRollout(RolloutEngine):
         attn_implementation = getattr(getattr(module, "config", None), "_attn_implementation", None)
         return (id(module), module.training, autocast_enabled, autocast_dtype, device.type, device_index, model_dtype,
                 max_batch_size, max_cache_len, segki_generation, inference_mode, attn_implementation, module_modes,
-                tensor_signature) + tuple(extra)
+                bindings, tensor_signature) + tuple(extra)
 
     def _capture_groups(self, module=None):
         """The tensor-parallel groups whose collectives a decode forward runs."""
@@ -1564,6 +1566,8 @@ class HybridEngineRollout(RolloutEngine):
                             position_ids=static_position_ids,
                             **logits_kwargs,
                         )
+                    from deepspeed.module_inject.segment_ki import segki_record_graph
+                    segki_record_graph(module)
                 except Exception as e:
                     raise _GraphCaptureFailed() from e
         finally:
@@ -2732,6 +2736,8 @@ class HybridEngineRollout(RolloutEngine):
                     graph = get_accelerator().create_graph()
                     with get_accelerator().capture_to_graph(graph):
                         decode_step()
+                    from deepspeed.module_inject.segment_ki import segki_record_graph
+                    segki_record_graph(module)
                 except Exception as e:
                     raise _GraphCaptureFailed() from e
 

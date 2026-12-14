@@ -963,15 +963,15 @@ class TestSegkiRefreshDispatcher:
         new = SimpleNamespace(**ops, refresh_weights=lambda: calls.append("new"))
         install(new)
         install(new)
-        assert calls == ["old"]
+        # Each incoming cache may have been populated by another model.
+        assert calls == ["old", "old", "new"]
         ki.segki_refresh(model)
-        assert calls == ["old", "new"]
+        assert calls == ["old", "old", "new", "new"]
         install(SimpleNamespace(**ops))
         assert not ki.segki_injected(model)
-        assert calls == ["old", "new", "new"]
+        assert calls == ["old", "old", "new", "new", "new"]
         ki.segki_refresh(model)
-        assert calls == ["old", "new", "new"]
-        assert ki.segki_backend_generation() == 3
+        assert ki.segki_backend_generation() == len(calls) == 5
 
     def test_switch_back_after_inplace_update_on_fallback(self, monkeypatch):
         from types import SimpleNamespace

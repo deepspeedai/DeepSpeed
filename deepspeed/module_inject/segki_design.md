@@ -100,10 +100,11 @@ After binding a kernel, its installer registers an unbound function with
   callback. A rejected install that leaves the old binding intact also
   leaves its callback intact.
 
-Use `_bind_backend` to replace a handle. A detached backend could be
-reused after missing an in-place update. Clear its caches before detaching,
-once per distinct handle in that installation pass. Reinstalling the same
-handle leaves its cache and the backend generation unchanged.
+Use `_bind_backend` to replace a handle. Another module sharing the weights
+can refill a detached backend's cache before an in-place update. On a
+switch, refresh both outgoing and incoming stateful handles, once per
+distinct handle in that installation pass. Reinstalling the same handle
+preserves its binding and cache.
 
 Register the same function on each install. Registration is idempotent.
 Read handles from the module at refresh time so replacing a module or
@@ -113,10 +114,11 @@ rebinding a kernel cannot leave an old handle in a separate registry.
 callbacks return the same handle. The backend owns its cache internals.
 
 `segki_injected(model)` checks for these registrations across all rollouts
-sharing the model. Static and continuous decode graphs can capture derived
-tensor addresses. Rollout refresh releases those graphs and the graph
-signature tracks model and backend generations. With no registered state,
-graphs read live parameters and survive in-place updates at fixed addresses.
+sharing the model. Static and continuous decode graphs record the devices
+that may still be reading derived tensors. Refresh waits for those reads
+before releasing the tensors. Graph signatures track both cache generations
+and installed bindings. A stateless kernel can reuse a graph after an
+in-place update at fixed addresses, but switching kernels requires recapture.
 
 **End state, two tiers:**
 

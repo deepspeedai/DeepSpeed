@@ -51,18 +51,46 @@ def _has_backend_cache(op) -> bool:
 def _refresh_backend(op) -> None:
     global _BACKEND_GENERATION
     if _has_backend_cache(op):
+        # All graphs from this generation were drained and must recapture.
         _BACKEND_GENERATION += 1
+        _GRAPH_DEVICES.clear()
         op.refresh_weights()
 
 
-def _bind_backend(module, attr, op, retired) -> None:
-    # A detached backend misses later weight updates. Drop its pointer-keyed
-    # caches before detaching so switching back cannot resurrect stale values.
-    old = getattr(module, attr, None)
-    if old is not None and old is not op and id(old) not in retired:
-        _refresh_backend(old)
-        retired[id(old)] = old
+# A backend can serve graphs on several devices, including other rollouts.
+# Track only devices used for capture, without keeping the graphs alive.
+_GRAPH_DEVICES = set()
+
+
+def segki_record_graph(model: torch.nn.Module) -> None:
+    """Remember where cached tensors may be read until the next backend refresh."""
+    if segki_injected(model):
+        from deepspeed.accelerator import get_accelerator
+        _GRAPH_DEVICES.add(get_accelerator().current_device())
+
+
+def _wait_for_graphs() -> None:
+    from deepspeed.accelerator import get_accelerator
+    for device in tuple(_GRAPH_DEVICES):
+        get_accelerator().synchronize(device)
+
+
+def _bind_backend(module, attr, op, refreshed) -> None:
+    if hasattr(module, attr):
+        old = getattr(module, attr)
+        if old is op:
+            return
+        # A peer sharing the weights can refill either cache while detached.
+        # Drain outstanding replays once before clearing any shared tensors.
+        for handle in (old, op):
+            if _has_backend_cache(handle) and id(handle) not in refreshed:
+                if not refreshed:
+                    _wait_for_graphs()
+                _refresh_backend(handle)
+                refreshed[id(handle)] = handle
     setattr(module, attr, op)
+    # The captured forward can change even when neither backend caches weights.
+    module._ki_binding = object()
 
 
 def _register_refresh(module: torch.nn.Module,
@@ -823,6 +851,18 @@ def segki_injected(model: torch.nn.Module) -> bool:
     return any("_ki_refresh_fns" in module.__dict__ for module in model.modules())
 
 
+def segki_graph_bindings(model: torch.nn.Module):
+    """Track captured forwards separately from derived weights in one module traversal."""
+    bindings = []
+    has_cache = False
+    for index, module in enumerate(model.modules()):
+        state = module.__dict__
+        if "_ki_binding" in state:
+            bindings.append((index, state["_ki_binding"]))
+        has_cache = has_cache or "_ki_refresh_fns" in state
+    return tuple(bindings), has_cache
+
+
 def segki_refresh(model: torch.nn.Module) -> None:
     """Drop or recompute every derived-weight cache after an in-place weight write.
 
@@ -838,8 +878,9 @@ def segki_refresh(model: torch.nn.Module) -> None:
 
     Each registered callback refreshes local caches and may return backend handles.
     Distinct backend handles refresh their own caches via refresh_weights().
-    Callers must release graphs that captured old cache addresses before refreshing.
+    Rollouts register capture devices so in-flight reads finish before cache retirement.
     """
+    _wait_for_graphs()
     # Decode graphs that captured the dropped tensors key on this to recapture.
     model._ki_refresh_generation = getattr(model, "_ki_refresh_generation", 0) + 1
     backend_ops = {}
@@ -903,19 +944,19 @@ def apply_segment_ki(model: torch.nn.Module) -> dict:
 
     report = {"backend": "cuda" if kernel_op is not None else "composite"}
 
-    retired = {}
+    refreshed = {}
     segments = find_glu_segments(model)
     replaced = 0
     glu_op = kernel_op if hasattr(kernel_op, "grouped_linear") else None
     for seg in segments:
-        _bind_backend(seg.parent, "_ki_dual_op", glu_op, retired)
+        _bind_backend(seg.parent, "_ki_dual_op", glu_op, refreshed)
         _register_refresh(seg.parent, _refresh_glu, enabled=_has_backend_cache(seg.parent._ki_dual_op))
         seg.parent.forward = _dual_weight_glu_forward.__get__(seg.parent, type(seg.parent))
         replaced += 1
     report["fused_glu"] = {"segments_found": len(segments), "segments_replaced": replaced}
 
     gdn_segments = find_gdn_segments(model)
-    gdn_replaced = sum(1 for seg in gdn_segments if _install_gdn_segment(seg, kernel_op, retired))
+    gdn_replaced = sum(1 for seg in gdn_segments if _install_gdn_segment(seg, kernel_op, refreshed))
     report["fused_gdn"] = {"segments_found": len(gdn_segments), "segments_replaced": gdn_replaced}
 
     return report
@@ -1218,7 +1259,7 @@ def install_decode_attention(model: torch.nn.Module,
         except ImportError:
             return 0
 
-    retired = {}
+    refreshed = {}
     patched = 0
     for module in model.modules():
         validator = SUPPORTED_ATTENTION.get(type(module))
@@ -1245,11 +1286,11 @@ def install_decode_attention(model: torch.nn.Module,
                                module.k_norm.weight.detach().float()).contiguous() if cos_table is not None else None
         module._ki_cos_t = cos_table
         module._ki_sin_t = sin_table
-        _bind_backend(module, "_ki_attn_op", kernel_op, retired)
+        _bind_backend(module, "_ki_attn_op", kernel_op, refreshed)
         # The fused QKV kernel consumes weights only; biased projections would lose their bias.
         unbiased_qkv = all(p.bias is None for p in projections[:3])
         qkv_op = kernel_op if (hasattr(kernel_op, "grouped_linear") and unbiased_qkv) else None
-        _bind_backend(module, "_ki_qkv_op", qkv_op, retired)
+        _bind_backend(module, "_ki_qkv_op", qkv_op, refreshed)
         module._ki_write_pos = write_pos
         module._ki_rope = apply_rotary_pos_emb
         module._ki_num_q_heads = num_q_heads
@@ -1360,7 +1401,7 @@ def install_fused_norm(model: torch.nn.Module, kernel_op) -> int:
     patched count."""
     if kernel_op is None or not hasattr(kernel_op, "fused_add_norm"):
         return 0
-    retired = {}
+    refreshed = {}
     patched = 0
     for module in model.modules():
         norms = [getattr(module, name, None) for name in ("input_layernorm", "post_attention_layernorm")]
@@ -1377,7 +1418,7 @@ def install_fused_norm(model: torch.nn.Module, kernel_op) -> int:
             child = getattr(module, "self_attn", None)
             default_kwarg = "past_key_values"
         module._ki_child_cache_kwarg = _detect_child_cache_kwarg(child, default_kwarg)
-        _bind_backend(module, "_ki_norm_op", kernel_op, retired)
+        _bind_backend(module, "_ki_norm_op", kernel_op, refreshed)
         _register_refresh(module, _refresh_fused_norm, enabled=_has_backend_cache(module._ki_norm_op))
         module.forward = _fused_norm_layer_forward.__get__(module, type(module))
         patched += 1
