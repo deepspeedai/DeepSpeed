@@ -21,14 +21,23 @@ except ImportError:
 def test_links_libomp_only_when_torch_has_no_openmp(monkeypatch, torch_has_openmp, ldflags):
     builder = CPUAdamBuilder()
     monkeypatch.setattr(torch.backends.openmp, "is_available", lambda: torch_has_openmp)
-    monkeypatch.setattr(builder, "_libomp_prefix", lambda: "/brew/libomp")
+
+    def brew(command, **kwargs):
+        assert command == ["brew", "--prefix", "libomp"]
+        return b"/brew/libomp\n"
+
+    monkeypatch.setattr(subprocess, "check_output", brew)
     assert "-fopenmp" in builder.cxx_args()
     assert builder.extra_ldflags() == ldflags
 
 
 @pytest.mark.skipif(not torch.backends.mps.is_available(), reason="needs an Apple Silicon Mac with MPS")
 @pytest.mark.skipif(shutil.which("ninja") is None, reason="building the op needs ninja")
+@pytest.mark.skipif(not torch.backends.openmp.is_available(), reason="needs a PyTorch built with OpenMP")
 def test_cpu_adam_step_runs_with_two_openmp_threads():
+    # Without Homebrew libomp the kernel builds serial, and there is no second runtime to run into.
+    if CPUAdamBuilder()._libomp_prefix() is None:
+        pytest.skip("needs Homebrew libomp")
     # Two OpenMP runtimes in one process abort at the first parallel region, so step in a child process.
     script = ("import torch\n"
               "from deepspeed.ops.adam import DeepSpeedCPUAdam\n"
