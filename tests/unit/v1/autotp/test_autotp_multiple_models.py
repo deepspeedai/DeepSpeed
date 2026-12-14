@@ -481,6 +481,15 @@ class TestAutoTPEnginesWithDifferentLayouts(DistributedTest):
         assert second.sequence_parallel_size == 2
         assert second.seq_dp_world_size == dist.get_world_size()
 
+    @pytest.mark.parametrize("first_size, requested_size", [(2, 4), (4, 2)])
+    def test_inherited_sequence_parallel_size_must_match(self, first_size, requested_size):
+        # Otherwise the configured batch counts a different number of replicas than the engine uses.
+        from deepspeed.runtime.sequence_parallel import parallel_state_sp
+        parallel_state_sp.initialize_sequence_parallel(first_size)
+        build_engine(tp_size=1, mpu=parallel_state_sp, extra_config={"sequence_parallel_size": first_size})
+        with pytest.raises(RuntimeError, match="sequence_parallel_size"):
+            build_engine(tp_size=1, extra_config={"sequence_parallel_size": requested_size})
+
     @pytest.mark.parametrize("earlier", ["autotp", "explicit_mpu"])
     def test_sequence_parallel_config_without_a_sequence_parallel_mpu_raises(self, earlier):
         # Without a sequence parallel mpu to inherit, the engine would run plain data parallelism on a batch size
@@ -1126,6 +1135,21 @@ class TestAutoTPEnginesWithDifferentLayouts(DistributedTest):
             deepspeed.initialize(model=model,
                                  model_parameters=model.parameters(),
                                  config={"train_micro_batch_size_per_gpu": 1})
+
+    @pytest.mark.parametrize("mismatch", ["record", "fp16", "tp_dtype"])
+    def test_tp_model_init_dtype_mismatch_raises_on_all_ranks(self, mismatch):
+        # A rank that rejects the dtype locally would leave its peers waiting in group creation.
+        model = SimpleModel(hidden_dim=8)
+        rank_zero = dist.get_rank() == 0
+        dtype = torch.float32 if rank_zero and mismatch == "record" else torch.bfloat16
+        deepspeed.tp_model_init(model, tp_size=2, dtype=dtype)
+        config = {"train_micro_batch_size_per_gpu": 1}
+        if rank_zero and mismatch == "fp16":
+            config["fp16"] = {"enabled": True}
+        if rank_zero and mismatch == "tp_dtype":
+            config["tensor_parallel"] = {"dtype": "fp32"}
+        with pytest.raises(ValueError, match="dtype"):
+            deepspeed.initialize(model=model, config=config)
 
     def test_storage_maps_of_a_wrapped_model_use_its_engines_groups(self):
         # The wrapper hid the engine's own TP4 group, so the maps used the earlier engine's process-wide TP2 layout.

@@ -1827,12 +1827,13 @@ class DeepSpeedEngine(Module):
     def _sequence_parallel_from_groups_mpu(self):
         """Whether this engine's config asks for sequence parallelism without a mesh, which only groups.mpu, such as
         an earlier engine's Ulysses mpu, provides. Such an engine keeps inheriting groups.mpu."""
-        if self._config._param_dict.get("sequence_parallel_size", 1) <= 1:
+        requested_size = self._config._param_dict.get("sequence_parallel_size", 1)
+        if requested_size <= 1:
             return False
         if groups._get_model_parallel_world_size() != 1:
             return False
         get_sp_world_size = getattr(groups.mpu, "get_sequence_parallel_world_size", None)
-        return get_sp_world_size is not None and get_sp_world_size() > 1
+        return get_sp_world_size is not None and get_sp_world_size() == requested_size
 
     def _check_supported_with_own_groups(self, model, mesh_device, tensor_model_parallel_size):
         """Raise for what still reads the process-wide groups, before this engine changes any state (#9081)."""

@@ -428,6 +428,11 @@ class TestWeightNormLayout(DistributedTest):
         expected = torch.linalg.vector_norm(grad.float()).item()
         assert ds_utils.get_weight_norm([grad]) == pytest.approx(expected)
 
+        # Each value fits in FP16 but the norm of the second tensor does not.
+        large = grad.new_full((2, ), 50000)
+        expected = torch.linalg.vector_norm(torch.cat([grad.reshape(-1), large]).float()).item()
+        assert ds_utils.get_weight_norm([grad, large]) == pytest.approx(expected)
+
 
 class TestBF16EmptyNormRank(DistributedTest):
     world_size = 2

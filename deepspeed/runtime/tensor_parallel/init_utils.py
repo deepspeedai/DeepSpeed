@@ -119,12 +119,38 @@ def _find_tp_model_init_args(model, dist_module):
     return found_args, None
 
 
+def _tp_model_init_dtype_error(config_dict, dtype):
+    config_dtype = infer_config_dtype(config_dict)
+    if config_dtype is not None and config_dtype != dtype:
+        return f"Conflicting dtype: config uses {config_dtype} but tp_model_init requested {dtype}."
+
+    tp_dtype = (config_dict.get("tensor_parallel") or {}).get("dtype")
+    if tp_dtype is not None:
+        if isinstance(tp_dtype, str):
+            tp_dtype_map = {
+                "fp16": torch.float16,
+                "bf16": torch.bfloat16,
+                "fp32": torch.float32,
+            }
+            tp_dtype_value = tp_dtype_map.get(tp_dtype.lower())
+        else:
+            tp_dtype_value = tp_dtype
+        if tp_dtype_value is not None and tp_dtype_value != dtype:
+            return f"Conflicting tensor_parallel.dtype in config ({tp_dtype}) and tp_model_init ({dtype})."
+    return None
+
+
 def merge_tp_model_init_into_config(config_dict: dict, mpu, mesh_param, dist_module, model=None, args=None):
     """Return the config with the tp_model_init settings of ``model`` merged into a copy, and the recorded
     ``tp_group``, which is kept out of the config because the config is printed and saved with checkpoints."""
     recorded_args, record_error = _find_tp_model_init_args(model, dist_module)
     size_mismatch = False
+    dtype_error = None
+    dtype_id = 0
     if recorded_args is not None:
+        dtype = recorded_args["dtype"]
+        dtype_error = _tp_model_init_dtype_error(config_dict, dtype)
+        dtype_id = {torch.float16: 1, torch.bfloat16: 2, torch.float32: 3, torch.float64: 4}.get(dtype, 0)
         tp_group_size = tp_group_world_size(recorded_args["tp_group"], dist_module)
         size_mismatch = tp_group_size is not None and tp_group_size != recorded_args["tp_size"]
     if mpu is None and dist_module is not None and hasattr(dist_module, "is_initialized") \
@@ -138,31 +164,37 @@ def merge_tp_model_init_into_config(config_dict: dict, mpu, mesh_param, dist_mod
                        (int(local_rank_env) if local_rank_env is not None else -1))
         if get_accelerator().is_available() and device_rank >= 0:
             get_accelerator().set_device(device_rank)
-        # The recorded size and its negation, so that one MAX reduction also yields the smallest size.
+        # Reducing each value and its negation gives both extrema. A local dtype error must
+        # stop every rank before any peer starts creating groups.
         recorded_size = 0 if recorded_args is None else int(recorded_args["tp_size"])
         local_flags = [
             recorded_args is not None, recorded_args is None, record_error is not None, size_mismatch, recorded_size,
-            -recorded_size
+            -recorded_size, dtype_id, -dtype_id, dtype_error is not None
         ]
         flags = torch.tensor([int(flag) for flag in local_flags], device=get_accelerator().current_device_name())
         dist_module.all_reduce(flags, op=dist_module.ReduceOp.MAX)
-        any_recorded, any_unrecorded, any_record_error, size_mismatch, largest_size, negated_smallest_size = (
-            flags.tolist())
+        (any_recorded, any_unrecorded, any_record_error, size_mismatch, largest_size, negated_smallest_size,
+         largest_dtype, negated_smallest_dtype, any_dtype_error) = flags.tolist()
         if any_recorded and any_unrecorded:
             raise ValueError("tp_model_init was applied to the model on some ranks but not on others.")
         if any_recorded and largest_size != -negated_smallest_size:
             # Group creation sizes its mesh from this, so ranks that disagree would build different groups.
             raise ValueError("tp_model_init was given different tp_size values on different ranks.")
+        if largest_dtype != -negated_smallest_dtype:
+            raise ValueError("tp_model_init was given different dtype values on different ranks.")
+        if any_dtype_error:
+            raise ValueError(dtype_error or "Conflicting dtype in config and tp_model_init on another rank.")
         if any_record_error:
             raise ValueError(record_error or "The model's submodules were given conflicting tp_model_init "
                              "arguments on another rank.")
     elif record_error is not None:
         raise ValueError(record_error)
+    elif dtype_error is not None:
+        raise ValueError(dtype_error)
     if recorded_args is None:
         return config_dict, None
 
     tp_size = recorded_args["tp_size"]
-    dtype = recorded_args["dtype"]
     tp_group = recorded_args["tp_group"]
 
     if tp_group is not None and mpu is not None:
@@ -216,21 +248,4 @@ def merge_tp_model_init_into_config(config_dict: dict, mpu, mesh_param, dist_mod
 
     tp_section["tp"] = tp_config
 
-    config_dtype = infer_config_dtype(config_dict)
-    if config_dtype is not None and config_dtype != dtype:
-        raise ValueError(f"Conflicting dtype: config uses {config_dtype} but tp_model_init requested {dtype}.")
-
-    tp_dtype = tp_section.get("dtype")
-    if tp_dtype is not None:
-        if isinstance(tp_dtype, str):
-            tp_dtype_map = {
-                "fp16": torch.float16,
-                "bf16": torch.bfloat16,
-                "fp32": torch.float32,
-            }
-            tp_dtype_value = tp_dtype_map.get(tp_dtype.lower())
-        else:
-            tp_dtype_value = tp_dtype
-        if tp_dtype_value is not None and tp_dtype_value != dtype:
-            raise ValueError(f"Conflicting tensor_parallel.dtype in config ({tp_dtype}) and tp_model_init ({dtype}).")
     return config_dict, tp_group
