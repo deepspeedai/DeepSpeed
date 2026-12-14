@@ -158,17 +158,21 @@ def test_jit_load_restores_state_after_success():
         assert getattr(builder, "_jit_arch_list", None) is None
 
 
-def test_op_loaded_through_the_accelerator_is_not_loaded_again_through_deepspeed_ops():
+@pytest.mark.parametrize("accelerator_name", ["cuda", "cpu"])
+def test_op_loaded_through_the_accelerator_is_not_loaded_again_through_deepspeed_ops(accelerator_name):
     # A source checkout links deepspeed/ops/op_builder to op_builder, and both import once the repo root is on sys.path.
     # The accelerators took their builders from op_builder even at runtime, so an op loaded through them and through
     # deepspeed.ops.op_builder went through two loaded-op caches and reached PyTorch's JIT twice (issue #9288).
-    from deepspeed.accelerator import get_accelerator
+    # CUDA and CPU hand out the shared host-side builders; other accelerators, such as XPU, use builders of their own.
+    from deepspeed.accelerator.cpu_accelerator import CPU_Accelerator
+    from deepspeed.accelerator.cuda_accelerator import CUDA_Accelerator
     from deepspeed.ops.op_builder.builder import OpBuilder
     from deepspeed.ops.op_builder.cpu.cpu_adam import CPUAdamBuilder
+    accelerator = {"cuda": CUDA_Accelerator, "cpu": CPU_Accelerator}[accelerator_name]()
     with patch.dict(OpBuilder._loaded_ops, clear=True):
         with patch("torch.utils.cpp_extension.verify_ninja_availability", return_value=None):
             with patch("torch.utils.cpp_extension.load", side_effect=lambda **kwargs: object()):
-                op_module = get_accelerator().create_op_builder("CPUAdamBuilder").load()
+                op_module = accelerator.create_op_builder("CPUAdamBuilder").load()
                 assert CPUAdamBuilder().load() is op_module
 
 
