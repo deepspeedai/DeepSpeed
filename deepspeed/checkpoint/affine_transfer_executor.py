@@ -115,7 +115,8 @@ class TransferWindow:
     """Device memory that every process of the transfer group can address.
 
     Construction is collective over ``group``; processes may ask for different ``nbytes`` and every window
-    gets the largest. Carve long-lived shards with ``tensor`` and pass the window to every call:
+    gets the largest. All processes must request the same ``puts`` mode, since it determines which
+    collectives run during construction. Carve long-lived shards with ``tensor`` and pass the window to every call:
     registration is paid once, not per transfer. ``direction`` decides who copies when both the source
     and the target of an operation lie in a window; which one is faster depends on the interconnect, so
     it is the caller's.
@@ -173,11 +174,13 @@ class TransferWindow:
         # gather so every process refuses together instead of entering different collectives.
         error = None
         try:
-            if not isinstance(nbytes, int) or isinstance(nbytes, bool) or nbytes < 0:
-                raise AffineTransferExecutionError('window nbytes must be a non-negative integer')
+            if not isinstance(nbytes, int) or isinstance(nbytes, bool) or not 0 <= nbytes < 2**63:
+                raise AffineTransferExecutionError('window nbytes must be a non-negative integer in the int64 range')
             if direction not in ('pull', 'push'):
                 raise AffineTransferExecutionError("window direction must be 'pull' or 'push'")
             _check_window_options(puts, pack_bytes)
+            # A staged window skips the probe, and only auto can continue after a failed probe.
+            mode = 2 if puts == 'auto' else int(puts)
         except Exception as caught:
             error = caught
             print(f'[transfer] rank {rank} refused the window: {caught}', file=sys.stderr, flush=True)
@@ -187,27 +190,32 @@ class TransferWindow:
         # Symmetric memory needs one size on every process, while shard sizes differ between processes. The
         # same gather names the window's processes and gives it an identity the whole group shares, newer than
         # any window any of them made before, so that windows passed on different processes can be told apart.
-        local = torch.tensor([
-            nbytes if error is None else 0, pack_bytes if error is None else 0, TransferWindow._created, rank,
-            int(error is not None)
-        ],
+        # A negative mode reports a local error without encoding an invalid size in the gather.
+        if error is not None:
+            nbytes, pack_bytes, mode = 0, 0, -1
+        local = torch.tensor([nbytes, pack_bytes, TransferWindow._created, rank, mode],
                              dtype=torch.int64,
                              device=device)
         if initialized and world_size > 1:
             seen = torch.empty((world_size, 5), dtype=torch.int64, device=device)
             dist.all_gather(list(seen.unbind(0)), local, group=group)
-            if seen[:, 4].any().item():
-                raise AffineTransferExecutionError(
-                    'a rank refused the window before it was built; no data moved') from error
         else:
             seen = local.reshape(1, 5)
-        sizes, packings, created, members, _ = zip(*seen.cpu().tolist())
+        sizes, packings, created, members, modes = zip(*seen.cpu().tolist())
+        if -1 in modes:
+            raise AffineTransferExecutionError(
+                'a rank refused the window before it was built; no data moved') from error
+        if len(set(modes)) != 1:
+            raise AffineTransferExecutionError('processes disagree on the window puts mode')
+        shards, packing = (-(-max(size) // self.ALIGNMENT) * self.ALIGNMENT for size in (sizes, packings))
+        # The largest shard and reserve may come from different processes.
+        if shards + packing >= 2**63:
+            raise AffineTransferExecutionError('aligned window size exceeds the int64 range')
         self.group = group
         self.direction = direction
         self.identity = max(created) + 1
         TransferWindow._created = self.identity
         self.members = tuple(members)
-        shards, packing = (-(-max(size) // self.ALIGNMENT) * self.ALIGNMENT for size in (sizes, packings))
         # The packing region follows the shards, at the same offset in every process's window.
         self.pack_start, self.pack_bytes = shards, packing
         self.nbytes = shards + packing
@@ -231,8 +239,9 @@ class TransferWindow:
                 # the same library. Torch refuses a name it has no symmetric memory for, and every process
                 # then refuses the window below.
                 backend = get_accelerator().communication_backend_name().upper()
-            pool = (dist.symm_mem_empty(self.nbytes, torch.uint8) if backend is None else dist.symm_mem_empty(
-                self.nbytes, torch.uint8, backend))
+            # Even an empty window needs storage for rendezvous and the one-byte put probe.
+            # Keep that byte out of the capacity exposed by tensor().
+            pool = dist.symm_mem_empty(max(self.nbytes, 1), torch.uint8, backend)
         except Exception as caught:
             failure = caught
             print(f'[transfer] rank {rank} could not allocate the window: {caught}', file=sys.stderr, flush=True)
@@ -756,8 +765,8 @@ def _window_locations(requests: Sequence[TransferRequest], offsets: Mapping[Tupl
 def _check_window_options(puts, pack_bytes) -> None:
     if puts not in (True, False, 'auto') or not isinstance(puts, (bool, str)):
         raise AffineTransferExecutionError("window puts must be True, False or 'auto'")
-    if not isinstance(pack_bytes, int) or isinstance(pack_bytes, bool) or pack_bytes < 0:
-        raise AffineTransferExecutionError('pack_bytes must be a non-negative integer')
+    if not isinstance(pack_bytes, int) or isinstance(pack_bytes, bool) or not 0 <= pack_bytes < 2**63:
+        raise AffineTransferExecutionError('pack_bytes must be a non-negative integer in the int64 range')
     if pack_bytes and puts is not True:
         raise AffineTransferExecutionError('pack_bytes needs puts=True')
 

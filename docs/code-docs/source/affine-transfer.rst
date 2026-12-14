@@ -116,9 +116,24 @@ copied. ``schedule_transfers`` cannot see buffers, so pass the window's
 locations per plan as ``window_locations`` to leave those operations out of the
 rounds it reports.
 
+Every process in the group must choose the same ``puts`` mode. The window
+takes the largest ``nbytes`` and the largest ``pack_bytes`` requested by any
+process, rounding each up to a multiple of 512 bytes. Their sum must fit in a
+signed 64-bit integer. A zero-capacity window keeps one byte for registration
+and probing. That byte is unavailable to shards.
+
 A window whose group spans hosts needs torch symmetric memory from the
 accelerator's communication backend (NCCL on CUDA), since its puts go through
 the group's communicator; elsewhere such a window is refused on every process.
+With ``puts=True`` or ``puts='auto'``, each process probes the backend by
+sending one byte to its neighbour during construction. If the probe returns
+an error on any process, ``True`` rejects the window and ``'auto'`` sets
+``window.puts`` to ``False`` on every process. Inspect
+``window.puts_degraded_reason`` for the cause. This fallback requires all
+processes to finish the probe. A process that never reaches the first
+collective put can leave its peers waiting. The default ``puts=False``
+skips the probe.
+
 That backend is process-wide, so create the window before any other symmetric
 memory in the process. The backend then reports which windows each process has mapped:
 processes that map each other -- on one host, or on hosts that share a
@@ -146,8 +161,8 @@ written, and \*CCL treats it as fatal to the communicator.
 
 Operations between domains that are not direct puts -- typically a strided
 region such as rows sent to a column split -- can also skip the staged rounds
-with ``TransferWindow(..., puts=True, pack_bytes=N)``. Every window then keeps
-an ``N``-byte reserve after its shard at the same offset. Each pair of
+with ``TransferWindow(..., puts=True, pack_bytes=N)``. The aligned reserve
+follows the shards at the same offset on every process. Each pair of
 processes on different domains gets one slot in both reserves while they fit:
 the sender packs all its operations to that peer into its slot, puts the slot
 in one piece into the receiver's slot, and the receiver unpacks it after the

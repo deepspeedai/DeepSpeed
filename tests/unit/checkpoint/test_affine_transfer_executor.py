@@ -630,6 +630,52 @@ def _window_batch(window, placement, dtype):
     return endpoints, request, source, target, windowed
 
 
+class TestWindowConstruction(DistributedTest):
+    world_size = 2
+
+    def test_incompatible_put_modes_refuse_before_the_probe(self):
+        _join_transfer_group()
+        rank = dist.get_rank()
+        for modes in ((False, True), (False, 'auto'), (True, 'auto')):
+            with pytest.raises(AffineTransferExecutionError, match='puts'):
+                TransferWindow(512, puts=modes[rank])
+
+    def test_unrepresentable_window_refuses_on_both_ranks(self):
+        _join_transfer_group()
+        rank = dist.get_rank()
+        for size, reserve in ((2**63, 0), (0, 2**63)):
+            with pytest.raises(AffineTransferExecutionError, match='refused the window'):
+                TransferWindow(size if rank else 0, puts=True, pack_bytes=reserve if rank else 0)
+        # Distinguish overflow after alignment or combining ranks' maxima from a failed allocation.
+        for size, reserve in ((2**63 - 1, 0), (2**63 - 512, 1)):
+            with pytest.raises(AffineTransferExecutionError, match='int64'):
+                TransferWindow(size if rank else 0, puts=True, pack_bytes=0 if rank else reserve)
+
+    def test_empty_window_can_probe_without_exposing_the_scratch_byte(self):
+        _join_transfer_group()
+        rank = dist.get_rank()
+
+        def allocate(numel, dtype, backend=None):
+            return torch.empty(numel, dtype=dtype, device=_device())
+
+        def handle_at(buffer, byte_offset, nbytes, group=None):
+            return buffer.narrow(0, byte_offset, nbytes)
+
+        with mock.patch('socket.gethostname', return_value=f'host{rank}'), mock.patch.multiple(
+                dist,
+                symm_mem_empty=allocate,
+                symm_mem_rendezvous=mock.Mock(return_value=object()),
+                symm_mem_handle_at=handle_at,
+                symm_mem_put_signals=mock.Mock(return_value=None),
+                symm_mem_wait_signal=mock.Mock(return_value=None),
+                symm_mem_mapped_peers=mock.Mock(return_value=[rank])):
+            window = TransferWindow(0, puts=True)
+            assert window.nbytes == 0
+            assert window.tensor((0, ), torch.uint8).numel() == 0
+            with pytest.raises(AffineTransferExecutionError):
+                window.tensor((1, ), torch.uint8)
+
+
 class TestWindowTransfer(DistributedTest):
     # With four processes the copiers have several peers each, which exercises the staggered copy order.
     world_size = [2, 4]
@@ -690,8 +736,6 @@ class TestWindowTransfer(DistributedTest):
             assert buffer.isnan().all(), 'a refused batch must not write'
 
     def test_an_invalid_window_option_on_one_rank_refuses_everywhere(self):
-        if get_accelerator().device_name() not in ('cuda', 'xpu'):
-            pytest.skip('symmetric memory needs a CUDA or XPU device')
         _join_transfer_group()
         rank = dist.get_rank()
         with pytest.raises(AffineTransferExecutionError, match='refused the window') as refused:
@@ -868,6 +912,29 @@ class TestWindowTransfer(DistributedTest):
         assert torch.equal(shard, before), 'a refused batch must not write'
 
 
+def _cross_host_window(puts, pack_bytes=0, group=None, member=True):
+    # Skip only missing torch APIs. A backend that exposes the API but fails the probe is a test failure.
+    window = None
+    missing = None
+    if member:
+        try:
+            window = TransferWindow(1 << 20, group=group, puts=puts, pack_bytes=pack_bytes)
+        except AffineTransferExecutionError as error:
+            cause = error.__cause__
+            missing = getattr(cause, 'name', None)
+            if not isinstance(cause, AttributeError) or missing not in ('get_backend', 'set_backend', 'put_signal',
+                                                                        'wait_signal'):
+                raise
+    if group is not None:
+        # DistributedTest requires the same skip on nonmembers of the subgroup.
+        reasons = [None] * dist.get_world_size()
+        dist.all_gather_object(reasons, missing)
+        missing = next((reason for reason in reasons if reason), None)
+    if missing:
+        pytest.skip(f'torch symmetric memory lacks {missing}')
+    return window
+
+
 class TestWindowAcrossHosts(DistributedTest):
     world_size = 4
 
@@ -882,17 +949,7 @@ class TestWindowAcrossHosts(DistributedTest):
         with mock.patch('deepspeed.checkpoint.affine_transfer_executor.socket.gethostname',
                         return_value=f'host{rank // 2}'), \
                 mock.patch('deepspeed.comm.symm_mem_mapped_peers', return_value=[rank // 2 * 2, rank // 2 * 2 + 1]):
-            try:
-                # Each process packs for, or unpacks from, two processes of the other host.
-                window = TransferWindow(1 << 20, puts=True, pack_bytes=4096) if puts == 'pack' else TransferWindow(
-                    1 << 20, puts=puts)
-            except (RuntimeError, AffineTransferExecutionError) as error:
-                # A rank whose torch cannot put raises inside construction, and every rank then refuses the
-                # window together, so the skip must see the error through the collective refusal.
-                cause = error.__cause__ if error.__cause__ is not None else error
-                if 'newer torch' in str(cause):
-                    pytest.skip(str(cause))
-                raise
+            window = _cross_host_window(True, 4096) if puts == 'pack' else _cross_host_window(puts)
         assert window.hosts == (0, 0, 2, 2)
         assert dist.symm_mem_mapped_peers(window._handle) == [0, 1, 2, 3]
         # Row to column: same-host chunks are pulled, while chunks between hosts are strided and staged.
@@ -941,7 +998,7 @@ class TestWindowAcrossHosts(DistributedTest):
             with pytest.raises(AffineTransferExecutionError):
                 execute_transfers([strided], endpoints, dtype, budget, window=window)
             window.puts = True
-        puts = bool(puts)
+        puts = bool(window.puts)
 
         element_size = full.element_size()
         moved = torch.tensor([stats[0].sent_bytes, stats[1].sent_bytes, stats[1].mapped_bytes], device=_device())
@@ -961,15 +1018,7 @@ class TestWindowAcrossHosts(DistributedTest):
         with mock.patch('deepspeed.checkpoint.affine_transfer_executor.socket.gethostname',
                         return_value=f'host{rank // 2}'), \
                 mock.patch('deepspeed.comm.symm_mem_mapped_peers', return_value=[rank // 2 * 2, rank // 2 * 2 + 1]):
-            try:
-                window = TransferWindow(1 << 20, puts=True, pack_bytes=4096 if pack else 0)
-            except (RuntimeError, AffineTransferExecutionError) as error:
-                # A rank whose torch cannot put raises inside construction, and every rank then refuses the
-                # window together, so the skip must see the error through the collective refusal.
-                cause = error.__cause__ if error.__cause__ is not None else error
-                if 'newer torch' in str(cause):
-                    pytest.skip(str(cause))
-                raise
+            window = _cross_host_window(True, 4096 if pack else 0)
         # Every operation crosses hosts, so none is in a round, and each process receives into the memory it
         # sends from. Rows to rows are packed on both sides and put; column bands to narrower ones are strided
         # on the source side and packed into the reserve.
@@ -1014,15 +1063,7 @@ class TestWindowAcrossHosts(DistributedTest):
         # nothing is put or staged.
         with mock.patch('deepspeed.checkpoint.affine_transfer_executor.socket.gethostname',
                         return_value=f'host{rank}'):
-            try:
-                window = TransferWindow(1 << 20, puts=True)
-            except (RuntimeError, AffineTransferExecutionError) as error:
-                # A rank whose torch cannot put raises inside construction, and every rank then refuses the
-                # window together, so the skip must see the error through the collective refusal.
-                cause = error.__cause__ if error.__cause__ is not None else error
-                if 'newer torch' in str(cause):
-                    pytest.skip(str(cause))
-                raise
+            window = _cross_host_window(True)
         assert window.hosts == (0, 0, 0, 0)
         rows = contiguous_split_map((16, 16), [4] * 4, 0)
         shifted = TransferEndpoints({location: location
@@ -1123,14 +1164,14 @@ class TestWindowAcrossHosts(DistributedTest):
         dtype, rank = torch.bfloat16, dist.get_rank()
         members = [1, 2, 3]
         subgroup = dist.new_group(members)
-        if rank not in members:
-            return
         # Group ranks differ from global ranks here: global 1 is alone on host0, globals 2 and 3 share host1.
-        member = members.index(rank)
+        member = members.index(rank) if rank in members else None
         with mock.patch('deepspeed.checkpoint.affine_transfer_executor.socket.gethostname',
                         return_value=f'host{rank // 2}'), \
                 mock.patch('deepspeed.comm.symm_mem_mapped_peers', return_value=[0] if member == 0 else [1, 2]):
-            window = TransferWindow(1 << 20, group=subgroup, puts=True)
+            window = _cross_host_window(True, group=subgroup, member=member is not None)
+        if member is None:
+            return
         assert window.puts is True and window.puts_degraded_reason is None
         assert window.hosts == (0, 1, 1)
         # Each member sends its rows to the next: 0 -> 1 and 2 -> 0 are put between hosts, 1 -> 2 is copied.
