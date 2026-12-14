@@ -426,3 +426,32 @@ before any data moves. ``WeightArena`` keeps a
 rank's shards as views of one buffer that is never reallocated, and the
 executor writes targets in place. A CUDA graph captured on the arena therefore
 reads the new weights after every sync. Maintenance contact: ``@LiRunGuo``.
+
+Syncing from an engine
+----------------------
+
+``deepspeed.runtime.rollout.weight_sync.weight_sync`` takes the trainer's side
+from a ZeRO engine, so the caller passes only the inference layout and, at each
+sync, the inference shards::
+
+    from deepspeed.runtime.rollout.affine_weight_sync import WeightArena
+    from deepspeed.runtime.rollout.weight_sync import weight_sync
+
+    sync = weight_sync(engine, layouts, replicas)  # engine is None off the trainer
+    arena = WeightArena({name: layouts[name].shard_shapes[tp_rank] for name in layouts},
+                        torch.bfloat16, device)
+    sync(dict(arena.items()))  # after each optimizer step; {} off the replicas
+
+``layouts`` names every parameter of the engine, so that none is left stale.
+The ranks without an engine receive its storage maps once, when the sync is
+built. The first call prepares the batch with ``prepare_transfers``, and later
+calls only move data, from the trainer's shards resolved again at every call. If
+a shard moved since the batch was prepared, as ``reload_states()`` moves ZeRO-3
+partitions, every rank refuses that run before any data moves, and the call
+prepares again. The prepared batch keeps its buffers allocated: call
+``release()`` before ``offload_states()`` so that the memory is freed, or
+``release_staging()`` to free only the staging buffers between syncs. Every rank
+of the group calls the sync and ``release()`` at the same points. The engine
+uses ZeRO over data parallelism alone. A ZeRO-3 engine on part of the world is
+not supported yet, since setting up its optimizer waits for every rank of the
+world. Maintenance contact: ``@Achyuthan-S``.
