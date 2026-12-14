@@ -165,6 +165,10 @@ class DeepSpeedAccelerator(ABC):
     def available_memory(self, device_index=None):
         ...
 
+    def device_memory_used(self, device_index=None):
+        """Device-wide used bytes, including other processes, or None if unavailable."""
+        return None
+
     # Data types
     @abc.abstractmethod
     def is_bf16_supported(self):
