@@ -231,8 +231,7 @@ class MLU_Accelerator(DeepSpeedAccelerator):
             return False
 
     def op_builder_dir(self):
-        # Use the op_builder package that sits next to this module: the top-level one when setup.py loads the source
-        # tree, deepspeed.ops.op_builder at runtime. Mixing them gives a process two copies of each builder and cache.
+        # Use deepspeed.ops.op_builder at runtime to avoid split caches; setup.py uses top-level op_builder.
         if __name__.startswith("deepspeed."):
             return "deepspeed.ops.op_builder.mlu"
         return "op_builder.mlu"
