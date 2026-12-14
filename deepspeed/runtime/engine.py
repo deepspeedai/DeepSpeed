@@ -4695,10 +4695,9 @@ class DeepSpeedEngine(Module):
                     and group_order is not None:
                 # The load matched the optimizer's groups to the saved ones by parameter name, possibly in another
                 # order; the scheduler's per-group entries, restored above by position, must follow them.
-                from deepspeed.checkpoint.universal_checkpoint import reorder_universal_scheduler_state
-                self.lr_scheduler.load_state_dict(
-                    reorder_universal_scheduler_state(self.lr_scheduler.state_dict(), group_order,
-                                                      self.optimizer.universal_saved_param_group_count))
+                from deepspeed.checkpoint.universal_checkpoint import restore_universal_scheduler_order
+                restore_universal_scheduler_order(self.lr_scheduler, group_order,
+                                                  self.optimizer.universal_saved_param_group_count)
 
         if load_zero_checkpoint and self.zero_nvme_offload_optimizer():
             from shutil import copytree, disk_usage

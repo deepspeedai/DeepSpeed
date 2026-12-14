@@ -133,6 +133,10 @@ class _DenseStack(torch.nn.Module):
         return torch.nn.functional.mse_loss(x, y)
 
 
+class _CustomLambdaLR(torch.optim.lr_scheduler.LambdaLR):
+    pass
+
+
 class TestUniversalCheckpointDivergentGroupSteps(DistributedTest):
     """Every target sub-group restores its OWN group's step, not the first group's step broadcast to all.
 
@@ -145,7 +149,7 @@ class TestUniversalCheckpointDivergentGroupSteps(DistributedTest):
     """
     world_size = 2
 
-    @pytest.mark.parametrize("scheduler", ["lambda", "one_cycle"])
+    @pytest.mark.parametrize("scheduler", ["lambda", "one_cycle", "sequential", "custom"])
     @pytest.mark.parametrize("source_stage", [1, 2])
     def test_steps_restore_per_group(self, tmpdir, source_stage, scheduler):
         hidden = 4
@@ -215,6 +219,17 @@ class TestUniversalCheckpointDivergentGroupSteps(DistributedTest):
             if scheduler == "lambda":
                 # Constant through the source's steps, halved on the first step after the load.
                 return torch.optim.lr_scheduler.LambdaLR(optimizer, lambda step: 1.0 if step <= steps else 0.5)
+            if scheduler == "custom":
+                # A scheduler of the user's own, whose per-group state the load cannot know.
+                return _CustomLambdaLR(optimizer, lambda step: 1.0)
+            if scheduler == "sequential":
+                # The schedulers it combines keep their own per-group base rates; the next step after the load
+                # switches to the second, which sets the rates from its own.
+                return torch.optim.lr_scheduler.SequentialLR(optimizer, [
+                    torch.optim.lr_scheduler.LinearLR(optimizer, start_factor=0.5, total_iters=steps + 1),
+                    torch.optim.lr_scheduler.ExponentialLR(optimizer, gamma=0.9)
+                ],
+                                                             milestones=[steps + 1])
             # Per-group peaks, and a state that also holds lists that are not per group (its phases).
             return torch.optim.lr_scheduler.OneCycleLR(optimizer,
                                                        max_lr=[group["lr"] for group in optimizer.param_groups],
@@ -255,6 +270,11 @@ class TestUniversalCheckpointDivergentGroupSteps(DistributedTest):
                                                optimizer=torch.optim.AdamW(param_groups),
                                                lr_scheduler=schedule,
                                                config_params=_config(target_stage, load_universal=True))
+        if scheduler == "custom":
+            with pytest.raises(ValueError, match="load_lr_scheduler_states=False"):
+                engine.load_checkpoint(tmpdir, tag=universal_tag)
+            engine.destroy()
+            return
         engine.load_checkpoint(tmpdir, tag=universal_tag)
 
         # The two groups must restore different steps: trunk at its own, scalar at the lowered one. A bug that

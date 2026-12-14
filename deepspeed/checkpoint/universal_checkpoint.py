@@ -460,6 +460,11 @@ def reorder_universal_scheduler_state(state, group_order, saved_group_count):
     if not isinstance(state, dict):
         return state
     reordered = dict(state)
+    # SequentialLR and ChainedScheduler keep each scheduler they combine, with its own per-group entries.
+    if isinstance(state.get("_schedulers"), (list, tuple)):
+        reordered["_schedulers"] = [
+            reorder_universal_scheduler_state(child, group_order, saved_group_count) for child in state["_schedulers"]
+        ]
     for key in SCHEDULER_PER_GROUP_KEYS:
         value = state.get(key)
         if not isinstance(value, (list, tuple)):
@@ -470,6 +475,31 @@ def reorder_universal_scheduler_state(state, group_order, saved_group_count):
                              "this optimizer's groups; load the checkpoint with load_lr_scheduler_states=False.")
         reordered[key] = type(value)(value[saved_idx] for saved_idx in group_order)
     return reordered
+
+
+def _known_scheduler(scheduler):
+    """Whether ``scheduler`` and any it combines are PyTorch's or DeepSpeed's, whose per-group state is known."""
+    module = type(scheduler).__module__
+    if not (module.startswith("torch.optim.lr_scheduler") or module == "deepspeed.runtime.lr_schedules"):
+        return False
+    return all(_known_scheduler(child) for child in getattr(scheduler, "_schedulers", ()))
+
+
+def restore_universal_scheduler_order(scheduler, group_order, saved_group_count):
+    """Put ``scheduler``'s per-group state, restored by position, in the order of the matched optimizer groups.
+
+    A universal load matches optimizer parameter groups by parameter name; ``group_order[i]`` is the saved group
+    of target group ``i``, out of ``saved_group_count``. Nothing changes when the groups kept their order. Otherwise
+    only schedulers whose per-group state is known can follow; any other would silently keep the source's order.
+    """
+    if list(group_order) == list(range(saved_group_count)):
+        return
+    if not _known_scheduler(scheduler):
+        raise ValueError(f"The optimizer parameter groups were matched to the checkpoint's in another order, which "
+                         f"the state of {type(scheduler).__name__} cannot follow; load the checkpoint with "
+                         "load_lr_scheduler_states=False, or keep the source's group order.")
+    scheduler.load_state_dict(reorder_universal_scheduler_state(scheduler.state_dict(), group_order,
+                                                                saved_group_count))
 
 
 def load_hp_checkpoint_state(self, folder, tp_rank, tp_world_size, ep_rank=0, ep_size=1, load_optimizer_states=True):
