@@ -25,12 +25,16 @@ BLOCK_SIZE = 1024 * 1024
 QUEUE_DEPTH = 8
 
 
-def _handle(parallelism=1):
-    # Only the tests that write files need DeepNVMe; the zip-plan tests below run wherever torch does.
+def _require_aio():
+    # Only the tests that read or write files need DeepNVMe; the zip-plan tests below run wherever torch does.
     if not deepspeed.ops.__compatible_ops__[AsyncIOBuilder.NAME]:
         pytest.skip("async_io op is not compatible on this system")
     if not sys.platform.startswith("linux"):
         pytest.skip("O_DIRECT and /proc/self/fd are Linux-only")
+
+
+def _handle(parallelism=1):
+    _require_aio()
     return AsyncIOBuilder().load(verbose=False).aio_handle(block_size=BLOCK_SIZE,
                                                            queue_depth=QUEUE_DEPTH,
                                                            single_submit=False,
@@ -422,6 +426,7 @@ def test_save_reads_tensors_of_a_mapped_file_from_the_file(tmp_path, pinned_unit
 
 @pytest.mark.sequential
 def test_reader_read_ranges_and_tensors(tmp_path):
+    _require_aio()
     data = torch.arange(100000, dtype=torch.int32)
     path = tmp_path / "t.pt"
     torch.save({"x": data}, path)
