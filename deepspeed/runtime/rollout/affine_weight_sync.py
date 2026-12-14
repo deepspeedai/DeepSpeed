@@ -23,15 +23,16 @@ update writes into the storage it was captured on. The executor writes targets i
 keeps a rank's shards as views of one buffer that is never reallocated.
 """
 
-from typing import Iterator, Mapping, Optional, Sequence, Set, Tuple
+from typing import Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
 import torch
 
 import deepspeed.comm as dist
 from deepspeed.checkpoint.affine import ParamAffineMap, nest_affine_maps, replicated_map
 from deepspeed.checkpoint.affine_transfer import PlanBudget, ReplicaPolicy, plan_transfers
-from deepspeed.checkpoint.affine_transfer_executor import (StagingBudget, TransferEndpoints, TransferRequest,
-                                                           TransferStats, execute_transfers)
+from deepspeed.checkpoint.affine_transfer_executor import (PreparedTransfer, StagingBudget, TransferEndpoints,
+                                                           TransferRequest, TransferStats, execute_transfers,
+                                                           prepare_transfers)
 from deepspeed.checkpoint.zero_affine import zero_param_storage_affine_map, zero_storage_affine_map
 
 __all__ = ['WeightArena', 'zero_param_shaped_storage_map', 'replicated_layout_map', 'AffineWeightSync']
@@ -190,6 +191,15 @@ class AffineWeightSync:
         ``reload_states()`` after ``offload_states()`` moves every ZeRO-3 partition to new storage. A rank that lacks a shard refuses the batch in the executor's collective preflight, so
         every rank raises and no data moves.
         """
+        requests = self.requests(source_buffers, target_buffers)
+        return execute_transfers(requests, self.endpoints, self.dtype, self.budget, self.group)
+
+    def requests(self, source_buffers: Buffers, target_buffers: Buffers) -> List[TransferRequest]:
+        """The batch ``sync`` runs, from the shards ``sync`` takes, for :meth:`prepare` and a prepared ``run``.
+
+        Not collective. A missing shard becomes its request's preflight error, so that every rank refuses together
+        where the batch runs.
+        """
         requests = []
         for name, plan in self.plans.items():
             sources, source_error = self._local(name, self._sources_here, source_buffers, 'source')
@@ -197,7 +207,15 @@ class AffineWeightSync:
             # Raising here would leave the other ranks waiting in the preflight, so the executor raises everywhere.
             error = source_error or target_error
             requests.append(TransferRequest(name, plan, sources, targets, preflight_error=error))
-        return execute_transfers(requests, self.endpoints, self.dtype, self.budget, self.group)
+        return requests
+
+    def prepare(self, requests: Sequence[TransferRequest]) -> PreparedTransfer:
+        """Validate, agree on and lay out ``requests`` once, for repeated runs. Collective over ``group``.
+
+        See :func:`~deepspeed.checkpoint.affine_transfer_executor.prepare_transfers`. Pass shards resolved again at
+        every run, as ``run(self.requests(...))``: ``reload_states()`` moves ZeRO-3 partitions to new storage.
+        """
+        return prepare_transfers(requests, self.endpoints, self.dtype, self.budget, self.group)
 
     def _local(self, name: str, here: Set[str], buffers: Buffers, side: str):
         """``({rank: shard}, None)`` for this rank's side of ``name``, or ``({}, error)`` when the shard is missing."""
