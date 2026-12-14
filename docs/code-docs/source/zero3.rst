@@ -464,6 +464,37 @@ The following code snippet illustrates this functionality.
     ds_engine.empty_partition_cache()
 
 
+Restarting the Parameter Fetch Trace
+------------------------------------
+
+ZeRO-3 records the order in which a step fetches parameters and uses it to
+prefetch them in later steps. At the start of each forward, the ranks whose
+trace is not yet complete compare their traces with a collective, so the ranks
+of a group are expected to be in the same trace state. Code that changes which
+ranks share an engine's group can leave them in different states: a rank that
+has just joined the group has no trace while the others keep a complete one, and
+it would then wait in that comparison alone. Calling ``restart_trace`` on every
+rank of the group, at the same point between steps, makes them record the next
+trace together.
+
+.. automethod:: deepspeed.runtime.zero.partitioned_param_coordinator.PartitionedParameterCoordinator.restart_trace
+
+The coordinator is reached through the engine:
+
+.. code-block:: python
+
+    # ZeRO-3 with an optimizer
+    coordinator = ds_engine.optimizer.parameter_offload.get_param_coordinator()
+    # ZeRO-3 without an optimizer, for inference
+    coordinator = ds_engine.optimizer.get_param_coordinator()
+
+    coordinator.restart_trace()  # on every rank of the group
+
+``restart_trace`` issues no collective and does nothing when the trace is
+already invalid, so the caller decides once for all ranks and every rank calls
+it.
+
+
 Offload States
 --------------
 
