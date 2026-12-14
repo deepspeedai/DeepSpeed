@@ -22,7 +22,7 @@ def ref_torch_attention(q, k, v, mask, sm_scale):
 @pytest.mark.inference_ops
 @pytest.mark.parametrize("BATCH", [1])  # batch
 @pytest.mark.parametrize("H", [12])  # heads
-@pytest.mark.parametrize("N_CTX", [16, 128])  # sequence length
+@pytest.mark.parametrize("N_CTX", [16, 128, 333])  # sequence length
 @pytest.mark.parametrize("D_HEAD", [64, 128])
 @pytest.mark.parametrize("causal", [True, False])
 @pytest.mark.parametrize("use_flash", [True, False])
@@ -85,7 +85,7 @@ def test_attention(BATCH, H, N_CTX, D_HEAD, causal, use_flash, dtype=torch.float
                                     alibi=None,
                                     scale=sm_scale,
                                     head_size=D_HEAD,
-                                    triangular=False,
+                                    triangular=causal,
                                     use_cuda_flash=False,
                                     use_triton_flash=False,
                                     use_ds_attention=False)
