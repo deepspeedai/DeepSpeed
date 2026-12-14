@@ -21,7 +21,7 @@ from deepspeed.runtime.zero.offload_states import (offload_optimizer_states, rel
                                                    unpin_offloaded_optimizer_states)
 from deepspeed.runtime.base_optimizer import ZeROOptimizer
 from deepspeed.runtime.fp16.loss_scaler import CreateLossScaler
-from deepspeed.runtime.torch_autocast import get_autocast_dtype, get_all_comm_dtypes, is_autocast_initialized, sort_dtypes
+from deepspeed.runtime.torch_autocast import get_all_comm_dtypes, sort_dtypes
 from deepspeed.runtime.utils import (empty_cache, see_memory_usage, has_inf_or_nan, inf, is_model_parallel_parameter,
                                      align_dense_tensors, all_gather_dp_groups, mask_nan_or_inf_with_val_inplace,
                                      combine_grad_norm_groups, count_used_parameters_in_backward, is_invalid_grad_norm,
@@ -206,7 +206,9 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
                  elastic_checkpoint=False,
                  check_grad_overflow=True,
                  compute_grad_norm=True,
-                 retain_gpu_grad_partition_until_step=False):
+                 retain_gpu_grad_partition_until_step=False,
+                 torch_autocast_enabled=False,
+                 torch_autocast_dtype=None):
 
         super().__init__()
 
@@ -320,6 +322,11 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
         self.overflow = False
         self.clip_grad = clip_grad
         self.communication_data_type = communication_data_type
+        # Per-engine torch_autocast settings: engines sharing a process may differ, so the
+        # optimizer must not rely on process-wide state to decide about loss scaling and
+        # gradient communication dtypes.
+        self.torch_autocast_enabled = torch_autocast_enabled
+        self.torch_autocast_dtype = torch_autocast_dtype
         self.gradient_predivide_factor = gradient_predivide_factor
         self.postscale_gradients = postscale_gradients
         self.gradient_average = gradient_average
@@ -608,9 +615,9 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
         self.is_param_in_current_partition = {}
 
         self.torch_autocast_gradscaler = None
-        if is_autocast_initialized():
+        if self.torch_autocast_enabled:
             comm_dtypes = get_all_comm_dtypes([p for params in self.bit16_groups for p in params])
-            if get_autocast_dtype() == torch.float16:
+            if self.torch_autocast_dtype == torch.float16:
                 self.torch_autocast_gradscaler = torch.amp.GradScaler(device=get_accelerator().device_name())
         else:
             comm_dtypes = {self.communication_data_type}
