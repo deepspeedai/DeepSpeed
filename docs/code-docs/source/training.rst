@@ -288,9 +288,7 @@ In both cases, PyTorch's ``torch.autocast`` is idempotent when nested with the s
 dtype, so there is no performance or correctness penalty from the nesting.
 
 .. autofunction:: deepspeed.runtime.torch_autocast.init_autocast_params
-.. autofunction:: deepspeed.runtime.torch_autocast.is_autocast_initialized
 .. autofunction:: deepspeed.runtime.torch_autocast.get_default_autocast_lower_precision_modules
-.. autofunction:: deepspeed.runtime.torch_autocast.has_autocast_dtype
 
 
 Configuring ZeRO Leaf Modules

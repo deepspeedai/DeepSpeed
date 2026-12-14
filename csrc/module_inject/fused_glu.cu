@@ -348,11 +348,11 @@ void quad_gemv(at::Tensor hidden,
 // batch size. The valid KV length comes from a GPU-resident write_pos
 // tensor (shared scalar or per-row), so the kernel is CUDA-graph
 // replayable (addresses fixed, only the values change per step).
-// One block per KV head; its 8 warps split as (query head, KV chunk):
-// warp w handles query head w % q_per_kv over KV positions strided by
-// split = 8 / q_per_kv, then per-head partial online-softmax states are
-// merged through shared memory. Each lane owns a contiguous 16B slice of
-// the head dimension (HEAD_DIM/32 elements) for coalesced K/V row loads.
+// One block per (row, query head): its 16 warps stream strided KV chunks
+// of that head's KV head — the GQA ratio only selects the KV head — then
+// the per-chunk partial online-softmax states are merged through shared
+// memory. Each lane owns a contiguous EPL-element slice of the head
+// dimension (HEAD_DIM/32) for coalesced K/V row loads.
 
 template <int HEAD_DIM>
 __global__ void __launch_bounds__(512)
@@ -606,17 +606,11 @@ void decode_attn(at::Tensor q,
                 "write_pos must be a CUDA int64 tensor");
     TORCH_CHECK(num_q_heads % num_kv_heads == 0,
                 "GQA requires num_q_heads divisible by num_kv_heads");
-    int q_per_kv = (int)(num_q_heads / num_kv_heads);
     TORCH_CHECK(head_dim % 32 == 0, "head_dim must be a multiple of 32, got ", head_dim);
-    // 16 warps/block (512 threads) so each query head gets a 4-way KV split
-    // — the per-warp stream is otherwise latency-bound at these sizes. More
-    // warps than this exhaust registers with __launch_bounds__(512).
+    // 16 warps/block (512 threads): each warp streams one KV chunk, and the
+    // per-warp stream is otherwise latency-bound at these sizes. More warps
+    // than this exhaust registers with __launch_bounds__(512).
     const int warps_per_block = 16;
-    TORCH_CHECK(warps_per_block % q_per_kv == 0,
-                "q heads per KV head (",
-                q_per_kv,
-                ") must divide ",
-                warps_per_block);
 
     // Any leading batch dims flatten to rows: q [b, hq, d], K/V [b, hkv, L, d].
     const int64_t batch = q.numel() / (num_q_heads * head_dim);
@@ -1536,7 +1530,7 @@ at::Tensor silu_mul(at::Tensor gu, int64_t n)
 
 // Pointer-keyed cache of concatenated GLU weights (see grouped_linear).
 // In-place weight writes (arena/reshard syncs) keep their addresses, so
-// the sync path calls clear_glu_cat_cache() to drop stale concats.
+// the sync path calls refresh_weights() to drop stale concats.
 struct PairKey {
     uint64_t a, b;
     bool operator==(const PairKey& o) const { return a == o.a && b == o.b; }
@@ -1546,7 +1540,14 @@ struct PairHash {
 };
 static std::unordered_map<PairKey, at::Tensor, PairHash> g_glu_cat_cache;
 
-void clear_glu_cat_cache() { g_glu_cat_cache.clear(); }
+// file-private helper: backend-internal cache invalidation, reached
+// only through the refresh_weights contract binding below
+static void clear_glu_cat_cache() { g_glu_cat_cache.clear(); }
+
+// segKI opbuilder contract: segki_refresh() calls refresh_weights() on every
+// op handle it injected. This backend owns the concat cache, so its refresh
+// drops it; a stateless backend simply does not expose the method.
+void refresh_weights() { clear_glu_cat_cache(); }
 
 // Arch-adaptive batch routing threshold: on Ada the WMMA grouped kernel
 // beats cuBLAS for M<=32 (launch overhead dominates); on Ampere cuBLAS
@@ -1785,9 +1786,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
           py::arg("glu_epilogue") = false);
     m.def("repeat_qk", &repeat_qk, "fused q/k head-repeat for the scan (one launch)");
     m.def("silu_mul", &silu_mul, "native GLU epilogue: silu(g)*u from a [M,2N] buffer");
-    m.def("clear_glu_cat_cache",
-          &clear_glu_cat_cache,
-          "drop stale concat caches after in-place weight writes");
+    m.def("refresh_weights",
+          &refresh_weights,
+          "segKI refresh contract: drop backend-owned derived-state caches after in-place weight "
+          "writes");
     m.def("capabilities", &segki_capabilities, "segKI backend capability report");
     m.def("gdn_recurrent_step",
           &gdn_recurrent_step,

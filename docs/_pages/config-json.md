@@ -432,6 +432,7 @@ Enabling and configuring ZeRO memory optimizations
     "zero_hpz_partition_size": 1,
     "zero_quantized_weights": [true|false],
     "zero_quantized_gradients": [true|false],
+    "zero_quantized_nontrainable_weights": [true|false],
     "log_trace_cache_warnings": [true|false],
     }
 ```
@@ -584,7 +585,7 @@ Most users can leave `sub_group_size` at its default value when not using NVMe o
 
 | Description                                                                                                                         | Default |
 | ----------------------------------------------------------------------------------------------------------------------------------- | ------- |
-| Number of ranks in hiearchical partitioning ZeRO (hpZ) secondary tensor group of ZeRO++, default is 1 meaning no hpZ, ideal is number of ranks (gpus) per node. | `1`   |
+| Number of ranks in hierarchical partitioning ZeRO (hpZ) secondary tensor group of ZeRO++, default is 1 meaning no hpZ, ideal is number of ranks (gpus) per node. | `1`   |
 
 ***zero_quantized_weights***: [boolean]
 
@@ -597,6 +598,12 @@ Most users can leave `sub_group_size` at its default value when not using NVMe o
 | Description                                                                                                                         | Default |
 | ----------------------------------------------------------------------------------------------------------------------------------- | ------- |
 |Boolean indicating whether to enable communication efficient quantized gradients of ZeRO++. | `False`   |
+
+***zero_quantized_nontrainable_weights***: [boolean]
+
+| Description                                                                                                                         | Default |
+| ----------------------------------------------------------------------------------------------------------------------------------- | ------- |
+|Boolean indicating whether to keep the frozen (non-trainable) weights of a ZeRO-3 model in quantized storage. Requires an fp16 model. | `False`   |
 
 <i>**log_trace_cache_warnings**</i>: [boolean]
 
@@ -809,7 +816,7 @@ Configuring the asynchronous I/O module for offloading parameter and optimizer s
   "aio": {
     "block_size": 1048576,
     "queue_depth": 8,
-    "thread_count": 1,
+    "intra_op_parallelism": 1,
     "single_submit": false,
     "overlap_events": true
   }
@@ -826,7 +833,7 @@ Configuring the asynchronous I/O module for offloading parameter and optimizer s
 | ---------------- | ------- |
 | I/O queue depth. | 8       |
 
-***thread_count***: [integer]
+***intra_op_parallelism***: [integer]
 
 | Description                                                               | Default |
 | ------------------------------------------------------------------------- | ------- |
@@ -1106,7 +1113,7 @@ smoke coverage used for this AutoEP surface produced the following version gates
 
 | Description                                                                                                    | Default  |
 | -------------------------------------------------------------------------------------------------------------- | -------- |
-| How the DeepEP route applies one FP32 routing weight to each received row at the existing `score_apply` boundary. `"auto"` resolves to `"eager"`, preserving `(rows.float() * weights).to(rows.dtype)`. `"fused"` is experimental and uses a separate Triton pointwise operator for that per-row product only; it does not perform the top-k reduction or move the BF16/FP16 rounding point. It requires `comm_backend="deepep"`, `autoep_size > 1`, CUDA, Triton, contiguous bfloat16/float16 rows shaped `[N, H]`, and contiguous FP32 weights shaped `[N, 1]` on the same device; DeepEP dispatch currently supports BF16 rows only. Fused weight gradients can differ from eager due to FP32 summation order. Unsupported configurations fail rather than falling back. | `"auto"` |
+| How the DeepEP route applies one FP32 routing weight to each received row at the existing `score_apply` boundary. `"auto"` resolves to `"eager"`, preserving `(rows.float() * weights).to(rows.dtype)`. `"fused"` is experimental and uses a separate Triton pointwise operator for that per-row product only; it does not perform the top-k reduction or move the BF16/FP16 rounding point. It requires `comm_backend="deepep"`, `autoep_size > 1`, CUDA, Triton, contiguous bfloat16/float16 rows shaped `[N, H]`, and contiguous FP32 weights shaped `[N, 1]` on the same device; DeepEP dispatch currently supports BF16 rows only. Fused weight gradients can differ from eager due to FP32 summation order. `"activation"` is experimental and applies the weight in FP32 inside the expert activation before the bias-free linear down projection, rounding to the projection dtype once. This is the same mathematical function as post-expert weighting, but changes evaluation order and intermediate rounding; bitwise equality is not guaranteed. Separate/fused gate+up and backward overlap are composable; only parameter gradients are deferred, not the FP32 router-weight gradient. Weighted Triton kernels are first-order only (`create_graph=True` raises). Requires a resolved `score_apply="post"`, `comm_backend="deepep"` and `autoep_size > 1`; overlap's restrictions also apply when enabled. Unsupported configurations or weight metadata fail explicitly. | `"auto"` |
 
 ***gate_up_impl***: [string]
 

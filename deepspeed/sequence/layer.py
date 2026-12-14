@@ -13,7 +13,6 @@ from einops import rearrange
 import deepspeed.comm as dist
 from deepspeed.accelerator import get_accelerator
 from deepspeed.module_inject.tp_shard import AutoTPMeta, get_shard_size_list
-from deepspeed.utils import groups
 
 
 def _resolve_kv_heads(input, scatter_idx, seq_world_size, num_kv_heads):
@@ -162,6 +161,7 @@ def apply_rotary_pos_emb(t, freqs_cos, freqs_sin):
 
 def uneven_heads_all2all(input, scatter_idx, gather_idx, batch_dim_idx, group, num_kv_heads):
     seq_world_size = dist.get_world_size(group)
+    seq_rank = dist.get_rank(group)
     # AutoTPMeta is built here rather than threaded: the partition follows this all-to-all's own
     # KV count, and the shard helper is the only thing that needs it in that shape.
     meta = AutoTPMeta(num_kv_heads=num_kv_heads)
@@ -171,7 +171,7 @@ def uneven_heads_all2all(input, scatter_idx, gather_idx, batch_dim_idx, group, n
     if not (scatter_idx < 2):
         input_splits = get_shard_size_list(inp_shape[scatter_idx], seq_world_size, meta)
         input = input.transpose(0, scatter_idx).contiguous()
-        local_heads = input_splits[groups._get_sequence_parallel_rank()]
+        local_heads = input_splits[seq_rank]
         output_splits = [local_heads] * seq_world_size
 
         output_buffer_shape = [seq_world_size * local_heads] + list(input.shape[1:])
@@ -204,7 +204,7 @@ def uneven_heads_all2all(input, scatter_idx, gather_idx, batch_dim_idx, group, n
             input = input.transpose(1, 2).contiguous()  #s,h,b
         seq_len, h, batch_size = input.shape
         num_local_heads_list = get_shard_size_list(num_kv_heads, seq_world_size, meta)
-        local_heads = num_local_heads_list[groups._get_sequence_parallel_rank()]
+        local_heads = num_local_heads_list[seq_rank]
         h_dim = h // local_heads
         local_seq_len = seq_len // seq_world_size
 
