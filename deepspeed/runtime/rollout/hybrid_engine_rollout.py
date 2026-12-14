@@ -329,8 +329,8 @@ class HybridEngineRollout(RolloutEngine):
         segKI), the graphs read only the parameters, which an in-place
         update keeps at their captured addresses, so they are kept.
 
-        PROVISIONAL contract — see segki_refresh; the final weight-sync
-        handshake is still under design.
+        Installed modules refresh their registered weight caches, and each
+        shared backend with derived state is refreshed once.
         """
         from deepspeed.module_inject.segment_ki import segki_injected, segki_refresh
         # Resolve through the engine like every other module access; unit
