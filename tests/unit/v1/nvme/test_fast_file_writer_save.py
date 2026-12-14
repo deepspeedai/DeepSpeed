@@ -66,6 +66,11 @@ class _PickledByTorchSave:
         return _from_torch_save, (stream.getvalue(), )
 
 
+# Names only: building the objects at collection time would start torch's OpenMP thread pool in the xdist worker, and
+# GNU OpenMP deadlocks in the children that ``pytest --forked`` forks from it.
+OBJECT_NAMES = ["one_tensor", "dict", "many_small", "no_tensor", "nested_save", "quantized"]
+
+
 def _objects():
     base = torch.arange(300001, dtype=torch.float32)
     return {
@@ -97,6 +102,10 @@ def _objects():
     }
 
 
+def test_object_names_list_every_object():
+    assert OBJECT_NAMES == list(_objects())
+
+
 def _check_plan_in_windows(obj, window, piece):
     plan = Plan(obj, piece=piece)
     out = np.full(plan.n, 0xCD, np.uint8)
@@ -111,8 +120,16 @@ def _check_plan_in_windows(obj, window, piece):
 # pickle_module.Pickler, as torch 2.6 and later do, so the self-check must pass there. Where it fails, save takes the
 # stream path, which test_save_without_the_zip_plan_is_byte_identical covers, and the tests of the plan are skipped.
 expects_zip_plan = pytest.mark.skipif(not required_torch_version(min_version=2.6), reason="needs torch 2.6 or later")
-needs_zip_plan = pytest.mark.skipif(not fast_file_writer._zip_plan_works(),
-                                    reason="the zip plan does not work with this torch")
+
+
+@pytest.fixture
+def zip_plan():
+    # Checked when the test runs: the self-check saves tensors, which must not happen at collection time.
+    if not fast_file_writer._zip_plan_works():
+        pytest.skip("the zip plan does not work with this torch")
+
+
+needs_zip_plan = pytest.mark.usefixtures("zip_plan")
 
 
 @expects_zip_plan
@@ -131,13 +148,13 @@ def test_crc32_combine(a_len, b_len):
 @needs_zip_plan
 @pytest.mark.parametrize("piece", [1 << 26, 1000])
 @pytest.mark.parametrize("window", [97, 4096, 12345, 1 << 30])
-@pytest.mark.parametrize("name", list(_objects()))
+@pytest.mark.parametrize("name", OBJECT_NAMES)
 def test_plan_matches_torch_save(name, window, piece):
     _check_plan_in_windows(_objects()[name], window, piece)
 
 
 @pytest.mark.sequential
-@pytest.mark.parametrize("name", list(_objects()))
+@pytest.mark.parametrize("name", OBJECT_NAMES)
 def test_save_without_the_zip_plan_is_byte_identical(tmp_path, monkeypatch, name):
     """What a torch without ``skip_data`` does: the self-check fails and ``save`` takes the stream path."""
     monkeypatch.setattr(fast_file_writer, "_zip_plan_works", lambda: False)
@@ -153,7 +170,7 @@ def test_save_without_the_zip_plan_is_byte_identical(tmp_path, monkeypatch, name
 @pytest.mark.sequential
 @pytest.mark.parametrize("parallelism", [1, 2])
 @pytest.mark.parametrize("pinned_units", [2, 6, 64])
-@pytest.mark.parametrize("name", list(_objects()))
+@pytest.mark.parametrize("name", OBJECT_NAMES)
 def test_save_is_byte_identical(tmp_path, name, pinned_units, parallelism):
     obj = _objects()[name]
     aio = _handle(parallelism)
@@ -170,7 +187,7 @@ def test_save_is_byte_identical(tmp_path, name, pinned_units, parallelism):
 
 @pytest.mark.sequential
 @pytest.mark.parametrize("pinned_units", [1, 2, 6, 64])
-@pytest.mark.parametrize("name", list(_objects()))
+@pytest.mark.parametrize("name", OBJECT_NAMES)
 def test_single_buffer_save_is_byte_identical(tmp_path, name, pinned_units):
     """``double_buffer=False`` uses the whole pinned buffer as one window, so a buffer of one alignment is enough."""
     obj = _objects()[name]
