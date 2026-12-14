@@ -14,7 +14,19 @@ import deepspeed.comm as dist
 from deepspeed.accelerator import get_accelerator
 from deepspeed.comm import pg_utils
 from deepspeed.sequence.cross_entropy import _resolve_vocab_metadata
-from deepspeed.sequence.linear_cross_entropy import _accumulate_matmul, _autocast_dtype, _fp32_logits
+from deepspeed.sequence.linear_cross_entropy import _accumulate_matmul, _autocast_dtype, _fp32_logits, _projection_bias
+
+
+def _divide_by_temperature(values, temperature):
+    # Split extreme divisors into representable powers of two and a residual. This keeps
+    # FP32 tiles on device even when the Python scalar would round to zero or infinity.
+    while temperature < 2.0**-126:
+        values.mul_(2.0**126)
+        temperature *= 2.0**126
+    while temperature > 2.0**126:
+        values.mul_(2.0**-126)
+        temperature *= 2.0**-126
+    return values if temperature == 1.0 else values.div_(temperature)
 
 
 class _VocabParallelLinearLogProbs(torch.autograd.Function):
@@ -30,21 +42,27 @@ class _VocabParallelLinearLogProbs(torch.autograd.Function):
         selected = torch.zeros_like(m)
         ids = target - vocab_start
 
+        # For cold distributions subtract the maximum before scaling to avoid overflowing
+        # a common offset. For hot ones shrink the logits first so their difference fits.
+        projection_temperature = max(temperature, 1.0)
+        centered_temperature = min(temperature, 1.0)
         # Vocabulary tiles outermost, so each weight tile is converted to the compute dtype once rather
         # than once per token chunk; the running statistics are per token and small.
         for col in range(0, weight.shape[0], vocab_chunk_size):
             end = min(col + vocab_chunk_size, weight.shape[0])
             weight_block = weight[col:end].to(compute_dtype)
-            b = None if bias is None else bias[col:end].to(compute_dtype)
+            b = None if bias is None else _projection_bias(bias[col:end], compute_dtype)
             for row in range(0, num_tokens, chunk_size):
                 rows = slice(row, row + chunk_size)
-                z = _fp32_logits(hidden[rows].to(compute_dtype), weight_block, b).div_(temperature)
+                z = _fp32_logits(hidden[rows].to(compute_dtype), weight_block, b)
+                _divide_by_temperature(z, projection_temperature)
                 m_rows = m[rows]
                 new_m = torch.maximum(m_rows, z.amax(-1))
                 seen = m_rows != -float("inf")
-                shift = torch.where(seen, m_rows - new_m, 0.0)
+                shift = _divide_by_temperature(torch.where(seen, m_rows - new_m, 0.0), centered_temperature)
                 scale = torch.where(seen, shift.exp(), 0.0)
                 centered = torch.where(new_m.unsqueeze(-1) != -float("inf"), z - new_m.unsqueeze(-1), -float("inf"))
+                _divide_by_temperature(centered, centered_temperature)
                 p = centered.exp()
                 if return_entropy:
                     terms = torch.where(p > 0, p * centered, 0.0)
@@ -63,10 +81,11 @@ class _VocabParallelLinearLogProbs(torch.autograd.Function):
         if parallel:
             dist.all_reduce(global_m, op=dist.ReduceOp.MAX, group=tp_group)
         seen = m != -float("inf")
-        shift = torch.where(seen, m - global_m, 0.0)
+        shift = _divide_by_temperature(torch.where(seen, m - global_m, 0.0), centered_temperature)
         scale = torch.where(seen, shift.exp(), 0.0)
         in_shard = (ids >= 0) & (ids < weight.shape[0])
-        stats = [s * scale, torch.where(in_shard, selected - global_m, 0.0)]
+        selected = torch.where(in_shard, selected - global_m, 0.0)
+        stats = [s * scale, _divide_by_temperature(selected, centered_temperature)]
         if return_entropy:
             stats.append(torch.where(scale > 0, scale * (w + shift * s), 0.0))
         stats = torch.stack(stats)
@@ -79,7 +98,8 @@ class _VocabParallelLinearLogProbs(torch.autograd.Function):
         ctx.save_for_backward(hidden, weight, bias, target, global_m, normalizers, entropy)
         ctx.tp_group = tp_group
         ctx.vocab_start = vocab_start
-        ctx.temperature = temperature
+        ctx.projection_temperature = projection_temperature
+        ctx.centered_temperature = centered_temperature
         ctx.chunk_size = chunk_size
         ctx.vocab_chunk_size = vocab_chunk_size
         ctx.compute_dtype = compute_dtype
@@ -117,14 +137,17 @@ class _VocabParallelLinearLogProbs(torch.autograd.Function):
             end = min(col + ctx.vocab_chunk_size, weight.shape[0])
             weight_block = weight[col:end].to(compute_dtype)
             weight_operand = weight_block.to(grad_dtype)
-            b = None if bias is None else bias[col:end].to(compute_dtype)
+            b = None if bias is None else _projection_bias(bias[col:end], compute_dtype)
             if need_weight:
                 accumulator = grad_weight[col:end] if tile_grad is None else tile_grad[:end - col].zero_()
             for row in range(0, hidden.shape[0], ctx.chunk_size):
                 rows = slice(row, row + ctx.chunk_size)
                 h = hidden[rows].to(compute_dtype)
-                log_p = _fp32_logits(h, weight_block, b).div_(ctx.temperature)
-                log_p.sub_(maxima[rows].unsqueeze(-1)).sub_(normalizers[rows].unsqueeze(-1))
+                log_p = _fp32_logits(h, weight_block, b)
+                _divide_by_temperature(log_p, ctx.projection_temperature)
+                log_p.sub_(maxima[rows].unsqueeze(-1))
+                _divide_by_temperature(log_p, ctx.centered_temperature)
+                log_p.sub_(normalizers[rows].unsqueeze(-1))
                 p = log_p.exp()
                 grad = torch.zeros_like(log_p)
                 if grad_logprobs is not None:
@@ -141,7 +164,9 @@ class _VocabParallelLinearLogProbs(torch.autograd.Function):
                     terms = torch.where(p > 0, p * (log_p + entropy[rows].unsqueeze(-1)), 0.0)
                     grad.sub_(terms * grad_entropy[rows].float().unsqueeze(-1))
                 grad.masked_fill_(undefined[rows], 0.0)
-                grad.div_(ctx.temperature)
+                # Defer amplification until after accumulation: individual terms can
+                # overflow before cancelling across vocabulary tiles or TP ranks.
+                _divide_by_temperature(grad, ctx.projection_temperature)
                 if need_bias:
                     grad_bias[col:end].add_(grad.sum(0))
                 grad = grad.to(grad_dtype)
@@ -149,27 +174,28 @@ class _VocabParallelLinearLogProbs(torch.autograd.Function):
                     _accumulate_matmul(accumulator, grad.t(), h.to(grad_dtype))
                 if need_hidden:
                     _accumulate_matmul(grad_hidden[rows], grad, weight_operand)
-            if need_weight and tile_grad is not None:
-                grad_weight[col:end].copy_(accumulator)
+            if need_weight:
+                _divide_by_temperature(accumulator, ctx.centered_temperature)
+                if tile_grad is not None:
+                    grad_weight[col:end].copy_(accumulator)
 
         if need_hidden:
             # This call replaces the column-parallel head, including its input-gradient reduction.
             if hidden.numel() and pg_utils.is_parallel(ctx.tp_group):
                 dist.all_reduce(grad_hidden, group=ctx.tp_group)
-            grad_hidden = grad_hidden.to(hidden.dtype)
+            grad_hidden = _divide_by_temperature(grad_hidden, ctx.centered_temperature).to(hidden.dtype)
         if need_bias:
-            grad_bias = grad_bias.to(bias.dtype)
+            grad_bias = _divide_by_temperature(grad_bias, ctx.centered_temperature).to(bias.dtype)
         return grad_hidden, grad_weight, grad_bias, None, None, None, None, None, None, None, None
 
 
-def _is_index(value):
+def _is_int64_index(value):
     if isinstance(value, bool):
         return False
     try:
-        operator.index(value)
-    except TypeError:
+        return -(2**63) <= operator.index(value) < 2**63
+    except (TypeError, ValueError, OverflowError, RuntimeError):
         return False
-    return True
 
 
 def _group_device(tp_group):
@@ -205,21 +231,28 @@ def _rank_local_scoring_error(hidden,
         return ValueError, "bias must have shape [local_vocab]"
     if (vocab_start_index is None) != (vocab_end_index is None):
         return ValueError, "vocab_start_index and vocab_end_index must be provided together"
-    if vocab_start_index is not None and not all(_is_index(bound) for bound in (vocab_start_index, vocab_end_index)):
-        return TypeError, "vocab_start_index and vocab_end_index must be integers"
+    bounds = (vocab_start_index, vocab_end_index)
+    if vocab_start_index is not None and not all(_is_int64_index(bound) for bound in bounds):
+        return TypeError, "vocab_start_index and vocab_end_index must be int64 integers"
     if isinstance(temperature, torch.Tensor):
         # A scoring option, not a parameter: the scorer returns no gradient for it.
         if temperature.requires_grad:
             return ValueError, "temperature must not require grad"
+        if temperature.is_complex() or temperature.dtype == torch.bool:
+            return TypeError, "temperature must be a real number"
         if temperature.numel() != 1:
             return ValueError, "temperature must be a scalar"
     elif isinstance(temperature, bool) or not isinstance(temperature, numbers.Real):
         return TypeError, "temperature must be a real number"
-    if not math.isfinite(float(temperature)) or float(temperature) <= 0:
+    try:
+        temperature = float(temperature)
+    except (TypeError, ValueError, OverflowError, RuntimeError):
+        return ValueError, "temperature must be a finite real scalar"
+    if not math.isfinite(temperature) or temperature <= 0:
         return ValueError, "temperature must be finite and positive"
-    if any(not isinstance(size, int) or isinstance(size, bool) or size <= 0
+    if any(not isinstance(size, int) or isinstance(size, bool) or not 0 < size < 2**63
            for size in (chunk_size, vocab_chunk_size)):
-        return ValueError, "chunk_size and vocab_chunk_size must be positive integers"
+        return ValueError, "chunk_size and vocab_chunk_size must be positive int64 integers"
     if target.dtype not in (torch.int32, torch.int64):
         return TypeError, "target must contain integer vocabulary IDs"
     if position_mask is not None and (position_mask.shape != target.shape or position_mask.dtype != torch.bool):
@@ -262,7 +295,8 @@ def vocab_parallel_linear_logprobs(hidden,
     The distribution is ``softmax(linear(hidden, weight, bias) / temperature)`` across the full
     vocabulary, not a top-k/top-p or repetition-penalized sampling distribution. Only plain resident
     linear heads are supported (no ZeRO-3 parameters or implicit model-specific logit transforms).
-    Projection dtype follows autocast, or the promoted hidden/weight dtype otherwise.
+    Projection dtype follows autocast, or the promoted hidden/weight dtype otherwise. FP16
+    projections add bias in FP32. Temperature must be a finite, positive real scalar.
 
     ``tp_group=None`` means no TP, even in a distributed job. TP peers must provide identical
     hidden states, targets, masks, scoring options and hidden-gradient requirements, and backpropagate

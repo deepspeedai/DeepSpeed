@@ -228,6 +228,51 @@ def test_fp16_products_beyond_fp16_range_score_finitely():
     torch.testing.assert_close(entropy, torch.tensor([math.log(2)]))
 
 
+@pytest.mark.parametrize("temperature", [1e-38, 1e-46, 1e40])
+def test_extreme_temperature_matches_double_precision(temperature):
+    # Scaling the common offset first can overflow, while converting the divisor to FP32
+    # can silently turn a nonuniform distribution into a uniform one.
+    hidden = torch.ones(1, 1)
+    logits = [5.0, 5.0] if temperature < 1 else [0.0, 3e38]
+    weight = _leaf(torch.tensor(logits).view(2, 1))
+    target = torch.tensor([0])
+    lp, entropy = vocab_parallel_linear_logprobs(hidden,
+                                                 weight,
+                                                 target,
+                                                 temperature=temperature,
+                                                 return_entropy=True,
+                                                 vocab_chunk_size=1)
+    ref = _leaf(weight.double())
+    scores = F.log_softmax(ref[:, 0] / temperature, dim=0)
+    torch.testing.assert_close(lp, scores[:1].float())
+    torch.testing.assert_close(entropy, -(scores.exp() * scores).sum().float().view(1))
+    # Scale the upstream gradient so the expected parameter gradient fits in FP32.
+    scale = 1e-20 if temperature < 1 else 1e20
+    (lp.sum() * scale).backward()
+    (scores[0] * scale).backward()
+    torch.testing.assert_close(weight.grad, ref.grad.float(), atol=0, rtol=1e-5)
+
+
+def test_cold_distribution_hidden_gradient_cancels_across_tiles():
+    # Identical rows make the scores independent of the hidden state, even at tiny temperatures.
+    hidden = _leaf(torch.ones(1, 1))
+    weight = torch.full((2, 1), 5.0)
+    lp, _ = vocab_parallel_linear_logprobs(hidden, weight, torch.tensor([0]), temperature=1e-40, vocab_chunk_size=1)
+    lp.sum().backward()
+    torch.testing.assert_close(hidden.grad, torch.zeros_like(hidden))
+
+
+def test_fp16_projection_preserves_large_fp32_bias():
+    hidden = torch.ones(1, 1, dtype=torch.float16)
+    weight = torch.zeros(2, 1, dtype=torch.float16)
+    bias = _leaf(torch.full((2, ), 1e5))
+    lp, entropy = vocab_parallel_linear_logprobs(hidden, weight, torch.tensor([0]), bias=bias, return_entropy=True)
+    torch.testing.assert_close(lp, torch.tensor([-math.log(2)]))
+    torch.testing.assert_close(entropy, torch.tensor([math.log(2)]))
+    lp.sum().backward()
+    torch.testing.assert_close(bias.grad, torch.tensor([0.5, -0.5]))
+
+
 def test_differentiable_temperature_is_rejected():
     hidden, weight, _, targets, _ = _inputs()
     with pytest.raises(ValueError, match="temperature must not require grad"):
@@ -590,7 +635,10 @@ class TestStreamedScoringTP(DistributedTest):
                                            tp_group=dist.get_world_group(),
                                            **bounds)
 
-    @pytest.mark.parametrize("disagreement", ["temperature", "hidden_width", "float_bounds", "huge_temperature"])
+    @pytest.mark.parametrize("disagreement", [
+        "temperature", "hidden_width", "float_bounds", "huge_temperature", "complex_temperature", "bounds_overflow",
+        "chunk_overflow"
+    ])
     def test_disagreeing_peers_fail_on_all_peers(self, disagreement):
         hidden, weight, _, targets, mask = _inputs(get_accelerator().current_device_name())
         rank = dist.get_rank()
@@ -602,6 +650,12 @@ class TestStreamedScoringTP(DistributedTest):
                 kwargs["temperature"] = 1.0 + 1e-12
             elif disagreement == "huge_temperature":
                 kwargs["temperature"] = 1e40
+            elif disagreement == "complex_temperature":
+                kwargs["temperature"] = torch.tensor(1 + 1j)
+            elif disagreement == "bounds_overflow":
+                kwargs["vocab_end_index"] = 2**63
+            elif disagreement == "chunk_overflow":
+                kwargs["chunk_size"] = 2**63
             elif disagreement == "hidden_width":
                 hidden, weight = hidden[..., :7], weight[:, :7]
             else:
