@@ -2484,6 +2484,9 @@ class DeepSpeedEngine(Module):
             # Release the swap-in buffer holding the pre-unshard partition before
             # rebuilding a full-size NVMe shard under the singleton group.
             param.nvme_swapper.remove_partition_and_release_buffers([param])
+            ensure_buffer_size = getattr(param.nvme_swapper, "ensure_buffer_size", None)
+            if ensure_buffer_size is not None:
+                ensure_buffer_size(param.ds_numel)
         param.ds_process_group = partition_group
         param.ds_tensor = None
         param.partition(has_been_updated=True)
