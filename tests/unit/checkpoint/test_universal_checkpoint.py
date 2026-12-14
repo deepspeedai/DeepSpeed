@@ -355,3 +355,50 @@ class TestUniversalCheckpointFusedTorchAdamW(DistributedTest):
         for state in optimizer_states:
             assert state["step"].item() == steps_before_save + steps_after_load
         engine.destroy()
+
+
+@pytest.mark.parametrize("zero_stage", [1, 3])
+class TestUniversalCheckpointClientState(DistributedTest):
+    world_size = 1
+    # A regression kills the worker with SIGBUS, which a process pool would wait out until the hang timeout.
+    non_daemonic_procs = True
+
+    def test_client_state_survives_save_to_loaded_tag(self, tmpdir, zero_stage):
+        # The client state a universal load returns must not depend on the loaded files: saving it back to the
+        # same tag rewrites them.
+        hidden_dim = 10
+        ds_config = {"train_batch_size": 1, "zero_optimization": {"stage": zero_stage}}
+        client_tensor = torch.arange(1 << 16, dtype=torch.float32)
+
+        model = SimpleModel(hidden_dim)
+        engine, _, _, _ = deepspeed.initialize(config=ds_config,
+                                               model=model,
+                                               optimizer=torch.optim.Adam(model.parameters(), lr=0.1))
+        _train(engine, hidden_dim, 1)
+        engine.save_checkpoint(tmpdir,
+                               tag=CP_TAG,
+                               client_state={
+                                   UNIVERSAL_CHECKPOINT_INFO: {},
+                                   "client_tensor": client_tensor
+                               })
+        engine.destroy()
+
+        univ_tag = f"{CP_TAG}_universal"
+        convert_to_universal(
+            SimpleNamespace(input_folder=os.path.join(tmpdir, CP_TAG),
+                            output_folder=os.path.join(tmpdir, univ_tag),
+                            num_extract_workers=1,
+                            num_merge_workers=1,
+                            keep_temp_folder=False,
+                            strict=True,
+                            inject_missing_state=False))
+
+        ds_config["checkpoint"] = {"load_universal": True}
+        model = SimpleModel(hidden_dim)
+        engine, _, _, _ = deepspeed.initialize(config=ds_config,
+                                               model=model,
+                                               optimizer=torch.optim.Adam(model.parameters(), lr=0.1))
+        _, client_state = engine.load_checkpoint(tmpdir, tag=univ_tag)
+        engine.save_checkpoint(tmpdir, tag=univ_tag, client_state={"client_tensor": client_state["client_tensor"]})
+        assert torch.equal(client_state["client_tensor"], client_tensor)
+        engine.destroy()

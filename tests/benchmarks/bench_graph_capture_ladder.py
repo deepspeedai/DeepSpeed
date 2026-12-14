@@ -32,10 +32,10 @@ bit-exact, and the per-turn line still catches real regressions.
 Launch (from repo root):
 
     # offline dispatch run: no GPU, the graph is mocked, so only the accounting is real
-    python benchmarks/rollout/bench_graph_capture_ladder.py --mock-capture
+    python tests/benchmarks/bench_graph_capture_ladder.py --mock-capture
 
     # a real model on one GPU
-    python benchmarks/rollout/bench_graph_capture_ladder.py --model meta-llama/Llama-3.2-1B \\
+    python tests/benchmarks/bench_graph_capture_ladder.py --model meta-llama/Llama-3.2-1B \\
         --conversations 16 --turns 4 --max-batch-size 16 --max-new-tokens 32 --dtype bf16
 
 Arguments:
@@ -57,8 +57,8 @@ Arguments:
                       omitted), so a launch is reproducible (default: 0)
     --layers/--hidden-size/--heads/--vocab-size   shape of the random model
 
-    python benchmarks/rollout/bench_graph_capture_ladder.py ...            (installed deepspeed)
-    PYTHONPATH=$PWD python benchmarks/rollout/bench_graph_capture_ladder.py ...  (repo checkout)
+    python tests/benchmarks/bench_graph_capture_ladder.py ...            (installed deepspeed)
+    PYTHONPATH=$PWD python tests/benchmarks/bench_graph_capture_ladder.py ...  (repo checkout)
 """
 
 import argparse
@@ -117,6 +117,9 @@ def build_model(args, device, dtype):
         from transformers import AutoModelForCausalLM
 
         model = AutoModelForCausalLM.from_pretrained(args.model, torch_dtype=dtype)
+    # The rollout also stops at the model's own EOS ids, but the token count, the prompt
+    # carried into the next turn and the stream comparison all assume full-length turns.
+    model.generation_config.eos_token_id = None
     return model.to(device=device, dtype=dtype).eval()
 
 
