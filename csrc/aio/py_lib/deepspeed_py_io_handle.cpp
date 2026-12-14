@@ -413,11 +413,43 @@ bool deepspeed_io_handle_t::free_cpu_locked_tensor(torch::Tensor& locked_tensor)
     return _pinned_tensor_mgr->free(locked_tensor);
 }
 
+at::Tensor deepspeed_io_handle_t::new_cpu_io_tensor(const int64_t num_elem,
+                                                    const torch::Tensor& example_tensor,
+                                                    const std::string& lock,
+                                                    const std::string& huge_pages,
+                                                    const bool populate)
+{
+    ds_alloc_options_t alloc_options;
+    if (lock == "none") {
+        alloc_options.lock = ds_lock_mode::none;
+    } else if (lock == "best_effort") {
+        alloc_options.lock = ds_lock_mode::best_effort;
+    } else {
+        TORCH_CHECK(lock == "required", "lock must be none, best_effort or required, not ", lock);
+    }
+    if (huge_pages == "on") {
+        alloc_options.huge_pages = ds_huge_pages::on;
+    } else if (huge_pages == "off") {
+        alloc_options.huge_pages = ds_huge_pages::off;
+    } else {
+        TORCH_CHECK(
+            huge_pages == "system", "huge_pages must be system, on or off, not ", huge_pages);
+    }
+    alloc_options.populate = populate;
+
+    auto options = torch::TensorOptions()
+                       .dtype(example_tensor.scalar_type())
+                       .device(torch::kCPU)
+                       .requires_grad(false);
+    std::lock_guard<std::mutex> guard(_handle_mutex);
+    return _pinned_tensor_mgr->alloc(num_elem, options, alloc_options);
+}
+
 bool deepspeed_io_handle_t::is_pinned(const torch::Tensor& buffer)
 {
-    // Mirror cpu_op_desc_t's direct-I/O eligibility check: a buffer needs no bounce
-    // copy if it is torch-pinned or page-locked by the DeepNVMe manager. Reporting
-    // only is_managed() would misclassify torch-pinned buffers (e.g. ZeRO-3's fp16
-    // flat CPU memory) as unpinned and force the extra swap-buffer path.
+    // Torch-pinned or page-locked by the DeepNVMe manager. Reporting only is_managed()
+    // would misclassify torch-pinned buffers (e.g. ZeRO-3's fp16 flat CPU memory) as
+    // unpinned and force the extra swap-buffer path. Unlocked new_cpu_io_tensor buffers
+    // also skip cpu_op_desc_t's bounce copy, but are not pinned.
     return buffer.is_pinned() || _pinned_tensor_mgr->is_managed(buffer);
 }

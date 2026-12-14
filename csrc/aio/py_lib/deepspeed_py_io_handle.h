@@ -78,6 +78,15 @@ struct deepspeed_io_handle_t {
 
     bool free_cpu_locked_tensor(torch::Tensor&);
 
+    // Page-aligned CPU tensor that DeepNVMe reads and writes directly. `lock` is "none",
+    // "best_effort" or "required"; `huge_pages` is "system", "on" or "off"; `populate` faults the
+    // pages in up front.
+    torch::Tensor new_cpu_io_tensor(const int64_t num_elem,
+                                    const torch::Tensor& example_tensor,
+                                    const std::string& lock,
+                                    const std::string& huge_pages,
+                                    const bool populate);
+
     bool is_pinned(const torch::Tensor& buffer);
 
     int wait();

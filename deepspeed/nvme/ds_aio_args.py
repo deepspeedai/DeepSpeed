@@ -105,6 +105,14 @@ def validate_args(args):
         error_messages.append('--gpu must be set to transfer with --use_gds')
         no_error = False
 
+    if args.buffer_lock is None and (args.huge_pages != 'system' or args.populate):
+        error_messages.append('--huge_pages and --populate apply only with --buffer_lock')
+        no_error = False
+
+    if args.buffer_lock is not None and (args.use_accelerator_pin_memory or args.engine != AIO_HANDLE):
+        error_messages.append(f'--buffer_lock requires --engine={AIO_HANDLE}, without --use_accelerator_pin_memory')
+        no_error = False
+
     if not no_error:
         print(f'Found {len(error_messages)} validation errors')
         for i, msg in enumerate(error_messages):
@@ -182,6 +190,23 @@ def parse_arguments():
     parser.add_argument('--use_accelerator_pin_memory',
                         action='store_true',
                         help='Obtain pinned (CPU page-locked) tensors from accelerator')
+
+    parser.add_argument('--buffer_lock',
+                        type=str,
+                        default=None,
+                        choices=['none', 'best_effort', 'required'],
+                        help='Allocate CPU buffers with new_cpu_io_tensor and this page-lock mode '
+                        '(default: page-locked buffers from new_cpu_locked_tensor).')
+
+    parser.add_argument('--huge_pages',
+                        type=str,
+                        default='system',
+                        choices=['system', 'on', 'off'],
+                        help='Transparent huge pages for --buffer_lock buffers (default: the system setting).')
+
+    parser.add_argument('--populate',
+                        action='store_true',
+                        help='Fault in --buffer_lock buffers when allocating them rather than on first I/O.')
 
     parser.add_argument('--warmup_loops', type=int, default=1, help='Count of operation warmup repetitions')
 
