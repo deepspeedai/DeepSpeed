@@ -1909,7 +1909,7 @@ Selects how checkpoint files are written. Without a `writer` entry, checkpoints 
 | `io_buffer_size` | Size in bytes of the pinned buffer the `FAST` writer stages data in. Two halves are used, one filled while the other is written. | 64 MiB |
 | `io_buffer_double` | Use double buffering with the `FAST` writer. | `true` |
 | `show_statistics` | Print the writer's I/O statistics when a file is closed. | `false` |
-| `data_parallel` | Chooses the ranks that write checkpoint files: every data-parallel rank (`replica`), or one rank per socket (`socket`) or per machine (`machine`). Each writer saves the complete file under a name of its own. | unset |
+| `data_parallel` | Chooses the ranks that write checkpoint files: every data-parallel rank (`replica`), or one rank per socket (`socket`) or per machine (`machine`). Each writer saves the complete file under a name of its own. When unset, data-parallel rank 0 writes the model states (and the expert states of its expert-data-parallel group), and with ZeRO stages 1 and 2 every rank also writes its own ZeRO state. | unset |
 | `io_multiplier` | Multiplies the `<number of writers>` in the names of `FAST` files; it does not change which ranks write. | 1 |
 
 With ZeRO stages 0 to 2, the `FAST` writer names every file `<file>-<writer>.<number of writers>`, whether or not `data_parallel` is set: `<writer>` is the writer's index and `<number of writers>` is the number of writers `data_parallel` selects (1 when it is unset) times `io_multiplier`. With ZeRO stage 3 the names are unchanged. DeepSpeed's checkpoint-name lookup only matches file names that end in `.pt`, so `load_checkpoint` does not find the files written with ZeRO stages 0 to 2; load them by name.
