@@ -3747,6 +3747,10 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
                         dst_tensor = self.optimizer.state[p][key]
                         src_tensor = _get_padded_tensor(saved, dst_tensor.numel())
                         self.optimizer.state[p][key].data.copy_(src_tensor.data)
+                    elif saved.ndim == 0:
+                        # Scalar state such as Adam's step is replicated, not a padded parameter shard.
+                        on_device = group.get("capturable") or group.get("fused")
+                        self.optimizer.state[p][key] = saved.to(p.device) if on_device else saved
                     else:
                         self.optimizer.state[p][key] = _pad_tensor_by_size(
                             saved, padding, torch.float32,

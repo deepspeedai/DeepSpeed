@@ -629,6 +629,7 @@ class DeepSpeedEngine(Module):
         self._do_args_sanity_check(args)
         self._configure_with_arguments(args, mpu)
         self.pipeline_parallelism = isinstance(model, PipelineModule)
+        self._pipeline_checkpoint_groups = None
         self._do_sanity_check()
         if self.log_level() is not None:
             set_log_level_from_string(self.log_level())
@@ -2538,7 +2539,11 @@ class DeepSpeedEngine(Module):
 
         reflow_engine.reject_optimizer_without_reflow(self, basic_optimizer)
         # A slot that is empty on this stage can have gradients on a peer in the same norm reduction.
-        if not preserve_pipeline_groups:
+        if preserve_pipeline_groups:
+            # ZeRO and BF16 replace each group with one flat tensor, including the empty ones.
+            from .pipe.checkpoint import PipelineCheckpointGroups
+            self._pipeline_checkpoint_groups = PipelineCheckpointGroups(basic_optimizer.param_groups)
+        else:
             basic_optimizer.param_groups[:] = [group for group in basic_optimizer.param_groups if group["params"]]
             log_dist("Removing param_group that has no 'params' in the basic Optimizer", ranks=[0])
         # A client optimizer has to become the matching Reflow CPU optimizer; the config-built one already is one.
@@ -4760,7 +4765,10 @@ class DeepSpeedEngine(Module):
         load_zero_optimizer_states = load_optimizer_states and not load_module_only
 
         if load_zero_checkpoint and not self.zero_nvme_offload_optimizer():
-            self._load_zero_checkpoint(load_dir, tag, load_optimizer_states=load_zero_optimizer_states)
+            self._load_zero_checkpoint(load_dir,
+                                       tag,
+                                       load_optimizer_states=load_zero_optimizer_states,
+                                       load_lr_scheduler_states=load_lr_scheduler_states)
 
         if load_zero_checkpoint and self.zero_nvme_offload_optimizer():
             from shutil import copytree, disk_usage
@@ -5031,6 +5039,11 @@ class DeepSpeedEngine(Module):
             # independently of whether the caller wants to resume momentum and other optimizer state.
             load_bf16_shards = (self.pipeline_parallelism and isinstance(self.optimizer, BF16_Optimizer)
                                 and not self.load_universal_checkpoint())
+            if self._pipeline_checkpoint_groups is not None and not self.load_universal_checkpoint():
+                # A new optimizer layout is valid when only the model and training counters are reused.
+                load_scheduler = load_lr_scheduler_states and self.lr_scheduler is not None
+                if load_optimizer_states or load_scheduler or has_zero_optimizer_state or load_bf16_shards:
+                    self._pipeline_checkpoint_groups.restore(checkpoint, self, load_optimizer_states, load_scheduler)
             if (self.optimizer is not None and not has_zero_optimizer_state
                     and (load_optimizer_states or load_bf16_shards)):
                 if self.has_moe_layers:
@@ -5094,7 +5107,7 @@ class DeepSpeedEngine(Module):
 
         return load_path, client_state
 
-    def _load_zero_checkpoint(self, load_dir, tag, load_optimizer_states=True):
+    def _load_zero_checkpoint(self, load_dir, tag, load_optimizer_states=True, load_lr_scheduler_states=False):
 
         load_serial = None
         dp_size_changed = (not self.load_universal_checkpoint()
@@ -5139,6 +5152,10 @@ class DeepSpeedEngine(Module):
                                            "Saved fp32 weights are required for this checkpoint load.")
 
         param_shapes = self._get_zero_param_shapes()
+        if self._pipeline_checkpoint_groups is not None and not universal:
+            scheduler = self.lr_scheduler if load_lr_scheduler_states else None
+            self._pipeline_checkpoint_groups.restore_partitions(zero_sd_list, self.basic_optimizer,
+                                                                load_optimizer_states, scheduler, param_shapes)
         self.optimizer.load_state_dict(state_dict_list=zero_sd_list,
                                        load_optimizer_states=load_optimizer_states,
                                        load_from_fp32_weights=True,

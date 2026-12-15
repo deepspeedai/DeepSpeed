@@ -5,7 +5,7 @@
 
 from types import MethodType
 from collections import OrderedDict
-from functools import reduce
+from functools import reduce, wraps
 from operator import mul
 
 import torch
@@ -1314,6 +1314,29 @@ class PipelineEngine(DeepSpeedEngine):
     def step(self, *args, **kwargs):
         """Disabled for pipeline parallel training. See ``train_batch()``. """
         raise PipelineError("Only train_batch() is accessible in pipeline mode.")
+
+    @wraps(DeepSpeedEngine.load_checkpoint)
+    def load_checkpoint(self, *args, **kwargs):
+        if self.num_stages == 1 or self.load_universal_checkpoint():
+            return super().load_checkpoint(*args, **kwargs)
+
+        # A local optimizer or scheduler failure must not let peers enter the next
+        # training step. Include data-parallel replicas, which load different shards.
+        error = None
+        loaded = False
+        try:
+            result = super().load_checkpoint(*args, **kwargs)
+            loaded = result[0] is not None
+        except Exception as exc:
+            error = exc
+        status = torch.tensor([int(error is not None), int(loaded)], device=self.device)
+        dist.all_reduce(status, group=self.module.world_group)
+        failures, successes = status.tolist()
+        if error is not None:
+            raise error
+        if failures or successes not in (0, self.world_size):
+            raise PipelineError("Another pipeline rank could not load the checkpoint")
+        return result
 
     def module_state_dict(self, exclude_frozen_parameters=False):
         """Override hack to save a pipe model and return the directory path of the save.

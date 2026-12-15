@@ -604,3 +604,107 @@ class TestFrozenPipelineStage(DistributedTest):
         }
         with pytest.raises(ValueError, match="same number of optimizer groups"):
             deepspeed.initialize(model=model, model_parameters=groups, config=config)
+
+
+class TestPipelineCheckpointGroups(DistributedTest):
+    world_size = 2
+
+    def _build(self, *, compact, zero=0, bf16=False, elastic=False, mismatch=False):
+        layers = [nn.Linear(2, 2), nn.Linear(2, 2)]
+        model = PipelineModule(layers,
+                               num_stages=self.world_size,
+                               partition_method="uniform",
+                               loss_fn=lambda output, label: output.float().sum())
+        weight, bias = model.parameters()
+        groups = [{"params": [weight], "lr": 0.03}, {"params": [bias], "lr": 0.07}]
+        if mismatch and dist.get_rank() == 1:
+            groups = [{"params": [weight, bias]}]
+        if not compact:
+            groups = [{"params": []}, groups[0], {"params": []}, *groups[1:]]
+        config = {
+            "train_micro_batch_size_per_gpu": 1,
+            "gradient_clipping": 0.0,
+            "bf16": {
+                "enabled": bf16
+            },
+            "zero_optimization": {
+                "stage": zero,
+                "elastic_checkpoint": elastic
+            },
+            "zero_allow_untested_optimizer": True,
+            "optimizer": {
+                "type": "Adam",
+                "params": {
+                    "lr": 0.01,
+                    "torch_adam": True
+                }
+            } if elastic else {
+                "type": "SGD",
+                "params": {
+                    "lr": 0.01,
+                    "momentum": 0.8
+                }
+            },
+        }
+
+        def scheduler(optimizer):
+            return torch.optim.lr_scheduler.StepLR(optimizer, step_size=1, gamma=0.5)
+
+        return deepspeed.initialize(model=model, model_parameters=groups, config=config, lr_scheduler=scheduler)[0]
+
+    @pytest.mark.parametrize("zero,bf16,elastic", [(0, False, False), (0, True, False), (1, False, False),
+                                                   (1, True, False), (1, False, True)])
+    def test_resume_compact_groups(self, tmpdir, zero, bf16, elastic):
+        if bf16 and not get_accelerator().is_bf16_supported():
+            pytest.skip("requires BF16")
+        torch.manual_seed(42)
+        x = torch.ones(1, 2, dtype=torch.bfloat16 if bf16 else torch.float32)
+        # Older engines discarded empty groups before constructing the scheduler
+        # and partitioning the optimizer. Write that layout through the public API.
+        engine = self._build(compact=True, zero=zero, bf16=bf16, elastic=elastic)
+        engine.train_batch(iter([(x, x)]))
+        engine.save_checkpoint(str(tmpdir), tag="compact")
+        restored = self._build(compact=False, zero=zero, bf16=bf16, elastic=elastic)
+        assert restored.load_checkpoint(str(tmpdir), tag="compact")[0] is not None
+
+        if elastic:
+            for state in restored.basic_optimizer.state.values():
+                if "step" in state:
+                    assert state["step"].ndim == 0
+
+        for batch in (-x, x):
+            rates = restored.lr_scheduler.get_last_lr()
+            assert len(rates) == 4
+            assert rates[1::2] == engine.lr_scheduler.get_last_lr()
+            engine.train_batch(iter([(batch, x)]))
+            restored.train_batch(iter([(batch, x)]))
+            for actual, expected in zip(restored.module.parameters(), engine.module.parameters()):
+                torch.testing.assert_close(actual, expected)
+
+    def test_one_stage_cannot_restore(self, tmpdir):
+        from deepspeed.runtime.pipe.module import PipelineError
+        self._build(compact=True).save_checkpoint(str(tmpdir), tag="compact")
+        engine = self._build(compact=False, mismatch=True)
+        # Only stage one changed a nonempty group. Neither stage may resume.
+        with pytest.raises((ValueError, PipelineError)):
+            engine.load_checkpoint(str(tmpdir), tag="compact")
+
+    def test_skip_regrouped_optimizer(self, tmpdir):
+        engine = self._build(compact=True)
+        x = torch.ones(1, 2)
+        engine.train_batch(iter([(x, x)]))
+        engine.save_checkpoint(str(tmpdir), tag="compact")
+
+        # Resume the model and training progress with a new optimizer layout.
+        restored = self._build(compact=False, mismatch=True)
+        initial_rates = restored.lr_scheduler.get_last_lr()
+        path, _ = restored.load_checkpoint(str(tmpdir),
+                                           tag="compact",
+                                           load_optimizer_states=False,
+                                           load_lr_scheduler_states=False)
+        assert path is not None
+        assert restored.global_steps == engine.global_steps == 1
+        assert not restored.basic_optimizer.state
+        assert restored.lr_scheduler.get_last_lr() == initial_rates
+        for actual, expected in zip(restored.module.parameters(), engine.module.parameters()):
+            torch.testing.assert_close(actual, expected)
