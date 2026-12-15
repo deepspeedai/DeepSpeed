@@ -79,7 +79,11 @@ def _get_cpu_socket_count():
 
 
 def set_accelerator_visible():
-    cuda_visible = os.environ.get("CUDA_VISIBLE_DEVICES", None)
+    if get_accelerator().device_name() == 'musa':
+        # Preserve an existing MUSA selector before falling back to discovery.
+        cuda_visible = os.environ.get("MUSA_VISIBLE_DEVICES") or os.environ.get("CUDA_VISIBLE_DEVICES", None)
+    else:
+        cuda_visible = os.environ.get("CUDA_VISIBLE_DEVICES", None)
     xdist_worker_id = get_xdist_worker_id()
     if xdist_worker_id is None:
         xdist_worker_id = 0
@@ -113,6 +117,8 @@ def set_accelerator_visible():
         elif get_accelerator().device_name() == 'npu':
             npu_smi = subprocess.check_output(['npu-smi', 'info', '-l'])
             num_accelerators = int(npu_smi.decode('utf-8').strip().split('\n')[0].split(':')[1].strip())
+        elif get_accelerator().device_name() == 'musa':
+            num_accelerators = get_accelerator().device_count()
         elif get_accelerator().device_name() == 'supa':
             br_smi = subprocess.check_output(['brsmi', 'gpu', 'list'])
             gpu_ids = filter(lambda s: 'GPU' in s, br_smi.decode('utf-8').strip().split('\n'))
@@ -136,6 +142,8 @@ def set_accelerator_visible():
     dev_id_list = cuda_visible.split(",")
     dev_id_list = dev_id_list[xdist_worker_id:] + dev_id_list[:xdist_worker_id]
     os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(dev_id_list)
+    if get_accelerator().device_name() == 'musa':
+        os.environ["MUSA_VISIBLE_DEVICES"] = ",".join(dev_id_list)
 
 
 class _NoFinalizeProcess(mp.Process):
