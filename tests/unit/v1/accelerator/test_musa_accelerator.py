@@ -79,6 +79,11 @@ def test_op_builder_resolves_fused_adam_builder():
     assert fused_adam_builder is not fallback_builder
 
 
+def test_memory_stats_fallback_without_api(monkeypatch):
+    monkeypatch.setattr(torch, "musa", types.SimpleNamespace(), raising=False)
+    assert MUSA_Accelerator().memory_stats() == {}
+
+
 def _cpu_reference(adam_w_mode, weight_decay, steps=4, lr=0.01):
     param = torch.nn.Parameter(torch.tensor([1.0, 2.0, -0.5, 0.25], dtype=torch.float32))
     optimizer_cls = torch.optim.AdamW if adam_w_mode else torch.optim.Adam
@@ -167,7 +172,7 @@ def test_fused_adam_unavailable_reports_fallback(monkeypatch):
         fused_adam._backend_ops.cache_clear()
 
 
-def test_deepspeed_engine_training_step(monkeypatch):
+def _run_deepspeed_engine_training_step(monkeypatch, zero_stage):
     _require_musa_device()
     _musa_fused_adam()
     from tests.unit.simple_model import SimpleModel
@@ -185,7 +190,7 @@ def test_deepspeed_engine_training_step(monkeypatch):
     monkeypatch.setenv("LOCAL_RANK", "0")
     model = SimpleModel(8).to("musa")
     optimizer = FusedAdam(model.parameters(), lr=1e-2)
-    config = {"train_batch_size": 4, "zero_optimization": {"stage": 2}}
+    config = {"train_batch_size": 4, "zero_optimization": {"stage": zero_stage}}
     engine = None
     try:
         engine, _, _, _ = deepspeed.initialize(model=model, optimizer=optimizer, config=config)
@@ -205,3 +210,11 @@ def test_deepspeed_engine_training_step(monkeypatch):
             del engine
         if dist.is_initialized():
             dist.destroy_process_group()
+
+
+def test_deepspeed_engine_zero2_training_step(monkeypatch):
+    _run_deepspeed_engine_training_step(monkeypatch, 2)
+
+
+def test_deepspeed_engine_zero3_training_step(monkeypatch):
+    _run_deepspeed_engine_training_step(monkeypatch, 3)

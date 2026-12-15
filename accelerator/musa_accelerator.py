@@ -130,6 +130,9 @@ class MUSA_Accelerator(DeepSpeedAccelerator):
         return torch.musa.reset_peak_memory_stats(device_index)
 
     def memory_stats(self, device_index=None):
+        # ZeRO-3 calls .get() on this result, so the contract requires a mapping.
+        if not hasattr(torch.musa, 'memory_stats'):
+            return {}
         return torch.musa.memory_stats(device_index)
 
     def reset_peak_memory_stats(self, device_index=None):
