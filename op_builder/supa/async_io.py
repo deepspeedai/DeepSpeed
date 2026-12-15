@@ -69,10 +69,7 @@ class AsyncIOBuilder(SUPAOpBuilder):
     def load(self, verbose=False):
         # Pin manager is compiled only into pin_memory; load it first so aio can
         # resolve the shared manager (and related symbols) across .so boundaries.
-        try:
-            from op_builder.pin_memory import PinMemoryBuilder
-        except ImportError:
-            from deepspeed.ops.op_builder.pin_memory import PinMemoryBuilder
+        from ..pin_memory import PinMemoryBuilder
         PinMemoryBuilder().load(verbose=verbose)
         return super().load(verbose=verbose)
 
