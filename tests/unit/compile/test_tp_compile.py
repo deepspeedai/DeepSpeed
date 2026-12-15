@@ -152,7 +152,7 @@ def test_tp_collectives_non_contiguous_output_strides_match_fake():
 
     x = torch.randn(4, 16).transpose(0, 1)  # [16, 4], stride (1, 16)
     assert not x.is_contiguous()
-    with patch.object(tp_collectives, 'get_tp_group', return_value='group'), \
+    with patch.object(groups, 'get_tensor_model_parallel_group', return_value='group'), \
          patch.object(dist, 'all_reduce', side_effect=lambda out, group: None), \
          patch.object(dist, 'get_world_size', return_value=1):
         reduced = tp_collectives.reduce_from_tp_region(x)
