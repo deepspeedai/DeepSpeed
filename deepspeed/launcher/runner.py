@@ -446,7 +446,9 @@ def main(args=None):
     resource_pool = fetch_hostfile(args.hostfile)
 
     # respect VISIBLE_DEVICES for a single node and no explicit resource filters
-    visible_devices_env = get_accelerator().visible_devices_envs()[0]
+    visible_devices_envs = get_accelerator().visible_devices_envs()
+    visible_devices_env = next((env for env in visible_devices_envs if os.environ.get(env, "")),
+                               visible_devices_envs[0])
     visible_devices = os.environ.get(visible_devices_env, "")
     if not resource_pool and len(visible_devices):
         detected_str = f"Detected VISIBLE_DEVICES={visible_devices}"
@@ -457,7 +459,10 @@ def main(args=None):
         else:
             args.include = f"localhost:{visible_devices}"
             print(f"{detected_str}: setting --include={args.include}")
-        del os.environ[visible_devices_env]
+
+        # Clear every alias
+        for env in visible_devices_envs:
+            os.environ.pop(env, None)
 
     if args.num_nodes >= 0 or args.num_gpus >= 0:
         if args.include != "" or args.exclude != "":

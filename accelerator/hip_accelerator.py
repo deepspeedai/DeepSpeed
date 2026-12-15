@@ -1,4 +1,4 @@
-# Copyright (c) Microsoft Corporation.
+# Copyright (c) Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
 # DeepSpeed Team
@@ -7,6 +7,7 @@ import functools
 import os
 import pkgutil
 import importlib
+import sys
 
 from .abstract_accelerator import DeepSpeedAccelerator
 # During setup stage torch may not be installed, pass on no torch will
@@ -21,12 +22,13 @@ class HIP_Accelerator(DeepSpeedAccelerator):
     """Accelerator for AMD GPUs through the ROCm build of PyTorch.
 
     ROCm PyTorch exposes HIP devices through the ``torch.cuda`` namespace and the ``cuda`` device type, and uses
-    RCCL behind the ``nccl`` backend name, so the device strings below intentionally remain ``cuda``.
+    RCCL behind the ``nccl`` backend name (``gloo`` on Windows, where neither NCCL nor RCCL is available), so the
+    device strings below intentionally remain ``cuda``.
     """
 
     def __init__(self):
         self._name = 'cuda'
-        self._communication_backend_name = 'nccl'
+        self._communication_backend_name = 'nccl' if sys.platform != 'win32' else 'gloo'
         self._compile_backend = "inductor"
 
     def is_synchronized_device(self):
@@ -361,7 +363,7 @@ class HIP_Accelerator(DeepSpeedAccelerator):
         return ['NCCL', 'RCCL']
 
     def visible_devices_envs(self):
-        return ['HIP_VISIBLE_DEVICES']
+        return ['HIP_VISIBLE_DEVICES', 'CUDA_VISIBLE_DEVICES']
 
     def set_visible_devices_envs(self, current_env, local_accelerator_ids):
         for env in self.visible_devices_envs():

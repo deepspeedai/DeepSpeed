@@ -70,10 +70,11 @@ def get_accelerator():
         elif accelerator_name == "hip":
             try:
                 import torch
-                assert getattr(torch.version, 'hip', None) is not None, \
-                    "HIP_Accelerator requires the ROCm build of PyTorch (torch.version.hip)."
-            except (ImportError, AssertionError) as e:
+            except ImportError as e:
                 raise ValueError(f"HIP_Accelerator requires PyTorch with ROCm support: {e}")
+            if getattr(torch.version, 'hip', None) is None:
+                raise ValueError("HIP_Accelerator requires PyTorch with ROCm support: "
+                                 "this PyTorch build is not a ROCm build (torch.version.hip is not set).")
         elif accelerator_name == "npu":
             try:
                 import torch_npu  # noqa: F401 # type: ignore

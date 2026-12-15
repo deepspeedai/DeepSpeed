@@ -1,14 +1,15 @@
-# Copyright (c) Microsoft Corporation.
+# Copyright (c) Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
 # DeepSpeed Team
 
+import sys
 from types import SimpleNamespace
 
 import pytest
 import torch
 
-from accelerator import hip_accelerator
+from accelerator import hip_accelerator, real_accelerator
 from accelerator.hip_accelerator import HIP_Accelerator
 
 
@@ -20,15 +21,22 @@ def test_init_keeps_cuda_device_semantics():
     accelerator = HIP_Accelerator()
     assert accelerator.device_name() == 'cuda'
     assert accelerator.device_name(1) == 'cuda:1'
-    assert accelerator.communication_backend_name() == 'nccl'
+    assert accelerator.communication_backend_name() == ('nccl' if sys.platform != 'win32' else 'gloo')
+
+
+def test_windows_falls_back_to_gloo(monkeypatch):
+    monkeypatch.setattr(hip_accelerator.sys, "platform", "win32")
+    assert HIP_Accelerator().communication_backend_name() == 'gloo'
+    monkeypatch.setattr(hip_accelerator.sys, "platform", "linux")
+    assert HIP_Accelerator().communication_backend_name() == 'nccl'
 
 
 def test_visible_devices_use_hip_env():
     accelerator = make_accelerator()
     env = {}
     accelerator.set_visible_devices_envs(env, [0, 2, 3])
-    assert accelerator.visible_devices_envs() == ['HIP_VISIBLE_DEVICES']
-    assert env == {'HIP_VISIBLE_DEVICES': '0,2,3'}
+    assert accelerator.visible_devices_envs() == ['HIP_VISIBLE_DEVICES', 'CUDA_VISIBLE_DEVICES']
+    assert env == {'HIP_VISIBLE_DEVICES': '0,2,3', 'CUDA_VISIBLE_DEVICES': '0,2,3'}
     assert accelerator.export_envs() == ['NCCL', 'RCCL']
 
 
@@ -71,3 +79,59 @@ def test_subchannel_quantization_formats(monkeypatch, arch, expected):
     monkeypatch.setattr(gpu, "get_device_properties", lambda idx: SimpleNamespace(gcnArchName=arch))
 
     assert accelerator.supported_subchannel_quantization_formats() == expected
+
+
+@pytest.fixture
+def fresh_accelerator_selection(monkeypatch):
+    """Run get_accelerator() from scratch, with no override and none of the other accelerators detected."""
+    monkeypatch.delenv("DS_ACCELERATOR", raising=False)
+    monkeypatch.setattr(real_accelerator, "ds_accelerator", None)
+    monkeypatch.setattr(real_accelerator, "accel_logger", None)
+    for module_name in ("torch_npu", "torch_sdaa", "habana_frameworks", "habana_frameworks.torch",
+                        "habana_frameworks.torch.hpu", "torch_mlu", "torch_supa", "torch_xmlir"):
+        monkeypatch.setitem(sys.modules, module_name, None)
+    monkeypatch.setattr(torch, "xpu", SimpleNamespace(is_available=lambda: False), raising=False)
+    mps = SimpleNamespace(current_allocated_memory=lambda: (_ for _ in ()).throw(RuntimeError("no mps")))
+    monkeypatch.setattr(torch, "mps", mps, raising=False)
+    monkeypatch.setitem(sys.modules, "torch.mps", mps)
+    yield
+    # Do not leak a selection made with faked hardware into other tests.
+    real_accelerator.ds_accelerator = None
+
+
+def _fake_gpus(monkeypatch, hip_version, count=1):
+    monkeypatch.setattr(torch.version, "hip", hip_version)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: count)  #ignore-cuda
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: count > 0)  #ignore-cuda
+
+
+def test_auto_detect_selects_hip_on_rocm(monkeypatch, fresh_accelerator_selection):
+    _fake_gpus(monkeypatch, "6.4.0")
+    assert type(real_accelerator.get_accelerator()).__name__ == "HIP_Accelerator"
+
+
+def test_auto_detect_selects_cuda_on_nvidia(monkeypatch, fresh_accelerator_selection):
+    from accelerator.cuda_accelerator import CUDA_Accelerator
+    monkeypatch.setattr(CUDA_Accelerator, "__init__", lambda self: None)
+    _fake_gpus(monkeypatch, None)
+    assert type(real_accelerator.get_accelerator()).__name__ == "CUDA_Accelerator"
+
+
+def test_auto_detect_ignores_rocm_without_devices(monkeypatch, fresh_accelerator_selection):
+    _fake_gpus(monkeypatch, "6.4.0", count=0)
+    assert type(real_accelerator.get_accelerator()).__name__ == "CPU_Accelerator"
+
+
+def test_hip_override_works_without_visible_devices(monkeypatch, fresh_accelerator_selection):
+    # Headless builds (e.g. docker build on a GPU-less host) select HIP explicitly.
+    monkeypatch.setenv("DS_ACCELERATOR", "hip")
+    _fake_gpus(monkeypatch, "6.4.0", count=0)
+    assert type(real_accelerator.get_accelerator()).__name__ == "HIP_Accelerator"
+
+
+def test_hip_override_rejected_on_non_rocm_torch(monkeypatch, fresh_accelerator_selection):
+    monkeypatch.setenv("DS_ACCELERATOR", "hip")
+    _fake_gpus(monkeypatch, None)
+    with pytest.raises(ValueError, match="ROCm"):
+        real_accelerator.get_accelerator()
+    assert real_accelerator.ds_accelerator is None
