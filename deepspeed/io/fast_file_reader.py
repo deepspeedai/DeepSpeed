@@ -13,17 +13,30 @@ its pages. Such tensors must not have been modified in place.
 
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import torch
 from deepspeed.ops.op_builder import AsyncIOBuilder
+from deepspeed.utils import logger
 
 BLOCK = 4096
 _GAP = 1 << 20  # source ranges this close together are read as one
+LOAD_WINDOW_BYTES = 256 << 20  # bytes of tensor data per read window of FastFileReader.load
 
 
 def _round_up(n, unit):
     return -(-n // unit) * unit
+
+
+def _load_device(map_location):
+    """The one device that ``FastFileReader.load`` copies every storage to: None for the device each storage was saved
+    from, False for a ``map_location`` it does not handle."""
+    if map_location is None:
+        return None
+    if isinstance(map_location, (str, torch.device)):
+        return torch.device(map_location)
+    return False
 
 
 def _wait(handle, submitted):
@@ -73,6 +86,7 @@ class FastFileReader:
         self.sbuf, self.snp, self.scap = [None, None], [None, None], [0, 0]  # one per slot of a source
         self.xbuf, self.xnp, self.xcap = None, None, 0  # read_ranges and read_tensors
         self.stat = dict(read=0.0, bytes=0)
+        self._cuda_registered = set()  # data pointers of the buffers registered with CUDA
 
     # -- buffers -------------------------------------------------------------------------------------------------------
 
@@ -85,7 +99,17 @@ class FastFileReader:
 
     def _free(self, t):
         if t is not None:
+            if t.data_ptr() in self._cuda_registered:
+                self._cuda_registered.discard(t.data_ptr())
+                torch.cuda.cudart().cudaHostUnregister(t.data_ptr())
             self.handles[0].free_cpu_locked_tensor(t)
+
+    def _register_with_cuda(self, t):
+        """Registers the locked buffer ``t`` with CUDA so that copies from it to the GPU are asynchronous and fast; a
+        failed registration leaves the buffer as it is (the copies are then staged by the driver)."""
+        ptr = t.data_ptr()
+        if ptr not in self._cuda_registered and torch.cuda.cudart().cudaHostRegister(ptr, t.numel(), 0) == 0:
+            self._cuda_registered.add(ptr)
 
     def _ensure_sbuf(self, i, nbytes):
         if nbytes <= self.scap[i]:
@@ -204,6 +228,131 @@ class FastFileReader:
             t = tensors[i]
             out[i] = torch.from_numpy(self.xnp[place[i]:place[i] + n]).view(t.dtype).view(t.shape)
         return out
+
+    # -- load ---------------------------------------------------------------------------------------------------------
+
+    def load(self, path, map_location=None, weights_only=True, window_bytes=LOAD_WINDOW_BYTES):
+        """``torch.load(path, map_location=map_location, weights_only=weights_only)`` with the tensor bytes read by DeepNVMe.
+
+        ``torch.load`` runs with ``mmap=True``, so it builds the object and finds each storage in the file without
+        reading its bytes. Its ``map_location`` hook hands every storage an uninitialized storage of the same size on the
+        destination device, and records where in the file the data is (from the address of the mapped storage, as in
+        ``read_tensors``). The bytes are then read with O_DIRECT reads into page-locked windows, one window ahead of
+        the copy into the destination storages (host memcpy, or an asynchronous copy to the GPU).
+
+        ``map_location`` can be None (each storage returns to the device it was saved from), a device string, or a
+        ``torch.device``. Anything else, a checkpoint that cannot be memory-mapped (legacy format), or any failure of the
+        mapped load, is loaded by plain ``torch.load``. A failed DeepNVMe read raises."""
+        device = _load_device(map_location)
+        if device is False:
+            return torch.load(path, map_location=map_location, weights_only=weights_only)
+        items, fmap = [], []
+
+        def place(storage, location):
+            nbytes = storage.nbytes()
+            out = torch.UntypedStorage(nbytes, device=device if device is not None else torch.device(location))
+            if nbytes:
+                if not fmap:
+                    fmap.append(FileMap(path))
+                off = fmap[0].offset(storage.data_ptr(), nbytes)
+                if off is None:
+                    raise ValueError("a storage is not a mapping of the checkpoint file")
+                items.append((off, nbytes, out))
+            return out
+
+        try:
+            obj = torch.load(path, map_location=place, mmap=True, weights_only=weights_only)
+        except Exception as e:
+            logger.warning(
+                f"[FastFileReader] {path} is loaded by torch.load, without DeepNVMe: {type(e).__name__}: {e}")
+            return torch.load(path, map_location=map_location, weights_only=weights_only)
+        self._fill(path, items, window_bytes)
+        return obj
+
+    def _fill(self, path, items, window_bytes):
+        """Reads ``items`` (``[(file offset, nbytes, destination storage)]``) into their storages."""
+        window_bytes = max(window_bytes, 2 * BLOCK * self.par)
+        windows, cur, cur_bytes = [], [], 0
+        for off, nbytes, storage in sorted(items, key=lambda it: it[0]):
+            dst = torch.empty(0, dtype=torch.uint8, device=storage.device)
+            dst.set_(storage, 0, (nbytes, ))
+            for a in range(0, nbytes, window_bytes):
+                n = min(window_bytes, nbytes - a)
+                if cur and cur_bytes + n > window_bytes:
+                    windows.append(cur)
+                    cur, cur_bytes = [], 0
+                cur.append((off + a, n, dst, a))
+                cur_bytes += n
+        if cur:
+            windows.append(cur)
+        if not windows:
+            return
+
+        def request(w, slot):
+            jobs = [(k, path, off, n) for k, (off, n, _, _) in enumerate(w)]
+            return self._submit(self.handles[slot], lambda: self.sbuf[slot], lambda: self.snp[slot],
+                                lambda m: self._ensure_sbuf(slot, m), jobs)
+
+        pool = ThreadPoolExecutor(max_workers=min(8,
+                                                  os.cpu_count() or 1)) if any(d.device.type == "cpu" for w in windows
+                                                                               for _, _, d, _ in w) else None
+
+        def copy(w, place, slot):
+            futures, events = [], {}
+            if any(d.device.type == "cuda" for _, _, d, _ in w):
+                self._register_with_cuda(self.sbuf[slot])
+            for k, (_, n, dst, a) in enumerate(w):
+                src = torch.from_numpy(self.snp[slot][place[k]:place[k] + n])
+                if dst.device.type == "cpu":
+                    futures.append(pool.submit(dst[a:a + n].copy_, src))
+                elif dst.device.type == "cuda":
+                    dst[a:a + n].copy_(src, non_blocking=True)
+                    events[dst.device] = None
+                else:
+                    dst[a:a + n].copy_(src)
+            for device in events:
+                event = torch.cuda.Event()
+                event.record(torch.cuda.current_stream(device))
+                events[device] = event
+            return futures, list(events.values())
+
+        def release(pending):
+            if pending is not None:
+                for f in pending[0]:
+                    f.result()
+                for event in pending[1]:
+                    event.synchronize()
+
+        pending = [None, None]  # the copies that still read each slot's buffer
+        try:
+            cur = request(windows[0], 0)
+            for i, w in enumerate(windows):
+                slot = i & 1
+                place, submitted = cur
+                cur = None
+                if submitted:
+                    t = time.monotonic()
+                    _wait(self.handles[slot], submitted)
+                    self.stat["read"] += time.monotonic() - t
+                self.stat["bytes"] += sum(n for _, n, _, _ in w)
+                if i + 1 < len(windows):
+                    release(pending[slot
+                                    ^ 1])  # the next window overwrites the buffer that window i - 1 was copied from
+                    pending[slot ^ 1] = None
+                    cur = request(windows[i + 1], slot ^ 1)
+                pending[slot] = copy(w, place, slot)
+            for p in pending:
+                release(p)
+        except BaseException:
+            for handle in self.handles:  # reads already queued write into the buffers: let them finish
+                try:
+                    handle.wait()
+                except Exception:
+                    pass
+            raise
+        finally:
+            if pool is not None:
+                pool.shutdown(wait=True)
 
     # -- source for FastFileWriter.save ----------------------------------------------------------------------------------
 
