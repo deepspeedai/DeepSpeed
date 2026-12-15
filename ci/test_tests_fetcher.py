@@ -31,6 +31,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # import the sibling module
 
+import check_paths  # noqa: E402
 import tests_fetcher  # noqa: E402
 from tests_fetcher import Selection, TestSelector, WorkflowConfig  # noqa: E402
 
@@ -346,7 +347,7 @@ def test_check_paths_pr_ignore_matches_exact_files_and_directories() -> None:
 
 
 def test_check_paths_only_matches_exact_files_and_directories() -> None:
-    only = "csrc/ deepspeed/shared.py"
+    only = "./csrc/ ./deepspeed/shared.py"
     for listed in ("csrc/kernel.cu", "csrc/new/kernel.h", "deepspeed/shared.py"):
         assert _gate_after_writing(("deepspeed/leaf.py", listed), only=only) == _GATE_RUNS, listed
     for unlisted in ("deepspeed/leaf.py", "csrc/README.md", "csrc2/kernel.cu", "deepspeed/shared.py.bak"):
@@ -375,19 +376,57 @@ def test_check_paths_runs_ci_when_unsure() -> None:
 _CHECK_PATHS_WORKFLOW = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "check-paths.yml"
 
 
+def _workflow_block(lines: list[str], key: str, start: int = 0) -> str:
+    """Read a literal block without requiring a YAML package in the self-test jobs."""
+    key_line = next(i for i in range(start, len(lines)) if lines[i].strip() == f"{key}: |")
+    key_indent = len(lines[key_line]) - len(lines[key_line].lstrip())
+    block: list[str] = []
+    for line in lines[key_line + 1:]:
+        if line.strip() and len(line) - len(line.lstrip()) <= key_indent:
+            break
+        block.append(line)
+    return textwrap.dedent("\n".join(block))
+
+
+def _check_nv_precompile_paths() -> None:
+    from op_builder.all_ops import ALL_OPS
+
+    workflow = _CHECK_PATHS_WORKFLOW.with_name("nv-pre-compile-ops.yml")
+    text = workflow.read_text(encoding="utf-8")
+    paths = check_paths.parse_paths(_workflow_block(text.splitlines(), "paths"))
+    disabled = set(re.findall(r"\b(DS_BUILD_\w+)=0\b", text))
+    root = tests_fetcher.REPO_ROOT
+    missing = []
+    for name, builder in ALL_OPS.items():
+        if builder.BUILD_VAR in disabled:
+            continue
+        inputs = [Path(src).resolve().relative_to(root).as_posix() for src in builder.sources()]
+        for include in builder.absolute_include_paths():
+            directory = Path(include)
+            if directory.is_relative_to(root):
+                inputs.append(directory.relative_to(root).as_posix() + "/")
+        for path in inputs:
+            if not check_paths.matches_path(path, paths):
+                missing.append(f"{name}: {path}")
+    assert not missing, f"Add missing build inputs to {workflow.name} paths:\n" + "\n".join(missing)
+
+
+def test_nv_precompile_paths_cover_cuda_builders() -> None:
+    # Isolate accelerator discovery from pytest's cached accelerator and any installed torch.
+    check = "from ci.test_tests_fetcher import _check_nv_precompile_paths; _check_nv_precompile_paths()"
+    result = subprocess.run([sys.executable, "-E", "-S", "-c", check],
+                            cwd=tests_fetcher.REPO_ROOT,
+                            env=dict(os.environ, DS_ACCELERATOR="cuda"),
+                            capture_output=True,
+                            text=True)
+    assert result.returncode == 0, result.stderr
+
+
 def _gate_step_script() -> str:
     """The ``run:`` script of the detection step (``id: filter``) in check-paths.yml."""
     lines = _CHECK_PATHS_WORKFLOW.read_text(encoding="utf-8").splitlines()
     step_start = next(i for i, line in enumerate(lines) if line.strip() == "id: filter")
-    run_key = next(i for i in range(step_start, len(lines)) if lines[i].strip() == "run: |")
-    key_indent = len(lines[run_key]) - len(lines[run_key].lstrip())
-    script: list[str] = []
-    for line in lines[run_key + 1:]:
-        # The YAML block ends at the first non-blank line indented no deeper than "run:".
-        if line.strip() and len(line) - len(line.lstrip()) <= key_indent:
-            break
-        script.append(line)
-    return textwrap.dedent("\n".join(script))
+    return _workflow_block(lines, "run", step_start)
 
 
 def _gate_fetch_depth() -> int:

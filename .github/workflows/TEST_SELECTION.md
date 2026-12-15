@@ -105,9 +105,12 @@ Callers may pass `pr-ignore` (files, or directories ending in `/`, such as
 `deepspeed/inference/v2/`) to skip more paths on pull requests only; merge queue
 entries use only the shared documentation and root `version.txt` exclusions.
 Callers may also pass `paths` (same format) so that only changes to those paths
-need CI, on pull requests and merge queue entries alike. `nv-pre-compile-ops`
-lists the inputs of its native-op build this way; its nightly run still builds,
-catching inputs missing from the list. An entry missing from the checkout, such
+need CI, on pull requests and merge queue entries alike. Both lists accept
+repository-relative paths with or without a leading `./`.
+For `nv-pre-compile-ops`, the formatting self-test checks that `paths` covers
+the sources and in-repository include directories of every enabled CUDA op
+builder without installing PyTorch. Nightly builds still catch changes to other
+build inputs missing from the list. An entry missing from the checkout, such
 as a renamed directory or one written without its trailing `/`, fails the gate,
 so CI runs.
 Preview the decision with
