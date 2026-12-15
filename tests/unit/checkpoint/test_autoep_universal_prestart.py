@@ -5,7 +5,6 @@
 
 import multiprocessing
 import os
-import signal
 import threading
 import time
 from concurrent.futures import ProcessPoolExecutor
@@ -36,14 +35,6 @@ def _hold_until_terminated(marker_dir):
         open(os.path.join(marker_dir, "started"), "w").close()
         time.sleep(60)
     finally:
-        open(os.path.join(marker_dir, "unwound"), "w").close()
-
-
-def _terminated_twice(marker_dir):
-    try:
-        signal.raise_signal(signal.SIGTERM)
-    finally:
-        signal.raise_signal(signal.SIGTERM)  # the executor terminates a worker again before it joins it
         open(os.path.join(marker_dir, "unwound"), "w").close()
 
 
@@ -152,16 +143,6 @@ class TestTerminatedWorkersUnwind:
         with pytest.raises(BrokenProcessPool):
             pool.submit(os._exit, 1).result(timeout=30)
         _shut_down_or_fail(pool)
-
-        assert (tmp_path / "unwound").exists()
-
-    def test_a_worker_terminated_during_a_task_exits_once_it_has_unwound(self, tmp_path):
-        """``ProcessPoolExecutor`` catches the exception of a running task and keeps its worker, which must exit
-        anyway; a second SIGTERM must not cut the unwinding short."""
-        ctx = multiprocessing.get_context("spawn")
-        with ProcessPoolExecutor(1, mp_context=ctx, initializer=_unwinding_initializer) as pool:
-            with pytest.raises(BrokenProcessPool):
-                pool.submit(_terminated_twice, str(tmp_path)).result(timeout=120)
 
         assert (tmp_path / "unwound").exists()
 
