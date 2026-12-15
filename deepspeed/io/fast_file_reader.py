@@ -20,6 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import torch
+from deepspeed.accelerator import get_accelerator
 from deepspeed.ops.op_builder import AsyncIOBuilder
 from deepspeed.utils.torch import required_torch_version
 
@@ -132,12 +133,13 @@ class FastFileReader:
             self.handles[0].free_cpu_locked_tensor(t)
 
     def _ensure_pbuf(self, i, nbytes):
-        """Pinned by the accelerator runtime, so that copies from it to the device are asynchronous; DeepNVMe reads
-        into it directly, as it is page-aligned."""
+        """Pinned by the accelerator runtime, so that copies from it to the device are asynchronous. DeepNVMe reads
+        into it directly when the allocation is page-aligned (as large CUDA pinned allocations are), and through its
+        own bounce buffer otherwise."""
         if nbytes <= self.pcap[i]:
             return
         self.pbuf[i], self.pcap[i] = None, 0
-        self.pbuf[i] = torch.empty(nbytes, dtype=torch.uint8, pin_memory=True)
+        self.pbuf[i] = get_accelerator().pin_empty(nbytes, dtype=torch.uint8)
         self.pcap[i] = nbytes
 
     def _ensure_sbuf(self, i, nbytes):
