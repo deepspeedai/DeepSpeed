@@ -672,6 +672,8 @@ Note that if the value of "device" is not specified or not supported, an asserti
 | ------------------------------------------------------------------------------------------ | ------- |
 | Number of parameter elements to maintain in CPU memory when offloading to NVMe is enabled. | 1e9     |
 
+Applies to ZeRO-3 training when `offload_param.device` is set to `nvme`.
+
 ### Optimizer offloading
 Enabling and configuring ZeRO optimization of offloading optimizer computation to CPU and state to CPU/NVMe. CPU offloading is available with ZeRO stage 1, 2, 3. NVMe offloading is available only with ZeRO stage 3.
 Note that if the value of "device" is not specified or not supported, an assertion will be triggered.
