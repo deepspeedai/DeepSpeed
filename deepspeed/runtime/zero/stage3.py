@@ -311,7 +311,10 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
                    for config in (offload_optimizer_config, offload_param_config)):
                 raise ValueError("zero_optimizer_replicas does not support optimizer or parameter offload.")
 
-        zero_param_parallel_group = groups._get_zero_param_intra_parallel_group()
+        # The cached hpZ group outlives engine.destroy(), so look it up only when hpZ is enabled.
+        zero_param_parallel_group = None
+        if self.zero_hpz_partition_size > 1:
+            zero_param_parallel_group = groups._get_zero_param_intra_parallel_group()
         print_rank_0(
             f"ZeRO Stage 3 param partitioning group {self.zero_hpz_partition_size} {zero_param_parallel_group}",
             force=False)
@@ -835,7 +838,8 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
     def _initialize_hpz_optimizer_group(self, module, hpz_group):
         rank = dist.get_rank()
         # Clamp like groups._create_zero_param_parallel_group, so an hpZ size above the world size still works.
-        group_size = min(self.zero_hpz_partition_size, dist.get_world_size())
+        # The config also allows hpZ size 0, which disables hpZ like 1.
+        group_size = max(1, min(self.zero_hpz_partition_size, dist.get_world_size()))
         first_rank = rank - rank % group_size
         expected_ranks = tuple(range(first_rank, first_rank + group_size))
         device = torch.device(get_accelerator().current_device_name())

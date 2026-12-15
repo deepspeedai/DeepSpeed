@@ -411,10 +411,15 @@ def _replica_state(engine, replicas):
 class TestOptimizerReplicas(DistributedTest):
     world_size = 4
 
-    # hpZ 8 on four ranks is clamped to the world size, as plain hpZ does.
-    @pytest.mark.parametrize(
-        "hpz_size,replicas,zero_init", [(1, 2, False), (1, 4, False), (2, 4, False), (1, 2, True), (8, 2, False)],
-        ids=["no-hpz-2-copies", "no-hpz-4-copies", "hpz-2-4-copies", "no-hpz-2-copies-zero-init", "hpz-8-2-copies"])
+    # hpZ 0 disables hpZ like 1. hpZ 8 on four ranks is clamped to the world size, as plain hpZ does.
+    @pytest.mark.parametrize("hpz_size,replicas,zero_init", [
+        pytest.param(1, 2, False, id="no-hpz-2-copies"),
+        pytest.param(1, 4, False, id="no-hpz-4-copies"),
+        pytest.param(2, 4, False, id="hpz-2-4-copies"),
+        pytest.param(1, 2, True, id="no-hpz-2-copies-zero-init"),
+        pytest.param(8, 2, False, id="hpz-8-2-copies"),
+        pytest.param(0, 2, False, id="hpz-0-2-copies"),
+    ])
     def test_replica_count_independent_of_hpz(self, hpz_size, replicas, zero_init):
         if not get_accelerator().is_bf16_supported():
             pytest.skip("requires BF16 model weights")
@@ -452,6 +457,17 @@ class TestOptimizerReplicas(DistributedTest):
             for key in ("exp_avg", "exp_avg_sq"):
                 torch.testing.assert_close(safe_get_full_optimizer_state(param, key),
                                            safe_get_full_optimizer_state(reference, key))
+
+    @pytest.mark.parametrize("zero_init", [False, True], ids=["engine", "zero-init"])
+    def test_disabled_hpz_ignores_group_cached_by_earlier_engine(self, zero_init):
+        if not get_accelerator().is_bf16_supported():
+            pytest.skip("requires BF16 model weights")
+        rank = dist.get_rank()
+        for hpz_size in (1, 2):
+            _replica_engine(rank, hpz_size, replicas=2, zero_init=zero_init).destroy()
+        engine = _replica_engine(rank, hpz_size=1, replicas=2, zero_init=zero_init)
+        for param in engine.module.weights:
+            assert param.ds_secondary_tensor_group_size == self.world_size
 
     def test_replica_count_must_divide_world_size(self):
         with pytest.raises(ValueError, match="must divide the world size"):
