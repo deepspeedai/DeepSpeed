@@ -14,7 +14,7 @@ import torch
 
 import deepspeed
 from deepspeed.accelerator import get_accelerator
-from deepspeed.io import FastFileWriter, FastFileWriterConfig, fast_file_writer
+from deepspeed.io import FastFileReader, FastFileWriter, FastFileWriterConfig, fast_file_writer
 from deepspeed.io.zip_plan import Plan, crc32_combine, plan_selfcheck
 from deepspeed.ops.op_builder import AsyncIOBuilder, GDSBuilder
 from deepspeed.utils.torch import required_torch_version
@@ -25,12 +25,16 @@ BLOCK_SIZE = 1024 * 1024
 QUEUE_DEPTH = 8
 
 
-def _handle(parallelism=1):
-    # Only the tests that write files need DeepNVMe; the zip-plan tests below run wherever torch does.
+def _require_aio():
+    # Only the tests that read or write files need DeepNVMe; the zip-plan tests below run wherever torch does.
     if not deepspeed.ops.__compatible_ops__[AsyncIOBuilder.NAME]:
         pytest.skip("async_io op is not compatible on this system")
     if not sys.platform.startswith("linux"):
         pytest.skip("O_DIRECT and /proc/self/fd are Linux-only")
+
+
+def _handle(parallelism=1):
+    _require_aio()
     return AsyncIOBuilder().load(verbose=False).aio_handle(block_size=BLOCK_SIZE,
                                                            queue_depth=QUEUE_DEPTH,
                                                            single_submit=False,
@@ -390,6 +394,52 @@ def test_factory_writers_save(tmp_path, monkeypatch, writer_type, zip_serializat
         assert torch.equal(torch.load(path)["t"], obj["t"])
     if writer_type == "FAST":
         assert path.read_bytes() == _reference(obj, zip_serialization)
+
+
+@needs_zip_plan  # without the zip plan ``save`` takes the stream path, which ignores ``source``
+@pytest.mark.sequential
+@pytest.mark.parametrize("pinned_units", [2, 6])
+def test_save_reads_tensors_of_a_mapped_file_from_the_file(tmp_path, pinned_units):
+    base = torch.arange(300001, dtype=torch.float32)
+    original = {
+        "a": base[10:5000],
+        "b": base,
+        "c": torch.arange(777, dtype=torch.bfloat16),
+        "d": torch.empty(0),
+        "n": 3
+    }
+    src = tmp_path / "src" / "ckpt.pt"
+    src.parent.mkdir()
+    torch.save(original, src)
+    loaded = torch.load(src, mmap=True, weights_only=False)
+    aio = _handle()
+    reader = FastFileReader(par=1)
+    source = reader.mapped_source(str(src))
+    writer, _ = _writer(tmp_path / "out.pt", aio, 2 * pinned_units * aio.get_alignment())
+    writer.save(loaded, source=source)
+    writer.close()
+    assert source.src_bytes > 0
+    assert reader.stat["read"] > 0
+    assert (tmp_path / "out.pt").read_bytes() == _reference(original)
+    reader.close()
+
+
+@pytest.mark.sequential
+def test_reader_read_ranges_and_tensors(tmp_path):
+    _require_aio()
+    data = torch.arange(100000, dtype=torch.int32)
+    path = tmp_path / "t.pt"
+    torch.save({"x": data}, path)
+    raw = path.read_bytes()
+    reader = FastFileReader(par=2)
+    ranges = [(5, 100), (4096, 4096), (len(raw) - 50, 50), (1000, 20000)]
+    for (off, n), got in zip(ranges, reader.read_ranges(str(path), ranges)):
+        assert bytes(got) == raw[off:off + n]
+    loaded = torch.load(path, mmap=True, weights_only=False)
+    (copy, ) = reader.read_tensors([loaded["x"]], str(path))
+    assert torch.equal(copy, data)
+    assert reader.read_tensors([torch.arange(5)], str(path)) == [None]
+    reader.close()
 
 
 @pytest.mark.skipif(get_accelerator().device_name() != "cuda", reason="FastFileWriter needs CUDA pinned memory")
