@@ -21,7 +21,6 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import torch
 from deepspeed.ops.op_builder import AsyncIOBuilder
-from deepspeed.utils import logger
 from deepspeed.utils.torch import required_torch_version
 
 BLOCK = 4096
@@ -35,43 +34,39 @@ def _round_up(n, unit):
 
 def _load_device(map_location):
     """The one device that ``FastFileReader.load`` copies every storage to: None for the device each storage was saved
-    from, False for a ``map_location`` it does not handle."""
+    from."""
     if map_location is None:
         return None
     if isinstance(map_location, (str, torch.device)):
         return torch.device(map_location)
-    return False
+    raise TypeError("FastFileReader.load needs map_location to be None, a device string or a torch.device, "
+                    f"not {type(map_location).__name__}")
 
 
-class _NotMapped(Exception):
-    """A storage of the checkpoint is not a mapping of its file."""
-
-
-def _unsupported(path):
-    """Why ``FastFileReader.load`` cannot read ``path`` itself, or None. Raises the errors of opening ``path``."""
+def _check_loadable(path):
+    """Raises if ``FastFileReader.load`` cannot read the checkpoint ``path`` (a missing file raises as in ``open``)."""
     if not isinstance(path, (str, os.PathLike)):
-        return "it is not given by a file name"
+        raise TypeError(f"FastFileReader.load needs a file name, not {type(path).__name__}")
     if not required_torch_version(min_version=2.9):
-        return f"torch {torch.__version__} is older than 2.9"
+        raise RuntimeError(f"FastFileReader.load needs torch 2.9 or later, not {torch.__version__}")
     try:
         with zipfile.ZipFile(path) as z:
             names = [n for n in z.namelist() if n.endswith("/byteorder") and n.count("/") == 1]
             order = z.read(names[0]).decode() if names else None
-    except zipfile.BadZipFile:
-        return "it is not in the zipfile format"
+    except zipfile.BadZipFile as e:
+        raise ValueError(f"{path} is not in the zipfile format (the legacy torch.save format is not supported)") from e
     if order is None:  # the byte order torch assumes for a checkpoint without a byteorder record
         default = torch.serialization.get_default_load_endianness()
-        order = None if default == torch.serialization.LoadEndianness.NATIVE else (
-            "big" if default == torch.serialization.LoadEndianness.BIG else "little")
+        if default != torch.serialization.LoadEndianness.NATIVE:
+            order = "big" if default == torch.serialization.LoadEndianness.BIG else "little"
     if order is not None and order != sys.byteorder:  # torch byteswaps the mapped bytes, not the file
-        return f"its byte order ({order}) is not this machine's"
+        raise NotImplementedError(f"{path} has {order}-endian tensors, but this machine is {sys.byteorder}-endian")
     try:
         os.close(os.open(path, os.O_RDONLY | os.O_DIRECT))
     except OSError as e:
-        if e.errno != errno.EINVAL:
-            raise
-        return "its file system does not support O_DIRECT"
-    return None
+        if e.errno == errno.EINVAL:
+            raise OSError(e.errno, f"the file system of {path} does not support O_DIRECT") from e
+        raise
 
 
 def _wait(handle, submitted):
@@ -286,46 +281,33 @@ class FastFileReader:
         ``weights_only=False``, a ``__setstate__`` that reads tensor values sees uninitialized memory.
 
         ``map_location`` can be None (each storage returns to the device it was saved from), a device string, or a
-        ``torch.device``. ``torch.load`` itself loads the checkpoint for any other ``map_location``, a legacy-format
-        file, a file whose byte order is not this machine's, a file system without O_DIRECT, torch older than 2.9, and
-        checkpoints with tensors that torch cannot rebuild with a ``map_location`` hook (wrapper subclasses, numpy-backed
-        device tensors). Other errors, and failed DeepNVMe reads, raise."""
+        ``torch.device``. There is no fallback to ``torch.load``: ``load`` raises, before reading anything, for any other
+        ``map_location``, a ``path`` that is not a file name, a legacy-format file, a file whose byte order is not this
+        machine's, a file system without O_DIRECT, and torch older than 2.9. It also raises for tensors that torch
+        cannot rebuild with a ``map_location`` hook (wrapper subclasses, numpy-backed device tensors), and for every
+        error that ``torch.load`` or a DeepNVMe read raises."""
+        device = _load_device(map_location)
+        _check_loadable(path)
         kwargs = dict(pickle_load_args, weights_only=weights_only)
         if pickle_module is not None:
             kwargs["pickle_module"] = pickle_module
-        device = _load_device(map_location)
-        if device is False:
-            return torch.load(path, map_location=map_location, **kwargs)
-        reason = _unsupported(path)
-        if reason is None:
-            items, fmap = [], []
+        items, fmap = [], []
 
-            def place(storage, location):
-                nbytes = storage.nbytes()
-                out = torch.UntypedStorage(nbytes, device=device if device is not None else torch.device(location))
-                if nbytes and out.device.type != "meta":
-                    if not fmap:
-                        fmap.append(FileMap(path))
-                    off = fmap[0].offset(storage.data_ptr(), nbytes)
-                    if off is None:
-                        raise _NotMapped("a storage is not a mapping of the checkpoint file")
-                    items.append((off, nbytes, out))
-                return out
+        def place(storage, location):
+            nbytes = storage.nbytes()
+            out = torch.UntypedStorage(nbytes, device=device if device is not None else torch.device(location))
+            if nbytes and out.device.type != "meta":
+                if not fmap:
+                    fmap.append(FileMap(path))
+                off = fmap[0].offset(storage.data_ptr(), nbytes)
+                if off is None:
+                    raise RuntimeError(f"a storage of {path} is not a mapping of the file")
+                items.append((off, nbytes, out))
+            return out
 
-            try:
-                obj = torch.load(path, map_location=place, mmap=True, **kwargs)
-            except _NotMapped as e:
-                reason = str(e)
-            except RuntimeError as e:
-                if "Callable map_location not supported" not in str(e):
-                    raise
-                reason = str(e)
-            if reason is None:
-                self._fill(path, items, window_bytes)
-                return obj
-            items.clear()  # free the destinations of the failed attempt before torch.load allocates its own
-        logger.warning(f"[FastFileReader] {path} is loaded by torch.load, without DeepNVMe: {reason}")
-        return torch.load(path, map_location=map_location, **kwargs)
+        obj = torch.load(path, map_location=place, mmap=True, **kwargs)
+        self._fill(path, items, window_bytes)
+        return obj
 
     def _fill(self, path, items, window_bytes):
         """Reads ``items`` (``[(file offset, nbytes, destination storage)]``) into their storages."""

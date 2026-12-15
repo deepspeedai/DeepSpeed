@@ -34,14 +34,6 @@ def reader(request):
     r.close()
 
 
-@pytest.fixture
-def fallbacks(monkeypatch):
-    """The warnings of ``load`` that it fell back to ``torch.load``."""
-    logged = []
-    monkeypatch.setattr(fast_file_reader.logger, "warning", logged.append)
-    return logged
-
-
 def _object():
     base = torch.arange(50_000, dtype=torch.float32)
     return {
@@ -110,7 +102,7 @@ def _save(tmp_path, obj, name="ckpt.pt", **kwargs):
 
 
 @pytest.mark.parametrize("window_bytes", [64 << 10, 1 << 20, 256 << 20])
-def test_load_equals_torch_load_and_reads_with_deepnvme(reader, tmp_path, fallbacks, window_bytes):
+def test_load_equals_torch_load_and_reads_with_deepnvme(reader, tmp_path, window_bytes):
     path = _save(tmp_path, _object())
     expected = torch.load(path)
     got = reader.load(path, window_bytes=window_bytes)
@@ -119,9 +111,8 @@ def test_load_equals_torch_load_and_reads_with_deepnvme(reader, tmp_path, fallba
     assert got["base"].untyped_storage().data_ptr() == got["view"].untyped_storage().data_ptr()
     assert got["base"].untyped_storage().data_ptr() == got["t"].untyped_storage().data_ptr()
     assert got["i64"].untyped_storage().data_ptr() != got["base"].untyped_storage().data_ptr()
-    # the bytes went through DeepNVMe, not through torch.load's own fallback
+    # the bytes went through DeepNVMe
     assert reader.stat["bytes"] == _nbytes(got) > 0
-    assert fallbacks == []
 
 
 def test_a_tensor_larger_than_the_window_is_read_in_pieces(reader, tmp_path):
@@ -170,44 +161,43 @@ def test_a_state_dict_is_loaded_with_weights_only(reader, tmp_path):
     _same(model.state_dict(), reader.load(path, map_location="cpu"))
 
 
-def test_meta_tensors_are_not_read(reader, tmp_path, fallbacks):
+def test_meta_tensors_are_not_read(reader, tmp_path):
     path = _save(tmp_path, _object())
     _same(torch.load(path, map_location="meta"), reader.load(path, map_location="meta"))
-    assert reader.stat["bytes"] == 0 and fallbacks == []
-
-
-# -- torch.load loads what load cannot ------------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("map_location", [{"cpu": "cpu"}, lambda storage, location: storage])
-def test_other_map_locations_use_torch_load(reader, tmp_path, fallbacks, map_location):
-    path = _save(tmp_path, _object())
-    _same(torch.load(path), reader.load(path, map_location=map_location))
-    assert reader.stat["bytes"] == 0 and fallbacks == []
-
-
-def test_the_legacy_format_is_loaded_by_torch_load(reader, tmp_path, fallbacks):
-    path = _save(tmp_path, _object(), "legacy.pt", _use_new_zipfile_serialization=False)
-    _same(torch.load(path), reader.load(path))
-    assert reader.stat["bytes"] == 0 and len(fallbacks) == 1
-
-
-def test_a_file_object_is_loaded_by_torch_load(reader, tmp_path):
-    path = _save(tmp_path, _object())
-    with open(path, "rb") as f:
-        data = io.BytesIO(f.read())
-    _same(torch.load(path), reader.load(data))
     assert reader.stat["bytes"] == 0
 
 
-def test_another_byte_order_is_loaded_by_torch_load(reader, tmp_path, fallbacks, monkeypatch):
-    obj = _object()
-    path = _save(tmp_path, obj)
+# -- what load cannot read raises, before it reads anything ------------------------------------------------------------
+
+
+def _raises_early(reader, match, exception, *args, **kwargs):
+    with pytest.raises(exception, match=match):
+        reader.load(*args, **kwargs)
+    assert reader.stat["bytes"] == 0
+
+
+@pytest.mark.parametrize("map_location", [{"cpu": "cpu"}, lambda storage, location: storage, 3])
+def test_other_map_locations_raise(reader, tmp_path, map_location):
+    path = _save(tmp_path, _object())
+    _raises_early(reader, "map_location", TypeError, path, map_location=map_location)
+
+
+def test_the_legacy_format_raises(reader, tmp_path):
+    path = _save(tmp_path, _object(), "legacy.pt", _use_new_zipfile_serialization=False)
+    _raises_early(reader, "zipfile format", ValueError, path)
+
+
+def test_a_file_object_raises(reader, tmp_path):
+    path = _save(tmp_path, _object())
+    with open(path, "rb") as f:
+        data = io.BytesIO(f.read())
+    _raises_early(reader, "file name", TypeError, data)
+
+
+def test_another_byte_order_raises(reader, tmp_path, monkeypatch):
+    path = _save(tmp_path, _object())
     monkeypatch.setattr(sys, "byteorder", "big" if sys.byteorder == "little" else "little")
-    expected = torch.load(path)
-    assert not torch.equal(expected["i64"], obj["i64"])  # torch byteswapped the tensors
-    _same(expected, reader.load(path))
-    assert reader.stat["bytes"] == 0 and len(fallbacks) == 1
+    _raises_early(reader, "endian", NotImplementedError, path)
 
 
 def _without_byteorder_record(path, out):
@@ -218,65 +208,75 @@ def _without_byteorder_record(path, out):
     return out
 
 
-def test_the_default_byte_order_of_a_file_without_a_byteorder_record(reader, tmp_path, fallbacks):
+def test_the_default_byte_order_of_a_file_without_a_byteorder_record(reader, tmp_path):
     path = _without_byteorder_record(_save(tmp_path, _object()), str(tmp_path / "no_byteorder.pt"))
     other = torch.serialization.LoadEndianness.BIG if sys.byteorder == "little" else \
         torch.serialization.LoadEndianness.LITTLE
     previous = torch.serialization.get_default_load_endianness()
     torch.serialization.set_default_load_endianness(other)
     try:
-        _same(torch.load(path), reader.load(path))
-        assert reader.stat["bytes"] == 0 and len(fallbacks) == 1
+        _raises_early(reader, "endian", NotImplementedError, path)
         torch.serialization.set_default_load_endianness(torch.serialization.LoadEndianness.NATIVE)
         _same(torch.load(path), reader.load(path))
-        assert reader.stat["bytes"] > 0 and len(fallbacks) == 1
+        assert reader.stat["bytes"] > 0
     finally:
         torch.serialization.set_default_load_endianness(previous)
 
 
-def test_a_file_system_without_o_direct_uses_torch_load(reader, tmp_path, fallbacks, monkeypatch):
+def test_a_file_system_without_o_direct_raises(reader, tmp_path, monkeypatch):
     path = _save(tmp_path, _object())
     real_open = os.open
 
     def no_o_direct(file, flags, *args, **kwargs):
         if flags & os.O_DIRECT:
-            raise OSError(errno.EINVAL, "O_DIRECT is not supported")
+            raise OSError(errno.EINVAL, "Invalid argument")
         return real_open(file, flags, *args, **kwargs)
 
     monkeypatch.setattr(os, "open", no_o_direct)
-    _same(torch.load(path), reader.load(path))
-    assert reader.stat["bytes"] == 0 and len(fallbacks) == 1
+    _raises_early(reader, "O_DIRECT", OSError, path)
 
 
-def test_a_storage_that_is_not_a_mapping_of_the_file_uses_torch_load(reader, tmp_path, fallbacks, monkeypatch):
+def test_torch_older_than_2_9_raises(reader, tmp_path, monkeypatch):
+    path = _save(tmp_path, _object())
+    monkeypatch.setattr(fast_file_reader, "required_torch_version", lambda **kwargs: False)
+    _raises_early(reader, "torch 2.9", RuntimeError, path)
+
+
+def test_a_storage_that_is_not_a_mapping_of_the_file_raises(reader, tmp_path, monkeypatch):
     path = _save(tmp_path, _object())
     monkeypatch.setattr(fast_file_reader.FileMap, "offset", lambda self, ptr, nbytes: None)
-    _same(torch.load(path), reader.load(path))
-    assert reader.stat["bytes"] == 0 and len(fallbacks) == 1
+    _raises_early(reader, "not a mapping", RuntimeError, path)
+
+
+def test_a_tensor_torch_cannot_rebuild_with_a_map_location_hook_raises(reader, tmp_path, monkeypatch):
+    path = _save(tmp_path, _object())
+
+    def unsupported(*args, **kwargs):
+        raise RuntimeError("Callable map_location not supported with _rebuild_wrapper_subclass")
+
+    monkeypatch.setattr(torch, "load", unsupported)
+    _raises_early(reader, "Callable map_location", RuntimeError, path)
 
 
 # -- errors raise ---------------------------------------------------------------------------------------------------
 
 
-def test_a_missing_file_raises_the_torch_load_error(reader, tmp_path, fallbacks):
-    with pytest.raises(FileNotFoundError):
-        reader.load(str(tmp_path / "missing.pt"))
-    assert fallbacks == []
+def test_a_missing_file_raises(reader, tmp_path):
+    _raises_early(reader, "missing.pt", FileNotFoundError, str(tmp_path / "missing.pt"))
 
 
 class _Unsafe:
     pass
 
 
-def test_weights_only_rejects_an_unsafe_global_without_falling_back(reader, tmp_path, fallbacks):
+def test_weights_only_rejects_an_unsafe_global(reader, tmp_path):
     path = _save(tmp_path, {"x": torch.ones(3), "obj": _Unsafe()})
     with pytest.raises(pickle.UnpicklingError):
         reader.load(path, weights_only=True)
-    assert fallbacks == []
 
 
 @pytest.mark.parametrize("error", [MemoryError, torch.OutOfMemoryError])
-def test_running_out_of_memory_is_not_retried(reader, tmp_path, fallbacks, monkeypatch, error):
+def test_running_out_of_memory_raises(reader, tmp_path, monkeypatch, error):
     path = _save(tmp_path, _object())
 
     def offset(self, ptr, nbytes):
@@ -285,7 +285,6 @@ def test_running_out_of_memory_is_not_retried(reader, tmp_path, fallbacks, monke
     monkeypatch.setattr(fast_file_reader.FileMap, "offset", offset)
     with pytest.raises(error):
         reader.load(path)
-    assert fallbacks == []
 
 
 def _fail_third_read(reader, monkeypatch):
@@ -329,7 +328,7 @@ def _same_on_another_stream(expected, got):
 
 @needs_gpu
 @pytest.mark.parametrize("map_location", ["cuda", torch.device("cuda:0"), "cuda:1", None])
-def test_load_to_the_gpu(reader, tmp_path, fallbacks, map_location):
+def test_load_to_the_gpu(reader, tmp_path, map_location):
     if map_location == "cuda:1" and torch.cuda.device_count() < 2:
         pytest.skip("needs two GPUs")
     obj = _object()
@@ -340,16 +339,16 @@ def test_load_to_the_gpu(reader, tmp_path, fallbacks, map_location):
     torch.cuda.synchronize()
     got = reader.load(path, map_location=map_location, window_bytes=64 << 10)
     _same_on_another_stream(expected, got)
-    assert reader.stat["bytes"] > 0 and fallbacks == []
+    assert reader.stat["bytes"] > 0
 
 
 @needs_gpu
-def test_storages_saved_from_the_host_and_the_gpu_load_back_to_each(reader, tmp_path, fallbacks):
+def test_storages_saved_from_the_host_and_the_gpu_load_back_to_each(reader, tmp_path):
     obj = {"cpu": torch.randn(40_000), "gpu": torch.randn(50_000, device="cuda"), "cpu2": torch.arange(30_000)}
     path = _save(tmp_path, obj, "mixed.pt")
     got = reader.load(path, window_bytes=256 << 10)  # windows hold host and GPU storages together
     _same_on_another_stream(obj, got)
-    assert reader.stat["bytes"] == _nbytes(obj) and fallbacks == []
+    assert reader.stat["bytes"] == _nbytes(obj)
 
 
 @needs_gpu
