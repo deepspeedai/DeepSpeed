@@ -11,14 +11,18 @@ from that file window by window while the previous window is written, so re-savi
 its pages. Such tensors must not have been modified in place.
 """
 
+import errno
 import os
+import sys
 import time
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import torch
 from deepspeed.ops.op_builder import AsyncIOBuilder
 from deepspeed.utils import logger
+from deepspeed.utils.torch import required_torch_version
 
 BLOCK = 4096
 _GAP = 1 << 20  # source ranges this close together are read as one
@@ -37,6 +41,37 @@ def _load_device(map_location):
     if isinstance(map_location, (str, torch.device)):
         return torch.device(map_location)
     return False
+
+
+class _NotMapped(Exception):
+    """A storage of the checkpoint is not a mapping of its file."""
+
+
+def _unsupported(path):
+    """Why ``FastFileReader.load`` cannot read ``path`` itself, or None. Raises the errors of opening ``path``."""
+    if not isinstance(path, (str, os.PathLike)):
+        return "it is not given by a file name"
+    if not required_torch_version(min_version=2.9):
+        return f"torch {torch.__version__} is older than 2.9"
+    try:
+        with zipfile.ZipFile(path) as z:
+            names = [n for n in z.namelist() if n.endswith("/byteorder") and n.count("/") == 1]
+            order = z.read(names[0]).decode() if names else None
+    except zipfile.BadZipFile:
+        return "it is not in the zipfile format"
+    if order is None:  # the byte order torch assumes for a checkpoint without a byteorder record
+        default = torch.serialization.get_default_load_endianness()
+        order = None if default == torch.serialization.LoadEndianness.NATIVE else (
+            "big" if default == torch.serialization.LoadEndianness.BIG else "little")
+    if order is not None and order != sys.byteorder:  # torch byteswaps the mapped bytes, not the file
+        return f"its byte order ({order}) is not this machine's"
+    try:
+        os.close(os.open(path, os.O_RDONLY | os.O_DIRECT))
+    except OSError as e:
+        if e.errno != errno.EINVAL:
+            raise
+        return "its file system does not support O_DIRECT"
+    return None
 
 
 def _wait(handle, submitted):
@@ -85,8 +120,8 @@ class FastFileReader:
         ]
         self.sbuf, self.snp, self.scap = [None, None], [None, None], [0, 0]  # one per slot of a source
         self.xbuf, self.xnp, self.xcap = None, None, 0  # read_ranges and read_tensors
+        self.pbuf, self.pcap = [None, None], [0, 0]  # accelerator-pinned windows of load()
         self.stat = dict(read=0.0, bytes=0)
-        self._cuda_registered = set()  # data pointers of the buffers registered with CUDA
 
     # -- buffers -------------------------------------------------------------------------------------------------------
 
@@ -99,17 +134,16 @@ class FastFileReader:
 
     def _free(self, t):
         if t is not None:
-            if t.data_ptr() in self._cuda_registered:
-                self._cuda_registered.discard(t.data_ptr())
-                torch.cuda.cudart().cudaHostUnregister(t.data_ptr())
             self.handles[0].free_cpu_locked_tensor(t)
 
-    def _register_with_cuda(self, t):
-        """Registers the locked buffer ``t`` with CUDA so that copies from it to the GPU are asynchronous and fast; a
-        failed registration leaves the buffer as it is (the copies are then staged by the driver)."""
-        ptr = t.data_ptr()
-        if ptr not in self._cuda_registered and torch.cuda.cudart().cudaHostRegister(ptr, t.numel(), 0) == 0:
-            self._cuda_registered.add(ptr)
+    def _ensure_pbuf(self, i, nbytes):
+        """Pinned by the accelerator runtime, so that copies from it to the device are asynchronous; DeepNVMe reads
+        into it directly, as it is page-aligned."""
+        if nbytes <= self.pcap[i]:
+            return
+        self.pbuf[i], self.pcap[i] = None, 0
+        self.pbuf[i] = torch.empty(nbytes, dtype=torch.uint8, pin_memory=True)
+        self.pcap[i] = nbytes
 
     def _ensure_sbuf(self, i, nbytes):
         if nbytes <= self.scap[i]:
@@ -133,6 +167,7 @@ class FastFileReader:
             self._free(t)
         self.sbuf, self.snp, self.scap = [None, None], [None, None], [0, 0]
         self.xbuf, self.xnp, self.xcap = None, None, 0
+        self.pbuf, self.pcap = [None, None], [0, 0]
 
     # -- reads ---------------------------------------------------------------------------------------------------------
 
@@ -231,43 +266,66 @@ class FastFileReader:
 
     # -- load ---------------------------------------------------------------------------------------------------------
 
-    def load(self, path, map_location=None, weights_only=True, window_bytes=LOAD_WINDOW_BYTES):
-        """``torch.load(path, map_location=map_location, weights_only=weights_only)`` with the tensor bytes read by DeepNVMe.
+    def load(self,
+             path,
+             map_location=None,
+             pickle_module=None,
+             *,
+             weights_only=None,
+             window_bytes=LOAD_WINDOW_BYTES,
+             **pickle_load_args):
+        """``torch.load(path, map_location, pickle_module, weights_only=weights_only, **pickle_load_args)`` with the
+        tensor bytes read by DeepNVMe. ``path`` is the name of a file on Linux.
 
         ``torch.load`` runs with ``mmap=True``, so it builds the object and finds each storage in the file without
         reading its bytes. Its ``map_location`` hook hands every storage an uninitialized storage of the same size on the
         destination device, and records where in the file the data is (from the address of the mapped storage, as in
-        ``read_tensors``). The bytes are then read with O_DIRECT reads into page-locked windows, one window ahead of
-        the copy into the destination storages (host memcpy, or an asynchronous copy to the GPU).
+        ``read_tensors``). After ``torch.load`` returns, the bytes are read with O_DIRECT reads into page-locked windows,
+        one window ahead of the copies into the destination storages (host memcpy, or an asynchronous copy to an
+        accelerator, complete when ``load`` returns). Tensor data is therefore not valid while unpickling: with
+        ``weights_only=False``, a ``__setstate__`` that reads tensor values sees uninitialized memory.
 
         ``map_location`` can be None (each storage returns to the device it was saved from), a device string, or a
-        ``torch.device``. Anything else, a checkpoint that cannot be memory-mapped (legacy format), or any failure of the
-        mapped load, is loaded by plain ``torch.load``. A failed DeepNVMe read raises."""
+        ``torch.device``. ``torch.load`` itself loads the checkpoint for any other ``map_location``, a legacy-format
+        file, a file whose byte order is not this machine's, a file system without O_DIRECT, torch older than 2.9, and
+        checkpoints with tensors that torch cannot rebuild with a ``map_location`` hook (wrapper subclasses, numpy-backed
+        device tensors). Other errors, and failed DeepNVMe reads, raise."""
+        kwargs = dict(pickle_load_args, weights_only=weights_only)
+        if pickle_module is not None:
+            kwargs["pickle_module"] = pickle_module
         device = _load_device(map_location)
         if device is False:
-            return torch.load(path, map_location=map_location, weights_only=weights_only)
-        items, fmap = [], []
+            return torch.load(path, map_location=map_location, **kwargs)
+        reason = _unsupported(path)
+        if reason is None:
+            items, fmap = [], []
 
-        def place(storage, location):
-            nbytes = storage.nbytes()
-            out = torch.UntypedStorage(nbytes, device=device if device is not None else torch.device(location))
-            if nbytes:
-                if not fmap:
-                    fmap.append(FileMap(path))
-                off = fmap[0].offset(storage.data_ptr(), nbytes)
-                if off is None:
-                    raise ValueError("a storage is not a mapping of the checkpoint file")
-                items.append((off, nbytes, out))
-            return out
+            def place(storage, location):
+                nbytes = storage.nbytes()
+                out = torch.UntypedStorage(nbytes, device=device if device is not None else torch.device(location))
+                if nbytes and out.device.type != "meta":
+                    if not fmap:
+                        fmap.append(FileMap(path))
+                    off = fmap[0].offset(storage.data_ptr(), nbytes)
+                    if off is None:
+                        raise _NotMapped("a storage is not a mapping of the checkpoint file")
+                    items.append((off, nbytes, out))
+                return out
 
-        try:
-            obj = torch.load(path, map_location=place, mmap=True, weights_only=weights_only)
-        except Exception as e:
-            logger.warning(
-                f"[FastFileReader] {path} is loaded by torch.load, without DeepNVMe: {type(e).__name__}: {e}")
-            return torch.load(path, map_location=map_location, weights_only=weights_only)
-        self._fill(path, items, window_bytes)
-        return obj
+            try:
+                obj = torch.load(path, map_location=place, mmap=True, **kwargs)
+            except _NotMapped as e:
+                reason = str(e)
+            except RuntimeError as e:
+                if "Callable map_location not supported" not in str(e):
+                    raise
+                reason = str(e)
+            if reason is None:
+                self._fill(path, items, window_bytes)
+                return obj
+            items.clear()  # free the destinations of the failed attempt before torch.load allocates its own
+        logger.warning(f"[FastFileReader] {path} is loaded by torch.load, without DeepNVMe: {reason}")
+        return torch.load(path, map_location=map_location, **kwargs)
 
     def _fill(self, path, items, window_bytes):
         """Reads ``items`` (``[(file offset, nbytes, destination storage)]``) into their storages."""
@@ -287,34 +345,29 @@ class FastFileReader:
             windows.append(cur)
         if not windows:
             return
+        to_cpu = any(d.device.type == "cpu" for w in windows for _, _, d, _ in w)
+        if all(d.device.type == "cpu" for w in windows for _, _, d, _ in w):
+            bufs, ensure = self.sbuf, self._ensure_sbuf
+        else:
+            bufs, ensure = self.pbuf, self._ensure_pbuf
 
         def request(w, slot):
             jobs = [(k, path, off, n) for k, (off, n, _, _) in enumerate(w)]
-            return self._submit(self.handles[slot], lambda: self.sbuf[slot], lambda: self.snp[slot],
-                                lambda m: self._ensure_sbuf(slot, m), jobs)
+            return self._submit(self.handles[slot], lambda: bufs[slot], lambda: bufs[slot].numpy(),
+                                lambda m: ensure(slot, m), jobs)
 
-        pool = ThreadPoolExecutor(max_workers=min(8,
-                                                  os.cpu_count() or 1)) if any(d.device.type == "cpu" for w in windows
-                                                                               for _, _, d, _ in w) else None
+        pool = ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 1)) if to_cpu else None
 
         def copy(w, place, slot):
-            futures, events = [], {}
-            if any(d.device.type == "cuda" for _, _, d, _ in w):
-                self._register_with_cuda(self.sbuf[slot])
+            futures, streams = [], {}
             for k, (_, n, dst, a) in enumerate(w):
-                src = torch.from_numpy(self.snp[slot][place[k]:place[k] + n])
+                src = bufs[slot][place[k]:place[k] + n]
                 if dst.device.type == "cpu":
                     futures.append(pool.submit(dst[a:a + n].copy_, src))
-                elif dst.device.type == "cuda":
-                    dst[a:a + n].copy_(src, non_blocking=True)
-                    events[dst.device] = None
                 else:
-                    dst[a:a + n].copy_(src)
-            for device in events:
-                event = torch.cuda.Event()
-                event.record(torch.cuda.current_stream(device))
-                events[device] = event
-            return futures, list(events.values())
+                    dst[a:a + n].copy_(src, non_blocking=True)
+                    streams[dst.device] = torch.accelerator.current_stream(dst.device)
+            return futures, [s.record_event() for s in streams.values()]
 
         def release(pending):
             if pending is not None:
@@ -324,6 +377,7 @@ class FastFileReader:
                     event.synchronize()
 
         pending = [None, None]  # the copies that still read each slot's buffer
+        cur, i = None, -1  # (place, number of reads) of window i + 1, whose reads are queued and not waited for
         try:
             cur = request(windows[0], 0)
             for i, w in enumerate(windows):
@@ -341,12 +395,18 @@ class FastFileReader:
                     pending[slot ^ 1] = None
                     cur = request(windows[i + 1], slot ^ 1)
                 pending[slot] = copy(w, place, slot)
-            for p in pending:
-                release(p)
+            for k in range(2):
+                release(pending[k])
+                pending[k] = None
         except BaseException:
-            for handle in self.handles:  # reads already queued write into the buffers: let them finish
+            if cur is not None and cur[1]:  # reads already queued write into a buffer: let them finish
                 try:
-                    handle.wait()
+                    self.handles[(i + 1) & 1].wait()
+                except Exception:
+                    pass
+            for p in pending:  # copies already queued read the buffers and write the destinations
+                try:
+                    release(p)
                 except Exception:
                     pass
             raise
