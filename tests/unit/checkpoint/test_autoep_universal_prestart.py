@@ -175,14 +175,20 @@ class TestTerminatedWorkersUnwind:
                                    initializer=_phase_worker_without_deepnvme,
                                    initargs=(barrier, 2))
         args = (str(tmp_path), str(tmp_path), {}, 1, False, None)
-        futures = [pool.submit(autoep_universal._phased_worker, (i, {}, args)) for i in range(2)]
-        deadline = time.monotonic() + 120
-        while barrier.n_waiting < 2 and time.monotonic() < deadline:
-            time.sleep(0.1)
-        assert barrier.n_waiting == 2
+        try:
+            futures = [pool.submit(autoep_universal._phased_worker, (i, {}, args)) for i in range(2)]
+            deadline = time.monotonic() + 120
+            while barrier.n_waiting < 2 and time.monotonic() < deadline:
+                time.sleep(0.1)
+            assert barrier.n_waiting == 2
 
-        list(pool._processes.values())[0].kill()  # a worker waiting at the barrier dies, e.g. for memory
+            list(pool._processes.values())[0].kill()  # a worker waiting at the barrier dies, e.g. for memory
 
-        for future in futures:
-            assert isinstance(future.exception(timeout=60), BrokenProcessPool)
-        _shut_down_or_fail(pool)
+            for future in futures:
+                assert isinstance(future.exception(timeout=60), BrokenProcessPool)
+        except BaseException:
+            for p in list(pool._processes.values()):
+                p.kill()  # a worker left waiting at the barrier would keep the shutdown below waiting
+            raise
+        finally:
+            _shut_down_or_fail(pool)
