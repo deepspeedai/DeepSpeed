@@ -45,7 +45,7 @@ def reduce_from_tp_region(input: torch.Tensor) -> torch.Tensor:
 
 @torch.library.register_fake("autotp::reduce_from_tp_region")
 def reduce_from_tp_region_fake(input: torch.Tensor):
-    return torch.empty_like(input)
+    return input.new_empty(input.shape)
 
 
 @torch.library.custom_op("autotp::gather_from_tp_region", mutates_args=())
@@ -60,7 +60,7 @@ def gather_from_tp_region(input: torch.Tensor, partition_sizes: List[int]) -> to
     group = get_tp_group()
     world_size = dist.get_world_size(group=group)
     if world_size == 1:
-        return input.clone()
+        return input.contiguous().clone()
 
     if len(partition_sizes) != world_size:
         raise ValueError(f"partition_sizes={partition_sizes} does not match TP world size {world_size}")
