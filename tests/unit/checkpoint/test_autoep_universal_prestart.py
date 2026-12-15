@@ -5,13 +5,15 @@
 
 import multiprocessing
 import os
+import signal
+import threading
 import time
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 
 import pytest
 
-from deepspeed.checkpoint import autoep_universal, ds_to_universal
+from deepspeed.checkpoint import aio_io, autoep_universal, ds_to_universal
 
 INIT_SECONDS = 1.5
 
@@ -35,6 +37,43 @@ def _hold_until_terminated(marker_dir):
         time.sleep(60)
     finally:
         open(os.path.join(marker_dir, "unwound"), "w").close()
+
+
+def _terminated_twice(marker_dir):
+    try:
+        signal.raise_signal(signal.SIGTERM)
+    finally:
+        signal.raise_signal(signal.SIGTERM)  # the executor terminates a worker again before it joins it
+        open(os.path.join(marker_dir, "unwound"), "w").close()
+
+
+class _NoDeepNVMe:
+    """Stands in for DeepNVMe's per-process buffers, which a phased worker without weights only flushes."""
+
+    def flush(self):
+        pass
+
+
+def _phase_worker_without_deepnvme(barrier, num_workers):
+    aio_io.zero12 = _NoDeepNVMe
+    autoep_universal._init_phase_worker(barrier, num_workers, 1, 0, 0)
+
+
+def _dies_at_the_barrier(task):
+    threading.Timer(1, os._exit, (1, )).start()
+    return autoep_universal._phased_worker(task)
+
+
+def _shut_down_or_fail(pool):
+    """Shut the pool down; fail instead of hanging if the executor keeps waiting for a worker it terminated."""
+    processes = list(pool._processes.values())
+    shutdown = threading.Thread(target=pool.shutdown, daemon=True)
+    shutdown.start()
+    shutdown.join(timeout=30)
+    if shutdown.is_alive():
+        for p in processes:
+            p.kill()  # free the executor's join
+        pytest.fail("the executor is still waiting for a worker it terminated")
 
 
 def _prestart(monkeypatch, num_workers, initializer, initargs=()):
@@ -117,8 +156,38 @@ class TestTerminatedWorkersUnwind:
 
         with pytest.raises(BrokenProcessPool):
             pool.submit(os._exit, 1).result(timeout=30)
-        t0 = time.monotonic()
-        pool.shutdown(wait=True)
+        _shut_down_or_fail(pool)
 
-        assert time.monotonic() - t0 < 30
         assert (tmp_path / "unwound").exists()
+
+    def test_a_worker_terminated_during_a_task_exits_once_it_has_unwound(self, tmp_path):
+        """``ProcessPoolExecutor`` catches the exception of a running task and keeps its worker, which must exit
+        anyway; a second SIGTERM must not cut the unwinding short."""
+        ctx = multiprocessing.get_context("spawn")
+        with ProcessPoolExecutor(1, mp_context=ctx, initializer=_unwinding_initializer) as pool:
+            with pytest.raises(BrokenProcessPool):
+                pool.submit(_terminated_twice, str(tmp_path)).result(timeout=120)
+
+        assert (tmp_path / "unwound").exists()
+
+    def test_a_worker_that_dies_at_the_barrier_does_not_keep_the_phased_pool_waiting(self, tmp_path):
+        """A worker that dies while it waits at the barrier never wakes up there, and aborting the barrier waits for
+        every worker asleep at it to wake up, so the workers the executor terminates must not abort it."""
+        ctx = multiprocessing.get_context("spawn")
+        barrier = ctx.Barrier(3)  # never fills up: the pool has two workers
+        pool = ProcessPoolExecutor(2,
+                                   mp_context=ctx,
+                                   initializer=_phase_worker_without_deepnvme,
+                                   initargs=(barrier, 2))
+        for future in [pool.submit(int), pool.submit(int)]:
+            future.result(timeout=120)
+        args = (str(tmp_path), str(tmp_path), {}, 1, False, None)
+        futures = [
+            pool.submit(_dies_at_the_barrier, (0, {}, args)),
+            pool.submit(autoep_universal._phased_worker, (1, {}, args)),
+        ]
+
+        for future in futures:
+            with pytest.raises(BrokenProcessPool):
+                future.result(timeout=60)
+        _shut_down_or_fail(pool)
