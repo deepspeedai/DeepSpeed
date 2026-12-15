@@ -215,6 +215,14 @@ class DeepSpeedAccelerator(ABC):
     def prefer_triton_grouped_mm(self):
         return False
 
+    # Per-op policy for the optional Helion kernel backend
+    # (``deepspeed.ops.helion_ops``). Ops consult this only when
+    # ``backend="auto"``; returning True for ``op`` makes the op resolve to
+    # its Helion kernel when Helion is installed. Defaults to False so every
+    # backend keeps its current behavior until validated per op.
+    def prefer_helion(self, op: str) -> bool:
+        return False
+
     # Quantization formats (``"e4m3"``, ``"e5m2"``, ``"int8"``) whose fused subchannel-quantized GEMM kernels
     # run on this accelerator. Formats not listed run on a PyTorch reference implementation. Defaults to none
     # so backends opt in explicitly.
