@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -365,10 +366,10 @@ def test_check_paths_runs_ci_when_unsure() -> None:
         assert code != 0 and output == "", "a git failure did not fail the gate"
         code, output = _run_gate(repo, ignore="deepspeed/inference/v2/**")
         assert code != 0 and output == "", "a glob in --ignore was accepted"
-        # A misspelled or moved --only entry would otherwise match nothing and skip CI for every change.
-        for missing in ("csrc", "kernels/"):
-            code, output = _run_gate(repo, only=missing)
-            assert code != 0 and output == "", f"--only accepted {missing!r}"
+        # An invalid --only entry could otherwise match nothing and skip CI for every change.
+        for invalid in ("csrc", "kernels/", "../"):
+            code, output = _run_gate(repo, only=invalid)
+            assert code != 0 and output == "", f"--only accepted {invalid!r}"
     finally:
         repo.cleanup()
 
@@ -392,13 +393,16 @@ def _check_nv_precompile_paths() -> None:
     from op_builder.all_ops import ALL_OPS
 
     workflow = _CHECK_PATHS_WORKFLOW.with_name("nv-pre-compile-ops.yml")
-    text = workflow.read_text(encoding="utf-8")
-    paths = check_paths.parse_paths(_workflow_block(text.splitlines(), "paths"))
-    disabled = set(re.findall(r"\b(DS_BUILD_\w+)=0\b", text))
+    lines = workflow.read_text(encoding="utf-8").splitlines()
+    paths = check_paths.parse_paths(_workflow_block(lines, "paths"))
+    build_step = next(i for i, line in enumerate(lines) if line.strip() == "- name: Compile DeepSpeed Ops")
+    # Join continued lines as Bash does; shlex would keep the newline in the next argument.
+    build_script = _workflow_block(lines, "run", build_step).replace("\\\n", "")
+    build_args = shlex.split(build_script, comments=True)
     root = tests_fetcher.REPO_ROOT
     missing = []
     for name, builder in ALL_OPS.items():
-        if builder.BUILD_VAR in disabled:
+        if f"{builder.BUILD_VAR}=0" in build_args:
             continue
         inputs = [Path(src).resolve().relative_to(root).as_posix() for src in builder.sources()]
         for include in builder.absolute_include_paths():

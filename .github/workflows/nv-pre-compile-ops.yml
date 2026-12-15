@@ -20,7 +20,9 @@ jobs:
     uses: ./.github/workflows/check-paths.yml
     with:
       # Pull requests and merge queue entries build only when they change an input of the build below.
-      # The nightly run always builds, catching inputs missing from this list.
+      # The formatting self-test reads this `paths: |` block and the DS_BUILD_*=0 flags in "Compile DeepSpeed Ops".
+      # Before re-enabling GDS, DeepCompile or Evoformer, make sure their builders can list sources
+      # and include directories without PyTorch or CUTLASS.
       paths: |
         csrc/
         op_builder/
