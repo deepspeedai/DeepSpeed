@@ -188,3 +188,23 @@ def test_triton_layer_norm(M, N, dtype, residual, input_bias, eps=1e-5, device='
                                            eps).to(dtype)
     # compare
     assert (allclose(y_tri, y_ref))
+
+
+@pytest.mark.inference_ops
+def test_triton_layer_norm_large_row_offset():
+    # Regression test for #9302: (M - 1) * N == 2**31 must not wrap the
+    # signed int32 row offset in the Triton layer_norm kernels.
+    if not deepspeed.get_accelerator().is_triton_supported():
+        pytest.skip("triton is not supported on this system")
+    dev = get_accelerator().device_name()
+    if torch.cuda.get_device_properties(dev).total_memory < 10 * 1024**3:
+        pytest.skip("needs >10GiB GPU memory for the 2**31-element tensors")
+    M, N = 524289, 4096
+    x = torch.ones((M, N), dtype=torch.bfloat16, device=dev)
+    weight = torch.ones(N, dtype=torch.bfloat16, device=dev)
+    bias = torch.full((N, ), 3.0, dtype=torch.bfloat16, device=dev)
+    y = layer_norm(x, weight, bias, 1e-5)
+    torch.cuda.synchronize()
+    assert y[0, 0].item() == 3.0
+    assert y[-1, 0].item() == 3.0
+    assert y[-1, -1].item() == 3.0
