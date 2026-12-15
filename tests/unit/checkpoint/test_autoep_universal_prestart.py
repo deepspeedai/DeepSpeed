@@ -59,11 +59,6 @@ def _phase_worker_without_deepnvme(barrier, num_workers):
     autoep_universal._init_phase_worker(barrier, num_workers, 1, 0, 0)
 
 
-def _dies_at_the_barrier(task):
-    threading.Timer(1, os._exit, (1, )).start()
-    return autoep_universal._phased_worker(task)
-
-
 def _shut_down_or_fail(pool):
     """Shut the pool down; fail instead of hanging if the executor keeps waiting for a worker it terminated."""
     processes = list(pool._processes.values())
@@ -179,15 +174,15 @@ class TestTerminatedWorkersUnwind:
                                    mp_context=ctx,
                                    initializer=_phase_worker_without_deepnvme,
                                    initargs=(barrier, 2))
-        for future in [pool.submit(int), pool.submit(int)]:
-            future.result(timeout=120)
         args = (str(tmp_path), str(tmp_path), {}, 1, False, None)
-        futures = [
-            pool.submit(_dies_at_the_barrier, (0, {}, args)),
-            pool.submit(autoep_universal._phased_worker, (1, {}, args)),
-        ]
+        futures = [pool.submit(autoep_universal._phased_worker, (i, {}, args)) for i in range(2)]
+        deadline = time.monotonic() + 120
+        while barrier.n_waiting < 2 and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert barrier.n_waiting == 2
+
+        list(pool._processes.values())[0].kill()  # a worker waiting at the barrier dies, e.g. for memory
 
         for future in futures:
-            with pytest.raises(BrokenProcessPool):
-                future.result(timeout=60)
+            assert isinstance(future.exception(timeout=60), BrokenProcessPool)
         _shut_down_or_fail(pool)
