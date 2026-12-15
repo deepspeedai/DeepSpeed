@@ -81,7 +81,7 @@ def _get_cpu_socket_count():
 def set_accelerator_visible():
     if get_accelerator().device_name() == 'musa':
         # Preserve an existing MUSA selector before falling back to discovery.
-        cuda_visible = os.environ.get("MUSA_VISIBLE_DEVICES") or os.environ.get("CUDA_VISIBLE_DEVICES", None)
+        cuda_visible = os.environ.get("MUSA_VISIBLE_DEVICES", None)
     else:
         cuda_visible = os.environ.get("CUDA_VISIBLE_DEVICES", None)
     xdist_worker_id = get_xdist_worker_id()
@@ -141,9 +141,10 @@ def set_accelerator_visible():
     # wid=3 -> ['3', '0', '1', '2']
     dev_id_list = cuda_visible.split(",")
     dev_id_list = dev_id_list[xdist_worker_id:] + dev_id_list[:xdist_worker_id]
-    os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(dev_id_list)
     if get_accelerator().device_name() == 'musa':
         os.environ["MUSA_VISIBLE_DEVICES"] = ",".join(dev_id_list)
+    else:
+        os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(dev_id_list)
 
 
 class _NoFinalizeProcess(mp.Process):

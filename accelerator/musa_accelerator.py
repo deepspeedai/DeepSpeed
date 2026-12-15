@@ -130,20 +130,16 @@ class MUSA_Accelerator(DeepSpeedAccelerator):
         return torch.musa.reset_peak_memory_stats(device_index)
 
     def memory_stats(self, device_index=None):
-        if hasattr(torch.musa, 'memory_stats'):
-            return torch.musa.memory_stats(device_index)
+        return torch.musa.memory_stats(device_index)
 
     def reset_peak_memory_stats(self, device_index=None):
-        if hasattr(torch.musa, 'reset_peak_memory_stats'):
-            return torch.musa.reset_peak_memory_stats(device_index)
+        return torch.musa.reset_peak_memory_stats(device_index)
 
     def memory_reserved(self, device_index=None):
-        if hasattr(torch.musa, 'memory_reserved'):
-            return torch.musa.memory_reserved(device_index)
+        return torch.musa.memory_reserved(device_index)
 
     def max_memory_reserved(self, device_index=None):
-        if hasattr(torch.musa, 'max_memory_reserved'):
-            return torch.musa.max_memory_reserved(device_index)
+        return torch.musa.max_memory_reserved(device_index)
 
     def total_memory(self, device_index=None):
         return torch.musa.get_device_properties(device_index).total_memory

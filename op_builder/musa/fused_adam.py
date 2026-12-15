@@ -5,9 +5,11 @@
 """MUSA fused Adam adapter.
 
 Selects the fused Adam path exposed by torch_musa (legacy custom ops or
-PyTorch native fused) without checking version numbers. is_compatible()/load()
-only inspect op availability; kernels run at step time. bias_correction=False
-is rejected because both kernels always apply bias correction.
+PyTorch native fused) without checking version numbers. The legacy path only
+inspects op availability; the native path is validated with a one-time tiny
+probe because a dispatch registration can point at a throwing stub.
+bias_correction=False is rejected because both kernels always apply bias
+correction.
 """
 
 from functools import lru_cache
@@ -37,8 +39,7 @@ def _backend_ops():
         if exc.name != "torch_musa.optim":
             return None, None
     except Exception:
-        # The module exists but failed to import; do not fall through to the
-        # older builds' throwing ATen stubs.
+        # The module exists but failed to import.
         return None, None
     musa_ops = getattr(getattr(torch, "ops", None), "musa", None)
     adam = getattr(musa_ops, "_fused_adam_", None) if musa_ops is not None else None
@@ -55,18 +56,53 @@ def _backend_ops():
     aten_ops = getattr(getattr(torch, "ops", None), "aten", None)
     if (aten_ops is not None and hasattr(aten_ops, "_fused_adam_") and hasattr(aten_ops, "_fused_adamw_")
             and _has_musa_aten_kernel("aten::_fused_adam_") and _has_musa_aten_kernel("aten::_fused_adamw_")):
+        if not _native_fused_adam_is_usable(adam, adamw):
+            return None, None
         return "native", (adam, adamw)
     return None, None
 
 
 def _has_musa_aten_kernel(op_name):
-    # ATen schemas exist in every PyTorch build; only a MUSA dispatch registration
-    # proves these native fused Adam kernels are usable on this build.
+    # ATen schemas exist in every PyTorch build; also check the MUSA registration.
     dispatch_check = getattr(getattr(torch, "_C", None), "_dispatch_has_kernel_for_dispatch_key", None)
     if dispatch_check is None:
         return False
     try:
         return bool(dispatch_check(op_name, "MUSA"))
+    except Exception:
+        return False
+
+
+def _native_fused_adam_is_usable(adam, adamw, device=None):
+    # Dispatch registration alone can point at a throwing MUSA stub in older
+    # torch_musa builds. Run one tiny step through the same native entry point
+    # the adapter uses and cache the result in _backend_ops().
+    if torch is None:
+        return False
+    device = device if device is not None else torch.device("musa")
+    try:
+        param = torch.ones(1, dtype=torch.float32, device=device)
+        grad = torch.ones_like(param)
+        exp_avg = torch.zeros_like(param)
+        exp_avg_sq = torch.zeros_like(param)
+        step = torch.zeros((), dtype=torch.float32, device=device)
+        for fn in (adam, adamw):
+            fn([param], [grad], [exp_avg], [exp_avg_sq], [], [step],
+               foreach=False,
+               capturable=False,
+               differentiable=False,
+               fused=True,
+               grad_scale=None,
+               found_inf=None,
+               has_complex=False,
+               amsgrad=False,
+               beta1=0.9,
+               beta2=0.999,
+               lr=0.001,
+               weight_decay=0.0,
+               eps=1e-8,
+               maximize=False)
+        return True
     except Exception:
         return False
 
@@ -161,10 +197,7 @@ class FusedAdamBuilder(MUSAOpBuilder):
         return []
 
     def is_compatible(self, verbose=False):
-        try:
-            return _backend_ops()[0] is not None
-        except Exception:
-            return False
+        return _backend_ops()[0] is not None
 
     def load(self, verbose=True):
         if _backend_ops()[0] is None:

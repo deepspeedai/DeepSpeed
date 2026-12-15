@@ -19,8 +19,5 @@ class CPUAdamBuilder(MUSAOpBuilder):
     def sources(self):
         return ['csrc/adam/cpu_adam.cpp', 'csrc/adam/cpu_adam_impl.cpp']
 
-    def libraries_args(self):
-        return super().libraries_args()
-
     def include_paths(self):
         return ['csrc/includes']
