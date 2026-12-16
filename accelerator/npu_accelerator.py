@@ -76,16 +76,19 @@ class _AclrtHostAllocHandle(object):
         if self._malloc_host is None:
             raise RuntimeError("aclrtMallocHost/aclrtFreeHost are unavailable in libascendcl")
         self._allocations = set()
+        self._runtime_ready = False
 
     def new_cpu_locked_tensor(self, numel, example):
         import torch
         nbytes = numel * example.element_size()
         if nbytes == 0:
             return torch.empty(0, dtype=example.dtype)
-        if hasattr(torch, "npu") and torch.npu.is_available():
-            # aclrtMallocHost requires an initialized runtime context; querying
-            # the current device lazily initializes it like other torch.npu calls.
-            torch.npu.current_device()
+        if not self._runtime_ready:
+            if hasattr(torch, "npu") and torch.npu.is_available():
+                # aclrtMallocHost requires an initialized runtime context; querying
+                # the current device lazily initializes it like other torch.npu calls.
+                torch.npu.current_device()
+            self._runtime_ready = True
         ptr = ctypes.c_void_p()
         rc = self._malloc_host(ctypes.byref(ptr), nbytes)
         if rc != ACL_SUCCESS or not ptr.value:
