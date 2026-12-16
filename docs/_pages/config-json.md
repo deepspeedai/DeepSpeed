@@ -424,6 +424,8 @@ same module-selection fields as HiFloat8, scoped to dense `nn.Linear` modules.
 `config` and `module_configs` supply keyword arguments to AO's public
 `Float8TrainingOpConfig`, for example `float8_linear_recipe` set to `rowwise`,
 `tensorwise` or `rowwise_with_gw_hp`. Scaling and numerical behavior belong to AO.
+FP8 requires the selected Linear parameters to be unshared. Exclude tied
+layers with `module_name_patterns` or a `null` entry in `module_configs`.
 Enable one AO format per engine. This path requires BF16 parameters,
 `torchao>=0.18,<0.19` and NVIDIA compute capability 9.0 or newer. ZeRO-3,
 AutoTP, PipelineModule and custom model-parallel units are rejected; FP8 AutoEP

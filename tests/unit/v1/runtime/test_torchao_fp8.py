@@ -209,6 +209,24 @@ def test_fp8_conversion_keeps_per_head_muon_flags(fp8_conversion):
     assert not model.lm_head.weight.use_muon
 
 
+@pytest.mark.parametrize("other", ["embedding", "linear"])
+def test_fp8_rejects_selected_ties_before_converting_any_module(fp8_conversion, other):
+    shared = nn.Embedding(32, 16) if other == "embedding" else nn.Linear(16, 32, bias=False)
+    model = nn.ModuleDict({"proj": nn.Linear(16, 16), "shared": shared, "lm_head": nn.Linear(16, 32, bias=False)})
+    model.bfloat16()
+    model.lm_head.weight = shared.weight
+    before = dict(model.named_parameters(remove_duplicate=False))
+    config = SimpleNamespace(optimizer_name="AdamW")
+    with pytest.raises(RuntimeError, match="shared"):
+        fp8_conversion(model, {"module_name_patterns": ["*"]}, config)
+    assert all(p is before[name] for name, p in model.named_parameters(remove_duplicate=False))
+
+    # Excluding the tied projections must leave the tie intact while the independent layer converts.
+    fp8_conversion(model, {"module_name_patterns": ["*"], "module_configs": {"proj": {}, "_default": None}}, config)
+    assert model.proj.weight is not before["proj.weight"]
+    assert model.lm_head.weight is shared.weight is before["shared.weight"]
+
+
 def _initialize(quantized, zero_stage, mixed_recipes=False):
     torch.manual_seed(42)
     config = {

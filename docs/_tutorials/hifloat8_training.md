@@ -196,7 +196,10 @@ views, so PyTorch can serialize them; checkpoint loading uses an explicit CPU
 restore location. DeepSpeed keeps AO recipes out of collective buffers and
 stores no extra persistent weight copy. HiFloat8 conversion continues to preserve ordinary
 parameter identities. Neither adapter implements quantization kernels in DeepSpeed.
-DeepSpeed reapplies Muon and per-head settings to the converted weights.
+If a selected Linear shares a parameter with another module, FP8 conversion
+fails before replacing any weights. For a tied embedding and output head,
+exclude the head from selection or set its entry in `module_configs` to
+`null`. DeepSpeed reapplies Muon and per-head settings to the converted weights.
 
 FP8 AutoEP, optimizer offload, dynamic state offload and full-model convergence
 remain unvalidated. Disable `quantization.torchao.fp8.enabled` to return to BF16.

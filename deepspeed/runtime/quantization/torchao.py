@@ -113,6 +113,17 @@ def configure_hifloat8(model, config, device):
                 len(selected_experts))
 
 
+def _check_fp8_parameter_sharing(model, selected):
+    # AO wraps each selected Linear independently, which would split a tied parameter.
+    owners = {}
+    for name, module in model.named_modules():
+        for param in module.parameters(recurse=False):
+            owner = owners.setdefault(id(param), name)
+            if owner != name and (owner in selected or name in selected):
+                raise RuntimeError(f"TorchAO FP8 cannot replace a parameter shared by {owner!r} and {name!r}. "
+                                   "Exclude both modules from FP8 conversion.")
+
+
 def configure_fp8(model, config, device):
     """Apply public AO FP8 training configs to dense CUDA modules in one pass."""
     module_configs = {}
@@ -123,6 +134,7 @@ def configure_fp8(model, config, device):
         recipe = config_class(**options)
         module_configs.update(dict.fromkeys(linears, recipe))
 
+    _check_fp8_parameter_sharing(model, module_configs)
     from torchao.quantization import FqnToConfig, quantize_
 
     quantize_(model, FqnToConfig(module_configs), filter_fn=None)
