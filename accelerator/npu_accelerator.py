@@ -291,16 +291,27 @@ class NPU_Accelerator(DeepSpeedAccelerator):
             return self._get_aclrt_pins().pin_empty(template, shape)
         return super()._pin_fresh(template, shape)
 
+    @staticmethod
+    def _is_aclrt_pin_tensor(tensor):
+        # Native allocations mark their root tensor; views keep it via _base.
+        # After unpin the range is gone, but torch.is_pinned() can still report
+        # True for the released ACL host allocation.
+        current = tensor
+        while current is not None:
+            if hasattr(current, "_ds_pin_buf") or hasattr(current, "ds_pin_base"):
+                return True
+            current = getattr(current, "_base", None)
+        return False
+
     def is_pinned(self, tensor):
         pins = getattr(self, "_aclrt_pins", None)
         if pins is not None and pins.is_pinned(tensor):
             return True
+        if self._is_aclrt_pin_tensor(tensor):
+            return False
         if self._use_aclrt_mapped_pin():
-            # In aclrt mode all accelerator-managed pins are tracked by the
-            # NPU manager; do not fall back to torch's pinned metadata, which
-            # can outlive our unregistration.
-            if pins is not None:
-                return False
+            # Recognize tensors pinned directly through torch alongside the
+            # native manager.
             return bool(self._torch_is_pinned(tensor))
         return super().is_pinned(tensor)
 

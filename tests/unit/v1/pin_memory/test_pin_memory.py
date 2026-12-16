@@ -707,6 +707,7 @@ def test_npu_aclrt_path_allocates_registers_and_frees(monkeypatch):
     monkeypatch.setattr(npu_accelerator, "_acl_host_alloc_funcs", lambda: (allocator.malloc_host, allocator.free_host))
     monkeypatch.setattr("deepspeed.accelerator.get_accelerator", lambda: accelerator)
     acc = NPU_Accelerator.__new__(NPU_Accelerator)
+    acc._torch_is_pinned = lambda tensor: True
 
     source = torch.arange(32, dtype=torch.float32).reshape(4, 8)
     pinned = acc.pin_memory(source)
@@ -719,11 +720,17 @@ def test_npu_aclrt_path_allocates_registers_and_frees(monkeypatch):
     assert registered_bytes == pinned.nbytes + (ptr - registered_ptr)
     assert acc.is_pinned(pinned)
     assert acc.is_pinned(pinned.narrow(0, 1, 1))
+    # Torch-pinned tensors are still recognized alongside the native manager.
+    assert acc.is_pinned(torch.empty(4))
 
+    view = pinned.narrow(0, 1, 1)
     assert acc.unpin_memory(pinned) is True
     assert accelerator.unregistered == [registered_ptr]
     assert allocator.freed == [ptr]
+    # Native tensors stay unpinned even when torch's stale query reports True.
     assert not acc.is_pinned(pinned)
+    assert not acc.is_pinned(view)
+    assert acc.is_pinned(torch.empty(4))
     assert acc.unpin_memory(pinned) is False
 
 
