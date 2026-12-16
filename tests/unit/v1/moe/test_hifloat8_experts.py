@@ -59,17 +59,23 @@ def test_npu_expert_helper_preserves_upstream_activation(monkeypatch):
 
     torch.manual_seed(7)
     counts = torch.tensor([2, 1])
-    x = torch.randn(4, 8, requires_grad=True)
-    weights = [torch.randn(shape, requires_grad=True) for shape in ((2, 16, 8), (2, 8, 16), (2, 16, 8))]
+    device = get_accelerator().current_device_name()
+    x = torch.randn(4, 8, device=device, requires_grad=True)
+    weights = [torch.randn(shape, device=device, requires_grad=True) for shape in ((2, 16, 8), (2, 8, 16), (2, 16, 8))]
     w1, w2, w3 = weights
-    actual = ep_experts._run_experts_with_grouped_mm(w1,
-                                                     w2,
-                                                     w3,
-                                                     x,
-                                                     counts,
-                                                     "swiglu_clamped",
-                                                     limit=0.5,
-                                                     grouped_mm=fake_grouped_mm)
+    from functools import partial
+
+    actual = ep_experts._run_experts_grouped_mm_fn(partial(fake_grouped_mm, trans_b=True),
+                                                   w1,
+                                                   w2,
+                                                   w3,
+                                                   x,
+                                                   counts,
+                                                   "swiglu_clamped",
+                                                   limit=0.5,
+                                                   offsets_dtype=torch.int64,
+                                                   pad_to_input=True,
+                                                   fused_activation=False)
 
     x_ref = x.detach().clone().requires_grad_()
     w1_ref, w2_ref, w3_ref = [w.detach().clone().requires_grad_() for w in weights]

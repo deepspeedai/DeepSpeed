@@ -403,11 +403,21 @@ class TestGroupedExpertsActivation:
             with pytest.raises(ValueError, match="gate and up of one shape"):
                 apply_expert_activation(torch.ones(2, 4), up, activation, fused=fused, row_weights=weights)
 
-    def test_row_weights_reject_a_replaced_grouped_mm(self):
-        # Quantized GEMMs replace the expert GEMMs; weighting rows ahead of them has not been validated.
+    @pytest.mark.parametrize("module_override", [False, True])
+    def test_row_weights_reject_a_replaced_grouped_mm(self, module_override):
+        # Both replacement interfaces must reject row weighting before executing an unvalidated GEMM.
         experts = GroupedExperts(dim=8, hidden_dim=16, num_experts=2, use_grouped_mm=False)
-        experts.grouped_mm_fn = lambda *args: pytest.fail("the replaced GEMM must not run")
-        with pytest.raises(ValueError, match="row_weights.*grouped_mm_fn"):
+        if module_override:
+
+            class ReplacedGemm(torch.nn.Module):
+
+                def forward(self, *args, **kwargs):
+                    pytest.fail("the replaced GEMM must not run")
+
+            experts.grouped_mm = ReplacedGemm()
+        else:
+            experts.grouped_mm_fn = lambda *args: pytest.fail("the replaced GEMM must not run")
+        with pytest.raises(ValueError, match="row_weights"):
             experts(torch.ones(4, 8), torch.tensor([2, 2]), row_weights=torch.ones(4))
 
     @pytest.mark.parametrize("activation", tuple(EXPERT_ACTIVATIONS))
