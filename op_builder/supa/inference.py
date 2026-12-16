@@ -132,42 +132,6 @@ class SUPAInference:
     # ── bias ops ─────────────────────────────────────────────────────────────
 
     @staticmethod
-    def bias_add_fp16(input, bias):
-        return SUPAInference._op('bias_add_fp16')(input, bias)
-
-    @staticmethod
-    def bias_add_bf16(input, bias):
-        return SUPAInference._op('bias_add_bf16')(input, bias)
-
-    @staticmethod
-    def bias_add_fp32(input, bias):
-        return SUPAInference._op('bias_add_fp32')(input, bias)
-
-    @staticmethod
-    def bias_gelu_fp16(input, bias):
-        return SUPAInference._op('bias_gelu_fp16')(input, bias)
-
-    @staticmethod
-    def bias_gelu_bf16(input, bias):
-        return SUPAInference._op('bias_gelu_bf16')(input, bias)
-
-    @staticmethod
-    def bias_gelu_fp32(input, bias):
-        return SUPAInference._op('bias_gelu_fp32')(input, bias)
-
-    @staticmethod
-    def bias_relu_fp16(input, bias):
-        return SUPAInference._op('bias_relu_fp16')(input, bias)
-
-    @staticmethod
-    def bias_relu_bf16(input, bias):
-        return SUPAInference._op('bias_relu_bf16')(input, bias)
-
-    @staticmethod
-    def bias_relu_fp32(input, bias):
-        return SUPAInference._op('bias_relu_fp32')(input, bias)
-
-    @staticmethod
     def bias_residual_fp16(input, residual, bias):
         return SUPAInference._op('bias_residual_fp16')(input, residual, bias)
 

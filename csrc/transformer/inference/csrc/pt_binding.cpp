@@ -567,22 +567,6 @@ std::vector<at::Tensor> ds_softmax_context(at::Tensor& query_key_value,
     return {output, prev_key, prev_value};
 }
 
-template <typename T>
-at::Tensor ds_bias_gelu(at::Tensor& input, at::Tensor& bias)
-{
-    auto input_cont = input.contiguous();
-
-    int bsz = input_cont.size(0) * input_cont.size(1);
-    int intermediate_size = input_cont.size(2);
-
-    launch_bias_gelu((T*)input_cont.data_ptr(),
-                     (T*)bias.data_ptr(),
-                     intermediate_size,
-                     bsz,
-                     InferenceContext::Instance().GetCurrentStream());
-    return input_cont;
-}
-
 #define DISPATCH_GATED_ACT(T_TYPE, C_TYPE)                                         \
     if (activation.options().dtype() == torch::T_TYPE) {                           \
         launch_gated_activation((C_TYPE*)output.data_ptr(),                        \
@@ -623,38 +607,6 @@ at::Tensor ds_gated_activation(at::Tensor& activation, at::Tensor& bias, int act
 #endif
 
     return output;
-}
-
-template <typename T>
-at::Tensor ds_bias_relu(at::Tensor& input, at::Tensor& bias)
-{
-    auto input_cont = input.contiguous();
-
-    int bsz = input_cont.size(0) * input_cont.size(1);
-    int intermediate_size = input_cont.size(2);
-
-    launch_bias_relu((T*)input_cont.data_ptr(),
-                     (T*)bias.data_ptr(),
-                     intermediate_size,
-                     bsz,
-                     InferenceContext::Instance().GetCurrentStream());
-    return input_cont;
-}
-
-template <typename T>
-at::Tensor ds_bias_add(at::Tensor& input, at::Tensor& bias)
-{
-    auto input_cont = input.contiguous();
-
-    int bsz = input_cont.size(0) * input_cont.size(1);
-    int hidden_size = input_cont.size(2);
-
-    launch_bias_add((T*)input_cont.data_ptr(),
-                    (T*)bias.data_ptr(),
-                    hidden_size,
-                    bsz,
-                    InferenceContext::Instance().GetCurrentStream());
-    return input_cont;
 }
 
 template <typename T>
@@ -2052,9 +2004,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("softmax_context_" #_name,                                                              \
           &ds_softmax_context<_dtype>,                                                            \
           "DeepSpeed attention with " #_name " (CUDA)");                                          \
-    m.def("bias_gelu_" #_name, &ds_bias_gelu<_dtype>, "DeepSpeed Gelu with " #_name " (CUDA)");   \
-    m.def("bias_add_" #_name, &ds_bias_add<_dtype>, "DeepSpeed Bias Add with " #_name " (CUDA)"); \
-    m.def("bias_relu_" #_name, &ds_bias_relu<_dtype>, "DeepSpeed ReLU with " #_name " (CUDA)");   \
     m.def("bias_residual_" #_name,                                                                \
           &ds_bias_residual<_dtype>,                                                              \
           "DeepSpeed residual-bias add with " #_name " (CUDA)");                                  \
