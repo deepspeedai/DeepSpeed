@@ -280,6 +280,10 @@ class CUDA_Accelerator(DeepSpeedAccelerator):
         else:
             return False
 
+    @staticmethod
+    def triton_swiglu_device_guard(device):
+        return torch.cuda.device(device)
+
     def prefer_triton_grouped_mm(self):
         # torch._grouped_mm only has a fused grouped-GEMM kernel on Hopper (sm90)
         # and newer; on sm8x it falls back to a slow per-group loop, so a Triton

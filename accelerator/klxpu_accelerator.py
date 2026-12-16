@@ -13,6 +13,7 @@ class KLXPU_Accelerator(CudaAccelerator):
     # KUNLUNXIN XPU (torch_xmlir) presents itself through torch.cuda, so device  #ignore-cuda
     # strings, streams, RNG, and memory management are inherited from CUDA.
     supports_nvtx_domain = False
+    triton_swiglu_device_guard = None
 
     def __init__(self):
         super().__init__()

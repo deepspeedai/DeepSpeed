@@ -865,8 +865,6 @@ class TestDeferredExpertWeightGrad:
     def test_matches_the_plain_path_exactly_on_cpu(self, activation, gate_up_impl, deferred):
         if not _grouped_mm_runs_on("cpu"):
             pytest.skip("this PyTorch build has no CPU torch._grouped_mm")
-        if EXPERT_ACTIVATIONS[activation].fused_fn is not None and is_triton_available():
-            pytest.skip("with Triton installed, this form's grouped path needs CUDA tensors")
         for dtype in (torch.float32, torch.bfloat16):
             self._compare("cpu", dtype, activation, gate_up_impl, deferred)
 
