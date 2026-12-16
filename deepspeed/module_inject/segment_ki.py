@@ -27,7 +27,11 @@ gate_proj/up_proj/down_proj.
 """
 
 import inspect
+import threading
+import weakref
+from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import wraps
 from typing import Callable, Iterable, List, Optional
 
 import torch
@@ -48,47 +52,134 @@ def _has_backend_cache(op) -> bool:
     return callable(getattr(op, "refresh_weights", None))
 
 
+# Capture and replay submissions must not race an installer freeing their inputs.
+# No device-wide fence is needed: only streams that submitted affected replays wait.
+_GRAPH_LOCK = threading.RLock()
+_GRAPH_READERS = set()
+
+
+def _serialize_graph_updates(fn):
+
+    @wraps(fn)
+    def run(*args, **kwargs):
+        with _GRAPH_LOCK:
+            return fn(*args, **kwargs)
+
+    return run
+
+
+class _GraphReads:
+    """One capture's dependencies, independent of the lifetime of its graph object."""
+
+    def __init__(self, owners, has_cache):
+        self.owners = owners
+        self.streams = set() if has_cache else None
+        self.lock = threading.Lock()
+        self.valid = True
+        _GRAPH_READERS.add(self)
+
+    def retire(self):
+        with _GRAPH_LOCK:
+            if self not in _GRAPH_READERS:
+                return
+            # Close the submission gate before draining the streams. Replays
+            # of unrelated graphs take their own lock and can keep running.
+            with self.lock:
+                self.valid = False
+            for stream in self.streams or ():
+                stream.synchronize()
+            _GRAPH_READERS.remove(self)
+
+
+def _retire(owner, *, backend=False):
+    for reads in tuple(_GRAPH_READERS):
+        if id(owner) in reads.owners or (backend and None in reads.owners):
+            reads.retire()
+
+
+class _SegkiGraph:
+
+    def __init__(self, graph, owners, has_cache):
+        self.graph = graph
+        self.reads = _GraphReads(owners, has_cache)
+        # Shutdown may drop the graph while earlier replays are still queued.
+        weakref.finalize(self, self.reads.retire).atexit = False
+
+
+def segki_graph_valid(graph):
+    return not isinstance(graph, _SegkiGraph) or graph.reads.valid
+
+
+def segki_replay(graph, accelerator):
+    if not isinstance(graph, _SegkiGraph):
+        return accelerator.replay_graph(graph)
+    with graph.reads.lock:
+        if not graph.reads.valid:
+            raise RuntimeError("segKI weights changed during graph generation. Retry the rollout.")
+        if graph.reads.streams is not None:
+            graph.reads.streams.add(accelerator.current_stream())
+        accelerator.replay_graph(graph.graph)
+
+
+@contextmanager
+def segki_capture(module, accelerator):
+    """Publish a capture under the same lock used to invalidate its dependencies."""
+    with _GRAPH_LOCK:
+        owners = set()
+        has_cache = False
+        for child in module.modules():
+            state = child.__dict__
+            if "_ki_refresh_fns" in state or "_ki_binding" in state:
+                owners.add(id(child))
+                has_cache = has_cache or "_ki_refresh_fns" in state
+                bindings = state.get("_ki_backend_attrs", {})
+                # Independent callbacks may return other handles, even when
+                # the same module also has explicitly bound backends.
+                if any(fn not in bindings.values() for fn in state.get("_ki_refresh_fns", ())):
+                    owners.add(None)
+                for attr in bindings:
+                    op = getattr(child, attr)
+                    if _has_backend_cache(op):
+                        owners.add(id(op))
+        # Some accelerators expose the graph API before the runtime can
+        # provide a graph. Check the real allocation, not a throwaway probe.
+        graph = accelerator.create_graph()
+        if graph is None:
+            raise ValueError("graph capture is not supported on the current accelerator")
+        tracked = _SegkiGraph(graph, owners, has_cache) if owners else graph
+        with accelerator.capture_to_graph(graph):
+            yield tracked
+
+
 def _refresh_backend(op) -> None:
     global _BACKEND_GENERATION
     if _has_backend_cache(op):
-        # All graphs from this generation were drained and must recapture.
+        _retire(op, backend=True)
         _BACKEND_GENERATION += 1
-        _GRAPH_DEVICES.clear()
         op.refresh_weights()
 
 
-# A backend can serve graphs on several devices, including other rollouts.
-# Track only devices used for capture, without keeping the graphs alive.
-_GRAPH_DEVICES = set()
-
-
-def segki_record_graph(model: torch.nn.Module) -> None:
-    """Remember where cached tensors may be read until the next backend refresh."""
-    if segki_injected(model):
-        from deepspeed.accelerator import get_accelerator
-        _GRAPH_DEVICES.add(get_accelerator().current_device())
-
-
-def _wait_for_graphs() -> None:
-    from deepspeed.accelerator import get_accelerator
-    for device in tuple(_GRAPH_DEVICES):
-        get_accelerator().synchronize(device)
-
-
-def _bind_backend(module, attr, op, refreshed) -> None:
+def _bind_backend(module, attr, op, refreshed, refresh_fn, *, python_cache=False) -> None:
+    """Associate a live handle with its refresh callback at the point of installation."""
+    bindings = module.__dict__.get("_ki_backend_attrs", {})
+    # A single callback may own several handles. A fallback on one must
+    # not unregister the remaining stateful bindings.
+    enabled = python_cache or _has_backend_cache(op) or any(
+        name != attr and fn is refresh_fn and _has_backend_cache(getattr(module, name))
+        for name, fn in bindings.items())
+    registered = refresh_fn in module.__dict__.get("_ki_refresh_fns", ())
+    if bindings.get(attr) is refresh_fn and getattr(module, attr) is op and registered == enabled:
+        return
     if hasattr(module, attr):
-        old = getattr(module, attr)
-        if old is op:
-            return
+        _retire(module)
         # A peer sharing the weights can refill either cache while detached.
-        # Drain outstanding replays once before clearing any shared tensors.
-        for handle in (old, op):
+        for handle in (getattr(module, attr), op):
             if _has_backend_cache(handle) and id(handle) not in refreshed:
-                if not refreshed:
-                    _wait_for_graphs()
                 _refresh_backend(handle)
                 refreshed[id(handle)] = handle
     setattr(module, attr, op)
+    module._ki_backend_attrs = {**bindings, attr: refresh_fn}
+    _register_refresh(module, refresh_fn, enabled=enabled)
     # The captured forward can change even when neither backend caches weights.
     module._ki_binding = object()
 
@@ -199,12 +290,13 @@ def _native_kernel_ready(kernel_op, hidden, *weights) -> bool:
     path instead of raising inside the binding."""
     if kernel_op is None:
         return False
-    if not hidden.is_contiguous() or hidden.dtype is not torch.bfloat16:
+    # Contiguity does not imply that a raw pointer sees the logical values.
+    if not hidden.is_contiguous() or hidden.dtype is not torch.bfloat16 or hidden.is_neg():
         return False
     from deepspeed.accelerator import get_accelerator
     if not get_accelerator().on_accelerator(hidden):
         return False
-    return all(w.is_contiguous() and w.dtype is torch.bfloat16 for w in weights)
+    return all(w.is_contiguous() and w.dtype is torch.bfloat16 and not w.is_neg() for w in weights)
 
 
 class DualWeightGluGEMV(torch.autograd.Function):
@@ -819,7 +911,7 @@ def _install_gdn_segment(seg: GDNSegment, kernel_op, retired) -> bool:
                                fr"r'.*\.linear_attn\.in_proj_qkv\.weight$', "
                                f"partition_type=skip).")
 
-    _bind_backend(parent, "_ki_gdn_op", kernel_op, retired)
+    _bind_backend(parent, "_ki_gdn_op", kernel_op, retired, _refresh_gdn, python_cache=True)
     parent._ki_gdn_conv_update = conv_update_with_weights
     parent._ki_gdn_conv_fn = conv_fn_with_weights
     parent._ki_gdn_scan = scan
@@ -829,7 +921,6 @@ def _install_gdn_segment(seg: GDNSegment, kernel_op, retired) -> bool:
     # signature after `forward` is replaced by the `**kwargs` wrapper below.
     if getattr(parent, "_ki_orig_gdn_forward", None) is None:
         parent._ki_orig_gdn_forward = parent.forward
-    _register_refresh(parent, _refresh_gdn)
     parent.forward = fwd
     return True
 
@@ -854,15 +945,22 @@ def segki_injected(model: torch.nn.Module) -> bool:
 def segki_graph_bindings(model: torch.nn.Module):
     """Track captured forwards separately from derived weights in one module traversal."""
     bindings = []
+    modes = []
     has_cache = False
     for index, module in enumerate(model.modules()):
         state = module.__dict__
+        modes.append(module.training)
         if "_ki_binding" in state:
             bindings.append((index, state["_ki_binding"]))
+        elif "_ki_refresh_fns" in state:
+            # Only callbacks without a binding can return an unknown backend.
+            # Installed handles retire their own readers, including other models.
+            bindings.append((index, segki_backend_generation()))
         has_cache = has_cache or "_ki_refresh_fns" in state
-    return tuple(bindings), has_cache
+    return tuple(modes), tuple(bindings), has_cache
 
 
+@_serialize_graph_updates
 def segki_refresh(model: torch.nn.Module) -> None:
     """Drop or recompute every derived-weight cache after an in-place weight write.
 
@@ -878,14 +976,16 @@ def segki_refresh(model: torch.nn.Module) -> None:
 
     Each registered callback refreshes local caches and may return backend handles.
     Distinct backend handles refresh their own caches via refresh_weights().
-    Rollouts register capture devices so in-flight reads finish before cache retirement.
+    Rollouts register replay streams so in-flight reads finish before cache retirement.
     """
-    _wait_for_graphs()
     # Decode graphs that captured the dropped tensors key on this to recapture.
     model._ki_refresh_generation = getattr(model, "_ki_refresh_generation", 0) + 1
     backend_ops = {}
     for module in model.modules():
-        for refresh in module.__dict__.get("_ki_refresh_fns", ()):
+        if "_ki_refresh_fns" not in module.__dict__:
+            continue
+        _retire(module)
+        for refresh in module._ki_refresh_fns:
             handles = refresh(module)
             if handles is not None:
                 for op in handles:
@@ -931,6 +1031,7 @@ def _refresh_glu(module: torch.nn.Module):
     return (getattr(module, "_ki_dual_op", None), )
 
 
+@_serialize_graph_updates
 def apply_segment_ki(model: torch.nn.Module) -> dict:
     """Install segment kernels on ``model`` (post-AutoTP, pre-generate).
 
@@ -949,8 +1050,7 @@ def apply_segment_ki(model: torch.nn.Module) -> dict:
     replaced = 0
     glu_op = kernel_op if hasattr(kernel_op, "grouped_linear") else None
     for seg in segments:
-        _bind_backend(seg.parent, "_ki_dual_op", glu_op, refreshed)
-        _register_refresh(seg.parent, _refresh_glu, enabled=_has_backend_cache(seg.parent._ki_dual_op))
+        _bind_backend(seg.parent, "_ki_dual_op", glu_op, refreshed, _refresh_glu)
         seg.parent.forward = _dual_weight_glu_forward.__get__(seg.parent, type(seg.parent))
         replaced += 1
     report["fused_glu"] = {"segments_found": len(segments), "segments_replaced": replaced}
@@ -1107,6 +1207,7 @@ def _refresh_lm_head(module: torch.nn.Module):
     return (getattr(module, "_ki_gemm_op", None), )
 
 
+@_serialize_graph_updates
 def install_lm_head(model: torch.nn.Module, kernel_op) -> int:
     """Route lm_head decode batches of 16..32 through the grouped kernel.
 
@@ -1159,8 +1260,7 @@ def install_lm_head(model: torch.nn.Module, kernel_op) -> int:
                 return out.view(b, 1, -1)
         return torch.nn.functional.linear(hidden_states, self.weight, self.bias)
 
-    _bind_backend(lm, "_ki_gemm_op", kernel_op, {})
-    _register_refresh(lm, _refresh_lm_head, enabled=_has_backend_cache(lm._ki_gemm_op))
+    _bind_backend(lm, "_ki_gemm_op", kernel_op, {}, _refresh_lm_head)
     lm._ki_tp_group = tp_group
     lm.forward = _lm_forward.__get__(lm, type(lm))
     return 1
@@ -1235,6 +1335,7 @@ def _refresh_decode_attention(module: torch.nn.Module):
     return (getattr(module, "_ki_attn_op", None), getattr(module, "_ki_qkv_op", None))
 
 
+@_serialize_graph_updates
 def install_decode_attention(model: torch.nn.Module,
                              write_pos: torch.Tensor,
                              kernel_op,
@@ -1280,22 +1381,24 @@ def install_decode_attention(model: torch.nn.Module,
         # Fused q-side preprocessing inputs: the (1+w) norm scale and the
         # full-length RoPE tables (indexable by the GPU-resident position,
         # so replays stay graph-safe). Missing tables disable the fusion.
+        _retire(module)
+        # A new capture can see different views of the same Q/K/V parameters.
+        module.__dict__.pop("_ki_attn_cat_w", None)
         module._ki_q_norm_w = (1.0 +
                                module.q_norm.weight.detach().float()).contiguous() if cos_table is not None else None
         module._ki_k_norm_w = (1.0 +
                                module.k_norm.weight.detach().float()).contiguous() if cos_table is not None else None
         module._ki_cos_t = cos_table
         module._ki_sin_t = sin_table
-        _bind_backend(module, "_ki_attn_op", kernel_op, refreshed)
+        _bind_backend(module, "_ki_attn_op", kernel_op, refreshed, _refresh_decode_attention, python_cache=True)
         # The fused QKV kernel consumes weights only; biased projections would lose their bias.
         unbiased_qkv = all(p.bias is None for p in projections[:3])
         qkv_op = kernel_op if (hasattr(kernel_op, "grouped_linear") and unbiased_qkv) else None
-        _bind_backend(module, "_ki_qkv_op", qkv_op, refreshed)
+        _bind_backend(module, "_ki_qkv_op", qkv_op, refreshed, _refresh_decode_attention, python_cache=True)
         module._ki_write_pos = write_pos
         module._ki_rope = apply_rotary_pos_emb
         module._ki_num_q_heads = num_q_heads
         module._ki_num_kv_heads = num_kv_heads
-        _register_refresh(module, _refresh_decode_attention)
         module.forward = _decode_attn_forward.__get__(module, type(module))
         patched += 1
     return patched
@@ -1393,6 +1496,7 @@ def _refresh_fused_norm(module: torch.nn.Module):
     return (getattr(module, "_ki_norm_op", None), )
 
 
+@_serialize_graph_updates
 def install_fused_norm(model: torch.nn.Module, kernel_op) -> int:
     """Patch decoder layers to use fused_add_norm at b=1 decode.
 
@@ -1418,8 +1522,7 @@ def install_fused_norm(model: torch.nn.Module, kernel_op) -> int:
             child = getattr(module, "self_attn", None)
             default_kwarg = "past_key_values"
         module._ki_child_cache_kwarg = _detect_child_cache_kwarg(child, default_kwarg)
-        _bind_backend(module, "_ki_norm_op", kernel_op, refreshed)
-        _register_refresh(module, _refresh_fused_norm, enabled=_has_backend_cache(module._ki_norm_op))
+        _bind_backend(module, "_ki_norm_op", kernel_op, refreshed, _refresh_fused_norm)
         module.forward = _fused_norm_layer_forward.__get__(module, type(module))
         patched += 1
     return patched

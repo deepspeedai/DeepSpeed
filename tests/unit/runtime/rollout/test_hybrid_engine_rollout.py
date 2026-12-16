@@ -348,6 +348,19 @@ def test_stateless_segki_keeps_graphs_across_weight_updates(monkeypatch, mode):
     segment_ki.segki_refresh(other)
     assert signature() == before
 
+    saved = model.up_proj.weight.detach()
+    # These views share an address and layout but read opposite values.
+    values = torch.complex(torch.zeros(2, 2), torch.eye(2))
+    model.up_proj.weight.data = values.imag
+    positive = signature()
+    model.up_proj.weight.data = values.conj().imag
+    assert model.up_proj.weight.data_ptr() == values.imag.data_ptr()
+    assert signature() != positive
+    model.up_proj.weight.data = values.imag
+    assert signature() == positive
+    model.up_proj.weight.data = saved
+    assert signature() == before
+
     # Replacing a stateless forward changes captured kernels, even though
     # no weights need refreshing. Reinstalling the same binding is a no-op.
     replacement = SimpleNamespace(grouped_linear=grouped_linear)
@@ -357,6 +370,104 @@ def test_stateless_segki_keeps_graphs_across_weight_updates(monkeypatch, mode):
     assert rebound != before
     segment_ki.apply_segment_ki(model)
     assert signature() == rebound
+
+
+def test_segki_readers_follow_shared_backends_and_shutdown(monkeypatch):
+    from deepspeed.module_inject import segment_ki as ki
+
+    monkeypatch.setattr(ki, "_BACKEND_GENERATION", ki.segki_backend_generation())
+    accelerator = MagicMock()
+    shared = SimpleNamespace(refresh_weights=MagicMock())
+
+    def capture(op):
+        model = torch.nn.Module()
+        ki._bind_backend(model, "_test_op", op, {}, lambda module: (module._test_op, ), python_cache=True)
+        with ki.segki_capture(model, accelerator) as graph:
+            pass
+        stream = MagicMock()
+        accelerator.current_stream.return_value = stream
+        ki.segki_replay(graph, accelerator)
+        return model, graph, stream
+
+    local, local_graph, local_stream = capture(None)
+    owner, first, first_stream = capture(shared)
+    peer, second, second_stream = capture(shared)
+    other, other_graph, other_stream = capture(SimpleNamespace(refresh_weights=MagicMock()))
+    ki.segki_refresh(local)
+    local_stream.synchronize.assert_called_once()
+    first_stream.synchronize.assert_not_called()
+    second_stream.synchronize.assert_not_called()
+    ki.segki_refresh(owner)
+    shared.refresh_weights.assert_called_once()
+    for graph, stream in ((first, first_stream), (second, second_stream)):
+        stream.synchronize.assert_called_once()
+        with pytest.raises(RuntimeError, match="weights changed"):
+            ki.segki_replay(graph, accelerator)
+    other_stream.synchronize.assert_not_called()
+    assert ki.segki_graph_valid(other_graph)
+    del other_graph
+    gc.collect()
+    other_stream.synchronize.assert_called_once()
+    ki.segki_refresh(other)
+    other_stream.synchronize.assert_called_once()
+    accelerator.synchronize.assert_not_called()
+
+
+def test_segki_capture_keeps_independent_callbacks_on_bound_modules(monkeypatch):
+    from deepspeed.module_inject import segment_ki as ki
+
+    monkeypatch.setattr(ki, "_BACKEND_GENERATION", ki.segki_backend_generation())
+    model, peer = torch.nn.Module(), torch.nn.Module()
+    shared = SimpleNamespace(refresh_weights=MagicMock())
+    ki._register_refresh(model, lambda _: (shared, ))
+    ki._register_refresh(peer, lambda _: (shared, ))
+    ki._bind_backend(model, "_test_op", None, {}, lambda module: (module._test_op, ))
+    accelerator = MagicMock()
+    with ki.segki_capture(model, accelerator) as graph:
+        pass
+    ki.segki_replay(graph, accelerator)
+    ki.segki_refresh(peer)
+    accelerator.current_stream.return_value.synchronize.assert_called_once()
+    with pytest.raises(RuntimeError, match="weights changed"):
+        ki.segki_replay(graph, accelerator)
+
+
+def test_segki_refresh_does_not_pass_a_launch_in_progress():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from deepspeed.module_inject import segment_ki as ki
+
+    module = torch.nn.Module()
+    started, release, retiring = Event(), Event(), Event()
+    order = []
+    ki._register_refresh(module, lambda _: order.append("refresh"))
+    accelerator = MagicMock()
+
+    def launch(graph):
+        started.set()
+        assert release.wait(10)
+        order.append("submit")
+
+    # Reach the real refresh traversal while the child's launch is still open.
+    parent = torch.nn.Sequential(module)
+    ki._register_refresh(parent, lambda _: retiring.set())
+    accelerator.replay_graph.side_effect = launch
+    accelerator.current_stream.return_value.synchronize.side_effect = lambda: order.append("drain")
+    with ki.segki_capture(module, accelerator) as graph:
+        pass
+    with ThreadPoolExecutor(2) as pool:
+        submitted = pool.submit(ki.segki_replay, graph, accelerator)
+        assert started.wait(10)
+        refreshed = pool.submit(ki.segki_refresh, parent)
+        try:
+            assert retiring.wait(10)
+        finally:
+            release.set()
+        submitted.result(timeout=10)
+        refreshed.result(timeout=10)
+    assert order == ["submit", "drain", "refresh"]
+    with pytest.raises(RuntimeError, match="weights changed"):
+        ki.segki_replay(graph, accelerator)
 
 
 @pytest.mark.parametrize("registration", ["callback", "backend"])
@@ -806,8 +917,8 @@ def test_continuous_graph_keeps_cache_position_alive_for_replay():
     rollout = HybridEngineRollout(SimpleNamespace(module=module), _make_tokenizer())
     state = rollout._get_continuous_graph_state(module, 1, 5, torch.device(accelerator.current_device_name()),
                                                 torch.float32, DeepSpeedStaticCache)
-    bucket = rollout._decode_bucket(highest_row=1)
-    rollout._capture_bucket_if_needed(module, state.cache, bucket, state.static_cache_position, bucket.write_positions)
+    bucket = rollout._decode_bucket(state, highest_row=1)
+    rollout._capture_bucket_if_needed(module, state, bucket)
     gc.collect()
 
     # A captured kernel retains only the device pointer, not the Python tensor; the state
@@ -852,9 +963,8 @@ def test_continuous_graph_state_survives_in_place_weight_updates():
         assert capture.call_count == 0
 
         def bucket_for(state):
-            bucket = rollout._decode_bucket(highest_row=1)
-            return rollout._capture_bucket_if_needed(module, state.cache, bucket, state.static_cache_position,
-                                                     bucket.write_positions)
+            bucket = rollout._decode_bucket(state, highest_row=1)
+            return rollout._capture_bucket_if_needed(module, state, bucket)
 
         bucket_for(first)
         assert capture.call_count == 1
@@ -944,6 +1054,51 @@ def _retiring_request(rows):
     return RolloutRequest(prompt, torch.ones_like(prompt))
 
 
+@pytest.mark.parametrize("refresh", ["same_rollout", "shared_backend", "independent_backend"])
+@patch("deepspeed.runtime.rollout.hybrid_engine_rollout.get_accelerator")
+def test_continuous_refresh_between_bucket_widths(mock_get_accelerator, monkeypatch, refresh):
+    """When row three retires, width two must not continue with stale width-three KV."""
+    from deepspeed.module_inject import segment_ki as ki
+    from deepspeed.runtime.rollout import hybrid_engine_rollout
+
+    monkeypatch.setattr(ki, "_BACKEND_GENERATION", ki.segki_backend_generation())
+    accelerator = _mock_graph_accelerator(mock_get_accelerator)
+
+    def bind(op):
+        model = _RetiringModel()
+        ki._bind_backend(model, "_ki_test_op", op, {}, lambda m: (m._ki_test_op, ))
+        return model
+
+    backend = SimpleNamespace(refresh_weights=lambda: None)
+    model = bind(backend)
+    peer = bind(backend if refresh == "shared_backend" else SimpleNamespace(refresh_weights=lambda: None))
+    rollout = HybridEngineRollout(SimpleNamespace(module=model),
+                                  SimpleNamespace(pad_token_id=0, eos_token_id=2),
+                                  cfg=HybridEngineRolloutConfig(use_graph_capture=True))
+    sampling = SamplingConfig(max_new_tokens=4, temperature=0, continuous_batch_size=3)
+    request = _retiring_request(3)
+
+    def launch(graph, accelerator):
+        ki.segki_replay(graph, accelerator)
+        if accelerator.replay_graph.call_count == 1:
+            if refresh == "same_rollout":
+                rollout.refresh_weights()
+            else:
+                ki.segki_refresh(peer)
+
+    with patch.object(hybrid_engine_rollout, "segki_replay", launch):
+        if refresh == "independent_backend":
+            rollout.generate(request, sampling)
+        else:
+            with pytest.raises(RuntimeError, match="weights changed"):
+                rollout.generate(request, sampling)
+            assert accelerator.replay_graph.call_count == 1
+    rollout.generate(request, sampling)
+    stats = rollout.get_last_continuous_stats()
+    assert set(stats["decode_bucket_widths"]) == {2, 3}
+    assert stats["graph_captures"] == (0 if refresh == "independent_backend" else 2)
+
+
 def _ladder_stats(mock_get_accelerator, rows, continuous_batch_size, max_new_tokens, configured=None):
     """Run one continuous-graph rollout on `_RetiringModel` and return its public stats."""
     _mock_graph_accelerator(mock_get_accelerator)
@@ -1026,9 +1181,14 @@ def test_graph_capture_keeps_the_wider_bucket_over_a_retired_middle_slot(mock_ge
 
 
 @patch("deepspeed.runtime.rollout.hybrid_engine_rollout.get_accelerator")
-def test_graph_capture_failure_without_capture_groups_falls_back_to_eager(mock_get_accelerator):
+@pytest.mark.parametrize("missing_graph", [False, True])
+def test_graph_capture_failure_without_capture_groups_falls_back_to_eager(mock_get_accelerator, missing_graph):
     """Without a model-parallel group a failed capture runs that bucket eagerly, token for token."""
-    _mock_graph_accelerator(mock_get_accelerator)
+    accelerator = _mock_graph_accelerator(mock_get_accelerator)
+    if missing_graph:
+        accelerator.create_graph.return_value = None
+    else:
+        accelerator.capture_to_graph.side_effect = RuntimeError("simulated capture OOM")
     graph_rollout = HybridEngineRollout(SimpleNamespace(module=_RetiringModel()),
                                         SimpleNamespace(pad_token_id=0, eos_token_id=2),
                                         cfg=HybridEngineRolloutConfig(use_graph_capture=True))
@@ -1038,9 +1198,9 @@ def test_graph_capture_failure_without_capture_groups_falls_back_to_eager(mock_g
     request = _retiring_request(rows=3)
     sampling = SamplingConfig(max_new_tokens=3, temperature=0, continuous_batch_size=3)
 
-    with patch.object(graph_rollout, "_capture_continuous_graph", side_effect=RuntimeError("simulated capture OOM")):
-        output = graph_rollout.generate(request, sampling)
+    output = graph_rollout.generate(request, sampling)
 
+    assert accelerator.create_graph.called
     assert graph_rollout.get_last_continuous_stats()["graph_captures"] == 0
     assert torch.equal(output.input_ids, eager_rollout.generate(request, sampling).input_ids)
 
@@ -2808,6 +2968,7 @@ def test_sync_weights_continuous_graph_safe(monkeypatch, stateful):
     rollout.generate(RolloutRequest(prompt, torch.ones_like(prompt)), sampling)  # reuse -> retained
     # the hazard only exists when the graph actually survives across calls
     assert rollout._continuous_graph_state is not None, "expected the continuous graph to be retained"
+    assert any(bucket.graph is not None for bucket in rollout._continuous_graph_state.decode.values())
 
     with torch.no_grad():
         for p in model.parameters():

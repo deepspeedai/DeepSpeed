@@ -720,7 +720,8 @@ class TestInjectionInvariants:
         torch.testing.assert_close(out_patched.logits.float(), out_native.logits.float(), atol=2e-2, rtol=2e-2)
 
     @pytest.mark.parametrize("attention_bias", [False, True])
-    def test_segki_refresh_updates_qk_norm_caches(self, monkeypatch, attention_bias):
+    @pytest.mark.parametrize("change", ["refresh", "q_proj", "k_proj", "v_proj"])
+    def test_segki_refresh_updates_qk_norm_caches(self, monkeypatch, attention_bias, change):
         """segki_refresh must refresh cached fp32 (1 + weight) Q/K RMSNorm scales
         after in-place weight updates so fused decode matches a fresh injection."""
         pytest.importorskip("transformers.models.qwen3_5.modeling_qwen3_5")
@@ -823,12 +824,22 @@ class TestInjectionInvariants:
                 assert not hasattr(attn, "_ki_attn_cat_w")
             else:
                 assert attn._ki_attn_cat_w is not None
-            attn.v_proj.weight.zero_()
-            attn.q_norm.weight.add_(5.0)
-            attn.k_norm.weight.add_(3.0)
-        segment_ki.segki_refresh(attn)
-        assert not hasattr(attn, "_ki_attn_cat_w")
-        assert op.refreshes == segment_ki.segki_backend_generation() == 1
+            if change == "refresh":
+                attn.v_proj.weight.zero_()
+                attn.q_norm.weight.add_(5.0)
+                attn.k_norm.weight.add_(3.0)
+            else:
+                # A new capture can reinstall the same backend after a view change.
+                weight = getattr(attn, change).weight
+                weight.data = torch._neg_view(weight.detach())
+        if change == "refresh":
+            segment_ki.segki_refresh(attn)
+            assert not hasattr(attn, "_ki_attn_cat_w")
+            assert op.refreshes == segment_ki.segki_backend_generation() == 1
+        else:
+            assert segment_ki.install_decode_attention(attn, write_pos, op, cos_table=cos_table,
+                                                       sin_table=sin_table) == 1
+            assert op.refreshes == 0
 
         expected_q = (1.0 + attn.q_norm.weight.detach().float()).contiguous()
         expected_k = (1.0 + attn.k_norm.weight.detach().float()).contiguous()
@@ -972,6 +983,28 @@ class TestSegkiRefreshDispatcher:
         assert calls == ["old", "old", "new", "new", "new"]
         ki.segki_refresh(model)
         assert ki.segki_backend_generation() == len(calls) == 5
+
+    def test_shared_callback_tracks_the_last_stateful_binding(self, monkeypatch):
+        from types import SimpleNamespace
+        from deepspeed.module_inject import segment_ki as ki
+
+        monkeypatch.setattr(ki, "_BACKEND_GENERATION", 0)
+        module = torch.nn.Module()
+        op = SimpleNamespace()
+
+        def handles(owner):
+            return (owner.first, owner.second)
+
+        ki._bind_backend(module, "first", op, {}, handles)
+        assert not ki.segki_injected(module)
+        op.refresh_weights = lambda: None
+        ki._bind_backend(module, "first", op, {}, handles)
+        assert ki.segki_injected(module)
+        ki._bind_backend(module, "second", op, {}, handles)
+        ki._bind_backend(module, "first", None, {}, handles)
+        assert ki.segki_injected(module)
+        ki._bind_backend(module, "second", None, {}, handles)
+        assert not ki.segki_injected(module)
 
     def test_switch_back_after_inplace_update_on_fallback(self, monkeypatch):
         from types import SimpleNamespace

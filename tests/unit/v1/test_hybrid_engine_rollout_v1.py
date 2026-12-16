@@ -645,6 +645,33 @@ def test_static_graph_matches_native_llama_generation(attn_implementation):
     assert output.input_ids.tolist() == expected.tolist()
 
 
+@pytest.mark.parametrize("index", [0, 1, 2], ids=["input", "gate", "up"])
+def test_segki_raw_projection_respects_lazy_negation(monkeypatch, index):
+    from deepspeed.module_inject.segment_ki import DualWeightGluGEMV
+    from deepspeed.module_inject.kernel_reference import grouped_linear
+
+    monkeypatch.setattr(get_accelerator(), "on_accelerator", lambda _: True)
+    args = [
+        torch.ones(16, dtype=torch.bfloat16),
+        torch.eye(16, dtype=torch.bfloat16),
+        torch.eye(16, dtype=torch.bfloat16)
+    ]
+    calls = []
+
+    def project(x, weights, glu):
+        calls.append(True)
+        return grouped_linear(x, weights, glu)
+
+    op = SimpleNamespace(grouped_linear=project)
+    DualWeightGluGEMV.apply(*args, op)
+    assert calls == [True]
+    args[index] = torch._neg_view(args[index])
+    x, gate, up = args
+    result = DualWeightGluGEMV.apply(*args, op)
+    torch.testing.assert_close(result, torch.nn.functional.silu(x @ gate.T) * (x @ up.T))
+    assert calls == [True]
+
+
 @torch.no_grad()
 def test_segki_rebind_after_shared_backend_refill(monkeypatch):
     """A still-bound peer can refill the cache while the owner is detached."""
@@ -690,8 +717,9 @@ def test_segki_rebind_after_shared_backend_refill(monkeypatch):
     assert torch.equal(peer(x), expected)
 
 
+@pytest.mark.parametrize("continuous", [False, True])
 @pytest.mark.parametrize("stateful", [False, True])
-def test_segki_graphs_recapture_after_refresh_or_a_shared_model_reinstall(monkeypatch, stateful):
+def test_segki_graphs_recapture_after_refresh_or_a_shared_model_reinstall(monkeypatch, stateful, continuous):
     accelerator = get_accelerator()
     if not accelerator.is_available() or accelerator.create_graph() is None:
         pytest.skip("requires graph capture")
@@ -729,7 +757,7 @@ def test_segki_graphs_recapture_after_refresh_or_a_shared_model_reinstall(monkey
     model = LlamaForCausalLM(config).to(device=device, dtype=torch.bfloat16).eval()
     prompt_ids = torch.randint(1, 64, (2, 8), generator=torch.Generator().manual_seed(2)).to(device)
     attention_mask = torch.ones_like(prompt_ids)
-    sampling = SamplingConfig(max_new_tokens=8, temperature=0)
+    sampling = SamplingConfig(max_new_tokens=8, temperature=0, continuous_batch_size=2 if continuous else None)
 
     # Keep the addresses and change the two projections used by the GLU.
     def greedy():
@@ -767,7 +795,10 @@ def test_segki_graphs_recapture_after_refresh_or_a_shared_model_reinstall(monkey
     first, second = make_rollout(), make_rollout()
     # Each rollout captures once. Only cached weights require recapture
     # after a shared model reinstall or an in-place weight sync.
-    expected_captures = (1, 1, 2, 3, 3, 4, 4) if stateful else (1, 1, 2, 2, 2, 2, 2)
+    if stateful:
+        expected_captures = (1, 1, 2, 2, 2, 3, 3) if continuous else (1, 1, 2, 3, 3, 4, 4)
+    else:
+        expected_captures = (1, 1, 2, 2, 2, 2, 2)
     for rollout, captures in zip((first, first, second, first, first, None, first), expected_captures):
         if rollout is None:
             with torch.no_grad():
@@ -791,23 +822,34 @@ def test_segki_graphs_recapture_after_refresh_or_a_shared_model_reinstall(monkey
             assert capture_count == 3
 
     if stateful and device.type == "cuda":  #ignore-cuda
-        # A different rollout can retire this handle while a graph is in flight.
-        graph = accelerator.create_graph()
-        x = torch.ones(2, config.hidden_size, device=device, dtype=torch.bfloat16)
-        with torch.no_grad(), accelerator.capture_to_graph(graph):
-            model.model.layers[0].mlp(x)
+        from deepspeed.runtime.rollout import hybrid_engine_rollout
+
+        # Switch backends between two real decode steps. The first replay
+        # must finish before refresh, and the next cannot use the old graph.
+        replay = hybrid_engine_rollout.segki_replay
         stream = accelerator.Stream()
-        stream.wait_stream(accelerator.current_stream())
-        with accelerator.stream(stream):
-            torch.cuda._sleep(100_000_000)  #ignore-cuda
-            accelerator.replay_graph(graph)
         completed = []
-        op.refresh_weights = lambda: completed.append(stream.query())
-        assert not stream.query()
-        set_fused_glu_builder(monkeypatch, None)
-        make_rollout()
-        stream.synchronize()
+
+        def retire_after_launch(graph, accelerator):
+            if completed:
+                return replay(graph, accelerator)
+            stream.wait_stream(accelerator.current_stream())
+            with accelerator.stream(stream):
+                torch.cuda._sleep(100_000_000)  #ignore-cuda
+                replay(graph, accelerator)
+            if stream.query():
+                pytest.skip("the replay completed before the pending read could be observed")
+            op.refresh_weights = lambda: completed.append(stream.query())
+            set_fused_glu_builder(monkeypatch, None)
+            make_rollout()
+
+        with monkeypatch.context() as step:
+            step.setattr(hybrid_engine_rollout, "segki_replay", retire_after_launch)
+            with pytest.raises(RuntimeError, match="weights changed"):
+                first.generate(RolloutRequest(prompt_ids, attention_mask), sampling)
         assert completed == [True]
+        output = first.generate(RolloutRequest(prompt_ids, attention_mask), sampling)
+        assert torch.equal(output.input_ids, expected)
 
 
 def test_static_graph_is_reused_across_rollouts_with_the_same_decode_shape(monkeypatch):
@@ -1303,13 +1345,18 @@ def test_graph_signature_distinguishes_recycled_segki_storage():
 
 
 @pytest.mark.parametrize("continuous", [False, True], ids=["static", "continuous"])
+@pytest.mark.parametrize("rebind", ["storage", "negative_view"])
 @torch.no_grad()
-def test_segki_graph_rebind_at_same_address(monkeypatch, continuous):
-    """A new storage owner must not replay an old projection without a weight sync."""
+def test_segki_graph_rebind_at_same_address(monkeypatch, continuous, rebind):
+    """Storage owners and lazy views can both change without a new address."""
     accelerator = get_accelerator()
     if not accelerator.is_available() or accelerator.create_graph() is None or not accelerator.is_bf16_supported():
         pytest.skip("requires BF16 graph capture")
     device = torch.device(accelerator.device_name())
+    if rebind == "negative_view":
+        # No derived weights: the graph still captures how the projection is read.
+        set_fused_glu_builder(monkeypatch, None)
+        monkeypatch.setattr("deepspeed.ops.module_inject.get_fused_glu_op", lambda: None)
     model = _tiny_llama(device).bfloat16()
     model.config._attn_implementation = "sdpa"
     reference = copy.deepcopy(model)
@@ -1339,6 +1386,9 @@ def test_segki_graph_rebind_at_same_address(monkeypatch, continuous):
     assert len(captures) == 1
     for layer in model.model.layers:
         weight = layer.mlp.up_proj.weight
+        if rebind == "negative_view":
+            weight.data = torch._neg_view(weight.detach())
+            continue
         # DLPack wraps the same allocation in a different storage, deterministically.
         previous = weight.untyped_storage()
         weight.data = torch.from_dlpack(weight.detach())

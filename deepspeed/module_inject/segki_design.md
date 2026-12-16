@@ -87,24 +87,28 @@ because in-place writes keep addresses.
 
 Derived caches (concat groups, conv slices, fp32 gate constants) are keyed by
 weight identity/pointer. In-place syncs keep keys valid while values change.
-After binding a kernel, its installer registers an unbound function with
-`_register_refresh(module, fn)` on the module that owns the derived state.
+Pass the installer's unbound refresh function to `_bind_backend`. It
+registers the callback with `_register_refresh(module, fn)` on the owner
+of the derived state. Separate callbacks can still register directly.
+When their backend dependencies are unknown, capture conservatively
+retires their graphs on any backend refresh.
 
-- **Python-side caches.** Register on every successful install. The callback
+- **Python-side caches.** Use `python_cache=True` even on fallback. The callback
   takes the live module as its only argument, drops or recomputes its caches
   and optionally returns an iterable of its current backend handles. A
   Python-only callback can return `None`.
 - **Backend-only caches.** Register only when the bound backend exposes
   `refresh_weights()`. On a successful rebind to a stateless backend or a
-  composite fallback, pass `enabled=False` to remove just that installer's
-  callback. A rejected install that leaves the old binding intact also
+  composite fallback, the last stateful binding going away removes just
+  that installer's callback. A rejected install that leaves the old binding intact also
   leaves its callback intact.
 
 Use `_bind_backend` to replace a handle. Another module sharing the weights
 can refill a detached backend's cache before an in-place update. On a
 switch, refresh both outgoing and incoming stateful handles, once per
 distinct handle in that installation pass. Reinstalling the same handle
-preserves its binding and cache.
+preserves its binding and backend cache. Installing new decode state
+invalidates the local packed QKV tensor, rebuilt lazily on first use.
 
 Register the same function on each install. Registration is idempotent.
 Read handles from the module at refresh time so replacing a module or
@@ -114,11 +118,15 @@ rebinding a kernel cannot leave an old handle in a separate registry.
 callbacks return the same handle. The backend owns its cache internals.
 
 `segki_injected(model)` checks for these registrations across all rollouts
-sharing the model. Static and continuous decode graphs record the devices
-that may still be reading derived tensors. Refresh waits for those reads
-before releasing the tensors. Graph signatures track both cache generations
-and installed bindings. A stateless kernel can reuse a graph after an
-in-place update at fixed addresses, but switching kernels requires recapture.
+sharing the model. Static and continuous decode graphs track the modules
+and cached backends they read. Refresh stops new launches of affected
+graphs and drains their replay streams before releasing derived tensors.
+Changing batch width does not make a retired graph's KV cache reusable.
+Retry an interrupted rollout after refresh and coordinate weight writes
+and refreshes across tensor-parallel ranks.
+
+A stateless kernel can reuse its graph after an in-place update at fixed
+addresses. Changing a binding or a lazy view flag requires recapture.
 
 **End state, two tiers:**
 
@@ -393,10 +401,11 @@ admission, never correctness.
    invoke a corresponding validator before binding (§3.7). Reuse a validator
    for compatible model classes; keep model-specific adaptation in adapters
    or registration entries. Do not rely on structural similarity alone.
-2. Installer sets `_ki_*` attributes on the target module.
-3. Register a refresh function for any derived weights (§2.4). Return live
-   backend handles from the same function. For backend-only installers,
-   set `enabled` according to the backend actually bound by the installer.
+2. Use `_bind_backend` for backend attributes so capture can identify shared
+   handles and a reinstall can retire their readers.
+3. Return live backend handles from the refresh function (§2.4).
+   If the installer also caches derived tensors in Python, pass
+   `python_cache=True` for all its bindings.
 4. Wire the `hasattr` eager fallback (composite path must keep autograd).
 
 ### Adding a new model
