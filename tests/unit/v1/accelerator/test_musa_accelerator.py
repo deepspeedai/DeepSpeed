@@ -219,7 +219,7 @@ def _gather_parameters(engine, zero_stage):
 def _run_deepspeed_engine_training_step(monkeypatch, zero_stage):
     _require_musa_device()
     _musa_fused_adam()
-    from tests.unit.simple_model import SimpleModel
+    from unit.simple_model import SimpleModel
     import deepspeed
     from deepspeed import comm as dist
     from deepspeed.ops.adam import FusedAdam
