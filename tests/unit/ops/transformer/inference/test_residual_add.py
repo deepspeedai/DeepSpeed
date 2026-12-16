@@ -104,3 +104,42 @@ def test_residual_add(batch, sequence, hidden_dim, dtype, mlp_after_attn, add_bi
         assert (allclose(ds_out, ref_out))
 
     assert (allclose(ds_out, ref_out))
+
+
+@pytest.mark.inference_ops
+def test_residual_add_triton_rejects_non_contiguous():
+    if not deepspeed.get_accelerator().is_triton_supported():
+        pytest.skip("triton is not supported on this system")
+
+    from deepspeed.ops.transformer.inference.triton import residual_add_bias
+
+    device = get_accelerator().device_name()
+    batch, seq, hidden = 2, 4, 16
+
+    def _make_contiguous():
+        return (
+            torch.randn((batch, seq, hidden), dtype=torch.float16, device=device),
+            torch.randn((batch, seq, hidden), dtype=torch.float16, device=device),
+            torch.randn((batch, seq, hidden), dtype=torch.float16, device=device),
+            torch.randn((hidden, ), dtype=torch.float16, device=device),
+            torch.randn((hidden, ), dtype=torch.float16, device=device),
+        )
+
+    # Strided slice input (silent wrong-offset read without contiguity check)
+    hs, res, attn_out, attn_bias, final_bias = _make_contiguous()
+    strided_hs = torch.randn((batch, seq, hidden * 2), dtype=torch.float16, device=device)[:, :, :hidden]
+    assert not strided_hs.is_contiguous()
+    with pytest.raises(AssertionError):
+        residual_add_bias(strided_hs, res, attn_out, attn_bias, final_bias, 1, True, False, False)
+
+    # Expanded stride-0 view (out-of-bounds flat offset read without contiguity check)
+    expanded_hs = torch.randn((batch, 1, hidden), dtype=torch.float16, device=device).expand(batch, seq, hidden)
+    assert not expanded_hs.is_contiguous()
+    with pytest.raises(AssertionError):
+        residual_add_bias(expanded_hs, res, attn_out, attn_bias, final_bias, 1, True, False, False)
+
+    # Non-contiguous bias tensor
+    strided_bias = torch.randn((hidden * 2, ), dtype=torch.float16, device=device)[::2]
+    assert not strided_bias.is_contiguous()
+    with pytest.raises(AssertionError):
+        residual_add_bias(hs, res, attn_out, attn_bias, strided_bias, 1, True, False, False)
