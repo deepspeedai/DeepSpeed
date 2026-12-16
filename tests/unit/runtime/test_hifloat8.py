@@ -207,8 +207,6 @@ def test_engine_selects_routed_experts_without_replacing_parameters():
     keys = tuple(model.state_dict())
     engine = _make_engine(model, ["experts"])
     engine._training_quantizer.convert(engine, engine.module)
-    assert engine.hifloat8_grouped_module_names == ("experts", )
-    assert engine.hifloat8_converted_module_names == ()
     assert isinstance(model.experts.grouped_mm, HiFloat8GMM)
     assert type(model.router) is nn.Linear
     assert not model.experts.w1.requires_grad
@@ -228,11 +226,6 @@ def test_engine_converts_only_selected_modules_and_preserves_parameters():
     engine._config.hifloat8_config["expected_module_count"] = 3
     engine._training_quantizer.convert(engine, engine.module)
 
-    assert engine.hifloat8_converted_module_names == (
-        "model.mlp.gate_proj",
-        "model.mlp.up_proj",
-        "model.mlp.down_proj",
-    )
     assert all(isinstance(model.model.mlp[name], HiFloat8Linear) for name in model.model.mlp)
     assert type(model.model.self_attn["q_proj"]) is nn.Linear
     after = dict(model.named_parameters())

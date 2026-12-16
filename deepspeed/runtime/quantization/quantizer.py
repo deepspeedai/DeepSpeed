@@ -69,7 +69,7 @@ class TorchAOQuantizer(TrainingQuantizer):
             from deepspeed.module_inject.auto_ep_layer import ReplacementSourceMap
 
             before = dict(model.named_parameters(remove_duplicate=False))
-            engine.fp8_converted_module_names = configure_fp8(model, self.config.fp8, engine.device)
+            configure_fp8(model, self.config.fp8, engine.device)
             replacements = ReplacementSourceMap()
             for name, parameter in model.named_parameters(remove_duplicate=False):
                 source = before[name]
@@ -78,8 +78,7 @@ class TorchAOQuantizer(TrainingQuantizer):
                     replacements.discarded.add(id(source))
             return replacements
         else:
-            engine.hifloat8_converted_module_names, engine.hifloat8_grouped_module_names = configure_hifloat8(
-                model, self.config.hifloat8, engine.device)
+            configure_hifloat8(model, self.config.hifloat8, engine.device)
 
 
 _QUANTIZERS = {

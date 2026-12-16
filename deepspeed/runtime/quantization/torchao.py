@@ -111,7 +111,6 @@ def configure_hifloat8(model, config, device):
     quantize_(model, FqnToConfig(module_configs), filter_fn=None)
     logger.info("Training quantization hifloat8 converted %d Linear and %d AutoEP modules", len(selected_linears),
                 len(selected_experts))
-    return tuple(selected_linears), tuple(selected_experts)
 
 
 def configure_fp8(model, config, device):
@@ -128,4 +127,3 @@ def configure_fp8(model, config, device):
 
     quantize_(model, FqnToConfig(module_configs), filter_fn=None)
     logger.info("Training quantization fp8 converted %d Linear modules", len(module_configs))
-    return tuple(module_configs)
