@@ -116,6 +116,7 @@ class WeightSync:
             return {}
         if self._engine.zero_optimization_stage() == 3:
             # zero_param_storage_shard refuses a parameter ZeRO-3 still holds gathered, as it does persistent
-            # parameters between forwards.
-            self._engine.empty_partition_cache()
+            # parameters between forwards. engine.empty_partition_cache() would also run gc.collect() and empty the
+            # allocator's cache at every sync, which can take longer than the copies themselves.
+            self._engine.optimizer.empty_partition_cache()
         return {name: zero_param_storage_shard(param) for name, param in self._engine.module.named_parameters()}
