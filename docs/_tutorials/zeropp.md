@@ -83,18 +83,17 @@ ZeRO++
 
 Congratulations! You have completed the ZeRO++ tutorial.
 
-## Replicate ZeRO-3 Adam shards across hpZ groups
+## Replicate ZeRO-3 Adam shards
 
 For a pure data-parallel job with four ranks, use the following ZeRO settings
-with Adam or AdamW to give each two-rank hpZ subgroup a complete set of optimizer
-shards.
+with Adam or AdamW to keep two copies of every optimizer shard.
 
 ```json
 {
     "zero_optimization": {
         "stage": 3,
         "zero_hpz_partition_size": 2,
-        "zero_hpz_optimizer_sharding": true
+        "zero_optimizer_replicas": 2
     }
 }
 ```
@@ -104,7 +103,13 @@ with rank 3. ZeRO-3 uses gradients from all four ranks for each update. The
 optimizer uses twice the per-rank master and Adam storage of ordinary ZeRO-3 in
 this example.
 
+The number of copies does not depend on the hpZ subgroup size, and hpZ is
+optional. With 64 ranks on 8-GPU nodes, `"zero_hpz_partition_size": 8` and
+`"zero_optimizer_replicas": 2` keep two copies of each shard, 32 ranks apart,
+while hpZ still gathers weights within a node. Each rank then stores
+`2 / 64` of the optimizer state.
+
 Run the local recovery reader on a live peer after all ranks complete the
 optimizer step and before another update begins.
-[Recover Adam state from an hpZ peer](https://deepspeed.readthedocs.io/en/latest/zero3.html#recover-adam-state-from-an-hpz-peer)
+[Recover Adam state from a replica peer](https://deepspeed.readthedocs.io/en/latest/zero3.html#recover-adam-state-from-a-replica-peer)
 shows how to read the tensors and step counter.

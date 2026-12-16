@@ -44,7 +44,7 @@ ZeRO optimization should be enabled as:
     "round_robin_gradients": [true|false],
     "parameter_alignment": [true|false],
     "zero_hpz_partition_size": 1,
-    "zero_hpz_optimizer_sharding": false,
+    "zero_optimizer_replicas": 1,
     "zero_quantized_weights": [true|false],
     "zero_quantized_nontrainable_weights": [true|false],
     "zero_quantized_gradients": [true|false],
@@ -345,9 +345,10 @@ class DeepSpeedZeroConfig(DeepSpeedConfigModel):
     """
     Number of ranks in zero parameters partitioning secondary group
     """
-    zero_hpz_optimizer_sharding: bool = False
+    zero_optimizer_replicas: int = Field(1, ge=1)
     """
-    Replicate each ZeRO-3 Adam optimizer shard across matching ranks in the hpZ groups.
+    Number of ranks that keep each ZeRO-3 Adam optimizer shard, independent of zero_hpz_partition_size.
+    The optimizer state is sharded over world_size / zero_optimizer_replicas ranks.
     """
     zero_quantized_weights: bool = False
     """
@@ -433,11 +434,11 @@ class DeepSpeedZeroConfig(DeepSpeedConfigModel):
 
     @model_validator(mode="after")
     def hpz_optimizer_sharding_compat_check(self):
-        if not self.zero_hpz_optimizer_sharding:
+        if self.zero_optimizer_replicas == 1:
             return self
-        feature = "zero_hpz_optimizer_sharding"
-        if self.stage != ZeroStageEnum.weights or self.zero_hpz_partition_size < 2:
-            raise ValueError(f"{feature} requires ZeRO stage 3 and zero_hpz_partition_size >= 2.")
+        feature = "zero_optimizer_replicas"
+        if self.stage != ZeroStageEnum.weights:
+            raise ValueError(f"{feature} requires ZeRO stage 3.")
         if any(config is not None and config.device != OffloadDeviceEnum.none
                for config in (self.offload_optimizer, self.offload_param)) or getattr(
                    self.offload_optimizer, "super_offload", False):

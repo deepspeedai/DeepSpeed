@@ -217,7 +217,7 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
         enable_sanity_checks=False,
         cpuadam_cores_perc=0.8,
         save_muon_momentum_buffer_in_memory=False,
-        zero_hpz_optimizer_sharding=False,
+        zero_optimizer_replicas=1,
     ):
         see_memory_usage("Stage 3 initialize beginning", force=False)
 
@@ -290,29 +290,31 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
         #num of ranks in a ZeRO param partitioning group
         self.zero_hpz_partition_size = zero_hpz_partition_size
 
-        self.zero_hpz_optimizer_sharding = zero_hpz_optimizer_sharding
+        self.zero_optimizer_replicas = zero_optimizer_replicas
+        self.zero_hpz_optimizer_sharding = zero_optimizer_replicas > 1
         self._hpz_adam_step_complete = False
         if self.zero_hpz_optimizer_sharding:
-            groups._validate_hpz_optimizer_topology(zero_hpz_partition_size, dp_process_group)
+            groups._validate_optimizer_replica_topology(zero_optimizer_replicas, dp_process_group)
             if mpu is not None or all2all_process_group is not None:
-                raise ValueError("zero_hpz_optimizer_sharding supports only dense, full-world data parallelism.")
+                raise ValueError("zero_optimizer_replicas supports only dense, full-world data parallelism.")
             if type(init_optimizer) not in (torch.optim.Adam, torch.optim.AdamW, FusedAdam):
-                raise ValueError(
-                    "zero_hpz_optimizer_sharding requires torch Adam, torch AdamW, or DeepSpeed FusedAdam.")
+                raise ValueError("zero_optimizer_replicas requires torch Adam, torch AdamW, or DeepSpeed FusedAdam.")
             if init_optimizer.state:
-                raise ValueError("zero_hpz_optimizer_sharding requires a fresh Adam optimizer.")
+                raise ValueError("zero_optimizer_replicas requires a fresh Adam optimizer.")
             self._validate_hpz_adam_groups(init_optimizer.param_groups)
             if self.dtype not in (torch.float16, torch.bfloat16, torch.float32) or fp16_master_weights_and_gradients \
                     or bf16_master_weights_and_gradients or bf16_optimizer_states:
-                raise ValueError("zero_hpz_optimizer_sharding requires FP32 master weights and Adam moments.")
+                raise ValueError("zero_optimizer_replicas requires FP32 master weights and Adam moments.")
             if is_autocast_initialized() and get_autocast_dtype() == torch.float16:
-                raise ValueError(
-                    "zero_hpz_optimizer_sharding does not support torch autocast with an FP16 GradScaler.")
+                raise ValueError("zero_optimizer_replicas does not support torch autocast with an FP16 GradScaler.")
             if any(config is not None and config.device != OffloadDeviceEnum.none
                    for config in (offload_optimizer_config, offload_param_config)):
-                raise ValueError("zero_hpz_optimizer_sharding does not support optimizer or parameter offload.")
+                raise ValueError("zero_optimizer_replicas does not support optimizer or parameter offload.")
 
-        zero_param_parallel_group = groups._get_zero_param_intra_parallel_group()
+        # The cached hpZ group outlives engine.destroy(), so look it up only when hpZ is enabled.
+        zero_param_parallel_group = None
+        if self.zero_hpz_partition_size > 1:
+            zero_param_parallel_group = groups._get_zero_param_intra_parallel_group()
         print_rank_0(
             f"ZeRO Stage 3 param partitioning group {self.zero_hpz_partition_size} {zero_param_parallel_group}",
             force=False)
@@ -831,15 +833,20 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
     @staticmethod
     def _validate_hpz_adam_groups(param_groups):
         if any(group.get("amsgrad") or group.get("differentiable") for group in param_groups):
-            raise ValueError("zero_hpz_optimizer_sharding does not support AMSGrad or differentiable steps.")
+            raise ValueError("zero_optimizer_replicas does not support AMSGrad or differentiable steps.")
 
     def _initialize_hpz_optimizer_group(self, module, hpz_group):
         rank = dist.get_rank()
-        group_size = self.zero_hpz_partition_size
+        # Clamp like groups._create_zero_param_parallel_group, so an hpZ size above the world size still works.
+        # The config also allows hpZ size 0, which disables hpZ like 1.
+        group_size = max(1, min(self.zero_hpz_partition_size, dist.get_world_size()))
         first_rank = rank - rank % group_size
         expected_ranks = tuple(range(first_rank, first_rank + group_size))
         device = torch.device(get_accelerator().current_device_name())
         world_size = dist.get_world_size()
+        # Without hpZ the secondary layout spans the whole world; replicas sit world_size / R ranks apart.
+        secondary_size = group_size if group_size > 1 else world_size
+        stride = world_size // self.zero_optimizer_replicas
         hpz_groups = {hpz_group}
         valid_layout = True
         for param in module.parameters():
@@ -850,31 +857,31 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
                 continue
             hpz_groups.add(param.ds_zero_param_process_group)
             if (param.ds_zero_partition_world_size != world_size or param.ds_zero_partition_rank != rank
-                    or param.ds_secondary_tensor_group_size != group_size
-                    or param.ds_secondary_tensor_num_of_groups != world_size // group_size
+                    or param.ds_secondary_tensor_group_size != secondary_size
+                    or param.ds_secondary_tensor_num_of_groups != world_size // secondary_size
                     or param.ds_tensor.device != device):
                 valid_layout = False
                 break
 
-        valid_groups = all(group is not None and tuple(self._global_ranks(group)) == expected_ranks
-                           for group in hpz_groups)
+        valid_groups = group_size == 1 or all(group is not None and tuple(self._global_ranks(group)) == expected_ranks
+                                              for group in hpz_groups)
         sparse_grads = any(
             isinstance(layer, (torch.nn.Embedding, torch.nn.EmbeddingBag)) and layer.sparse
             for layer in module.modules())
         invalid_layout = torch.tensor(int(not valid_layout or not valid_groups or sparse_grads), device=device)
         dist.all_reduce(invalid_layout, op=dist.ReduceOp.MAX)
         if invalid_layout.item():
-            raise ValueError("zero_hpz_optimizer_sharding requires resident, dense ZeRO-3 parameters with the "
+            raise ValueError("zero_optimizer_replicas requires resident, dense ZeRO-3 parameters with the "
                              "configured hpZ layout and full-world data parallelism.")
 
         accelerator = get_accelerator()
         self._hpz_adam_step_event = None if accelerator.is_synchronized_device() else accelerator.Event()
 
         # Create the process groups in the same order on all ranks.
-        for column in range(group_size):
-            ranks = tuple(range(column, world_size, group_size))
+        for column in range(stride):
+            ranks = tuple(range(column, world_size, stride))
             group = dist.new_group(ranks)
-            if column == rank % group_size:
+            if column == rank % stride:
                 self._hpz_optimizer_group = group
                 self._hpz_replica_ranks = ranks
                 self._hpz_lane = ranks.index(rank)
@@ -3686,7 +3693,7 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
 
     def set_full_hp_param(self, value, param, optim_state_key=None):
         if self.zero_hpz_optimizer_sharding:
-            raise NotImplementedError("zero_hpz_optimizer_sharding does not support manual optimizer state mutation.")
+            raise NotImplementedError("zero_optimizer_replicas does not support manual optimizer state mutation.")
         if not param.requires_grad:
             return
 
@@ -3746,7 +3753,7 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
         primary partition padding. Rows are ordered by the corresponding global rank.
         """
         if not self.zero_hpz_optimizer_sharding:
-            raise RuntimeError("get_local_hpz_adam_state requires zero_hpz_optimizer_sharding.")
+            raise RuntimeError("get_local_hpz_adam_state requires zero_optimizer_replicas > 1.")
         if not self._hpz_adam_step_complete:
             raise RuntimeError("get_local_hpz_adam_state requires a completed optimizer step.")
         if getattr(param, "_z3_optimizer", None) is not self or self.get_param_id(param) not in self.grad_position:
@@ -3782,7 +3789,7 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
 
     def set_local_hp_param(self, value, param, optim_state_key=None):
         if self.zero_hpz_optimizer_sharding:
-            raise NotImplementedError("zero_hpz_optimizer_sharding does not support manual optimizer state mutation.")
+            raise NotImplementedError("zero_optimizer_replicas does not support manual optimizer state mutation.")
         if not param.requires_grad:
             return
 
@@ -4575,7 +4582,7 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
                        pin_memory: bool = True,
                        non_blocking: bool = False):
         if self.zero_hpz_optimizer_sharding:
-            raise NotImplementedError("zero_hpz_optimizer_sharding does not support offloading optimizer states.")
+            raise NotImplementedError("zero_optimizer_replicas does not support offloading optimizer states.")
         device = device.value
 
         self.empty_partition_cache()

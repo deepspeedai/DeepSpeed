@@ -367,14 +367,17 @@ These routines can be used in a training loop as shown in the following snippet.
 
 
 
-Recover Adam state from an hpZ peer
------------------------------------
+Recover Adam state from a replica peer
+--------------------------------------
 
-Set ``zero_hpz_optimizer_sharding`` to ``true`` in ``zero_optimization``. Use the
-same configuration in ``deepspeed.zero.Init`` if you partition the model at
-construction. With four ranks and ``zero_hpz_partition_size=2``, each of the
-subgroups ``(0, 1)`` and ``(2, 3)`` holds a complete set of optimizer shards.
-Ranks 0 and 2 share one shard. Ranks 1 and 3 share the other.
+Set ``zero_optimizer_replicas`` to the number of copies ``R`` in
+``zero_optimization``. Use the same configuration in ``deepspeed.zero.Init`` if
+you partition the model at construction. With ``D`` data-parallel ranks, the
+ranks that share a shard are ``D / R`` apart, any ``D / R`` consecutive ranks
+hold a complete set of optimizer shards, and hpZ may be enabled or not. With four
+ranks and ``R = 2``, ranks 0 and 2 share one shard. Ranks 1 and 3 share the other.
+With ranks numbered node by node, the copies of a shard sit on different nodes
+only when ``D / R`` is at least the number of ranks per node.
 
 Once every rank has completed the optimizer step, pause the surviving workers
 between steps. For example, run this on rank 2 to read rank 0's shard directly
@@ -403,7 +406,7 @@ The first version supports dense data parallelism with torch Adam, torch AdamW,
 or DeepSpeed FusedAdam and resident FP32 master weights and moments. Use
 matching hardware and training settings across ranks. The opt-in layout requires unquantized
 parameter and gradient communication. Optimizer or parameter offload and manual
-master or optimizer state edits are unsupported with the flag enabled.
+master or optimizer state edits are unsupported when ``R`` is greater than 1.
 The memory guarantee applies between completed updates on surviving workers.
 
 Call ``engine.save_checkpoint()`` on all ranks. Each file stores its ordinary
@@ -414,8 +417,9 @@ read immediately after a full load. A weights-only load keeps the saved FP32
 masters and leaves Adam and the loss scaler at their current settings.
 
 Keep the data-parallel world size and optimizer parameter groups the same. You
-can change the hpZ subgroup size or switch optimizer sharding on or off.
-The standard ``zero_to_fp32.py`` tool can consolidate either layout. Changing
+can change the hpZ subgroup size or ``zero_optimizer_replicas``.
+The standard ``zero_to_fp32.py`` tool can consolidate checkpoints saved with
+any ``zero_optimizer_replicas`` value. Changing
 the shape of the tensors passed to Adam can change floating-point rounding in
 subsequent updates.
 
