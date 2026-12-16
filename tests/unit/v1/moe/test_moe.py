@@ -19,6 +19,7 @@ from deepspeed.moe.sharded_moe import (top1gating, top2gating, topkgating, _rout
 from deepspeed.moe.utils import split_params_into_different_moe_groups_for_optimizer, is_moe_param
 from deepspeed.runtime.fp16.fused_optimizer import FP16_Optimizer
 from deepspeed.utils.torch import required_torch_version
+from unit.util import torch_assert_equal
 
 
 def _moe_fp16_zero0_config():
@@ -649,3 +650,91 @@ class TestExpertWeightGradWithZero(DistributedTest):
         assert len(expert_weight_grad_ep1) == len(expert_weight_grad_ep2)
         for grad_from_ep1, grad_from_ep2 in zip(expert_weight_grad_ep1, expert_weight_grad_ep2):
             assert torch.allclose(grad_from_ep1, grad_from_ep2, atol=0, rtol=1e-4)
+
+
+# Distinct per-rank tokens so each expert's gradient is observably different under EP.
+_ZERO1_MOE_GATE = [[1.0, 0.0], [0.0, 1.0]]
+_ZERO1_MOE_EXPERT_W = [[[0.5, -0.25], [0.25, 0.75]], [[-0.5, 0.25], [0.75, 0.5]]]
+_ZERO1_MOE_X = [[[1.0, 0.0], [0.0, 1.0], [0.5, -0.5], [-0.25, 0.75]],
+                [[0.75, 0.25], [-0.5, 0.5], [0.0, -1.0], [0.25, 1.0]]]
+_ZERO1_MOE_T = [[[0.25, -0.5], [0.5, 0.25], [-0.25, 0.5], [0.75, -0.25]],
+                [[-0.5, 0.25], [0.25, 0.75], [0.5, -0.5], [-0.25, 0.25]]]
+
+
+class _TinyExpertMoE(torch.nn.Module):
+
+    def __init__(self):
+        super().__init__()
+        self.moe = MoE(hidden_size=2,
+                       expert=torch.nn.Linear(2, 2, bias=False),
+                       num_experts=2,
+                       ep_size=2,
+                       k=1,
+                       capacity_factor=2.0,
+                       min_capacity=0,
+                       drop_tokens=False,
+                       use_rts=False)
+
+    def forward(self, x, t):
+        y, _, _ = self.moe(x)
+        return ((y - t)**2).mean()
+
+
+class TestZero1NoncontiguousMoEExpertReduce(DistributedTest):
+    world_size = 2
+    requires_cuda_env = False
+
+    def test_noncontiguous_matches_contiguous_expert_update(self):
+        if not required_torch_version(min_version=1.8):
+            pytest.skip("DeepSpeed MoE tests need torch 1.8 or higher to run correctly")
+
+        rank = dist.get_rank()
+        model_noncontig = _TinyExpertMoE()
+        model_contig = _TinyExpertMoE()
+        with torch.no_grad():
+            for model in (model_noncontig, model_contig):
+                model.moe.deepspeed_moe.gate.wg.weight.copy_(torch.tensor(_ZERO1_MOE_GATE))
+                model.moe.deepspeed_moe.experts.deepspeed_experts[0].weight.copy_(
+                    torch.tensor(_ZERO1_MOE_EXPERT_W[rank]))
+
+        def _engine(model, contiguous):
+            param_groups = split_params_into_different_moe_groups_for_optimizer({
+                "params": list(model.parameters()),
+                "name": "dense"
+            })
+            config = {
+                "train_micro_batch_size_per_gpu": 4,
+                "gradient_accumulation_steps": 1,
+                "train_batch_size": 4 * self.world_size,
+                "zero_optimization": {
+                    "stage": 1,
+                    "contiguous_gradients": contiguous
+                },
+                "zero_allow_untested_optimizer": True,
+                "steps_per_print": 10**9
+            }
+            engine, _, _, _ = deepspeed.initialize(model=model,
+                                                   optimizer=torch.optim.SGD(param_groups, lr=1.0),
+                                                   config=config)
+            return engine
+
+        engine_noncontig = _engine(model_noncontig, False)
+        engine_contig = _engine(model_contig, True)
+
+        def _expert(engine):
+            return engine.module.moe.deepspeed_moe.experts.deepspeed_experts[0].weight
+
+        before_noncontig = _expert(engine_noncontig).detach().clone()
+        before_contig = _expert(engine_contig).detach().clone()
+        x = torch.tensor(_ZERO1_MOE_X[rank], dtype=torch.float32, device=engine_noncontig.device)
+        t = torch.tensor(_ZERO1_MOE_T[rank], dtype=torch.float32, device=engine_noncontig.device)
+        engine_noncontig.backward(engine_noncontig(x, t))
+        engine_contig.backward(engine_contig(x, t))
+        engine_noncontig.step()
+        engine_contig.step()
+
+        applied_noncontig = (before_noncontig - _expert(engine_noncontig).detach()).cpu()
+        applied_contig = (before_contig - _expert(engine_contig).detach()).cpu()
+        # Same inputs, same init: the non-contiguous fallback must apply the same expert
+        # update as average_tensor (contiguous_gradients=true).
+        torch_assert_equal(applied_noncontig, applied_contig)

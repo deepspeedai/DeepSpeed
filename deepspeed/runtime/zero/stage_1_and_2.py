@@ -2340,13 +2340,21 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
                     stream.wait_event(event)
                 for grad in bucket.grads:
                     self._record_gradient_stream(grad, stream)
-                if any(self._use_compact_grad_partition_buffer(group_idx) for group_idx, _, _ in bucket.params):
-                    self._buffered_reduce_fallback_preserving_fp32(bucket.grads,
-                                                                   bucket.params,
-                                                                   comm_dtype,
-                                                                   elements_per_buffer=bucket.elements)
-                else:
-                    self.buffered_reduce_fallback(None, bucket.grads, comm_dtype, elements_per_buffer=bucket.elements)
+                preserve_fp32 = any(
+                    self._use_compact_grad_partition_buffer(group_idx) for group_idx, _, _ in bucket.params)
+                for grads, params, process_group in self._split_grads_by_reduction_group(bucket):
+                    if preserve_fp32:
+                        self._buffered_reduce_fallback_preserving_fp32(grads,
+                                                                       params,
+                                                                       comm_dtype,
+                                                                       elements_per_buffer=bucket.elements,
+                                                                       process_group=process_group)
+                    else:
+                        self.buffered_reduce_fallback(None,
+                                                      grads,
+                                                      comm_dtype,
+                                                      elements_per_buffer=bucket.elements,
+                                                      process_group=process_group)
 
         with get_accelerator().stream(stream):
             for comm_dtype in dtypes:
@@ -2479,7 +2487,9 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
             tensor_to_allreduce = tensor.to(communication_data_type)
 
         if divide and self.gradient_average:
-            tensor_to_allreduce.div_(dist.get_world_size(group=process_group) / float(self.sequence_parallel_size))
+            # Expert grads are summed only over expert DP, but averaged by full DP size, as in average_tensor.
+            dp_world_size = dist.get_world_size(group=self.dp_process_group)
+            tensor_to_allreduce.div_(dp_world_size / float(self.sequence_parallel_size))
 
         if rank is None:
             #    "All Reducing"
@@ -2583,7 +2593,11 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
 
     # allows using reduction of gradients instead of using all_reduce
 
-    def _allreduce_noncontiguous_bucket_preserving_fp32(self, grads, grad_params, communication_data_type):
+    def _allreduce_noncontiguous_bucket_preserving_fp32(self,
+                                                        grads,
+                                                        grad_params,
+                                                        communication_data_type,
+                                                        process_group=None):
         if self.overlap_comm:
             if not get_accelerator().resolves_data_dependency():
                 get_accelerator().synchronize()
@@ -2593,7 +2607,7 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
             stream = get_accelerator().current_stream()
 
         with get_accelerator().stream(stream):
-            allreduced = self.allreduce_bucket(grads, communication_data_type)
+            allreduced = self.allreduce_bucket(grads, communication_data_type, process_group=process_group)
             if self.overlap_comm and not get_accelerator().resolves_data_dependency():
                 allreduced.record_stream(stream)
             reduced_grads = self.unflatten(allreduced, grads)
@@ -2612,8 +2626,12 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
                 if self.overlap_comm and not get_accelerator().resolves_data_dependency():
                     grad.record_stream(stream)
 
-    def _buffered_reduce_fallback_preserving_fp32(self, grads, grad_params, communication_data_type,
-                                                  elements_per_buffer):
+    def _buffered_reduce_fallback_preserving_fp32(self,
+                                                  grads,
+                                                  grad_params,
+                                                  communication_data_type,
+                                                  elements_per_buffer,
+                                                  process_group=None):
         buckets = {}
         for grad, grad_param in zip(grads, grad_params):
             dtype_bucket = buckets.setdefault(grad.dtype, [])
@@ -2629,20 +2647,38 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
                 numel += grad.numel()
                 if numel > elements_per_buffer:
                     self._allreduce_noncontiguous_bucket_preserving_fp32(bucket_grads, bucket_params,
-                                                                         communication_data_type)
+                                                                         communication_data_type, process_group)
                     bucket_grads = []
                     bucket_params = []
                     numel = 0
             if bucket_grads:
                 self._allreduce_noncontiguous_bucket_preserving_fp32(bucket_grads, bucket_params,
-                                                                     communication_data_type)
+                                                                     communication_data_type, process_group)
+
+    def _split_grads_by_reduction_group(self, bucket):
+        # Expert gradients are reduced over their expert data-parallel group, as in average_tensor.
+        if not bucket.has_moe_params:
+            return [(bucket.grads, bucket.params, None)]
+        splits = {}
+        for grad, grad_param in zip(bucket.grads, bucket.params):
+            group_idx, param_idx_in_group, _ = grad_param
+            param = self.bit16_groups[group_idx][param_idx_in_group]
+            if is_moe_param(param):
+                process_group = self.expert_dp_process_group[param.group_name]
+            else:
+                process_group = self.dp_process_group
+            grads, params = splits.setdefault(process_group, ([], []))
+            grads.append(grad)
+            params.append(grad_param)
+        return [(grads, params, process_group) for process_group, (grads, params) in splits.items()]
 
     def buffered_reduce_fallback(self,
                                  rank,
                                  grads,
                                  communication_data_type: torch.dtype,
                                  elements_per_buffer=500000000,
-                                 log=None):
+                                 log=None,
+                                 process_group=None):
         split_buckets = split_half_float_double(grads)
 
         for i, bucket in enumerate(split_buckets):
@@ -2650,7 +2686,8 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
                                      communication_data_type,
                                      numel_per_bucket=elements_per_buffer,
                                      rank=rank,
-                                     log=log)
+                                     log=log,
+                                     process_group=process_group)
 
     #############################################################################
     #############################################################################
