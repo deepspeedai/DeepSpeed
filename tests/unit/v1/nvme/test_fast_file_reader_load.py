@@ -14,6 +14,7 @@ import pytest
 import torch
 
 import deepspeed
+from deepspeed.accelerator import get_accelerator
 from deepspeed.io import FastFileReader
 from deepspeed.io import fast_file_reader
 from deepspeed.ops.op_builder import AsyncIOBuilder
@@ -114,8 +115,12 @@ def _save(tmp_path, obj, name="ckpt.pt", **kwargs):
     return path
 
 
+def _have_gpu():
+    return get_accelerator().device_name() == "cuda" and get_accelerator().is_available()
+
+
 def _devices():
-    return ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+    return ["cpu"] + (["cuda"] if _have_gpu() else [])
 
 
 @pytest.mark.parametrize("load_buffer_bytes", [128 << 10, 2 << 20, fast_file_reader.LOAD_BUFFER_BYTES])
@@ -438,27 +443,30 @@ def test_a_failed_read_raises_and_the_reader_still_works(make_reader, tmp_path, 
 
 # -- accelerators ---------------------------------------------------------------------------------------------------
 
-needs_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+needs_gpu = pytest.mark.skipif(not _have_gpu(), reason="needs a GPU")
 
 
 def _same_on_another_stream(expected, got):
     """Compare on a stream other than the one the copies ran on: ``load`` must have completed them."""
-    with torch.cuda.stream(torch.cuda.Stream()):
+    with get_accelerator().stream(get_accelerator().Stream()):
         _same(expected, got)
 
 
 @needs_gpu
 @pytest.mark.parametrize("map_location", ["cuda", torch.device("cuda:0"), "cuda:1", None])
 def test_load_to_the_gpu(make_reader, tmp_path, map_location):
-    if map_location == "cuda:1" and torch.cuda.device_count() < 2:
+    if map_location == "cuda:1" and get_accelerator().device_count() < 2:
         pytest.skip("needs two GPUs")
     reader = make_reader(128 << 10)
     obj = _object()
     if map_location is None:  # saved from the GPU, loaded back to it
-        obj = {k: (v.cuda() if torch.is_tensor(v) else v) for k, v in obj.items() if k != "nested"}
+        obj = {
+            k: (v.to(get_accelerator().device_name()) if torch.is_tensor(v) else v)
+            for k, v in obj.items() if k != "nested"
+        }
     path = _save(tmp_path, obj, "gpu.pt")
     expected = torch.load(path, map_location=map_location)
-    torch.cuda.synchronize()
+    get_accelerator().synchronize()
     got = reader.load(path, map_location=map_location)
     _same_on_another_stream(expected, got)
     assert reader.stat["bytes"] > 0
