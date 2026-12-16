@@ -1038,7 +1038,9 @@ class GroupedExperts(nn.Module):
         self.w3.is_expert_group = True
         self.use_triton_grouped_mm = False
         self.use_grouped_mm = use_grouped_mm
-        self.grouped_mm = _AcceleratorGroupedGemm(get_accelerator().get_grouped_mm())
+        # The accelerator override only implements separate gate and up projections.
+        operation = get_accelerator().get_grouped_mm() if gate_up_impl == "separate" else None
+        self.grouped_mm = _AcceleratorGroupedGemm(operation)
 
         # Set after construction to replace the expert GEMMs, e.g. by quantized ones; see forward().
         self.grouped_mm_fn = None

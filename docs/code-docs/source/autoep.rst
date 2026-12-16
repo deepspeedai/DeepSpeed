@@ -169,8 +169,10 @@ that config and calls ``torchao.quantization.quantize_`` once. AO owns the
 config parsing and GEMM handlers. DeepSpeed keeps the expert parameters,
 routing, padding and activation on the expert container.
 
-The separate ``get_grouped_mm()`` hook supplies high-precision grouped GEMM.
-On NPU it uses TorchNPU autograd without a TorchAO dependency. HiFloat8 requires
+For separate gate and up projections, the ``get_grouped_mm()`` hook supplies
+high-precision grouped GEMM. On NPU it uses TorchNPU autograd without a
+TorchAO dependency. Unquantized experts with ``gate_up_impl="fused"`` still
+require ``torch._grouped_mm``. HiFloat8 requires
 BF16 parameters and currently supports ZeRO stages 0–2; quantized checkpoint
 ingestion into ZeRO-3 remains unsupported.
 
