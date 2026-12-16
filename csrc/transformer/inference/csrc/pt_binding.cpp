@@ -129,51 +129,6 @@ void allocate_workspace(unsigned hidden_dim,
 }
 
 template <typename T>
-at::Tensor einsum_sec_sm_ecm(at::Tensor& Q, at::Tensor& W)
-{
-    auto options = at::TensorOptions()
-                       .dtype(Q.options().dtype())
-                       .layout(at::kStrided)
-                       .device(at::kCUDA)
-                       .requires_grad(false);
-    T* workspace = (T*)InferenceContext::Instance().GetWorkSpace();
-    float alpha = 1;
-    float gemm_beta = 0.0;
-
-    /*
-    // Reallocate memory if we received a new prompt
-    if (!workspace || input.size(1) != 1) {
-        allocate_workspace<T>(W.size(1), InferenceContext::Instance().GetMaxTokenLength(),
-    Q.size(0), 1, head_size); workspace = (T*)InferenceContext::Instance().GetWorkSpace();
-    }
-    */
-
-    auto O = at::from_blob(workspace, {Q.size(1), Q.size(2), W.size(1)}, options);
-    unsigned m = W.size(1);
-    unsigned n = Q.size(1) * Q.size(2);
-    unsigned k = Q.size(0);
-    cublas_gemm_ex(InferenceContext::Instance().GetCublasHandle(),
-                   CUBLAS_OP_N,
-                   CUBLAS_OP_T,
-                   m,
-                   n,
-                   k,
-                   &alpha,
-                   &gemm_beta,
-                   (T*)W.data_ptr(),
-                   (T*)Q.data_ptr(),
-                   (T*)O.data_ptr(),
-// TODO HIP: Remove backward compatibility for torch<=2.0 in future
-#if defined(__HIP_PLATFORM_AMD__) && \
-    ((TORCH_VERSION_MAJOR < 2) || (TORCH_VERSION_MAJOR == 2 && TORCH_VERSION_MINOR == 0))
-                   rocblas_gemm_algo_standard);
-#else
-                   CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-#endif
-    return O;
-}
-
-template <typename T>
 void attention_unfused(at::Tensor& prev_key_cont,
                        at::Tensor& query_cont,
                        at::Tensor& attn_mask,
@@ -607,16 +562,6 @@ at::Tensor ds_gated_activation(at::Tensor& activation, at::Tensor& bias, int act
 #endif
 
     return output;
-}
-
-template <typename T>
-at::Tensor ds_bias_residual(at::Tensor& input, at::Tensor& residual, at::Tensor& bias)
-{
-    auto input_cont = input.contiguous();
-    auto residual_cont = residual.contiguous();
-
-    int bsz = input_cont.size(0) * input_cont.size(1);
-    return input_cont;
 }
 
 #define DISPATCH_LAYER_NORM(T_TYPE, C_TYPE)                               \
@@ -1847,31 +1792,6 @@ std::vector<at::Tensor> apply_rotary_pos_emb(at::Tensor& mixed_query,
     return {query_cont, key_cont};
 }
 
-#define DISPATCH_MOE_RESIDUAL(T_TYPE, C_TYPE)                                           \
-    if (moe_res.scalar_type() == torch::T_TYPE) {                                       \
-        launch_moe_res_matmul<C_TYPE>((C_TYPE*)moe_res.data_ptr(),                      \
-                                      (C_TYPE*)coef.data_ptr(),                         \
-                                      (C_TYPE*)output.data_ptr(),                       \
-                                      M,                                                \
-                                      N,                                                \
-                                      InferenceContext::Instance().GetCurrentStream()); \
-    }
-
-at::Tensor moe_res_matmul(at::Tensor& moe_res, at::Tensor& coef, at::Tensor& output)
-{
-    int M = moe_res.size(0) * moe_res.size(1);
-    int N = moe_res.size(2);
-    InferenceContext::Instance().SynchComm();
-
-    DISPATCH_MOE_RESIDUAL(kFloat, float)
-    DISPATCH_MOE_RESIDUAL(kHalf, __half)
-#ifdef BF16_AVAILABLE
-    DISPATCH_MOE_RESIDUAL(kBFloat16, __nv_bfloat16)
-#endif
-
-    return output;
-}
-
 void ds_release_workspace() { InferenceContext::Instance().release_workspace(); }
 
 bool ds_retake_workspace() { return InferenceContext::Instance().retake_workspace(); }
@@ -1992,7 +1912,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("pre_rms_norm", &ds_pre_rms_norm, "DeepSpeed pre rms norm (CUDA)");
     m.def("_vector_add", &_vector_add, "DeepSpeed vector add (CUDA)");
     m.def("apply_rotary_pos_emb", &apply_rotary_pos_emb, "DeepSpeed mlp with fp16 (CUDA)");
-    m.def("moe_res_matmul", &moe_res_matmul, "DeepSpeed moe residual matmul (CUDA)");
     m.def("reset_cache", &reset_cache, "Reset Cache for generation tasks");
     m.def("release_workspace", &ds_release_workspace, "DeepSpeed Release Workspace");
     m.def("retake_workspace", &ds_retake_workspace, "DeepSpeed Retake Workspace");
@@ -2004,9 +1923,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("softmax_context_" #_name,                                                              \
           &ds_softmax_context<_dtype>,                                                            \
           "DeepSpeed attention with " #_name " (CUDA)");                                          \
-    m.def("bias_residual_" #_name,                                                                \
-          &ds_bias_residual<_dtype>,                                                              \
-          "DeepSpeed residual-bias add with " #_name " (CUDA)");                                  \
     m.def("qkv_gemm_" #_name, &ds_qkv_gemm<_dtype>, "DeepSpeed qkv gemm with " #_name " (CUDA)"); \
     m.def("rms_qkv_gemm_" #_name,                                                                 \
           &ds_rms_qkv<_dtype>,                                                                    \
@@ -2027,9 +1943,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("residual_add_bias_" #_name,                                                            \
           &residual_add_bias<_dtype>,                                                             \
           "DeepSpeed residual add with " #_name " (CUDA)");                                       \
-    m.def("einsum_sec_sm_ecm_" #_name,                                                            \
-          &einsum_sec_sm_ecm<_dtype>,                                                             \
-          "DeepSpeed vector-MM with " #_name " (CUDA)");                                          \
     m.def("add_padding_" #_name,                                                                  \
           &add_padding<_dtype>,                                                                   \
           "DeepSpeed residual add with " #_name " (CUDA)");                                       \

@@ -172,14 +172,6 @@ void launch_apply_rotary_pos_emb(T* mixed_query,
                                  cudaStream_t stream,
                                  int max_out_tokens);
 
-template <typename T>
-void launch_moe_res_matmul(T* residual,
-                           T* coef,
-                           T* mlp_out,
-                           int seq_len,
-                           int hidden_dim,
-                           cudaStream_t stream);
-
 // 4D transform [0, 1, 2, 3] -> [0, 2, 1, 3]
 template <typename T>
 void launch_transform4d_0213(T* out,
