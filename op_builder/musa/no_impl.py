@@ -21,6 +21,9 @@ class NotImplementedBuilder(MUSAOpBuilder):
         raise ValueError("This op has not been implemented on MUSA backend. Use an available MUSA op "
                          "builder or a supported optimizer configuration.")
 
+    def is_compatible(self, verbose=False):
+        return False
+
     def sources(self):
         return []
 

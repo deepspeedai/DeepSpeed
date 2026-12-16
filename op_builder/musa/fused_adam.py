@@ -5,11 +5,11 @@
 """MUSA fused Adam adapter.
 
 Selects the fused Adam path exposed by torch_musa (legacy custom ops or
-PyTorch native fused) without checking version numbers. The legacy path only
-inspects op availability; the native path is validated with a one-time tiny
-probe because a dispatch registration can point at a throwing stub.
-bias_correction=False is rejected because both kernels always apply bias
-correction.
+PyTorch native fused) without checking version numbers. is_compatible() is
+allocation-free; the native path is validated with a one-time tiny probe when
+load() runs, after the engine has selected its device, because a dispatch
+registration can point at a throwing stub. bias_correction=False is rejected
+because both kernels always apply bias correction.
 """
 
 from functools import lru_cache
@@ -56,18 +56,18 @@ def _backend_ops():
     aten_ops = getattr(getattr(torch, "ops", None), "aten", None)
     if (aten_ops is not None and hasattr(aten_ops, "_fused_adam_") and hasattr(aten_ops, "_fused_adamw_")
             and _has_musa_aten_kernel("aten::_fused_adam_") and _has_musa_aten_kernel("aten::_fused_adamw_")):
-        if not _native_fused_adam_is_usable(adam, adamw):
-            return None, None
         return "native", (adam, adamw)
     return None, None
 
 
 def _has_musa_aten_kernel(op_name):
-    # ATen schemas exist in every PyTorch build; also check the MUSA registration.
+    # torch_musa registers native kernels under PrivateUse1; some builds also alias MUSA.
     dispatch_check = getattr(getattr(torch, "_C", None), "_dispatch_has_kernel_for_dispatch_key", None)
     if dispatch_check is None:
         return False
     try:
+        if dispatch_check(op_name, "PrivateUse1"):
+            return True
         return bool(dispatch_check(op_name, "MUSA"))
     except Exception:
         return False
@@ -107,9 +107,20 @@ def _native_fused_adam_is_usable(adam, adamw, device=None):
         return False
 
 
+@lru_cache(maxsize=None)
+def _native_fused_adam_works():
+    backend, ops = _backend_ops()
+    if backend != "native":
+        return True
+    return _native_fused_adam_is_usable(ops[0], ops[1])
+
+
 def _state_steps(params, step, device):
     # DeepSpeed passes a 1-based step; both backends increment state_steps before use.
-    return [torch.tensor(max(float(step) - 1.0, 0.0), dtype=torch.float32, device=device) for _ in params]
+    if not params:
+        return []
+    steps = torch.full((len(params), ), max(float(step) - 1.0, 0.0), dtype=torch.float32, device=device)
+    return list(steps.unbind(0))
 
 
 class MUSAFusedAdam:
@@ -197,10 +208,17 @@ class FusedAdamBuilder(MUSAOpBuilder):
         return []
 
     def is_compatible(self, verbose=False):
+        # Setup imports the top-level op_builder namespace; this bridge is runtime-only.
+        if not __name__.startswith("deepspeed."):
+            return False
         return _backend_ops()[0] is not None
 
     def load(self, verbose=True):
-        if _backend_ops()[0] is None:
+        backend, ops = _backend_ops()
+        if backend is None:
             raise RuntimeError("MUSA fused Adam is not available in this torch_musa build; "
+                               "use optimizer.params.torch_adam: true or pass a torch.optim optimizer instance.")
+        if backend == "native" and not _native_fused_adam_works():
+            raise RuntimeError("MUSA native fused Adam entry points are not usable in this torch_musa build; "
                                "use optimizer.params.torch_adam: true or pass a torch.optim optimizer instance.")
         return MUSAFusedAdam

@@ -79,9 +79,22 @@ def test_op_builder_resolves_fused_adam_builder():
     assert fused_adam_builder is not fallback_builder
 
 
+def test_not_implemented_builder_is_incompatible():
+    from op_builder.musa.no_impl import NotImplementedBuilder
+    assert NotImplementedBuilder().is_compatible() is False
+
+
 def test_memory_stats_fallback_without_api(monkeypatch):
     monkeypatch.setattr(torch, "musa", types.SimpleNamespace(), raising=False)
     assert MUSA_Accelerator().memory_stats() == {}
+
+
+def test_available_memory_uses_runtime_free_memory(monkeypatch):
+    monkeypatch.setattr(torch,
+                        "musa",
+                        types.SimpleNamespace(mem_get_info=lambda device_index=None: (123, 456)),
+                        raising=False)
+    assert MUSA_Accelerator().available_memory() == 123
 
 
 def _cpu_reference(adam_w_mode, weight_decay, steps=4, lr=0.01):
@@ -159,8 +172,30 @@ def test_native_fused_adam_probe_handles_throwing_stub():
     assert fused_adam._native_fused_adam_is_usable(_working_native_op, _working_native_op, device="cpu") is True
 
 
-def test_fused_adam_unavailable_reports_fallback(monkeypatch):
+def test_native_musa_dispatch_accepts_privateuse1(monkeypatch):
     from op_builder.musa import fused_adam
+
+    keys = []
+
+    def _dispatch(op_name, key):
+        keys.append(key)
+        return key == "PrivateUse1"
+
+    monkeypatch.setattr(torch._C, "_dispatch_has_kernel_for_dispatch_key", _dispatch, raising=False)
+    assert fused_adam._has_musa_aten_kernel("aten::_fused_adam_") is True
+    assert "PrivateUse1" in keys
+
+
+def test_fused_adam_load_rejects_unusable_native(monkeypatch):
+    from op_builder.musa import fused_adam
+    monkeypatch.setattr(fused_adam, "_backend_ops", lambda: ("native", (object(), object())))
+    monkeypatch.setattr(fused_adam, "_native_fused_adam_works", lambda: False)
+    with pytest.raises(RuntimeError, match="native fused Adam"):
+        fused_adam.FusedAdamBuilder().load()
+
+
+def test_fused_adam_unavailable_reports_fallback(monkeypatch):
+    from deepspeed.ops.op_builder.musa import fused_adam
     fused_adam._backend_ops.cache_clear()
     monkeypatch.setitem(sys.modules, "torch_musa", None)
     try:
@@ -170,6 +205,15 @@ def test_fused_adam_unavailable_reports_fallback(monkeypatch):
             builder.load()
     finally:
         fused_adam._backend_ops.cache_clear()
+
+
+def _gather_parameters(engine, zero_stage):
+    params = list(engine.parameters())
+    if zero_stage == 3:
+        from deepspeed.runtime.zero import GatheredParameters
+        with GatheredParameters(params, modifier_rank=0):
+            return [p.detach().clone().cpu() for p in params]
+    return [p.detach().clone().cpu() for p in params]
 
 
 def _run_deepspeed_engine_training_step(monkeypatch, zero_stage):
@@ -196,20 +240,22 @@ def _run_deepspeed_engine_training_step(monkeypatch, zero_stage):
         engine, _, _, _ = deepspeed.initialize(model=model, optimizer=optimizer, config=config)
         x = torch.randn(4, 8, device="musa")
         y = torch.randint(0, 8, (4, ), device="musa")
-        before = [p.detach().clone() for p in engine.parameters()]
+        before = _gather_parameters(engine, zero_stage)
         loss = engine(x, y)
         engine.backward(loss)
         engine.step()
         torch.musa.synchronize()
-        after = [p.detach().clone() for p in engine.parameters()]
+        after = _gather_parameters(engine, zero_stage)
         assert torch.isfinite(loss.detach()).all()
         assert all(torch.isfinite(p).all() for p in after)
         assert any(not torch.equal(a, b) for a, b in zip(before, after))
     finally:
-        if engine is not None:
-            del engine
-        if dist.is_initialized():
-            dist.destroy_process_group()
+        try:
+            if engine is not None:
+                engine.destroy()
+        finally:
+            if dist.is_initialized():
+                dist.destroy_process_group()
 
 
 def test_deepspeed_engine_zero2_training_step(monkeypatch):
