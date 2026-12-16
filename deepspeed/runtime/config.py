@@ -548,7 +548,6 @@ class DeepSpeedConfig(object):
 
         self.pipeline = get_pipeline_config(param_dict)
         self.quantization_config = get_quantization_config(param_dict)
-        self.hifloat8_config = self.quantization_config.torchao.hifloat8
 
         self.data_efficiency_enabled = get_data_efficiency_enabled(param_dict)
         self.data_efficiency_config = get_data_efficiency_config(param_dict)

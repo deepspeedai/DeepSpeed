@@ -137,8 +137,8 @@ def test_torchao_backend_preserves_dense_and_grouped_parameters(policy):
     keys_before = tuple(model.state_dict())
     engine = _make_engine(model, ["dense", "experts"])
     engine.device = torch.device("npu:0")
-    engine._config.hifloat8_config["backend"] = "torchao"
-    engine._config.hifloat8_config["config"] = policy
+    engine._config.quantization_config.torchao.hifloat8["backend"] = "torchao"
+    engine._config.quantization_config.torchao.hifloat8["config"] = policy
     engine._training_quantizer.convert(engine, engine.module)
 
     assert isinstance(model["dense"], HiFloat8Linear)
@@ -174,7 +174,6 @@ def _make_engine(model, patterns, min_numel=0, module_configs=None):
         }
     })
     engine._config = SimpleNamespace(
-        hifloat8_config=quantization.torchao.hifloat8,
         quantization_config=quantization,
         bfloat16_config=SimpleNamespace(enabled=True),
         tensor_parallel_config=SimpleNamespace(autotp_size=1),
@@ -223,7 +222,7 @@ def test_engine_converts_only_selected_modules_and_preserves_parameters():
     from torchao.hifloat8 import HiFloat8Linear
 
     engine = _make_engine(model, ["*.mlp.gate_proj", "*.mlp.up_proj", "*.mlp.down_proj"])
-    engine._config.hifloat8_config["expected_module_count"] = 3
+    engine._config.quantization_config.torchao.hifloat8["expected_module_count"] = 3
     engine._training_quantizer.convert(engine, engine.module)
 
     assert all(isinstance(model.model.mlp[name], HiFloat8Linear) for name in model.model.mlp)
@@ -256,7 +255,7 @@ def test_engine_rejects_wrong_module_count_before_backend_load(monkeypatch):
     monkeypatch.setattr(get_accelerator(), "get_training_quantization_config", unexpected_provider)
     model = _ToyModel()
     engine = _make_engine(model, ["*.mlp.gate_proj"])
-    engine._config.hifloat8_config["expected_module_count"] = 3
+    engine._config.quantization_config.torchao.hifloat8["expected_module_count"] = 3
     with pytest.raises(RuntimeError, match="expected_module_count"):
         engine._training_quantizer.convert(engine, engine.module)
     assert type(model.model.mlp["gate_proj"]) is nn.Linear
@@ -349,7 +348,7 @@ def test_accelerator_without_hifloat8_fails_before_conversion(monkeypatch):
 def test_invalid_recipe_fails_before_conversion():
     model = _ToyModel()
     engine = _make_engine(model, ["*.mlp.gate_proj"])
-    engine._config.hifloat8_config["config"] = {"compute_dtype": "float32"}
+    engine._config.quantization_config.torchao.hifloat8["config"] = {"compute_dtype": "float32"}
     with pytest.raises(RuntimeError, match="recipe failed before conversion"):
         engine._training_quantizer.convert(engine, engine.module)
     assert type(model.model.mlp["gate_proj"]) is nn.Linear
@@ -471,7 +470,7 @@ def test_disabled_torchao_recipe_preserves_upstream_subchannel_config():
     assert config.quantization_config.subchannel.enabled
     assert config.quantization_config.subchannel.forward.block_size == 32
     assert not config.quantization_config.torchao.enabled
-    assert config.hifloat8_config["expected_module_count"] == 7
+    assert config.quantization_config.torchao.hifloat8["expected_module_count"] == 7
     assert options["quantization"]["hifloat8"] == {"expected_module_count": 7}
 
 
@@ -595,8 +594,8 @@ def test_module_recipes_match_explicit_ao_reference_with_one_conversion(monkeypa
     }
     patterns = ["dense_*", "experts_*", "untouched"] if scoped else []
     engine = _make_engine(model, patterns, module_configs=module_configs)
-    engine._config.hifloat8_config["config"] = {"weight_dst_type_max": 31}
-    engine._config.hifloat8_config["expected_module_count"] = 5
+    engine._config.quantization_config.torchao.hifloat8["config"] = {"weight_dst_type_max": 31}
+    engine._config.quantization_config.torchao.hifloat8["expected_module_count"] = 5
     engine._training_quantizer.convert(engine, engine.module)
     assert calls == [model]
     assert tuple(model.state_dict()) == keys
@@ -638,7 +637,7 @@ def test_late_invalid_module_recipe_fails_before_any_conversion():
 def test_default_module_recipe_converts_only_eligible_modules():
     model = nn.ModuleDict({"dense": nn.Linear(8, 8), "skip": nn.Linear(8, 8), "embedding": nn.Embedding(8, 8)})
     engine = _make_engine(model, [], module_configs={"skip": None, "_default": {"grad_dst_type_max": 15}})
-    engine._config.hifloat8_config["expected_module_count"] = 1
+    engine._config.quantization_config.torchao.hifloat8["expected_module_count"] = 1
     engine._training_quantizer.convert(engine, engine.module)
     assert model["dense"].config.grad_dst_type_max == 15
     assert type(model["skip"]) is nn.Linear

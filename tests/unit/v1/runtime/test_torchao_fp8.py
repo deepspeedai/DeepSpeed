@@ -27,6 +27,39 @@ def test_fp8_config_preserves_module_recipes_and_does_not_enable_hifloat8():
     assert not config.subchannel.enabled
 
 
+@pytest.mark.parametrize("options,enabled", [
+    ({}, set()),
+    (_fp8_options(), {"fp8"}),
+    ({
+        "quantization": {
+            "torchao": {
+                "hifloat8": {
+                    "enabled": True,
+                    "module_name_patterns": ["proj"]
+                }
+            }
+        }
+    }, {"hifloat8"}),
+    ({
+        "quantization": {
+            "subchannel": {
+                "enabled": True,
+                "forward": {
+                    "format": "int8"
+                },
+                "dx": {
+                    "format": "none"
+                }
+            }
+        }
+    }, {"int8", "fp8"}),
+])
+def test_enabled_format_query_matches_active_backend_gemms(options, enabled):
+    config = get_quantization_config(options)
+    for name in ("hifloat8", "fp8", "int8", "none", "unknown"):
+        assert config.is_format_enabled(name) == (name in enabled)
+
+
 @pytest.mark.parametrize("other", ["hifloat8", "subchannel"])
 def test_fp8_rejects_overlapping_conversion_backends(other):
     options = _fp8_options()
@@ -226,6 +259,8 @@ class TestTorchAOFP8Training(DistributedTest):
         baseline.destroy()
 
         engine = _initialize(True, zero_stage, mixed_recipes)
+        assert engine.quantized_format_enabled("fp8")
+        assert not engine.quantized_format_enabled("hifloat8")
         assert isinstance(engine.module.proj.weight, Float8TrainingWeightWrapperTensor)
         if mixed_recipes:
             assert isinstance(engine.module.head.weight, Float8TrainingWeightWrapperTensor)

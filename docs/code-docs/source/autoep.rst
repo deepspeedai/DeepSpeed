@@ -162,7 +162,7 @@ value other than ``False`` instead of silently changing the requested behavior.
 
 **Optional HiFloat8 training:**
 
-The ``quantization.hifloat8`` section selects Linear and GroupedExperts
+The ``quantization.torchao.hifloat8`` section selects Linear and GroupedExperts
 modules. On NPU the accelerator resolves the public TorchAO HiFloat8 config.
 DeepSpeed maps the selected Linear and stateless grouped GEMM leaves to
 that config and calls ``torchao.quantization.quantize_`` once. AO owns the

@@ -1817,8 +1817,9 @@ class DeepSpeedEngine(Module):
     def bfloat16_enabled(self):
         return self._config.bfloat16_config.enabled
 
-    def hifloat8_enabled(self):
-        return self._config.hifloat8_config["enabled"]
+    def quantized_format_enabled(self, format_name):
+        """Whether an enabled training quantizer uses this format family."""
+        return self._config.quantization_config.is_format_enabled(format_name)
 
     def fp16_master_weights_and_gradients(self):
         return self._config.float16_config.fp16_master_weights_and_grads

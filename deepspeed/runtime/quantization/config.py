@@ -237,6 +237,15 @@ class DeepSpeedQuantizationConfig(DeepSpeedConfigModel):
             options[pass_name] = {"stochastic_rounding": pass_name != "forward", **gemm, "format": gemm_format}
         return options
 
+    def is_format_enabled(self, format_name):
+        recipe = getattr(self.torchao, format_name, None)
+        if isinstance(recipe, dict) and recipe.get("enabled"):
+            return True
+        if not self.subchannel.enabled:
+            return False
+        formats = _SUBCHANNEL_FORMATS.get(format_name, ())
+        return any(getattr(self.subchannel, pass_name).format in formats for pass_name in ("forward", "dx", "dw"))
+
     @model_validator(mode="after")
     def _validate_backend_selection(self):
         if self.subchannel.enabled and self.torchao.enabled:

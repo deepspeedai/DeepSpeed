@@ -54,6 +54,9 @@ engine, optimizer, _, _ = deepspeed.initialize(
 For a Dense-only model, omit AutoEP and select the actual Linear module names.
 Set `quantization.torchao.hifloat8.enabled=false` to return to the high-precision path.
 
+Use `engine.quantized_format_enabled("hifloat8")` to query the enabled format.
+The same interface accepts `"fp8"` and `"int8"` for other training quantizers.
+
 AutoEP topology and trainable-parameter selection are configured separately.
 Every pattern must match an eligible module. Optional `expected_module_count`
 checks the complete selection before backend loading. The `torchao` backend

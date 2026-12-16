@@ -414,6 +414,11 @@ selector must match an eligible module inside the scope. The old
 `quantization.hifloat8` and top-level `hifloat8` spellings remain accepted.
 Use a single spelling for the recipe.
 
+`engine.quantized_format_enabled("hifloat8")`, `("fp8")`, or `("int8")`
+queries whether the active training quantizer uses that format family. For
+subchannel, any enabled forward/dx/dw GEMM in the family makes the query true.
+BF16 parameter precision remains controlled by the top-level `bf16` setting.
+
 For experimental CUDA FP8 training, use `quantization.torchao.fp8`. It accepts the
 same module-selection fields as HiFloat8, scoped to dense `nn.Linear` modules.
 `config` and `module_configs` supply keyword arguments to AO's public
