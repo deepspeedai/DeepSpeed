@@ -66,10 +66,13 @@ class TorchAOQuantizer(TrainingQuantizer):
         from .torchao import configure_fp8, configure_hifloat8
 
         if self.config.fp8["enabled"]:
+            from deepspeed import set_optimizer_flags
             from deepspeed.module_inject.auto_ep_layer import ReplacementSourceMap
 
             before = dict(model.named_parameters(remove_duplicate=False))
             configure_fp8(model, self.config.fp8, engine.device)
+            # AO creates new Parameters after the engine has tagged the original ones for Muon.
+            set_optimizer_flags(engine._config, model)
             replacements = ReplacementSourceMap()
             for name, parameter in model.named_parameters(remove_duplicate=False):
                 source = before[name]

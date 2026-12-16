@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # DeepSpeed Team
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 from torch import nn
@@ -10,6 +12,7 @@ import deepspeed
 from deepspeed.accelerator import get_accelerator
 from deepspeed.runtime.config import DeepSpeedConfigError
 from deepspeed.runtime.quantization.config import get_quantization_config
+from deepspeed.runtime.quantization.quantizer import create_training_quantizer
 from deepspeed.runtime.utils import flatten_dense_tensors, set_tensor_data
 from unit.common import DistributedTest
 
@@ -169,8 +172,6 @@ class _Regressor(nn.Module):
 def test_fp8_fails_before_mutation_without_an_accelerator_backend():
     if get_accelerator().device_name() == "cuda":
         pytest.skip("checks an accelerator without an FP8 provider")
-    from types import SimpleNamespace
-    from deepspeed.runtime.quantization.quantizer import create_training_quantizer
 
     model = _Regressor()
     before = dict(model.named_parameters())
@@ -178,6 +179,34 @@ def test_fp8_fails_before_mutation_without_an_accelerator_backend():
     with pytest.raises(RuntimeError, match="No fp8 training backend"):
         quantizer.convert(SimpleNamespace(device="cpu"), model)
     assert all(parameter is before[name] for name, parameter in model.named_parameters())
+
+
+@pytest.fixture
+def fp8_conversion(monkeypatch):
+    # The public AO transform wraps CPU parameters too. No FP8 GEMM runs in these conversion checks.
+    ao = pytest.importorskip("torchao.prototype.moe_training.config")
+    monkeypatch.setattr(get_accelerator(), "get_training_quantization_config", lambda name: ao.Float8TrainingOpConfig)
+
+    def convert(model, options, config):
+        quantizer = create_training_quantizer(get_quantization_config(_fp8_options(**options)))
+        quantizer.convert(SimpleNamespace(device="cuda", _config=config), model)
+
+    return convert
+
+
+def test_fp8_conversion_keeps_per_head_muon_flags(fp8_conversion):
+    model = nn.ModuleDict({"q_proj": nn.Linear(64, 64), "lm_head": nn.Linear(64, 16, bias=False)}).bfloat16()
+    model.config = SimpleNamespace(hidden_size=64, num_attention_heads=8, head_dim=8)
+    config = SimpleNamespace(optimizer_name="muon", optimizer_params={"per_head_muon": True})
+    deepspeed.set_optimizer_flags(config, model)
+    original = model.q_proj.weight
+    fp8_conversion(model, {"module_name_patterns": ["q_proj"]}, config)
+    assert model.q_proj.weight is not original
+    assert model.q_proj.weight.use_muon
+    assert model.q_proj.weight.muon_num_heads == 8
+    assert model.q_proj.weight.muon_head_dim == 8
+    assert not model.q_proj.bias.use_muon
+    assert not model.lm_head.weight.use_muon
 
 
 def _initialize(quantized, zero_stage, mixed_recipes=False):
