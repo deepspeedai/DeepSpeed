@@ -174,11 +174,10 @@ On NPU it uses TorchNPU autograd without a TorchAO dependency. HiFloat8 requires
 BF16 parameters and currently supports ZeRO stages 0–2; quantized checkpoint
 ingestion into ZeRO-3 remains unsupported.
 
-On Ascend NPU, AutoEP generates permutation indices on device when there are
-at least 64 source/expert groups. Smaller groups use the CPU reference path
-because device launch overhead can dominate. The ordering and padding contract
-is identical; this internal choice does not change the AutoEP configuration.
-Other dispatch steps may still synchronize with the host.
+AutoEP builds permutation indices on the host when the token counts are on
+the CPU or the active accelerator cannot run the fused Triton index kernel.
+Otherwise, it uses the fused kernel. Both paths preserve the same expert
+ordering and padding.
 
 **Router outputs and activation checkpointing:**
 

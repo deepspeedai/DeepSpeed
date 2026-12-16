@@ -24,6 +24,7 @@ from typing import Callable
 
 import torch
 
+from deepspeed.accelerator import get_accelerator
 from deepspeed.ops.triton_ops._triton import _TRITON_AVAILABLE, triton, tl
 
 logger = logging.getLogger(__name__)
@@ -47,12 +48,11 @@ TOKEN_GROUP_ALIGN_SIZE_M = 8
  - mxfp8: 32 (scaling block size)
 """
 
-NPU_DEVICE_PERMUTE_MIN_GROUPS = 64
 
-
-def prefer_cpu_permutation_indices(device_type: str, group_count: int) -> bool:
-    """Use host indexing when device launch overhead dominates small NPU groups."""
-    return device_type == "cpu" or (device_type == "npu" and group_count < NPU_DEVICE_PERMUTE_MIN_GROUPS)
+def permutation_indices_supported(device_type: str) -> bool:
+    """Whether the active accelerator can execute the fused index kernel on this device."""
+    accelerator = get_accelerator()
+    return (_TRITON_AVAILABLE and device_type == accelerator.device_name() and accelerator.is_triton_supported())
 
 
 # ---------------------------------------------------------------------------
@@ -119,24 +119,15 @@ def fill_indices_wrapper(
     max_blocks: int = 1024,
 ) -> torch.Tensor:
     """Fill permutation indices with the available device implementation."""
-    if tokens_per_expert_group.device.type == "npu":
-        return fill_indices_torch(
-            tokens_per_expert_group,
-            start_index_values,
-            write_offsets,
-            experts_per_rank,
-            num_ranks,
-            max_len,
-        )
-    if not _TRITON_AVAILABLE:
+    if not permutation_indices_supported(tokens_per_expert_group.device.type):
         return fill_indices_cpu(
-            tokens_per_expert_group,
-            start_index_values,
-            write_offsets,
+            tokens_per_expert_group.cpu(),
+            start_index_values.cpu(),
+            write_offsets.cpu(),
             experts_per_rank,
             num_ranks,
             max_len,
-        )
+        ).to(tokens_per_expert_group.device)
 
     permuted_indices = torch.full((max_len, ), -1, dtype=torch.int32, device=tokens_per_expert_group.device)
 
@@ -169,51 +160,17 @@ def fill_indices_cpu(
     max_len: int,
 ) -> torch.Tensor:
     """Pure-PyTorch CPU reference for filling permutation indices."""
-    permuted_indices = torch.full(
-        (max_len, ),
-        -1,
-        dtype=torch.int32,
-    )
-    for e in range(experts_per_rank):
-        write_start = write_offsets[e].item()
-        for r in range(num_ranks):
-            i = r * experts_per_rank + e
-            start_index = start_index_values[i].item()
-            length = tokens_per_expert_group[i].item()
-            if length > 0:
-                end_idx = min(write_start + length, max_len)
-                permuted_indices[write_start:end_idx] = torch.arange(
-                    start_index,
-                    start_index + (end_idx - write_start),
-                    dtype=torch.int32,
-                )
-            write_start += length
-    return permuted_indices
-
-
-def fill_indices_torch(
-    tokens_per_expert_group: torch.Tensor,
-    start_index_values: torch.Tensor,
-    write_offsets: torch.Tensor,
-    experts_per_rank: int,
-    num_ranks: int,
-    max_len: int,
-) -> torch.Tensor:
-    """Build the padded permutation without host counts; AutoEP supplies ``max_len >= token count``."""
     counts = tokens_per_expert_group.to(torch.int64)
     source_ends = start_index_values + counts
-    source_prefix = (counts.view(num_ranks, experts_per_rank).cumsum(0) -
-                     counts.view(num_ranks, experts_per_rank)).reshape(-1)
-    source_rows = torch.arange(max_len, device=counts.device, dtype=torch.int64)
-    valid = source_rows < source_ends[-1]
-    group_ids = torch.searchsorted(source_ends, source_rows, right=True).clamp_max(counts.numel() - 1)
-    expert_ids = group_ids.remainder(experts_per_rank)
-    destinations = (write_offsets[expert_ids] + source_prefix[group_ids] + source_rows - start_index_values[group_ids])
-    # Extra slot absorbs all rows beyond the real token count; it is discarded.
-    destinations = torch.where(valid, destinations, max_len).to(torch.int64)
-    result = torch.full((max_len + 1, ), -1, dtype=torch.int32, device=counts.device)
-    result.scatter_(0, destinations, source_rows.to(torch.int32))
-    return result[:-1]
+    source_prefix = counts.view(num_ranks, experts_per_rank).cumsum(0) - counts.view(num_ranks, experts_per_rank)
+    rows = torch.arange(int(source_ends[-1].item()), dtype=torch.int64)
+    # Search past empty groups while retaining source-rank order within each expert.
+    groups = torch.searchsorted(source_ends, rows, right=True)
+    experts = groups.remainder(experts_per_rank)
+    destinations = write_offsets[experts] + source_prefix.reshape(-1)[groups] + rows - start_index_values[groups]
+    permuted_indices = torch.full((max_len, ), -1, dtype=torch.int32)
+    permuted_indices[destinations] = rows.to(torch.int32)
+    return permuted_indices
 
 
 # ===================================================================
@@ -246,6 +203,9 @@ def generate_permute_indices(
             - m_sizes: Aligned token counts per expert.
             - m_offsets: Cumulative sum of m_sizes.
     """
+    if use_cpu:
+        tokens_per_expert_group = tokens_per_expert_group.cpu()
+
     # Prefix sum for start indices
     start_index_values = (torch.cumsum(tokens_per_expert_group, 0) - tokens_per_expert_group)
 

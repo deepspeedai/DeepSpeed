@@ -41,35 +41,22 @@ def _grads(function, inputs, upstream):
     return output.detach(), grad
 
 
-@pytest.mark.parametrize("rows_by_source", [
-    [[0, 0], [0, 0]],
-    [[3, 0, 2], [1, 4, 0]],
-    [[0, 5, 0, 1], [7, 0, 0, 0]],
+@pytest.mark.parametrize("counts,expert_rows", [
+    ([2, 1, 1, 0], [[0, 1, 3], [2]]),
+    ([0, 2, 3, 0], [[2, 3, 4], [0, 1]]),
+    ([1, 2, 0, 1], [[0], [1, 2, 3]]),
+    ([0, 0, 0, 0], [[], []]),
 ])
-def test_torch_indexer_matches_cpu_reference(rows_by_source):
-    counts = torch.tensor(rows_by_source, dtype=torch.int32)
-    ranks, experts = counts.shape
-    flat = counts.flatten()
-    starts = flat.cumsum(0) - flat
-    alignment = ep_kernels.TOKEN_GROUP_ALIGN_SIZE_M
-    sizes = ((counts.sum(0).clamp_min(alignment) + alignment - 1) // alignment) * alignment
-    write_offsets = sizes.cumsum(0) - sizes
-    max_len = int(flat.sum()) + experts * alignment + alignment
-    expected = ep_kernels.fill_indices_cpu(flat, starts, write_offsets, experts, ranks, max_len)
-    actual = ep_kernels.fill_indices_torch(flat, starts, write_offsets, experts, ranks, max_len)
+def test_host_indexer_works_when_an_accelerator_backend_is_active(counts, expert_rows):
+    # CPU counts must not be passed to a Triton kernel just because its GPU driver is active.
+    counts = torch.tensor(counts, dtype=torch.int32)
+    starts = counts.cumsum(0) - counts
+    write_offsets = torch.tensor([0, 8])
+    actual = ep_kernels.fill_indices_wrapper(counts, starts, write_offsets, 2, 2, 16)
+    expected = torch.full((16, ), -1, dtype=torch.int32)
+    for offset, rows in zip((0, 8), expert_rows):
+        expected[offset:offset + len(rows)] = torch.tensor(rows, dtype=torch.int32)
     assert torch.equal(actual, expected)
-
-
-@pytest.mark.parametrize("device_type,groups,expected", [
-    ("cpu", 256, True),
-    ("cuda", 256, False),
-    ("npu", 32, True),
-    ("npu", 48, True),
-    ("npu", 64, False),
-    ("npu", 256, False),
-])
-def test_permutation_index_backend_keeps_small_npu_groups_on_cpu(device_type, groups, expected):
-    assert ep_kernels.prefer_cpu_permutation_indices(device_type, groups) is expected
 
 
 @pytest.mark.skipif(get_accelerator().device_name() != "npu", reason="requires NPU kernels")
