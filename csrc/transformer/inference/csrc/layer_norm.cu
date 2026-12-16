@@ -205,7 +205,6 @@ need to be fused into compute-bound producer operations.
 
 Args:
     output: buffer for output data
-    res_output: output of residual addition
     vals: buffer for input data
     residual: residual data
     bias: bias of of input data
@@ -213,13 +212,9 @@ Args:
     beta: bias for normalization
     epsilon: numeric stability
     elems_per_row: number of elements each block will normalize
-Template arg:
-    StoreResidual: controls whether the residual calculation is stored
-        or not. When set to false, the input `res_output` is unused.
 */
-template <typename T, int unRoll, int threadsPerGroup, int maxThreads, bool preLnResidual>
+template <typename T, int unRoll, int threadsPerGroup, int maxThreads>
 __global__ void fused_residual_ln(T* output,
-                                  T* res_output,
                                   const T* vals,
                                   const T* residual,
                                   const T* bias,
@@ -274,11 +269,6 @@ __global__ void fused_residual_ln(T* output,
             sum = reduce::element<rop::Add>(sum, vals_up_cast);
             iteration_buffer[j] = conversion::to<T>(vals_up_cast);
         }
-
-        if (preLnResidual && (thread_offset + i * stride < elems_per_row)) {
-            mem_access::store_global<ln::granularity>(res_output + base_offset + i * stride,
-                                                      iteration_buffer);
-        }
     }
 
     reduce::partitioned_block<rop::Add, threadsPerGroup>(tb, warp, sum);
@@ -330,10 +320,9 @@ __global__ void fused_residual_ln(T* output,
 }
 
 // TODO(cmikeh2): There's a bunch of redundancy here that needs to be removed/simplified.
-#define LAUNCH_FUSED_RES_LN(unRollFactor, threadsPerGroup, maxThreads)     \
-    fused_residual_ln<T, unRollFactor, threadsPerGroup, maxThreads, false> \
-        <<<grid, block, 0, stream>>>(                                      \
-            output, nullptr, vals, residual, bias, gamma, beta, epsilon, elems_per_row);
+#define LAUNCH_FUSED_RES_LN(unRollFactor, threadsPerGroup, maxThreads)                           \
+    fused_residual_ln<T, unRollFactor, threadsPerGroup, maxThreads><<<grid, block, 0, stream>>>( \
+        output, vals, residual, bias, gamma, beta, epsilon, elems_per_row);
 
 template <typename T>
 void launch_fused_residual_ln(T* output,
