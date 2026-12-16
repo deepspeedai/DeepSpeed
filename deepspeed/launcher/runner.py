@@ -447,7 +447,7 @@ def main(args=None):
 
     # respect VISIBLE_DEVICES for a single node and no explicit resource filters
     visible_devices_envs = get_accelerator().visible_devices_envs()
-    visible_devices_env = next((env for env in visible_devices_envs if os.environ.get(env, "")),
+    visible_devices_env = next((env for env in visible_devices_envs if env in os.environ),
                                visible_devices_envs[0])
     visible_devices = os.environ.get(visible_devices_env, "")
     if not resource_pool and len(visible_devices):
