@@ -494,7 +494,8 @@ class TestInjectionInvariants:
 
         torch.manual_seed(42)
         linear_layer = Qwen3_5MoeAttention(cfg, layer_idx=0).bfloat16()
-        full_layer = Qwen3_5MoeAttention(cfg, layer_idx=1).bfloat16()
+        device = DEV if GPU_AVAILABLE else "cpu"
+        full_layer = Qwen3_5MoeAttention(cfg, layer_idx=1).to(device=device, dtype=torch.bfloat16)
 
         # 1. Validator checks
         assert not _validate_qwen3_5_decode_attention(linear_layer), "linear_attention must be rejected"
@@ -543,12 +544,12 @@ class TestInjectionInvariants:
                 out.copy_(attn_out.to(out.dtype))
 
         model = torch.nn.Sequential(linear_layer, full_layer)
-        write_pos = torch.zeros(1, dtype=torch.int32)
+        write_pos = torch.zeros(1, dtype=torch.int32, device=device)
         op = RecordingDecodeAttnOp()
 
-        rotary = Qwen3_5MoeTextRotaryEmbedding(config=cfg)
-        pos_all = torch.arange(1024)[None, None, :].expand(3, 1, -1)
-        dummy_x = torch.zeros(1, 1024, 256)
+        rotary = Qwen3_5MoeTextRotaryEmbedding(config=cfg).to(device)
+        pos_all = torch.arange(1024, device=device)[None, None, :].expand(3, 1, -1)
+        dummy_x = torch.zeros(1, 1024, 256, device=device)
         cos_all, sin_all = rotary(dummy_x, position_ids=pos_all)
         cos_table = cos_all[0]
         sin_table = sin_all[0]
@@ -578,24 +579,39 @@ class TestInjectionInvariants:
                     self.v = torch.cat([self.v, value_states], dim=2)
                 return self.k, self.v
 
-        hidden_states = torch.randn(1, 1, 256, dtype=torch.bfloat16)
-        pos_step = torch.zeros(3, 1, 1, dtype=torch.long)
+        hidden_states = torch.randn(1, 1, 256, dtype=torch.bfloat16, device=device)
+        pos_step = torch.zeros(3, 1, 1, dtype=torch.long, device=device)
         cos_step, sin_step = rotary(hidden_states, position_ids=pos_step)
 
         cache_patched = SimpleCache(write_pos)
         cache_native = SimpleCache(write_pos)
 
-        out_patched, _ = full_layer(hidden_states,
-                                    position_embeddings=(cos_step, sin_step),
-                                    attention_mask=None,
-                                    past_key_values=cache_patched)
-        out_native, _ = ref_full_layer(hidden_states,
-                                       position_embeddings=(cos_step, sin_step),
-                                       attention_mask=None,
-                                       past_key_values=cache_native)
+        with torch.no_grad():
+            out_patched, _ = full_layer(hidden_states, (cos_step, sin_step), None, cache_patched)
+            out_native, _ = ref_full_layer(hidden_states, (cos_step, sin_step), None, cache_native)
 
         assert op.called, "decode_attn must be invoked by patched layer"
         torch.testing.assert_close(out_patched.float(), out_native.float(), atol=1e-2, rtol=1e-2)
+
+        # A second token gives Q and K nonzero gradients. Reuse the rollout caches with grad enabled.
+        op.called = False
+        write_pos.fill_(1)
+        pos_step.fill_(1)
+        pe = rotary(hidden_states, position_ids=pos_step)
+        x = torch.randn_like(hidden_states, requires_grad=True)
+        x_ref = x.detach().clone().requires_grad_()
+        actual, _ = full_layer(x, pe, None, cache_patched)
+        expected, _ = ref_full_layer(x_ref, pe, None, cache_native)
+        assert not op.called
+        torch.testing.assert_close(actual, expected)
+        grad = torch.randn_like(expected)
+        actual.backward(grad)
+        expected.backward(grad)
+        torch.testing.assert_close(x.grad, x_ref.grad)
+        for name, weight in full_layer.named_parameters():
+            reference = ref_full_layer.get_parameter(name)
+            assert reference.grad is not None
+            torch.testing.assert_close(weight.grad, reference.grad)
 
     def test_install_decode_attention_qwen3_5_moe_decoder_cache_kwarg(self):
         """Regression test: decoding a cached token through the full Qwen3_5MoeForCausalLM
@@ -1051,7 +1067,7 @@ class TestLmHeadSplitsOverTheTensorParallelGroup(DistributedTest):
         assert torch.equal(logits, torch.nn.functional.linear(hidden, model.lm_head.weight))
         assert model.lm_head._ki_tp_group is None
 
-    def test_tensor_parallel_head_gathers_over_the_model_group(self):
+    def _tp_model(self):
         from deepspeed.module_inject.layers import LinearAllreduce
 
         class RowParallel(LinearAllreduce):
@@ -1063,14 +1079,45 @@ class TestLmHeadSplitsOverTheTensorParallelGroup(DistributedTest):
         group = dist.new_group(ranks=[0, 1])
         model = self._head()
         model.o_proj = RowParallel(group)
-        self._install(model)
-        hidden = torch.randn(2, 1, 32, dtype=torch.bfloat16, generator=torch.Generator().manual_seed(1))
+        return model.to(get_accelerator().current_device_name()), group
 
+    def test_tensor_parallel_head_gathers_over_the_model_group(self):
+        from types import SimpleNamespace
+        from deepspeed.module_inject.segment_ki import install_lm_head
+
+        model, group = self._tp_model()
+        widths = []
+
+        def grouped_linear(x, weights, glu):
+            widths.append(weights[0].shape[0])
+            return ref_grouped_linear(x, weights, glu)
+
+        assert install_lm_head(model, SimpleNamespace(grouped_linear=grouped_linear)) == 1
+        weight = model.lm_head.weight
         with torch.no_grad():
-            logits = model.lm_head(hidden)
-
-        assert torch.equal(logits, torch.nn.functional.linear(hidden, model.lm_head.weight))
+            for batch in (2, 16):
+                hidden = torch.randn(batch, 1, 32, dtype=weight.dtype, device=weight.device)
+                logits = model.lm_head(hidden)
+                torch.testing.assert_close(logits, torch.nn.functional.linear(hidden, weight))
+        assert widths == [weight.shape[0] // dist.get_world_size(group)]
         assert model.lm_head._ki_tp_group is group
+
+    def test_tensor_parallel_head_preserves_gradients(self):
+        import copy
+        model, _ = self._tp_model()
+        reference = copy.deepcopy(model.lm_head)
+        self._install(model)
+        weight = model.lm_head.weight
+        hidden = torch.randn(2, 1, 32, device=weight.device, dtype=weight.dtype, requires_grad=True)
+        hidden_ref = hidden.detach().clone().requires_grad_()
+        logits = model.lm_head(hidden)
+        expected = reference(hidden_ref)
+        torch.testing.assert_close(logits, expected)
+        grad = torch.randn_like(expected)
+        logits.backward(grad)
+        expected.backward(grad)
+        torch.testing.assert_close(hidden.grad, hidden_ref.grad)
+        torch.testing.assert_close(weight.grad, reference.weight.grad)
 
 
 # ---------------------------------------------------------------------------
