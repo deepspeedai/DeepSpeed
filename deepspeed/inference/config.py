@@ -90,7 +90,11 @@ class BaseQuantConfig(DeepSpeedConfigModel):
 class WeightQuantConfig(BaseQuantConfig):
     enabled: bool = True
     quantized_initialization: Dict = {}
-    post_init_quant: Dict = {}
+    post_init_quant: Dict = Field({},
+                                  json_schema_extra={
+                                      "deprecated": True,
+                                      "deprecated_msg": "It has no effect, use quantized_initialization instead"
+                                  })
 
 
 class ActivationQuantConfig(BaseQuantConfig):
