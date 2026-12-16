@@ -75,18 +75,19 @@ def _fwd_kernel(
     # don't work as expected with `exp` in the loop
     qk_scale = sm_scale * 1.44269504
     # load q: it will stay in SRAM throughout
-    q = tl.load(Q_block_ptr)
+    q = tl.load(Q_block_ptr, boundary_check=(0, ), padding_option="zero")
     q = (q * qk_scale).to(tl.float16)
     # loop over k, v and update accumulator
     lo = 0
     hi = N_CTX
     for start_n in range(lo, hi, BLOCK_N):
         # -- load k, v --
-        k = tl.load(K_block_ptr)
-        v = tl.load(V_block_ptr)
+        k = tl.load(K_block_ptr, boundary_check=(1, ), padding_option="zero")
+        v = tl.load(V_block_ptr, boundary_check=(0, ), padding_option="zero")
         # -- compute qk ---
         qk = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
         qk += tl.dot(q, k)
+        qk = tl.where((start_n + offs_n)[None, :] < N_CTX, qk, float("-inf"))
         # -- compute scaling constant ---
         m_i_new = tl.maximum(m_i, tl.max(qk, 1))
         alpha = tl.math.exp2(m_i - m_i_new)
@@ -110,7 +111,7 @@ def _fwd_kernel(
                                     offsets=(start_m * BLOCK_M, 0),
                                     block_shape=(BLOCK_M, BLOCK_DMODEL),
                                     order=(1, 0))
-    tl.store(O_block_ptr, acc.to(tl.float16))
+    tl.store(O_block_ptr, acc.to(tl.float16), boundary_check=(0, ))
 
 
 class triton_flash_attn(torch.nn.Module):

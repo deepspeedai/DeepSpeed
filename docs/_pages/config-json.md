@@ -432,6 +432,7 @@ Enabling and configuring ZeRO memory optimizations
     "zero_hpz_partition_size": 1,
     "zero_quantized_weights": [true|false],
     "zero_quantized_gradients": [true|false],
+    "zero_quantized_nontrainable_weights": [true|false],
     "log_trace_cache_warnings": [true|false],
     }
 ```
@@ -584,7 +585,7 @@ Most users can leave `sub_group_size` at its default value when not using NVMe o
 
 | Description                                                                                                                         | Default |
 | ----------------------------------------------------------------------------------------------------------------------------------- | ------- |
-| Number of ranks in hiearchical partitioning ZeRO (hpZ) secondary tensor group of ZeRO++, default is 1 meaning no hpZ, ideal is number of ranks (gpus) per node. | `1`   |
+| Number of ranks in hierarchical partitioning ZeRO (hpZ) secondary tensor group of ZeRO++, default is 1 meaning no hpZ, ideal is number of ranks (gpus) per node. | `1`   |
 
 ***zero_quantized_weights***: [boolean]
 
@@ -597,6 +598,12 @@ Most users can leave `sub_group_size` at its default value when not using NVMe o
 | Description                                                                                                                         | Default |
 | ----------------------------------------------------------------------------------------------------------------------------------- | ------- |
 |Boolean indicating whether to enable communication efficient quantized gradients of ZeRO++. | `False`   |
+
+***zero_quantized_nontrainable_weights***: [boolean]
+
+| Description                                                                                                                         | Default |
+| ----------------------------------------------------------------------------------------------------------------------------------- | ------- |
+|Boolean indicating whether to keep the frozen (non-trainable) weights of a ZeRO-3 model in quantized storage. Requires an fp16 model. | `False`   |
 
 <i>**log_trace_cache_warnings**</i>: [boolean]
 
@@ -664,6 +671,8 @@ Note that if the value of "device" is not specified or not supported, an asserti
 | Description                                                                                | Default |
 | ------------------------------------------------------------------------------------------ | ------- |
 | Number of parameter elements to maintain in CPU memory when offloading to NVMe is enabled. | 1e9     |
+
+Applies to ZeRO-3 training when `offload_param.device` is set to `nvme`.
 
 ### Optimizer offloading
 Enabling and configuring ZeRO optimization of offloading optimizer computation to CPU and state to CPU/NVMe. CPU offloading is available with ZeRO stage 1, 2, 3. NVMe offloading is available only with ZeRO stage 3.
@@ -809,7 +818,7 @@ Configuring the asynchronous I/O module for offloading parameter and optimizer s
   "aio": {
     "block_size": 1048576,
     "queue_depth": 8,
-    "thread_count": 1,
+    "intra_op_parallelism": 1,
     "single_submit": false,
     "overlap_events": true
   }
@@ -826,7 +835,7 @@ Configuring the asynchronous I/O module for offloading parameter and optimizer s
 | ---------------- | ------- |
 | I/O queue depth. | 8       |
 
-***thread_count***: [integer]
+***intra_op_parallelism***: [integer]
 
 | Description                                                               | Default |
 | ------------------------------------------------------------------------- | ------- |
@@ -1106,7 +1115,7 @@ smoke coverage used for this AutoEP surface produced the following version gates
 
 | Description                                                                                                    | Default  |
 | -------------------------------------------------------------------------------------------------------------- | -------- |
-| How the DeepEP route applies one FP32 routing weight to each received row at the existing `score_apply` boundary. `"auto"` resolves to `"eager"`, preserving `(rows.float() * weights).to(rows.dtype)`. `"fused"` is experimental and uses a separate Triton pointwise operator for that per-row product only; it does not perform the top-k reduction or move the BF16/FP16 rounding point. It requires `comm_backend="deepep"`, `autoep_size > 1`, CUDA, Triton, contiguous bfloat16/float16 rows shaped `[N, H]`, and contiguous FP32 weights shaped `[N, 1]` on the same device; DeepEP dispatch currently supports BF16 rows only. Fused weight gradients can differ from eager due to FP32 summation order. Unsupported configurations fail rather than falling back. | `"auto"` |
+| How the DeepEP route applies one FP32 routing weight to each received row at the existing `score_apply` boundary. `"auto"` resolves to `"eager"`, preserving `(rows.float() * weights).to(rows.dtype)`. `"fused"` is experimental and uses a separate Triton pointwise operator for that per-row product only; it does not perform the top-k reduction or move the BF16/FP16 rounding point. It requires `comm_backend="deepep"`, `autoep_size > 1`, CUDA, Triton, contiguous bfloat16/float16 rows shaped `[N, H]`, and contiguous FP32 weights shaped `[N, 1]` on the same device; DeepEP dispatch currently supports BF16 rows only. Fused weight gradients can differ from eager due to FP32 summation order. `"activation"` is experimental and applies the weight in FP32 inside the expert activation before the bias-free linear down projection, rounding to the projection dtype once. This is the same mathematical function as post-expert weighting, but changes evaluation order and intermediate rounding; bitwise equality is not guaranteed. Separate/fused gate+up and backward overlap are composable; only parameter gradients are deferred, not the FP32 router-weight gradient. Weighted Triton kernels are first-order only (`create_graph=True` raises). Requires a resolved `score_apply="post"`, `comm_backend="deepep"` and `autoep_size > 1`; overlap's restrictions also apply when enabled. Unsupported configurations or weight metadata fail explicitly. | `"auto"` |
 
 ***gate_up_impl***: [string]
 
@@ -1843,6 +1852,7 @@ Example of <i>**comms_logger**</i> configuration for logging specific operations
 "checkpoint": {
     "tag_validation"="Warn",
     "load_universal"=false,
+    "universal_skip_expert_fp32"=true,
     "use_node_local_storage"=false,
     "parallel_write":{
         "pipeline_stage": false
@@ -1862,6 +1872,12 @@ Example of <i>**comms_logger**</i> configuration for logging specific operations
 | -------------------------------------- | ------- |
 | Load the latest checkpoint for all.    | `false` |
 
+<i>**universal_skip_expert_fp32**</i>: [boolean]
+
+| Description | Default |
+| ----------- | ------- |
+| Read by `ds_to_universal` from the `ds_config` saved in the checkpoint it converts. For AutoEP models, the conversion consolidates the fp32 copy of every expert weight from the optimizer states, so it does not also write the fp32 copy of the expert stack held in the model-states file, which would be overwritten. Set to `false` to write it anyway. | `true` |
+
 <i>**use_node_local_storage**</i>: [boolean]
 
 | Description                                                                                                                                                               | Default |
@@ -1873,6 +1889,34 @@ Example of <i>**comms_logger**</i> configuration for logging specific operations
 | Description                                                   | Default |
 | ------------------------------------------------------------- | ------- |
 | Use pipeline stages to parallelize the writing of checkpoints.| `false` |
+
+<i>**writer**</i>: [dictionary]
+
+Selects how checkpoint files are written. Without a `writer` entry, checkpoints are written with `torch.save`.
+
+```json
+"checkpoint": {
+    "writer": {
+        "type": "FAST",
+        "io_buffer_size": 268435456,
+        "io_buffer_double": true,
+        "show_statistics": false
+    }
+}
+```
+
+| Option | Description | Default |
+| ------ | ----------- | ------- |
+| `type` | `FAST` writes through a pinned host buffer with DeepNVMe, `PYTHON` through Python file I/O, and `MOCK` writes nothing (for benchmarking). | `FAST` |
+| `io_buffer_size` | Size in bytes of the pinned buffer the `FAST` writer stages data in. Two halves are used, one filled while the other is written. | 256 MiB |
+| `io_buffer_double` | Use double buffering with the `FAST` writer. | `true` |
+| `show_statistics` | Print the writer's I/O statistics when a file is closed. | `false` |
+| `data_parallel` | Chooses the ranks that write checkpoint files: every data-parallel rank (`replica`), or one rank per socket (`socket`) or per machine (`machine`). Each writer saves the complete file under a name of its own. When unset, data-parallel rank 0 writes the model states (and the expert states of its expert-data-parallel group), and with ZeRO stages 1 and 2 every rank also writes its own ZeRO state. | unset |
+| `io_multiplier` | Multiplies the `<number of writers>` in the names of `FAST` files; it does not change which ranks write. | 1 |
+
+With ZeRO stages 0 to 2, the `FAST` writer names every file `<file>-<writer>.<number of writers>`, whether or not `data_parallel` is set: `<writer>` is the writer's index and `<number of writers>` is the number of writers `data_parallel` selects (1 when it is unset) times `io_multiplier`. With ZeRO stage 3 the names are unchanged. DeepSpeed's checkpoint-name lookup only matches file names that end in `.pt`, so `load_checkpoint` does not find the files written with ZeRO stages 0 to 2; load them by name.
+
+With the `FAST` writer every file is an ordinary `torch.save` checkpoint: for the default zip format it is byte-identical to `torch.save(obj, file)` and loads with `torch.load`. The speedup, which comes from computing checksums on a thread pool and overlapping them with DeepNVMe writes, needs stock PyTorch with `torch.serialization.skip_data` and the `async_io` op, and a pinned host buffer. The legacy format (`"checkpoint_serialization": false`), a GDS device buffer, and any object or PyTorch version that fails DeepSpeed's check of the zip layout, are written through a plain stream without the speedup.
 
 ### AutoSP options
 
