@@ -1275,6 +1275,82 @@ def test_continuous_graph_matches_pretrained_model_when_enabled():
     assert capture_count[0] == 1
 
 
+def test_graph_signature_distinguishes_recycled_segki_storage():
+    from deepspeed.module_inject.segment_ki import _register_refresh
+
+    module = torch.nn.Linear(2, 2, bias=False)
+    module.config = PretrainedConfig()
+    rollout = _rollout(module, use_graph_capture=False)
+    # Another rollout can install kernels that read derived weights.
+    _register_refresh(module, lambda _: None)
+    memory = bytearray(16)
+
+    def weight():
+        # Separate storage owners over the same bytes simulate allocator reuse.
+        return torch.frombuffer(memory, dtype=torch.float32).view(2, 2)
+
+    def signature():
+        return rollout._graph_signature(module, 1, 8, torch.device("cpu"), torch.float32)
+
+    module.weight.data = weight()
+    original = signature()
+    address = module.weight.data_ptr()
+    module.weight.data = module.weight.detach().view_as(module.weight)
+    assert signature() == original
+    module.weight.data = weight()
+    assert module.weight.data_ptr() == address
+    assert signature() != original
+
+
+@pytest.mark.parametrize("continuous", [False, True], ids=["static", "continuous"])
+@torch.no_grad()
+def test_segki_graph_rebind_at_same_address(monkeypatch, continuous):
+    """A new storage owner must not replay an old projection without a weight sync."""
+    accelerator = get_accelerator()
+    if not accelerator.is_available() or accelerator.create_graph() is None or not accelerator.is_bf16_supported():
+        pytest.skip("requires BF16 graph capture")
+    device = torch.device(accelerator.device_name())
+    model = _tiny_llama(device).bfloat16()
+    model.config._attn_implementation = "sdpa"
+    reference = copy.deepcopy(model)
+    request = _random_request(2, 8, device)
+    sampling = SamplingConfig(max_new_tokens=8, temperature=0, continuous_batch_size=2 if continuous else None)
+
+    def eager():
+        return _rollout(reference, use_graph_capture=False).generate(request, sampling).input_ids
+
+    original = eager()
+    for layer in reference.model.layers:
+        layer.mlp.up_proj.weight.neg_()
+    expected = eager()
+    assert not torch.equal(original, expected)
+
+    capture = accelerator.capture_to_graph
+    captures = []
+
+    def record(*args, **kwargs):
+        captures.append(True)
+        return capture(*args, **kwargs)
+
+    monkeypatch.setattr(accelerator, "capture_to_graph", record)
+    rollout = HybridEngineRollout(SimpleNamespace(module=model), SimpleNamespace(pad_token_id=0, eos_token_id=-1),
+                                  HybridEngineRolloutConfig(use_graph_capture=True, use_segki=True))
+    assert torch.equal(rollout.generate(request, sampling).input_ids, original)
+    assert len(captures) == 1
+    for layer in model.model.layers:
+        weight = layer.mlp.up_proj.weight
+        # DLPack wraps the same allocation in a different storage, deterministically.
+        previous = weight.untyped_storage()
+        weight.data = torch.from_dlpack(weight.detach())
+        assert weight.data_ptr() == previous.data_ptr()
+        assert weight.untyped_storage() is not previous
+        weight.neg_()
+
+    for _ in range(2):
+        assert torch.equal(rollout.generate(request, sampling).input_ids, expected)
+        assert len(captures) == 2
+
+
 def _tiny_llama(device):
     from transformers import LlamaConfig, LlamaForCausalLM
 
