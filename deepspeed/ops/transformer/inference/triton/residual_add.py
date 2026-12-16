@@ -73,6 +73,15 @@ def residual_add_bias(hidden_state: torch.Tensor, residual: torch.Tensor, attn_o
     assert attn_bias.shape == final_bias.shape
     assert attn_bias.shape[0] == hidden_state.shape[2]
 
+    # The kernel addresses all five tensors using flat element offsets, so
+    # non-contiguous inputs can silently read wrong elements or out of bounds.
+    # Require contiguous layouts like sibling Triton wrappers (gelu, layer_norm, softmax).
+    assert hidden_state.is_contiguous()
+    assert residual.is_contiguous()
+    assert attn_output.is_contiguous()
+    assert attn_bias.is_contiguous()
+    assert final_bias.is_contiguous()
+
     output = torch.empty_like(hidden_state)
 
     hidden_state_size = output.numel()
