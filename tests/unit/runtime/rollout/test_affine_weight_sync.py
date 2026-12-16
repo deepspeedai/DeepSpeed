@@ -240,6 +240,37 @@ class TestAffineWeightSync(DistributedTest):
         if rank == 2:
             assert torch.all(arena['w'] == 0)
 
+    def test_a_batch_prepared_once_moves_what_sync_moves_at_every_run(self):
+        # A column split on ranks 0-1 into a row split on ranks 2-3, so every target shard reads from both sources.
+        shape = (4, 6)
+        rank = dist.get_rank()
+        device = get_accelerator().current_device_name()
+        source_layout = contiguous_split_map(shape, [3, 3], 1)
+        target_layout = contiguous_split_map(shape, [2, 2], 0)
+        sync = AffineWeightSync({'w': replicated_layout_map(source_layout, [[0, 1]])},
+                                {'w': replicated_layout_map(target_layout, [[2, 3]])}, torch.float32)
+        full = torch.arange(24, dtype=torch.float32, device=device).reshape(shape)
+        sources = {'w': source_layout.extract(full, rank).contiguous()} if rank in (0, 1) else {}
+        arena = WeightArena({'w': (2, 6)}, torch.float32, device) if rank in (2, 3) else None
+        targets = dict(arena.items()) if arena is not None else {}
+
+        prepared = sync.prepare(sync.requests(sources, targets))
+        sent = []
+        for step in range(2):
+            # The trainer updates its shards in place between syncs.
+            if sources:
+                sources['w'] += 100
+            sent.append(_total(prepared.run(sync.requests(sources, targets)).sent_bytes))
+            if arena is not None:
+                assert torch.equal(arena['w'], target_layout.extract(full + 100 * (step + 1), rank - 2))
+        if arena is not None:
+            arena.buffer.zero_()
+        # The same batch as a plain sync: the same bytes cross, and the same values arrive.
+        assert sent == [_total(sync.sync(sources, targets).sent_bytes)] * 2
+        assert sent[0] == full.numel() * full.element_size()
+        if arena is not None:
+            assert torch.equal(arena['w'], target_layout.extract(full + 200, rank - 2))
+
     def test_shards_given_at_each_sync_follow_offload_and_reload(self):
         # reload_states() gives every ZeRO-3 partition new storage. The sync keeps no view of a source between calls,
         # so shards resolved at each call follow the move; plans depend only on the maps.
