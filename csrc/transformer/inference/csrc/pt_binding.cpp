@@ -675,79 +675,6 @@ void ds_layer_norm_internal(T* workspace,
                     InferenceContext::Instance().GetCurrentStream());
 }
 
-#define DISPATCH_LAYER_NORM_RESIDUAL(T_TYPE, C_TYPE)                               \
-    if (input.options().dtype() == torch::T_TYPE) {                                \
-        launch_fused_residual_ln((C_TYPE*)output.data_ptr(),                       \
-                                 (const C_TYPE*)input.data_ptr(),                  \
-                                 (const C_TYPE*)residual.data_ptr(),               \
-                                 (const C_TYPE*)bias.data_ptr(),                   \
-                                 (const C_TYPE*)gamma.data_ptr(),                  \
-                                 (const C_TYPE*)beta.data_ptr(),                   \
-                                 epsilon,                                          \
-                                 rows,                                             \
-                                 elems_per_row,                                    \
-                                 InferenceContext::Instance().GetCurrentStream()); \
-    }
-
-/* Currently only used in unit testing */
-at::Tensor ds_layer_norm_residual(at::Tensor& input,
-                                  at::Tensor& bias,
-                                  at::Tensor& residual,
-                                  at::Tensor& gamma,
-                                  at::Tensor& beta,
-                                  float epsilon)
-{
-    const int rows = input.size(0) * input.size(1);
-    const int elems_per_row = input.size(2);
-    auto output = at::empty_like(input);
-
-    DISPATCH_LAYER_NORM_RESIDUAL(kFloat, float);
-    DISPATCH_LAYER_NORM_RESIDUAL(kHalf, __half);
-#ifdef BF16_AVAILABLE
-    DISPATCH_LAYER_NORM_RESIDUAL(kBFloat16, __nv_bfloat16);
-#endif
-
-    return output;
-}
-
-#define DISPATCH_PRE_LAYER_NORM_RESIDUAL(T_TYPE, C_TYPE)      \
-    if (input.options().dtype() == torch::T_TYPE) {           \
-        launch_fused_residual_ln_store_pre_ln_res(            \
-            (C_TYPE*)norm_output.data_ptr(),                  \
-            (C_TYPE*)res_output.data_ptr(),                   \
-            (const C_TYPE*)input.data_ptr(),                  \
-            (const C_TYPE*)residual.data_ptr(),               \
-            (const C_TYPE*)bias.data_ptr(),                   \
-            (const C_TYPE*)gamma.data_ptr(),                  \
-            (const C_TYPE*)beta.data_ptr(),                   \
-            epsilon,                                          \
-            rows,                                             \
-            elems_per_row,                                    \
-            InferenceContext::Instance().GetCurrentStream()); \
-    }
-
-/* Currently only used in unit testing */
-std::vector<at::Tensor> ds_layer_norm_residual_store_pre_ln_res(at::Tensor& input,
-                                                                at::Tensor& bias,
-                                                                at::Tensor& residual,
-                                                                at::Tensor& gamma,
-                                                                at::Tensor& beta,
-                                                                float epsilon)
-{
-    const int rows = input.size(0) * input.size(1);
-    const int elems_per_row = input.size(2);
-    auto norm_output = at::empty_like(input);
-    auto res_output = at::empty_like(input);
-
-    DISPATCH_PRE_LAYER_NORM_RESIDUAL(kFloat, float);
-    DISPATCH_PRE_LAYER_NORM_RESIDUAL(kHalf, __half);
-#ifdef BF16_AVAILABLE
-    DISPATCH_PRE_LAYER_NORM_RESIDUAL(kBFloat16, __nv_bfloat16);
-#endif
-
-    return {norm_output, res_output};
-}
-
 template <typename T>
 void quantized_gemm(void* output,
                     T* input,
@@ -1903,11 +1830,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     // The following functions handle type dispatching internally
     m.def("gated_activation", &ds_gated_activation, "DeepSpeed Bias GEGLU (CUDA)");
     m.def("layer_norm", &ds_layer_norm, "DeepSpeed layer norm (CUDA)");
-    m.def(
-        "_layer_norm_residual", &ds_layer_norm_residual, "DeepSpeed layer norm + residual (CUDA)");
-    m.def("layer_norm_residual_store_pre_ln_res",
-          &ds_layer_norm_residual_store_pre_ln_res,
-          "DeepSpeed layer norm + store pre Layernorm residual (CUDA)");
     m.def("rms_norm", &ds_rms_norm, "DeepSpeed rms norm (CUDA)");
     m.def("pre_rms_norm", &ds_pre_rms_norm, "DeepSpeed pre rms norm (CUDA)");
     m.def("_vector_add", &_vector_add, "DeepSpeed vector add (CUDA)");
