@@ -622,6 +622,7 @@ def test_npu_aclrt_backend_routes_pin_api(monkeypatch, backend):
     accelerator._aclrt_pins = manager
     template = torch.empty(6, dtype=torch.float32)
 
+    assert accelerator.get_active_pin_manager() is manager
     assert accelerator.pin_memory(template, make_copy=False, match_shape=False) == "pinned"
     assert manager.calls[-1] == ("pin", False, False)
     assert tracked[-1] == template.nbytes
@@ -648,6 +649,7 @@ def test_npu_torch_backend_skips_aclrt_manager(monkeypatch):
     accelerator._aclrt_pins = manager
     accelerator._torch_pin_memory = lambda tensor: "torch-pinned"
 
+    assert accelerator.get_active_pin_manager() is None
     assert accelerator.pin_memory(torch.empty(4)) == "torch-pinned"
     assert manager.calls == []
 
@@ -765,3 +767,29 @@ def test_npu_aclrt_path_keeps_allocation_when_unregister_fails(monkeypatch):
     accelerator.fail_unregister = False
     assert acc.unpin_memory(pinned) is True
     assert allocator.freed == [ptr]
+
+
+def test_npu_active_pin_manager_ignores_legacy_pin_memory_op(monkeypatch):
+    import deepspeed.ops.op_builder as op_builder
+    import deepspeed.utils.pin_memory as pin_memory_util
+
+    class _FailingBuilder:
+
+        def load(self):
+            raise RuntimeError("legacy pin_memory op unavailable")
+
+    monkeypatch.setattr(op_builder, "PinMemoryBuilder", _FailingBuilder)
+    monkeypatch.setattr(pin_memory_util, "_shared_native_pins", None)
+    monkeypatch.setenv("DS_PIN_MEMORY_BACKEND", "native")
+    monkeypatch.setenv("DS_PIN_MEMORY_REGISTER_DEVICE", "1")
+    allocator = _FakeAclHostAllocator()
+    accelerator = _AclrtAccelerator(alignment=4096)
+    monkeypatch.setattr(npu_accelerator, "_acl_host_alloc_funcs", lambda: (allocator.malloc_host, allocator.free_host))
+    monkeypatch.setattr("deepspeed.accelerator.get_accelerator", lambda: accelerator)
+    acc = NPU_Accelerator.__new__(NPU_Accelerator)
+
+    pinned = acc.pin_memory(torch.arange(8, dtype=torch.float32))
+    assert acc.is_pinned(pinned)
+    assert acc.unpin_memory(pinned) is True
+    with pytest.raises(RuntimeError, match="pin_memory op"):
+        pin_memory_util.get_active_native_pinned_memory()

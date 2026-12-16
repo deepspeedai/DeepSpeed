@@ -82,6 +82,10 @@ class _AclrtHostAllocHandle(object):
         nbytes = numel * example.element_size()
         if nbytes == 0:
             return torch.empty(0, dtype=example.dtype)
+        if hasattr(torch, "npu") and torch.npu.is_available():
+            # aclrtMallocHost requires an initialized runtime context; querying
+            # the current device lazily initializes it like other torch.npu calls.
+            torch.npu.current_device()
         ptr = ctypes.c_void_p()
         rc = self._malloc_host(ctypes.byref(ptr), nbytes)
         if rc != ACL_SUCCESS or not ptr.value:
@@ -262,6 +266,13 @@ class NPU_Accelerator(DeepSpeedAccelerator):
             pins._device_registered = set()
             self._aclrt_pins = pins
         return pins
+
+    def get_active_pin_manager(self):
+        # Expose the manager this accelerator actually uses so tests do not
+        # inspect the generic process-wide manager (which the NPU path bypasses).
+        if self._use_aclrt_mapped_pin():
+            return self._get_aclrt_pins()
+        return None
 
     def pin_memory(self, tensor, make_copy=True, match_shape=True):
         if self._use_aclrt_mapped_pin():
