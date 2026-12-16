@@ -17,8 +17,8 @@ on the expert MLP hot path.
 share the same shape and dtype. All math is accumulated in float32 for numerical
 stability and cast back to the input dtype on store.
 
-When Triton is unavailable the public :func:`swiglu` falls back to the eager
-PyTorch expression so callers on non-Triton builds keep working unchanged.
+The public wrappers use eager PyTorch unless the active accelerator supports
+these Triton kernels and the input is on that accelerator.
 
 :func:`swiglu_weighted` also scales each row by one FP32 weight inside the same
 kernel, ``h = silu(gate) * up * weight``, with one rounding to the input dtype.
@@ -35,7 +35,17 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
+from deepspeed.accelerator import get_accelerator
 from deepspeed.ops.triton_ops._triton import _TRITON_AVAILABLE, triton, tl
+
+
+def _use_triton(tensor: torch.Tensor) -> bool:
+    # An active Triton driver does not imply support for these kernels or for host tensors.
+    if not _TRITON_AVAILABLE:
+        return False
+    accelerator = get_accelerator()
+    return accelerator.triton_swiglu_device_guard is not None and tensor.device.type == accelerator.device_name()
+
 
 if _TRITON_AVAILABLE:
 
@@ -93,7 +103,8 @@ if _TRITON_AVAILABLE:
             n_elements = gate.numel()
             if n_elements > 0:
                 grid = (triton.cdiv(n_elements, _BLOCK_SIZE), )
-                _swiglu_fwd_kernel[grid](gate, up, out, n_elements, BLOCK_SIZE=_BLOCK_SIZE, num_warps=_NUM_WARPS)
+                with get_accelerator().triton_swiglu_device_guard(gate.device):
+                    _swiglu_fwd_kernel[grid](gate, up, out, n_elements, BLOCK_SIZE=_BLOCK_SIZE, num_warps=_NUM_WARPS)
 
             ctx.save_for_backward(gate, up)
             return out
@@ -112,7 +123,7 @@ if _TRITON_AVAILABLE:
         n_elements = gate.numel()
         if n_elements > 0:
             grid = (triton.cdiv(n_elements, _BLOCK_SIZE), )
-            with torch.cuda.device(gate.device):  #ignore-cuda
+            with get_accelerator().triton_swiglu_device_guard(gate.device):
                 _swiglu_bwd_kernel[grid](grad_out,
                                          gate,
                                          up,
@@ -173,7 +184,7 @@ if _TRITON_AVAILABLE:
             if n_elements > 0:
                 grid = (triton.cdiv(n_elements, _BLOCK_SIZE), )
                 # Triton uses the current device and stream, which may differ from the input tensor's device.
-                with torch.cuda.device(gate_up.device):  #ignore-cuda
+                with get_accelerator().triton_swiglu_device_guard(gate_up.device):
                     _swiglu_packed_fwd_kernel[grid](gate_up,
                                                     out,
                                                     n_elements,
@@ -200,7 +211,7 @@ if _TRITON_AVAILABLE:
         n_elements = grad_out.numel()
         if n_elements > 0:
             grid = (triton.cdiv(n_elements, _BLOCK_SIZE), )
-            with torch.cuda.device(gate_up.device):  #ignore-cuda
+            with get_accelerator().triton_swiglu_device_guard(gate_up.device):
                 _swiglu_packed_bwd_kernel[grid](grad_out,
                                                 gate_up,
                                                 grad_gate_up,
@@ -260,7 +271,7 @@ if _TRITON_AVAILABLE:
         n_elements = gate.numel()
         if n_elements > 0:
             grid = (triton.cdiv(n_elements, _BLOCK_SIZE), )
-            with torch.cuda.device(gate.device):  #ignore-cuda
+            with get_accelerator().triton_swiglu_device_guard(gate.device):
                 _swiglu_weighted_fwd_kernel[grid](gate,
                                                   up,
                                                   weights,
@@ -279,7 +290,7 @@ if _TRITON_AVAILABLE:
         n_rows, n_cols = gate.shape
         if n_rows > 0 and n_cols > 0:
             block = min(triton.next_power_of_2(n_cols), _BLOCK_SIZE)
-            with torch.cuda.device(gate.device):  #ignore-cuda
+            with get_accelerator().triton_swiglu_device_guard(gate.device):
                 _swiglu_weighted_bwd_kernel[(n_rows, )](grad_out,
                                                         gate,
                                                         up,
@@ -342,7 +353,7 @@ def swiglu(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
     Returns:
         Tensor of the same shape and dtype as ``gate`` holding ``silu(gate) * up``.
 
-    Falls back to the eager PyTorch expression when Triton is unavailable.
+    Uses eager PyTorch when the fused kernel is unavailable for these inputs.
     """
     if gate.shape != up.shape:
         raise ValueError(f"swiglu expects gate and up to have the same shape, got {tuple(gate.shape)} "
@@ -350,7 +361,7 @@ def swiglu(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
     if gate.dtype != up.dtype:
         raise ValueError(f"swiglu expects gate and up to have the same dtype, got {gate.dtype} and {up.dtype}")
 
-    if not _TRITON_AVAILABLE:
+    if not _use_triton(gate):
         return _swiglu_eager(gate, up)
 
     return _SwiGLUFn.apply(gate, up)
@@ -373,10 +384,10 @@ def swiglu_weighted(gate: torch.Tensor, up: torch.Tensor, weights: torch.Tensor)
         Tensor of the same shape and dtype as ``gate``, computed in float32 and rounded once. Differentiable in
         all three inputs; the weight gradient is FP32.
 
-    Runs the fused kernel on CUDA when Triton is available and the eager expression otherwise.
+    Uses the fused kernel on supported accelerators and the eager expression otherwise.
     """
     _validate_weighted_inputs(gate, up, weights)
-    if not (_TRITON_AVAILABLE and gate.device.type == "cuda"):
+    if not _use_triton(gate):
         return _swiglu_weighted_eager(gate, up, weights)
     return _SwiGLUWeightedFn.apply(gate, up, weights)
 
@@ -408,7 +419,7 @@ def swiglu_weighted_backward(grad_out, gate, up, weights):
     """First-order gradient values of :func:`swiglu_weighted`, for custom autograd callers."""
     _validate_weighted_inputs(gate, up, weights)
     grad_out = _weighted_output_gradient(grad_out, gate)
-    if not (_TRITON_AVAILABLE and gate.device.type == "cuda"):
+    if not _use_triton(gate):
         with torch.enable_grad():
             gate, up, weights = (tensor.detach().requires_grad_(True) for tensor in (gate, up, weights))
             return torch.autograd.grad(_swiglu_weighted_eager(gate, up, weights), (gate, up, weights), grad_out)
@@ -429,7 +440,7 @@ def _packed_weighted_views(gate_up, weights):
 def swiglu_packed_weighted(gate_up, weights):
     """Weighted SwiGLU reading a packed [N, 2 * I] projection without copying its halves."""
     gate, up = _packed_weighted_views(gate_up, weights)
-    if not (_TRITON_AVAILABLE and gate_up.device.type == "cuda"):
+    if not _use_triton(gate_up):
         return _swiglu_weighted_eager(gate, up, weights)
     return _SwiGLUPackedWeightedFn.apply(gate_up, weights)
 
@@ -438,7 +449,7 @@ def swiglu_packed_weighted_backward(grad_out, gate_up, weights):
     """First-order packed projection and FP32 row-weight gradients, computed in one kernel pass."""
     gate, up = _packed_weighted_views(gate_up, weights)
     grad_out = _weighted_output_gradient(grad_out, gate)
-    if not (_TRITON_AVAILABLE and gate_up.device.type == "cuda"):
+    if not _use_triton(gate_up):
         with torch.enable_grad():
             gate_up, weights = (tensor.detach().requires_grad_(True) for tensor in (gate_up, weights))
             gate, up = gate_up.chunk(2, dim=-1)
@@ -456,7 +467,7 @@ def swiglu_backward(grad_out: torch.Tensor, gate: torch.Tensor, up: torch.Tensor
 
     For callers that run the forward inside their own autograd function and keep ``gate`` and ``up``.
     """
-    if not _TRITON_AVAILABLE:
+    if not _use_triton(gate):
         with torch.enable_grad():
             gate = gate.detach().requires_grad_(True)
             up = up.detach().requires_grad_(True)
@@ -466,7 +477,7 @@ def swiglu_backward(grad_out: torch.Tensor, gate: torch.Tensor, up: torch.Tensor
 
 def swiglu_packed_backward(grad_out: torch.Tensor, gate_up: torch.Tensor) -> torch.Tensor:
     """The gradient of :func:`swiglu_packed` with respect to ``gate_up``, as its own backward computes it."""
-    if not _TRITON_AVAILABLE:
+    if not _use_triton(gate_up):
         with torch.enable_grad():
             gate_up = gate_up.detach().requires_grad_(True)
             gate, up = gate_up.chunk(2, dim=-1)
@@ -485,12 +496,12 @@ def swiglu_packed(gate_up: torch.Tensor) -> torch.Tensor:
 
     The Triton path supports first-order gradients only and raises for ``create_graph=True``.
     Forward and backward use the input device's current stream and restore the caller's current device.
-    Falls back to the eager PyTorch expression when Triton is unavailable.
+    Uses eager PyTorch when the fused kernel is unavailable for this input.
     """
     if gate_up.dim() == 0 or gate_up.shape[-1] % 2:
         raise ValueError(f"swiglu_packed expects an even last dimension, got shape {tuple(gate_up.shape)}")
 
-    if not _TRITON_AVAILABLE:
+    if not _use_triton(gate_up):
         gate, up = gate_up.chunk(2, dim=-1)
         return _swiglu_eager(gate, up)
 
@@ -585,17 +596,18 @@ if _TRITON_AVAILABLE:
             n_elements = gate.numel()
             if n_elements > 0:
                 grid = (triton.cdiv(n_elements, _BLOCK_SIZE), )
-                _swiglu_clamped_fwd_kernel[grid](gate,
-                                                 up,
-                                                 out,
-                                                 n_elements,
-                                                 float(alpha),
-                                                 float(limit),
-                                                 OAI=oai,
-                                                 PACKED=False,
-                                                 INTER=1,
-                                                 BLOCK_SIZE=_BLOCK_SIZE,
-                                                 num_warps=_NUM_WARPS)
+                with get_accelerator().triton_swiglu_device_guard(gate.device):
+                    _swiglu_clamped_fwd_kernel[grid](gate,
+                                                     up,
+                                                     out,
+                                                     n_elements,
+                                                     float(alpha),
+                                                     float(limit),
+                                                     OAI=oai,
+                                                     PACKED=False,
+                                                     INTER=1,
+                                                     BLOCK_SIZE=_BLOCK_SIZE,
+                                                     num_warps=_NUM_WARPS)
             ctx.save_for_backward(gate, up)
             ctx.alpha, ctx.limit, ctx.oai = float(alpha), float(limit), bool(oai)
             return out
@@ -609,19 +621,20 @@ if _TRITON_AVAILABLE:
             n_elements = gate.numel()
             if n_elements > 0:
                 grid = (triton.cdiv(n_elements, _BLOCK_SIZE), )
-                _swiglu_clamped_bwd_kernel[grid](grad_out,
-                                                 gate,
-                                                 up,
-                                                 grad_gate,
-                                                 grad_up,
-                                                 n_elements,
-                                                 ctx.alpha,
-                                                 ctx.limit,
-                                                 OAI=ctx.oai,
-                                                 PACKED=False,
-                                                 INTER=1,
-                                                 BLOCK_SIZE=_BLOCK_SIZE,
-                                                 num_warps=_NUM_WARPS)
+                with get_accelerator().triton_swiglu_device_guard(gate.device):
+                    _swiglu_clamped_bwd_kernel[grid](grad_out,
+                                                     gate,
+                                                     up,
+                                                     grad_gate,
+                                                     grad_up,
+                                                     n_elements,
+                                                     ctx.alpha,
+                                                     ctx.limit,
+                                                     OAI=ctx.oai,
+                                                     PACKED=False,
+                                                     INTER=1,
+                                                     BLOCK_SIZE=_BLOCK_SIZE,
+                                                     num_warps=_NUM_WARPS)
             return grad_gate, grad_up, None, None, None
 
     class _SwiGLUClampedPackedFn(torch.autograd.Function):
@@ -635,7 +648,7 @@ if _TRITON_AVAILABLE:
             if n_elements > 0:
                 grid = (triton.cdiv(n_elements, _BLOCK_SIZE), )
                 # Triton uses the current device and stream, which may differ from the input tensor's device.
-                with torch.cuda.device(gate_up.device):  #ignore-cuda
+                with get_accelerator().triton_swiglu_device_guard(gate_up.device):
                     _swiglu_clamped_fwd_kernel[grid](gate_up,
                                                      gate_up,
                                                      out,
@@ -663,7 +676,7 @@ if _TRITON_AVAILABLE:
             n_elements = grad_out.numel()
             if n_elements > 0:
                 grid = (triton.cdiv(n_elements, _BLOCK_SIZE), )
-                with torch.cuda.device(gate_up.device):  #ignore-cuda
+                with get_accelerator().triton_swiglu_device_guard(gate_up.device):
                     _swiglu_clamped_bwd_kernel[grid](grad_out,
                                                      gate_up,
                                                      gate_up,
@@ -703,15 +716,14 @@ def swiglu_clamped(gate: torch.Tensor,
 
     ``oai=True``: ``(clamp(up) + 1) * g * sigmoid(alpha * g)`` with ``g = clamp(gate, max=limit)`` and
     ``up`` clamped to ``[-limit, limit]`` (GPT-OSS, MiniMax-M3). ``oai=False``: ``silu(g) * clamp(up)``
-    (DeepSeek-V4). Falls back to the eager expression when Triton is unavailable or the tensors are on
-    the CPU.
+    (DeepSeek-V4). Uses eager PyTorch when the fused kernel is unavailable for these inputs.
     """
     if gate.shape != up.shape:
         raise ValueError(f"swiglu_clamped expects gate and up to have the same shape, got {tuple(gate.shape)} "
                          f"and {tuple(up.shape)}")
     if gate.dtype != up.dtype:
         raise ValueError(f"swiglu_clamped expects gate and up to have the same dtype, got {gate.dtype} and {up.dtype}")
-    if not _TRITON_AVAILABLE or gate.device.type == "cpu":
+    if not _use_triton(gate):
         return _swiglu_clamped_eager(gate, up, alpha, limit, oai)
     return _SwiGLUClampedFn.apply(gate, up, alpha, limit, oai)
 
@@ -724,11 +736,11 @@ def swiglu_clamped_packed(gate_up: torch.Tensor,
     of one gate+up GEMM, read in place as :func:`swiglu_packed` does.
 
     The Triton path supports first-order gradients only and raises for ``create_graph=True``. Falls back to the
-    eager expression on the two halves when Triton is unavailable or the tensor is on the CPU.
+    eager expression on the two halves when the fused kernel is unavailable for this input.
     """
     if gate_up.dim() == 0 or gate_up.shape[-1] % 2:
         raise ValueError(f"swiglu_clamped_packed expects an even last dimension, got shape {tuple(gate_up.shape)}")
-    if not _TRITON_AVAILABLE or gate_up.device.type == "cpu":
+    if not _use_triton(gate_up):
         gate, up = gate_up.chunk(2, dim=-1)
         return _swiglu_clamped_eager(gate, up, alpha, limit, oai)
     return _SwiGLUClampedPackedFn.apply(gate_up, alpha, limit, oai)

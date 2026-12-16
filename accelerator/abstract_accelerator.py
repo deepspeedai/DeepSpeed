@@ -10,6 +10,10 @@ from abc import ABC
 class DeepSpeedAccelerator(ABC):
     supports_nvtx_domain = False
 
+    # Opt in to the Triton SwiGLU kernels by providing a context manager
+    # that selects the input device and restores the caller's device.
+    triton_swiglu_device_guard = None
+
     def __init__(self):
         self._name = None
         self._communication_backend_name = None

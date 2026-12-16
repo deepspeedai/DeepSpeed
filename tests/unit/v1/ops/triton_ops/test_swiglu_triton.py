@@ -359,7 +359,8 @@ def test_packed_create_graph_is_rejected(dtype):
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_packed_uses_the_input_device_and_stream(dtype):
+@pytest.mark.parametrize("variant", ["separate", "packed", "clamped", "clamped_packed"])
+def test_uses_the_input_device_and_stream(dtype, variant):
     accelerator = get_accelerator()
     if accelerator.device_count() < 2:
         pytest.skip("cross-device launch regression needs two CUDA devices")
@@ -371,7 +372,14 @@ def test_packed_uses_the_input_device_and_stream(dtype):
             gate_up = torch.ones((7, 26), device=input_device, dtype=dtype, requires_grad=True)
             reference = gate_up.detach().clone().requires_grad_(True)
         with accelerator.stream(stream), torch.cuda.device(0):  #ignore-cuda
-            actual = swiglu_packed(gate_up)
+            if variant == "packed":
+                actual = swiglu_packed(gate_up)
+            elif variant == "separate":
+                actual = swiglu(*gate_up.chunk(2, dim=-1))
+            elif variant == "clamped":
+                actual = swiglu_clamped(*gate_up.chunk(2, dim=-1), oai=False)
+            else:
+                actual = swiglu_clamped_packed(gate_up, oai=False)
             assert accelerator.current_device() == 0
             gate, up = reference.chunk(2, dim=-1)
             expected = _ref_swiglu(gate, up)
