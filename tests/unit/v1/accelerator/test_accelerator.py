@@ -270,8 +270,6 @@ def test_pin_memory_native_backend(monkeypatch):
 
 
 def test_pin_memory_native_raises_when_pin_memory_unavailable(monkeypatch):
-    if hasattr(get_accelerator(), "get_active_pin_manager"):
-        pytest.skip("accelerator owns its native pin manager")
     import deepspeed.ops.op_builder as op_builder
     import deepspeed.utils.pin_memory as pin_memory_util
 
