@@ -14,8 +14,10 @@ import deepspeed
 import deepspeed.comm as dist
 from deepspeed.accelerator import get_accelerator
 from deepspeed.checkpoint.affine import contiguous_split_map, replicated_map
+from deepspeed.checkpoint.zero_affine import zero_param_storage_shard
 from deepspeed.runtime.rollout.affine_weight_sync import WeightArena
 from deepspeed.runtime.rollout.weight_sync import weight_sync
+from deepspeed.runtime.zero.offload_config import OffloadStateTypeEnum
 from unit.common import DistributedTest
 from unit.simple_model import SimpleModel, random_dataloader
 
@@ -192,6 +194,40 @@ class TestWeightSync(DistributedTest):
         engine.empty_partition_cache()
         for param in engine.module.parameters():
             param.ds_tensor.data = param.ds_tensor.data + 1
+        sync(dict(arena.items()))
+
+        _check(arena, layouts, tp_rank, _full_params(engine))
+        engine.destroy()
+
+    @pytest.mark.parametrize('release', [True, False], ids=['released', 'kept'])
+    def test_a_sync_after_offload_and_reload_copies_the_reloaded_weights(self, release):
+        # On a device, reload_states() gives every ZeRO-3 partition new storage. Released before the offload, the batch
+        # is prepared again at the next sync; kept, every rank refuses its run on the old storage and then prepares.
+        dtype = _dtype()
+        replicas = [[0, 1], [2, 3]]
+        engine = _engine(3, [0, 1, 2, 3], dtype)
+        layouts = _layouts(2)
+        sync = weight_sync(engine, layouts, replicas)
+        tp_rank = _tp_rank(replicas, dist.get_rank())
+        arena = _arena(layouts, tp_rank, dtype)
+        sync(dict(arena.items()))
+        _train_step(engine, dtype)
+
+        engine.empty_partition_cache()
+        before = [zero_param_storage_shard(param).data_ptr() for param in engine.module.parameters()]
+        if release:
+            sync.release()
+        # The weights alone: moving the optimizer states needs DeepSpeed's FusedAdam.
+        on_device = get_accelerator().device_name() != 'cpu'
+        engine.offload_states(include=[OffloadStateTypeEnum.lp_params], pin_memory=on_device)
+        engine.reload_states()
+        after = [zero_param_storage_shard(param).data_ptr() for param in engine.module.parameters()]
+        if on_device:
+            # Otherwise this test would not cover a move.
+            assert after != before
+        # Trained after the reload, as in a training loop, so that copying from the storage the batch was prepared
+        # on would leave the old weights.
+        _train_step(engine, dtype)
         sync(dict(arena.items()))
 
         _check(arena, layouts, tp_rank, _full_params(engine))
