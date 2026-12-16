@@ -87,15 +87,18 @@ def test_ao_weight_rebinding_preserves_recipes_and_tracks_flat_updates():
         torch.testing.assert_close(torch.add(parameter, 0), initial + 2, rtol=0, atol=0)
 
 
-def test_ao_checkpoint_loader_restores_wrapped_and_plain_parameters(tmp_path):
+@pytest.mark.parametrize("quantize_first", [False, True])
+def test_ao_checkpoint_loader_restores_wrapped_and_plain_parameters(tmp_path, quantize_first):
     # Catches callable map_location rejecting serialized wrapper metadata.
     pytest.importorskip("torchao.prototype.moe_training.config")
     from torchao.prototype.moe_training.config import Float8TrainingOpConfig
     from torchao.quantization import FqnToConfig, quantize_
     from deepspeed.runtime.state_dict_factory import SDLoaderFactory
 
-    model = nn.Sequential(*(nn.Linear(16, 16, bias=False, dtype=torch.bfloat16) for _ in range(2)))
-    quantize_(model, FqnToConfig({"1": Float8TrainingOpConfig(float8_linear_recipe="tensorwise")}), filter_fn=None)
+    model = nn.Sequential(*(nn.Linear(64, 64, bias=False, dtype=torch.bfloat16) for _ in range(50)))
+    recipe = Float8TrainingOpConfig(float8_linear_recipe="tensorwise")
+    recipes = {str(index): recipe for index in range(0 if quantize_first else 1, len(model))}
+    quantize_(model, FqnToConfig(recipes), filter_fn=None)
     parameters = list(model.parameters())
     flat = flatten_dense_tensors(parameters).detach()
     offset = 0
@@ -105,6 +108,10 @@ def test_ao_checkpoint_loader_restores_wrapped_and_plain_parameters(tmp_path):
         offset += parameter.numel()
     path = str(tmp_path / "mp_rank_00_model_states.pt")
     torch.save({"module": model.state_dict(), "mp_world_size": 1}, path)
+    payload_bytes = flat.numel() * flat.element_size()
+    # A plain view can serialize the shared flat buffer once; wrappers must save only their own spans.
+    max_payload = payload_bytes if quantize_first else 2 * payload_bytes
+    assert (tmp_path / "mp_rank_00_model_states.pt").stat().st_size < 1.25 * max_payload
     loader = SDLoaderFactory.get_sd_loader([path], checkpoint_engine=None)
     loaded_path, state, _ = loader.load(mp_world_size=1, mp_rank=0)
     assert loaded_path == path

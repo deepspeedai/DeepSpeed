@@ -61,10 +61,10 @@ def set_tensor_data(tensor, data):
     if hasattr(data, "__tensor_flatten__"):
         data = data.as_subclass(torch.Tensor)
     if hasattr(tensor, "__tensor_flatten__"):
-        if data.storage_offset():
-            # PyTorch cannot serialize storage-less wrappers with a nonzero offset.
-            storage = data.untyped_storage()[data.storage_offset() * data.element_size():]
-            data = torch.empty(0, dtype=data.dtype, device=data.device).set_(storage, 0, data.shape, data.stride())
+        # Zero-offset, bounded aliases preserve wrapper serialization without saving adjacent parameters.
+        start = data.storage_offset() * data.element_size()
+        storage = data.untyped_storage()[start:start + data.numel() * data.element_size()]
+        data = torch.empty(0, dtype=data.dtype, device=data.device).set_(storage, 0, data.shape, data.stride())
         # Dispatch the rebind so wrapper subclasses update their inner storage too.
         with torch.no_grad():
             tensor.set_(data)
