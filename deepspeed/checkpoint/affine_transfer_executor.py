@@ -53,7 +53,7 @@ optimizer state -- next to a transport on the device. A region in host memory is
 peer-direction arena like any other region, and the copies that fill or empty the arena cross the bus:
 out of the host into the arena before a send, out of the arena into the host after a receive. The arena
 is the only staging there is, and the budget bounds it, so the host crossing allocates no host memory and
-never holds more than ``bytes_per_peer`` per active peer per direction; the copies themselves are
+never holds more than ``bytes_per_peer`` bytes per active peer per direction; the copies themselves are
 ``copy_`` without ``non_blocking``, which orders them on the caller's stream and returns only when the
 host buffer may be reused again. A host transport (a CPU device or a process group on the host) sends
 host regions in place like any other.
@@ -445,18 +445,25 @@ def _validate_aliases(
 
     # Host and device pointers name different address spaces, so regions are compared within one
     # device only: host buffers staged to a device arena and device shards never alias each other.
-    writes.sort()
+    # torch.device names the address space, so it only builds the sort key and is never compared.
+    writes.sort(
+        key=lambda region: (region[0].type, -1 if region[0].index is None else region[0].index, region[1], region[2]))
     for (device, _, high), (next_device, low, _) in zip(writes, writes[1:]):
         if device == next_device and low < high:
             raise AffineTransferExecutionError('two targets overlap within the transfer batch')
-    written: Dict[torch.device, List[Tuple[int, int]]] = {}
+    # Each device's sorted writes and their highs, built once so every read region bisects against them.
+    written: Dict[torch.device, Tuple[List[Tuple[int, int]], List[int]]] = {}
     for device, low, high in writes:
-        written.setdefault(device, []).append((low, high))
+        if device not in written:
+            written[device] = ([], [])
+        spans, highs = written[device]
+        spans.append((low, high))
+        highs.append(high)
     for device, low, high in reads:
-        spans = written.get(device)
-        if not spans:
+        spans_and_highs = written.get(device)
+        if spans_and_highs is None:
             continue
-        highs = [span_high for _, span_high in spans]
+        spans, highs = spans_and_highs
         index = bisect_right(highs, low)
         if index < len(spans) and spans[index][0] < high:
             raise AffineTransferExecutionError('a source and a target overlap within the transfer batch')

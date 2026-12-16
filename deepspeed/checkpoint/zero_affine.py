@@ -227,10 +227,13 @@ def zero_optimizer_storage_shard(param, optim_state_key=None):
         if getattr(z3_optimizer, 'swap_optimizer', False):
             raise NotImplementedError('NVMe-swapped ZeRO-3 optimizer states have no affine storage map.')
         if optim_state_key is not None:
-            # ZeRO links the optimizer states to the flat partitions at the first optimizer step.
+            # ZeRO links the optimizer states to the flat partitions at the first optimizer step. A
+            # sub-group's state lives on the optimizer that steps it, which under partial offload is
+            # the backup optimizer, so the check goes through the same owner the read below does.
             group_idx = z3_optimizer.grad_position[z3_optimizer.get_param_id(param)][0]
+            optimizer = z3_optimizer._sub_group_optimizer(group_idx)
             fp32_param = z3_optimizer.fp32_partitioned_groups_flat[group_idx]
-            if optim_state_key not in z3_optimizer.optimizer.state.get(fp32_param, {}):
+            if optim_state_key not in optimizer.state.get(fp32_param, {}):
                 raise RuntimeError('ZeRO links optimizer states to parameters at the first optimizer step; '
                                    f'call this after it to read {optim_state_key!r}.')
         shard, _ = z3_optimizer._get_fp32_opt_state_partition(param,

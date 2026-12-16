@@ -209,7 +209,7 @@ mixed per location and per process. A region in host memory is never put on the
 wire: with a transport on the device, it is staged through that peer-direction's
 arena exactly as a strided region is, and the copies that fill or empty the
 arena cross the host bus. The staging bounds are therefore exactly the ones
-above, with nothing added for residency: at most ``bytes_per_peer`` elements per
+above, with nothing added for residency: at most ``bytes_per_peer`` bytes per
 active peer per direction, on the transport device. The host crossing allocates
 no host memory and no device memory beyond the arena that direction already
 uses. The host copies run as ``copy_`` without ``non_blocking``, which orders
