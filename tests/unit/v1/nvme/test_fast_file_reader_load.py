@@ -27,11 +27,24 @@ def _require_aio():
 
 
 @pytest.fixture(params=[1, 4], ids=["par1", "par4"])
-def reader(request):
+def make_reader(request):
+    """``make_reader(load_buffer_bytes, double_buffer)``: readers that the fixture closes."""
     _require_aio()
-    r = FastFileReader(par=request.param)
-    yield r
-    r.close()
+    readers = []
+
+    def make(load_buffer_bytes=8 << 20, double_buffer=True):
+        readers.append(
+            FastFileReader(par=request.param, load_buffer_bytes=load_buffer_bytes, double_buffer=double_buffer))
+        return readers[-1]
+
+    yield make
+    for r in readers:
+        r.close()
+
+
+@pytest.fixture
+def reader(make_reader):
+    return make_reader()
 
 
 def _object():
@@ -101,11 +114,16 @@ def _save(tmp_path, obj, name="ckpt.pt", **kwargs):
     return path
 
 
-@pytest.mark.parametrize("window_bytes", [64 << 10, 1 << 20, 256 << 20])
-def test_load_equals_torch_load_and_reads_with_deepnvme(reader, tmp_path, window_bytes):
+def _devices():
+    return ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+
+
+@pytest.mark.parametrize("load_buffer_bytes", [128 << 10, 2 << 20, fast_file_reader.LOAD_BUFFER_BYTES])
+def test_load_equals_torch_load_and_reads_with_deepnvme(make_reader, tmp_path, load_buffer_bytes):
+    reader = make_reader(load_buffer_bytes)
     path = _save(tmp_path, _object())
     expected = torch.load(path)
-    got = reader.load(path, window_bytes=window_bytes)
+    got = reader.load(path)
     _same(expected, got)
     # shared storages stay shared
     assert got["base"].untyped_storage().data_ptr() == got["view"].untyped_storage().data_ptr()
@@ -115,18 +133,122 @@ def test_load_equals_torch_load_and_reads_with_deepnvme(reader, tmp_path, window
     assert reader.stat["bytes"] == _nbytes(got) > 0
 
 
-def test_a_tensor_larger_than_the_window_is_read_in_pieces(reader, tmp_path):
+def _buffer_sizes(reader, monkeypatch):
+    """The buffer size that each read of a window asks for."""
+    real, sizes = reader._submit, []
+
+    def submit(handle, buf, npbuf, ensure, jobs):
+
+        def record(nbytes):
+            sizes.append(nbytes)
+            ensure(nbytes)
+
+        return real(handle, buf, npbuf, record, jobs)
+
+    monkeypatch.setattr(reader, "_submit", submit)
+    return sizes
+
+
+def _buffers(reader):
+    return [b.data_ptr() for b in reader.lbuf]
+
+
+def test_a_tensor_larger_than_the_window_is_read_in_pieces(make_reader, tmp_path, monkeypatch):
+    reader = make_reader(128 << 10)
+    sizes = _buffer_sizes(reader, monkeypatch)
     obj = {"x": torch.randn(300_000), "y": torch.randn(10_001)}
     path = _save(tmp_path, obj, "big.pt")
-    _same(obj, reader.load(path, window_bytes=64 << 10))
+    _same(obj, reader.load(path))
     assert reader.stat["bytes"] == _nbytes(obj)
+    assert len(sizes) > _nbytes(obj) // reader.lwin and max(sizes) <= reader.lwin
 
 
-def test_one_reader_loads_again_with_larger_windows(reader, tmp_path):
+def test_one_reader_loads_again_into_the_same_buffers(make_reader, tmp_path):
+    reader = make_reader(128 << 10)
     small, large = {"x": torch.randn(20_000)}, {"y": torch.randn(600_000), "z": torch.randn(3)}
-    _same(small, reader.load(_save(tmp_path, small, "small.pt"), window_bytes=64 << 10))
-    _same(large, reader.load(_save(tmp_path, large, "large.pt"), window_bytes=4 << 20))
+    _same(small, reader.load(_save(tmp_path, small, "small.pt")))
+    buffers = _buffers(reader)
+    assert all(p % 4096 == 0 for p in buffers)  # DeepNVMe reads into page-aligned buffers directly
+    _same(large, reader.load(_save(tmp_path, large, "large.pt")))
+    assert _buffers(reader) == buffers
     assert reader.stat["bytes"] == _nbytes(small) + _nbytes(large)
+
+
+@pytest.mark.parametrize("double_buffer", [True, False])
+@pytest.mark.parametrize("device", _devices())
+def test_single_and_double_buffering_give_the_same_result(make_reader, tmp_path, device, double_buffer):
+    reader = make_reader(128 << 10, double_buffer)
+    obj = dict(_object(), big=torch.randn(150_000))
+    path = _save(tmp_path, obj)
+    _same(torch.load(path, map_location=device), reader.load(path, map_location=device))
+    assert len(reader.lbuf) == (2 if double_buffer else 1) and reader.stat["bytes"] == _nbytes(obj)
+
+
+def test_tiny_windows_hold_many_small_tensors_without_growing(make_reader, tmp_path, monkeypatch):
+    reader = make_reader(2 * 4 * 16384)  # windows of 4 units of par 4
+    sizes = _buffer_sizes(reader, monkeypatch)
+    obj = {f"t{k}": torch.randn(k * 37 + 1) for k in range(300)}
+    obj["big"] = torch.randn(70_001)
+    path = _save(tmp_path, obj)
+    _same(torch.load(path), reader.load(path))
+    buffers = _buffers(reader)
+    _same(torch.load(path), reader.load(path))
+    assert _buffers(reader) == buffers
+    assert max(sizes) <= reader.lwin and reader.stat["bytes"] == 2 * _nbytes(obj)
+
+
+def _raw(tmp_path, nbytes):
+    data = torch.randint(0, 256, (nbytes, ), dtype=torch.uint8)
+    path = str(tmp_path / "raw.bin")
+    data.numpy().tofile(path)
+    return path, data
+
+
+def _fill(reader, path, data, ranges):
+    """``ranges`` of the file ``path`` (holding ``data``) read by ``load``'s windows into storages of their own."""
+    items = [(off, n, torch.UntypedStorage(n)) for off, n in ranges]
+    reader._fill(path, items)
+    for off, n, storage in items:
+        assert torch.equal(torch.empty(0, dtype=torch.uint8).set_(storage, 0, (n, )), data[off:off + n])
+    assert reader.stat["bytes"] == sum(n for _, n in ranges)
+
+
+def test_ranges_close_together_and_far_apart_fit_tiny_windows(make_reader, tmp_path, monkeypatch):
+    reader = make_reader(2 * 4 * 16384)
+    sizes = _buffer_sizes(reader, monkeypatch)
+    size = (6 << 20) + 1234
+    path, data = _raw(tmp_path, size)
+    ranges = [(100 + 1000 * k, 700) for k in range(50)]  # unaligned and merged into shared reads
+    ranges += [((3 << 20) - 5, 3 * 4096 + 11), ((3 << 20) + (600 << 10), 200_000)]  # far from those, close together
+    ranges += [((5 << 20) + 4095, 1), ((5 << 20) + (2 << 10), 300)]  # within one block
+    _fill(reader, path, data, ranges)
+    assert len(sizes) > 1 and max(sizes) <= reader.lwin
+
+
+@pytest.mark.parametrize("nbytes", [70_001, 4096 * 4 - 3, 5])
+def test_an_unaligned_range_that_ends_at_the_end_of_the_file(make_reader, tmp_path, nbytes):
+    reader = make_reader(2 * 4 * 16384)
+    size = (1 << 20) + 1234
+    path, data = _raw(tmp_path, size)
+    _fill(reader, path, data, [(4097, 3000), (size - nbytes, nbytes)])
+
+
+@pytest.mark.parametrize("kwargs",
+                         [dict(load_buffer_bytes=3 * 4 * 4096),
+                          dict(load_buffer_bytes=7 * 4096, double_buffer=False)])
+def test_too_small_load_buffers_raise(kwargs):
+    with pytest.raises(ValueError, match="load_buffer_bytes"):
+        FastFileReader(par=4, **kwargs)
+
+
+def test_load_after_close_allocates_the_buffers_again(make_reader, tmp_path):
+    reader = make_reader(128 << 10)
+    path = _save(tmp_path, _object())
+    _same(torch.load(path), reader.load(path))
+    reader.close()
+    assert reader.lbuf is None
+    _same(torch.load(path), reader.load(path))
+    assert len(reader.lbuf) == 2
 
 
 def test_a_module_loaded_without_weights_only(reader, tmp_path):
@@ -287,32 +409,31 @@ def test_running_out_of_memory_raises(reader, tmp_path, monkeypatch, error):
         reader.load(path)
 
 
-def _fail_third_read(reader, monkeypatch):
-    """The third window's read fails while the first window's copies may still run."""
+def _fail_read(reader, monkeypatch, call):
+    """The ``call``-th window's read fails while the reads queued before it are in flight."""
     real, calls = reader._submit, []
 
     def submit(*args, **kwargs):
         calls.append(1)
-        if len(calls) == 3:
+        if len(calls) == call:
             raise RuntimeError("injected read failure")
         return real(*args, **kwargs)
 
     monkeypatch.setattr(reader, "_submit", submit)
 
 
-def _devices():
-    return ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
-
-
+@pytest.mark.parametrize("double_buffer, call", [(True, 2), (True, 3), (True, 6), (False, 2), (False, 4)])
 @pytest.mark.parametrize("device", _devices())
-def test_a_failed_read_raises_and_the_reader_still_works(reader, tmp_path, monkeypatch, device):
+def test_a_failed_read_raises_and_the_reader_still_works(make_reader, tmp_path, monkeypatch, device, double_buffer,
+                                                         call):
+    reader = make_reader(128 << 10, double_buffer)
     obj = {"x": torch.randn(200_000), "y": torch.randn(70_000)}
     path = _save(tmp_path, obj)
-    _fail_third_read(reader, monkeypatch)
+    _fail_read(reader, monkeypatch, call)
     with pytest.raises(RuntimeError, match="injected read failure"):
-        reader.load(path, map_location=device, window_bytes=64 << 10)
+        reader.load(path, map_location=device)
     monkeypatch.undo()
-    _same(torch.load(path, map_location=device), reader.load(path, map_location=device, window_bytes=64 << 10))
+    _same(torch.load(path, map_location=device), reader.load(path, map_location=device))
 
 
 # -- accelerators ---------------------------------------------------------------------------------------------------
@@ -328,33 +449,37 @@ def _same_on_another_stream(expected, got):
 
 @needs_gpu
 @pytest.mark.parametrize("map_location", ["cuda", torch.device("cuda:0"), "cuda:1", None])
-def test_load_to_the_gpu(reader, tmp_path, map_location):
+def test_load_to_the_gpu(make_reader, tmp_path, map_location):
     if map_location == "cuda:1" and torch.cuda.device_count() < 2:
         pytest.skip("needs two GPUs")
+    reader = make_reader(128 << 10)
     obj = _object()
     if map_location is None:  # saved from the GPU, loaded back to it
         obj = {k: (v.cuda() if torch.is_tensor(v) else v) for k, v in obj.items() if k != "nested"}
     path = _save(tmp_path, obj, "gpu.pt")
     expected = torch.load(path, map_location=map_location)
     torch.cuda.synchronize()
-    got = reader.load(path, map_location=map_location, window_bytes=64 << 10)
+    got = reader.load(path, map_location=map_location)
     _same_on_another_stream(expected, got)
     assert reader.stat["bytes"] > 0
 
 
 @needs_gpu
-def test_storages_saved_from_the_host_and_the_gpu_load_back_to_each(reader, tmp_path):
+@pytest.mark.parametrize("double_buffer", [True, False])
+def test_storages_saved_from_the_host_and_the_gpu_load_back_to_each(make_reader, tmp_path, double_buffer):
+    reader = make_reader(512 << 10, double_buffer)  # windows hold host and GPU storages together
     obj = {"cpu": torch.randn(40_000), "gpu": torch.randn(50_000, device="cuda"), "cpu2": torch.arange(30_000)}
     path = _save(tmp_path, obj, "mixed.pt")
-    got = reader.load(path, window_bytes=256 << 10)  # windows hold host and GPU storages together
-    _same_on_another_stream(obj, got)
+    _same_on_another_stream(obj, reader.load(path))
     assert reader.stat["bytes"] == _nbytes(obj)
 
 
 @needs_gpu
-def test_one_reader_loads_to_the_host_and_the_gpu(reader, tmp_path):
+def test_one_reader_loads_to_the_host_and_the_gpu(make_reader, tmp_path):
+    reader = make_reader(256 << 10)
     obj = {"x": torch.randn(300_000)}
     path = _save(tmp_path, obj)
     for device in ["cpu", "cuda", "cpu", "cuda"]:
-        _same_on_another_stream(torch.load(path, map_location=device),
-                                reader.load(path, map_location=device, window_bytes=128 << 10))
+        _same_on_another_stream(torch.load(path, map_location=device), reader.load(path, map_location=device))
+    assert reader.llocked is None  # pinned by the accelerator
+    assert all(b.is_pinned() and b.data_ptr() % 4096 == 0 for b in reader.lbuf)

@@ -16,7 +16,6 @@ import os
 import sys
 import time
 import zipfile
-from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import torch
@@ -26,7 +25,7 @@ from deepspeed.utils.torch import required_torch_version
 
 BLOCK = 4096
 _GAP = 1 << 20  # source ranges this close together are read as one
-LOAD_WINDOW_BYTES = 256 << 20  # bytes of tensor data per read window of FastFileReader.load
+LOAD_BUFFER_BYTES = 512 << 20  # page-locked bytes of FastFileReader.load
 
 
 def _round_up(n, unit):
@@ -101,13 +100,27 @@ class FileMap:
 
 
 class FastFileReader:
-    """Per-process read handle and page-locked buffers (grown on demand, never shrunk). ``par`` is the handle's
-    intra-op parallelism: reads are aligned to ``4096 * par`` bytes."""
+    """Per-process read handles and page-locked buffers. ``par`` is the handles' intra-op parallelism: reads are aligned
+    to ``4096 * par`` bytes. The buffers of ``read_ranges``, ``read_tensors`` and ``mapped_source`` grow on demand and
+    never shrink; ``load`` reads through ``load_buffer_bytes`` of page-locked memory (pinned by the accelerator runtime),
+    allocated by the first ``load`` and never grown: two windows of half of it with ``double_buffer`` (reads overlap copies), one window otherwise (reads and
+    copies take turns). Windows are rounded down to ``4096 * par`` bytes."""
 
-    def __init__(self, par=4, block_size=1 << 20, queue_depth=128):
+    def __init__(self,
+                 par=4,
+                 block_size=1 << 20,
+                 queue_depth=128,
+                 load_buffer_bytes=LOAD_BUFFER_BYTES,
+                 double_buffer=True):
         self.par = par
         self.unit = BLOCK * par
-        self.handles = [
+        self.lcount = 2 if double_buffer else 1
+        self.lwin = load_buffer_bytes // self.lcount // self.unit * self.unit
+        if self.lwin < 2 * self.unit:
+            raise ValueError(
+                f"load_buffer_bytes={load_buffer_bytes} makes load windows of {self.lwin} bytes; each needs "
+                f"at least {2 * self.unit} (2 * 4096 * par)")
+        self.handles = [  # one per slot of a source or window of load()
             AsyncIOBuilder().load(verbose=False).aio_handle(block_size=block_size,
                                                             queue_depth=queue_depth,
                                                             single_submit=False,
@@ -116,7 +129,7 @@ class FastFileReader:
         ]
         self.sbuf, self.snp, self.scap = [None, None], [None, None], [0, 0]  # one per slot of a source
         self.xbuf, self.xnp, self.xcap = None, None, 0  # read_ranges and read_tensors
-        self.pbuf, self.pcap = [None, None], [0, 0]  # accelerator-pinned windows of load()
+        self.lbuf, self.lnp, self.llocked = None, None, None  # windows of load()
         self.stat = dict(read=0.0, bytes=0)
 
     # -- buffers -------------------------------------------------------------------------------------------------------
@@ -132,15 +145,25 @@ class FastFileReader:
         if t is not None:
             self.handles[0].free_cpu_locked_tensor(t)
 
-    def _ensure_pbuf(self, i, nbytes):
-        """Pinned by the accelerator runtime, so that copies from it to the device are asynchronous. DeepNVMe reads
-        into it directly when the allocation is page-aligned (as large CUDA pinned allocations are), and through its
-        own bounce buffer otherwise."""
-        if nbytes <= self.pcap[i]:
+    def _ensure_lbuf(self):
+        """One allocation for the load windows, each page-aligned so that DeepNVMe reads into it directly. Pinned by the
+        accelerator (torch or DeepSpeed native pinning), so that copies to a device are asynchronous, when the
+        accelerator pins host memory (the CPU accelerator's ``pin_empty`` is ordinary memory); locked by DeepNVMe
+        otherwise."""
+        if self.lbuf is not None:
             return
-        self.pbuf[i], self.pcap[i] = None, 0
-        self.pbuf[i] = get_accelerator().pin_empty(nbytes, dtype=torch.uint8)
-        self.pcap[i] = nbytes
+        nbytes, base = self.lwin * self.lcount, None
+        accelerator = get_accelerator()
+        if accelerator.device_name() != "cpu":
+            pinned = accelerator.pin_empty(nbytes, dtype=torch.uint8)
+            if accelerator.is_pinned(pinned):
+                if pinned.data_ptr() % BLOCK:  # pinned allocations need not be page-aligned
+                    pinned = accelerator.pin_empty(nbytes + BLOCK, dtype=torch.uint8)
+                base = pinned.narrow(0, -pinned.data_ptr() % BLOCK, nbytes)
+        if base is None:
+            base = self.llocked = self._alloc(nbytes)
+        self.lbuf = [base.narrow(0, k * self.lwin, self.lwin) for k in range(self.lcount)]
+        self.lnp = [b.numpy() for b in self.lbuf]
 
     def _ensure_sbuf(self, i, nbytes):
         if nbytes <= self.scap[i]:
@@ -159,12 +182,12 @@ class FastFileReader:
         self.xnp, self.xcap = self.xbuf.numpy(), nbytes
 
     def close(self):
-        """Free the page-locked buffers."""
-        for t in self.sbuf + [self.xbuf]:
+        """Free the page-locked buffers (a later read or ``load`` allocates them again)."""
+        for t in self.sbuf + [self.xbuf, self.llocked]:
             self._free(t)
         self.sbuf, self.snp, self.scap = [None, None], [None, None], [0, 0]
         self.xbuf, self.xnp, self.xcap = None, None, 0
-        self.pbuf, self.pcap = [None, None], [0, 0]
+        self.lbuf, self.lnp, self.llocked = None, None, None
 
     # -- reads ---------------------------------------------------------------------------------------------------------
 
@@ -263,24 +286,17 @@ class FastFileReader:
 
     # -- load ---------------------------------------------------------------------------------------------------------
 
-    def load(self,
-             path,
-             map_location=None,
-             pickle_module=None,
-             *,
-             weights_only=None,
-             window_bytes=LOAD_WINDOW_BYTES,
-             **pickle_load_args):
+    def load(self, path, map_location=None, pickle_module=None, *, weights_only=None, **pickle_load_args):
         """``torch.load(path, map_location, pickle_module, weights_only=weights_only, **pickle_load_args)`` with the
         tensor bytes read by DeepNVMe. ``path`` is the name of a file on Linux.
 
         ``torch.load`` runs with ``mmap=True``, so it builds the object and finds each storage in the file without
         reading its bytes. Its ``map_location`` hook hands every storage an uninitialized storage of the same size on the
         destination device, and records where in the file the data is (from the address of the mapped storage, as in
-        ``read_tensors``). After ``torch.load`` returns, the bytes are read with O_DIRECT reads into page-locked windows,
-        one window ahead of the copies into the destination storages (host memcpy, or an asynchronous copy to an
-        accelerator, complete when ``load`` returns). Tensor data is therefore not valid while unpickling: with
-        ``weights_only=False``, a ``__setstate__`` that reads tensor values sees uninitialized memory.
+        ``read_tensors``). After ``torch.load`` returns, the bytes are read with O_DIRECT reads into the reader's
+        page-locked windows, with ``double_buffer`` one window ahead of the copies into the destination storages (host
+        memcpy, or an asynchronous copy to an accelerator, complete when ``load`` returns). Tensor data is therefore not valid while unpickling: with ``weights_only=False``,
+        a ``__setstate__`` that reads tensor values sees uninitialized memory.
 
         ``map_location`` can be None (each storage returns to the device it was saved from), a device string, or a
         ``torch.device``. There is no fallback to ``torch.load``: ``load`` raises, before reading anything, for any other
@@ -308,95 +324,105 @@ class FastFileReader:
             return out
 
         obj = torch.load(path, map_location=place, mmap=True, **kwargs)
-        self._fill(path, items, window_bytes)
+        self._fill(path, items)
         return obj
 
-    def _fill(self, path, items, window_bytes):
-        """Reads ``items`` (``[(file offset, nbytes, destination storage)]``) into their storages."""
-        window_bytes = max(window_bytes, 2 * BLOCK * self.par)
-        windows, cur, cur_bytes = [], [], 0
+    def _windows(self, items):
+        """``items`` (``[(file offset, nbytes, destination storage)]``) as windows of pieces ``(file offset, nbytes,
+        destination uint8 tensor, offset in it)`` whose reads, merged and aligned as ``_submit`` does, fit a window."""
+        size, unit = self.lwin, self.unit
+        windows, cur = [], []
+        used = start = end = 0  # bytes of the window's earlier reads; [start, end) of its last read
         for off, nbytes, storage in sorted(items, key=lambda it: it[0]):
             dst = torch.empty(0, dtype=torch.uint8, device=storage.device)
             dst.set_(storage, 0, (nbytes, ))
-            for a in range(0, nbytes, window_bytes):
-                n = min(window_bytes, nbytes - a)
-                if cur and cur_bytes + n > window_bytes:
+            a = 0
+            while a < nbytes:
+                pos = off + a
+                join = cur and pos <= end + _GAP
+                before = used + _round_up(end - start, unit) if cur and not join else used
+                first = start if join else pos // BLOCK * BLOCK
+                n = min(nbytes - a, first + size - before - pos)  # the read [first, pos + n) ends within the window
+                if n <= 0:
                     windows.append(cur)
-                    cur, cur_bytes = [], 0
-                cur.append((off + a, n, dst, a))
-                cur_bytes += n
+                    cur, used = [], 0
+                    continue
+                used, start, end = before, first, max(end, pos + n) if join else pos + n
+                cur.append((pos, n, dst, a))
+                a += n
         if cur:
             windows.append(cur)
+        return windows
+
+    def _fill(self, path, items):
+        """Reads ``items`` (``[(file offset, nbytes, destination storage)]``) into their storages."""
+        windows = self._windows(items)
         if not windows:
             return
-        to_cpu = any(d.device.type == "cpu" for w in windows for _, _, d, _ in w)
-        if all(d.device.type == "cpu" for w in windows for _, _, d, _ in w):
-            bufs, ensure = self.sbuf, self._ensure_sbuf
-        else:
-            bufs, ensure = self.pbuf, self._ensure_pbuf
-
-        def request(w, slot):
-            jobs = [(k, path, off, n) for k, (off, n, _, _) in enumerate(w)]
-            return self._submit(self.handles[slot], lambda: bufs[slot], lambda: bufs[slot].numpy(),
-                                lambda m: ensure(slot, m), jobs)
-
-        pool = ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 1)) if to_cpu else None
+        self._ensure_lbuf()
+        bufs, nps, count = self.lbuf, self.lnp, self.lcount
 
         def copy(w, place, slot):
-            futures, streams = [], {}
+            """Host copies complete here, one at a time: each is already spread over torch's intra-op threads, and
+            concurrent copies were slower on an H200 node. Returns events for the asynchronous device copies."""
+            streams = {}
             for k, (_, n, dst, a) in enumerate(w):
                 src = bufs[slot][place[k]:place[k] + n]
                 if dst.device.type == "cpu":
-                    futures.append(pool.submit(dst[a:a + n].copy_, src))
+                    dst[a:a + n].copy_(src)
                 else:
                     dst[a:a + n].copy_(src, non_blocking=True)
                     streams[dst.device] = torch.accelerator.current_stream(dst.device)
-            return futures, [s.record_event() for s in streams.values()]
+            return [s.record_event() for s in streams.values()]
 
-        def release(pending):
-            if pending is not None:
-                for f in pending[0]:
-                    f.result()
-                for event in pending[1]:
-                    event.synchronize()
+        def release(events):
+            for event in events or ():
+                event.synchronize()
 
-        pending = [None, None]  # the copies that still read each slot's buffer
-        cur, i = None, -1  # (place, number of reads) of window i + 1, whose reads are queued and not waited for
+        reads = [None] * count  # (place, number of reads) of the window whose reads are queued in each slot
+        pending = [None] * count  # the copies that still read each slot's buffer
+
+        def ensure(nbytes):
+            if nbytes > self.lwin:
+                raise RuntimeError(f"internal error: a load window needs {nbytes} bytes, more than its {self.lwin}")
+
+        def request(i):  # queue the reads of window i into its slot, once the copies from that slot are done
+            slot = i % count
+            release(pending[slot])
+            pending[slot] = None
+            jobs = [(k, path, off, n) for k, (off, n, _, _) in enumerate(windows[i])]
+            reads[slot] = self._submit(self.handles[slot], lambda: bufs[slot], lambda: nps[slot], ensure, jobs)
+
         try:
-            cur = request(windows[0], 0)
+            queued = 0
             for i, w in enumerate(windows):
-                slot = i & 1
-                place, submitted = cur
-                cur = None
+                while queued < min(i + count, len(windows)):  # with two windows, also the reads of window i + 1
+                    request(queued)
+                    queued += 1
+                slot = i % count
+                (place, submitted), reads[slot] = reads[slot], None
                 if submitted:
                     t = time.monotonic()
                     _wait(self.handles[slot], submitted)
                     self.stat["read"] += time.monotonic() - t
                 self.stat["bytes"] += sum(n for _, n, _, _ in w)
-                if i + 1 < len(windows):
-                    release(pending[slot
-                                    ^ 1])  # the next window overwrites the buffer that window i - 1 was copied from
-                    pending[slot ^ 1] = None
-                    cur = request(windows[i + 1], slot ^ 1)
                 pending[slot] = copy(w, place, slot)
-            for k in range(2):
-                release(pending[k])
-                pending[k] = None
+            for slot in range(count):
+                release(pending[slot])
+                pending[slot] = None
         except BaseException:
-            if cur is not None and cur[1]:  # reads already queued write into a buffer: let them finish
-                try:
-                    self.handles[(i + 1) & 1].wait()
-                except Exception:
-                    pass
+            for slot, r in enumerate(reads):  # reads already queued write into a buffer: let them finish
+                if r is not None and r[1]:
+                    try:
+                        self.handles[slot].wait()
+                    except Exception:
+                        pass
             for p in pending:  # copies already queued read the buffers and write the destinations
                 try:
                     release(p)
                 except Exception:
                     pass
             raise
-        finally:
-            if pool is not None:
-                pool.shutdown(wait=True)
 
     # -- source for FastFileWriter.save ----------------------------------------------------------------------------------
 
