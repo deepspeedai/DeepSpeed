@@ -9,6 +9,7 @@ from deepspeed.runtime.checkpoint_engine.checkpoint_engine import \
     CheckpointEngine, CheckpointCommitInfo
 from deepspeed.runtime.checkpoint_engine.fast_checkpoint_engine import FastCheckpointEngine
 from deepspeed import comm as dist
+from deepspeed.accelerator import get_accelerator
 from deepspeed.runtime.utils import get_checkpoint_folder_size
 from deepspeed.utils import logger
 
@@ -167,20 +168,19 @@ class DecoupledCheckpointEngine(CheckpointEngine):
             raise ValueError(f"[{ENGINE_NAME}] Checkpoint commit info mismatch: "
                              f"expected {self.commit_info}, got {info}")
 
-        if self.ckpt_process is not None:
-            # Check process health before waiting
-            if not self._check_process_alive():
-                raise RuntimeError(f"[{ENGINE_NAME}] Cannot commit checkpoint: checkpoint process is not running.")
-
-            self.save_queue.put((None, DecoupledEvent.COMMIT_EVENT))
-            # Wait with timeout and health checks instead of blocking forever
-            self._wait_for_event_with_timeout()
-            self.save_event.clear()
-
+        # A commit is attempted once. If it fails, cleanup() must not retry it, because the retry would run
+        # the status all-reduce below on whichever rank is finalized first, with no peer to match it.
         self.commit_info = None
 
+        local_error = self._flush_writer()
+
+        # Only data-parallel writer ranks own a checkpoint process. If a writer fails here and raises on
+        # its own, the other ranks never learn about it and block in the next collective. Agree on the
+        # outcome first so that every rank raises together. This collective also orders every writer's
+        # flush before the folder size is measured below.
+        self._sync_commit_status(local_error)
+
         if self.checkpoint_size.gb_size() is None:
-            dist.barrier()
             post_size = get_checkpoint_folder_size(info.save_dir, info.tag, self.local_rank)
             self.checkpoint_size.set_post_size(post_size)
 
@@ -192,6 +192,47 @@ class DecoupledCheckpointEngine(CheckpointEngine):
             )
 
         return True
+
+    def _flush_writer(self):
+        """Wait for this rank's checkpoint process to finish the pending save.
+
+        Returns the error instead of raising it, so that commit() can share it with the other ranks.
+        """
+        if self.ckpt_process is None:
+            return None
+
+        try:
+            # Check process health before waiting
+            if not self._check_process_alive():
+                raise RuntimeError(f"[{ENGINE_NAME}] Cannot commit checkpoint: checkpoint process is not running.")
+
+            self.save_queue.put((None, DecoupledEvent.COMMIT_EVENT))
+            # Wait with timeout and health checks instead of blocking forever
+            self._wait_for_event_with_timeout()
+            self.save_event.clear()
+        except Exception as e:
+            return e
+        return None
+
+    def _sync_commit_status(self, local_error):
+        """Raise on every rank if the commit failed on any rank.
+
+        ``local_error`` is the exception raised by this rank's checkpoint process, or None.
+        """
+        if not dist.is_initialized():
+            if local_error is not None:
+                raise local_error
+            return
+
+        failed = torch.tensor([0 if local_error is None else 1],
+                              dtype=torch.int32,
+                              device=get_accelerator().current_device_name())
+        dist.all_reduce(failed, op=dist.ReduceOp.MAX)
+        if local_error is not None:
+            raise local_error
+        if failed.item() != 0:
+            raise RuntimeError(f"[{ENGINE_NAME}] Checkpoint commit failed on another rank "
+                               f"(this is rank {self.global_rank}); see that rank's log for the cause.")
 
     def get_commit_info(self):
         return self.commit_info
@@ -205,11 +246,13 @@ class DecoupledCheckpointEngine(CheckpointEngine):
             return
         self._cleanup_called = True
 
-        try:
-            if self.get_commit_info() is not None:
-                self.commit(self.commit_info)
-        except Exception as e:
-            logger.warning(f"[{ENGINE_NAME}] Error during commit in cleanup: {e}")
+        # Ranks reach cleanup() at different times (destroy() or __del__), so it must not run collectives.
+        # Flush only this rank's writer so that a pending save still reaches storage.
+        if self.get_commit_info() is not None:
+            self.commit_info = None
+            error = self._flush_writer()
+            if error is not None:
+                logger.warning(f"[{ENGINE_NAME}] Error during commit in cleanup: {error}")
 
         if self.ckpt_process is not None:
             try:
