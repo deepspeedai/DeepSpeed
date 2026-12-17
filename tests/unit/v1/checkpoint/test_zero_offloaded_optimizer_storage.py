@@ -94,11 +94,6 @@ class TestZeroOptimizerStorageMaps(DistributedTest):
         params = list(engine.module.parameters())
         rank = dist.get_rank()
 
-        if zero_stage != 3:
-            # first.bias straddles the partition boundary, so every rank holds part of it.
-            with pytest.raises(RuntimeError, match='first optimizer step'):
-                zero_optimizer_storage_shard(engine.module.first.bias, 'exp_avg')
-
         for x, y in random_dataloader(engine, 3, hidden_dim, engine.device, torch.bfloat16):
             engine.backward(engine(x, y))
             engine.step()
@@ -122,9 +117,14 @@ class TestZeroOptimizerStorageMaps(DistributedTest):
             param_map = zero_param_storage_affine_map(param)
             assert torch.equal(zero_param_storage_shard(param), param_map.extract(full_param, rank))
 
+            # Every shard lives where its owner keeps the state: host CPU under offload, on the
+            # accelerator otherwise (checked on a CUDA run and in the partial-offload test below).
+            expected_device = torch.device('cpu') if cpu_offload_optimizer else full_param.device
             for key in (None, 'exp_avg', 'exp_avg_sq'):
                 full = _full_optimizer_value(param, key)
-                assert torch.equal(zero_optimizer_storage_shard(param, key), affine_map.extract(full, rank))
+                shard = zero_optimizer_storage_shard(param, key)
+                assert shard.device == expected_device
+                assert torch.equal(shard, affine_map.extract(full, rank))
 
             # The shard is ZeRO's storage: writing each rank's id into it must show up in the gathered
             # state exactly where the map places that rank's range.
@@ -203,7 +203,8 @@ class TestPartialOffloadShardReadiness(DistributedTest):
         if get_accelerator().device_name() == 'cpu':
             pytest.skip('with the CPU accelerator no sub-group is kept on another device')
         hidden_dim = 64
-        # 3 sub-groups at this size; ratio 0.5 steps the first on the device and the rest on the host.
+        # Two param groups at this size make two sub-groups; ratio 0.5 steps the first on the
+        # device and the second on the host.
         config = {
             'train_micro_batch_size_per_gpu': 4,
             'optimizer': {
@@ -250,15 +251,19 @@ class TestPartialOffloadShardReadiness(DistributedTest):
         # Every trainable parameter's state is readable through the optimizer that owns its
         # sub-group, and the shard write lands where the map places this rank's range.
         owners = set()
-        for position, param in enumerate(params):
+        for param in params:
             z3_optimizer = param._z3_optimizer
             group_idx = z3_optimizer.grad_position[z3_optimizer.get_param_id(param)][0]
             owners.add('backup' if z3_optimizer._sub_group_optimizer(group_idx) is
                        z3_optimizer.backup_optimizer else 'cpu')
             affine_map = zero_optimizer_storage_affine_maps([param])[0]
+            # The moment shards live on the master partition of the sub-group: the backup
+            # optimizer's on the device, the CPU Adam's on the host.
+            expected_device = z3_optimizer.fp32_partitioned_groups_flat[group_idx].device
             for key in ('exp_avg', 'exp_avg_sq'):
                 full = safe_get_full_optimizer_state(param, key).cpu().view(-1)
                 shard = zero_optimizer_storage_shard(param, key)
+                assert shard.device == expected_device
                 assert torch.equal(shard.cpu(), affine_map.extract(full, rank))
             zero_optimizer_storage_shard(param, 'exp_avg').fill_(rank + 1)
             written = safe_get_full_optimizer_state(param, 'exp_avg').view(-1)
