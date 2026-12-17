@@ -422,7 +422,13 @@ count as load. The choice changes only the cost: replicas hold the same values,
 so every choice writes the same bits. ``sync``
 is collective: it runs every parameter's copies as one ``execute_transfers``
 batch, and a rank that lacks one of its shards makes every rank refuse the batch
-before any data moves. ``WeightArena`` keeps a
+before any data moves. To sync many times without validating and laying out the
+batch again, prepare it once: ``sync.prepare(sync.requests(sources, targets))``
+returns the ``PreparedTransfer`` of ``prepare_transfers``, and each
+``run(sync.requests(sources, targets))`` then moves what ``sync`` moves. The
+requests passed to ``run`` let it check that no shard has moved since the batch
+was prepared; if one has, as after ``reload_states()``, every rank refuses the
+run before any data moves, and the batch is prepared again. ``WeightArena`` keeps a
 rank's shards as views of one buffer that is never reallocated, and the
 executor writes targets in place. A CUDA graph captured on the arena therefore
 reads the new weights after every sync. Maintenance contact: ``@LiRunGuo``.
