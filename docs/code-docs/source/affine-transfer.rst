@@ -32,7 +32,7 @@ Preflight refusal leaves targets untouched. Return guarantees target readiness;
 a transport failure after payload begins can leave partially written targets.
 The budget applies to each peer direction, not total device memory. Weights must
 remain frozen during transfer; optimizer migration and live AutoEP swaps are outside
-this API. Maintenance contact: ``@0z5a``.
+this API. Maintenance contact: ``@00z5a``.
 
 Repeated transfers
 ------------------
