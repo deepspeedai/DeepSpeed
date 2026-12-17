@@ -157,6 +157,32 @@ per-request ``replica_selector`` as a batch policy. Every rank must return the s
 cost inputs must come from data every rank shares, such as a link calibration gathered across
 ranks, never from a rank-local measurement.
 
+``least_time`` reads each region from the holder whose links a calibrated cost model (see
+`Choosing between plans`_) expects to finish soonest::
+
+    from deepspeed.checkpoint.affine_replica_policy import least_time
+    from deepspeed.checkpoint.affine_transfer_cost import TransferCostModel, node_route
+
+    model = TransferCostModel(node_route(node_of_process), capacity)
+    plans = plan_transfers(pairs,
+                           source_processes=source_processes,
+                           target_processes=target_processes,
+                           element_size=element_size,
+                           replica_policy=least_time(model))
+
+The model's route is where the topology enters: across nodes a message occupies the sender's
+``network_send`` and the receiver's ``network_receive``, so a holder on the target's node wins
+when the network is slower. Regions that only one process holds are counted first, since that load
+cannot move; the others are assigned largest first, each to the holder after which the resources it
+touches finish soonest, and a local copy always wins. Where the model sees no difference, the holder
+that has been assigned fewer bytes sends, since a sender's copies queue on it whatever links the model
+describes. ``least_time(model, min_split_bytes=...)``
+may also cut a region along axis 0 over several holders when that finishes sooner, as when each
+GPU pair has its own NVLink; no part is smaller than ``min_split_bytes``, which ``plan_transfers``
+should be given too, and a cut that would only queue on the receiver's link is never taken. It
+needs ``source_processes``, ``target_processes`` and ``element_size``. Maintenance contact:
+``@Achyuthan-S``.
+
 Several layouts as one source
 -----------------------------
 

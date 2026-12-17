@@ -22,10 +22,11 @@ import pytest
 import torch
 
 from deepspeed.checkpoint.affine import contiguous_split_map, replicated_map, segmented_map
-from deepspeed.checkpoint.affine_replica_policy import first_holder, local_first_least_loaded, per_request
+from deepspeed.checkpoint.affine_replica_policy import first_holder, least_time, local_first_least_loaded, per_request
 from deepspeed.checkpoint.affine_transfer import (AffineTransferError, InvalidReplicaPolicyError, PlanBudget,
                                                   ReplicaCandidate, ReplicaPart, ReplicaRequest, plan_transfer,
                                                   plan_transfers)
+from deepspeed.checkpoint.affine_transfer_cost import TransferCostModel, node_route
 
 SENTINEL = -12345.0
 
@@ -384,3 +385,200 @@ def test_maps_are_validated_before_the_policy_runs():
     with pytest.raises(AffineTransferError):
         plan_transfers(pairs, replica_policy=policy)
     assert not called
+
+
+NVSWITCH = {'device_send': 100e9, 'device_receive': 100e9}
+NETWORK = {'network_send': 25e9, 'network_receive': 25e9}
+
+
+def _one_node(processes, capacity=NVSWITCH):
+    return TransferCostModel(node_route({process: 0 for process in processes}), capacity)
+
+
+def _plan_with(policy, pairs, source_processes, target_processes, min_split_bytes=None):
+    """Plan ``pairs`` in fp32 with ``policy``, check that every plan moves exactly, and return the answers."""
+    answers = []
+
+    def recording(requests):
+        answers.extend(policy(requests))
+        return answers
+
+    plans = plan_transfers(pairs,
+                           source_processes=source_processes,
+                           target_processes=target_processes,
+                           element_size={name: 4
+                                         for name in pairs},
+                           min_split_bytes=min_split_bytes,
+                           replica_policy=recording)
+    for name, (target_map, source_map) in pairs.items():
+        full = torch.randn(tuple(target_map.logical_shape), dtype=torch.float64)
+        _assert_moves_exactly(plans[name], source_map, target_map, full)
+    return answers, plans
+
+
+def _sent_bytes(plan):
+    sent = {}
+    for segment in plan.segments:
+        sent[segment.source_rank] = sent.get(segment.source_rank, 0) + _product(segment.shape) * 4
+    return sent
+
+
+def test_least_time_reads_locally_when_the_target_process_holds_the_region():
+    pairs = {'w': (replicated_map((8, 4), 1), replicated_map((8, 4), 2))}
+    answers, _ = _plan_with(least_time(_one_node([0, 1])), pairs, {0: 0, 1: 1}, {0: 1})
+    assert answers == [1]
+
+
+def test_least_time_prefers_a_holder_on_the_targets_node():
+    # Location 0 sits on the other node, behind a 25 GB/s network; location 1 shares the target's node.
+    model = TransferCostModel(node_route({0: 0, 1: 0, 2: 1, 3: 1}), {**NETWORK, **NVSWITCH})
+    pairs = {'w': (replicated_map((8, 4), 1), replicated_map((8, 4), 2))}
+    answers, _ = _plan_with(least_time(model), pairs, {0: 0, 1: 2}, {0: 3})
+    assert answers == [1]
+
+
+def test_least_time_assigns_the_largest_regions_first():
+    # Rows 0-1, 1-2 and 2-4 (1 KiB, 1 KiB, 2 KiB) go to three processes. Taken in the planner's order,
+    # the two small rows would take one holder each and the large one would tie onto location 0 (3 KiB
+    # against 1 KiB); taken largest first, each holder sends 2 KiB.
+    pairs = {'w': (contiguous_split_map((4, 256), [1, 1, 2], 0), replicated_map((4, 256), 2))}
+    answers, plans = _plan_with(least_time(_one_node(range(5))), pairs, {0: 0, 1: 1}, {0: 2, 1: 3, 2: 4})
+    assert answers == [1, 1, 0]
+    assert _sent_bytes(plans['w']) == {0: 2048, 1: 2048}
+
+
+def test_least_time_counts_load_it_cannot_move_before_choosing():
+    # 'b' can only come from location 0. Counted first, its row makes location 0 the busier sender, so
+    # 'a', larger and first in the planner's order, goes to location 1.
+    pairs = {
+        'a': (contiguous_split_map((2, 256), [2], 0), replicated_map((2, 256), 2)),
+        'b': (contiguous_split_map((1, 256), [1], 0), contiguous_split_map((1, 256), [1], 0)),
+    }
+    answers, _ = _plan_with(least_time(_one_node(range(3))), pairs, {0: 0, 1: 1}, {0: 2})
+    assert answers == [1, 0]
+
+
+def test_least_time_balances_senders_when_the_receiver_binds():
+    # Every region crosses into the one process on node 1, whose network receive finishes last whichever
+    # holder sends, so the senders' own times decide.
+    model = TransferCostModel(node_route({0: 0, 1: 0, 2: 1}), NETWORK)
+    pairs = {f'p{index}': (contiguous_split_map((1, 256), [1], 0), replicated_map((1, 256), 2)) for index in range(4)}
+    answers, _ = _plan_with(least_time(model), pairs, {0: 0, 1: 1}, {0: 2})
+    assert sorted(answers) == [0, 0, 1, 1]
+
+
+def test_least_time_leaves_the_touched_links_least_loaded_before_balancing_senders():
+    # Location 0 has already sent 4 KiB to a GPU on its own node, and location 1 has sent 1 KiB over the network.
+    # The row 'r' into node 1 finishes on the target's network receive whichever holder sends it, so the links decide
+    # next: location 0's network send is idle and location 1's is not. Balancing the senders' bytes alone would pick
+    # location 1.
+    model = TransferCostModel(node_route({0: 0, 1: 0, 2: 0, 3: 1}), {**NETWORK, **NVSWITCH})
+    pairs = {
+        'local': (contiguous_split_map((4, 256), [4, 0], 0), contiguous_split_map((4, 256), [4, 0], 0)),
+        'net': (contiguous_split_map((1, 256), [0, 1], 0), contiguous_split_map((1, 256), [0, 1], 0)),
+        'r': (contiguous_split_map((1, 256), [0, 1], 0), replicated_map((1, 256), 2)),
+    }
+    _, plans = _plan_with(least_time(model), pairs, {0: 0, 1: 1}, {0: 2, 1: 3})
+    assert _sent_bytes(plans['r']) == {0: 1024}
+
+
+@pytest.mark.parametrize('kwargs', [dict(), dict(source_processes={0: 0, 1: 1}, target_processes={0: 2})])
+def test_least_time_needs_processes_and_bytes(kwargs):
+    pairs = {'w': (replicated_map((8, 4), 1), replicated_map((8, 4), 2))}
+    with pytest.raises(AffineTransferError, match='needs source_processes'):
+        plan_transfers(pairs, replica_policy=least_time(_one_node(range(3))), **kwargs)
+
+
+def test_least_time_refuses_a_route_without_a_capacity():
+    model = TransferCostModel(node_route({0: 0, 1: 0, 2: 1, 3: 1}), {'network_send': 25e9, **NVSWITCH})
+    pairs = {'w': (replicated_map((8, 4), 1), replicated_map((8, 4), 2))}
+    with pytest.raises(AffineTransferError, match="no capacity for 'network_receive'"):
+        _plan_with(least_time(model), pairs, {0: 0, 1: 1}, {0: 3})
+
+
+@pytest.mark.parametrize('min_split_bytes', [0, -1, True, 1.5])
+def test_least_time_refuses_a_bad_min_split_bytes(min_split_bytes):
+    with pytest.raises(AffineTransferError):
+        least_time(_one_node([0, 1]), min_split_bytes=min_split_bytes)
+
+
+def _pair_links():
+    # Each GPU pair has its own link, as with NVLink between four GPUs, so several senders into one
+    # receiver use separate links.
+    return TransferCostModel(node_route({process: 0
+                                         for process in range(4)}, intra_node=('device_pair', )),
+                             {'device_pair': 100e9})
+
+
+def test_least_time_spreads_senders_when_the_model_sees_no_difference():
+    # Each GPU pair has its own link, so reading both halves from location 0 prices the same as one half from each
+    # holder. On the device the sender's copies still queue, so equal estimates go to the less loaded sender.
+    pairs = {'w': (contiguous_split_map((8, 1024), [4, 4], 0), replicated_map((8, 1024), 2))}
+    answers, plans = _plan_with(least_time(_pair_links()), pairs, {0: 0, 1: 1}, {0: 2, 1: 3})
+    assert answers == [0, 1]
+    assert _sent_bytes(plans['w']) == {0: 16384, 1: 16384}
+
+
+def _rows_on_three_holders(rows):
+    return {'w': (replicated_map((rows, 1024), 1), replicated_map((rows, 1024), 3))}
+
+
+def test_least_time_spreads_a_region_over_holders_on_separate_links():
+    # 8 rows of 4 KiB: read whole from one link it takes 32 KiB on that link; cut 3, 3, 2 over three
+    # links the slowest carries 12 KiB.
+    policy = least_time(_pair_links(), min_split_bytes=4096)
+    answers, plans = _plan_with(policy, _rows_on_three_holders(8), {0: 0, 1: 1, 2: 2}, {0: 3}, min_split_bytes=4096)
+    assert answers == [[
+        ReplicaPart((0, 0), (3, 1024), 0),
+        ReplicaPart((3, 0), (3, 1024), 1),
+        ReplicaPart((6, 0), (2, 1024), 2),
+    ]]
+    assert _sent_bytes(plans['w']) == {0: 12288, 1: 12288, 2: 8192}
+
+
+def test_least_time_does_not_split_when_the_receiver_binds():
+    # With one receive link per GPU, the receiver takes all 32 KiB however the region is cut.
+    policy = least_time(_one_node(range(4)), min_split_bytes=4096)
+    answers, _ = _plan_with(policy, _rows_on_three_holders(8), {0: 0, 1: 1, 2: 2}, {0: 3}, min_split_bytes=4096)
+    assert answers == [0]
+
+
+@pytest.mark.parametrize('min_split_bytes, expected', [
+    (16384, [[ReplicaPart((0, 0), (4, 1024), 0), ReplicaPart((4, 0), (4, 1024), 1)]]),
+    (32768, [0]),
+])
+def test_least_time_keeps_every_part_of_a_split_above_min_split_bytes(min_split_bytes, expected):
+    policy = least_time(_pair_links(), min_split_bytes=min_split_bytes)
+    answers, _ = _plan_with(policy,
+                            _rows_on_three_holders(8), {
+                                0: 0,
+                                1: 1,
+                                2: 2
+                            }, {0: 3},
+                            min_split_bytes=min_split_bytes)
+    assert answers == expected
+
+
+def test_least_time_never_cuts_more_parts_than_rows():
+    policy = least_time(_pair_links(), min_split_bytes=4096)
+    answers, _ = _plan_with(policy, _rows_on_three_holders(2), {0: 0, 1: 1, 2: 2}, {0: 3}, min_split_bytes=4096)
+    assert answers == [[ReplicaPart((0, 0), (1, 1024), 0), ReplicaPart((1, 0), (1, 1024), 1)]]
+
+
+def test_least_time_treats_two_locations_of_one_process_as_one_sender():
+    # Locations 0 and 1 are one process, so the region has two senders, not three.
+    policy = least_time(_pair_links(), min_split_bytes=4096)
+    answers, _ = _plan_with(policy, _rows_on_three_holders(8), {0: 0, 1: 0, 2: 1}, {0: 3}, min_split_bytes=4096)
+    assert answers == [[ReplicaPart((0, 0), (4, 1024), 0), ReplicaPart((4, 0), (4, 1024), 2)]]
+
+
+def test_least_time_never_splits_a_scalar():
+    pairs = {'s': (replicated_map((), 1), replicated_map((), 3))}
+    answers, _ = _plan_with(least_time(_pair_links(), min_split_bytes=1),
+                            pairs, {
+                                0: 0,
+                                1: 1,
+                                2: 2
+                            }, {0: 3},
+                            min_split_bytes=1)
+    assert answers == [0]
