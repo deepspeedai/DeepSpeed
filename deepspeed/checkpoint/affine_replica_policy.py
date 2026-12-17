@@ -15,11 +15,12 @@ answers must agree across every rank of a sync, so cost inputs must come from da
 shares, never from a rank-local measurement.
 """
 
-from typing import Callable, Dict, Hashable, List, Sequence
+from typing import Callable, Dict, Hashable, List, Optional, Sequence, Tuple
 
-from .affine_transfer import ReplicaAnswer, ReplicaPolicy, ReplicaRequest, ReplicaSelectionRequest
+from .affine_transfer import (AffineTransferError, ReplicaAnswer, ReplicaPart, ReplicaPolicy, ReplicaRequest,
+                              ReplicaSelectionRequest)
 
-__all__ = ['first_holder', 'local_first_least_loaded', 'per_request']
+__all__ = ['first_holder', 'least_time', 'local_first_least_loaded', 'per_request']
 
 ReplicaSelector = Callable[[ReplicaSelectionRequest], int]
 
@@ -62,6 +63,135 @@ def local_first_least_loaded(requests: Sequence[ReplicaRequest]) -> List[Replica
         load[sender(chosen)] = load.get(sender(chosen), 0) + size
         answers.append(request.candidates[chosen].source_rank)
     return answers
+
+
+def least_time(model, *, min_split_bytes: Optional[int] = None) -> ReplicaPolicy:
+    """Read each region from the holder whose links the cost model expects to finish soonest.
+
+    ``model`` is an ``affine_transfer_cost.TransferCostModel``: its ``route`` names the resources a
+    message between two processes occupies, which is where the topology enters, and its capacities say
+    how fast each one drains. It must be built from data every rank shares. The requests must carry
+    processes and bytes, so ``plan_transfers`` needs ``source_processes``, ``target_processes`` and
+    ``element_size``.
+
+    A resource's time is the bytes assigned to it so far over its capacity. Regions that only one
+    process holds are assigned first, since that load cannot move. The others go largest first, each to
+    the holder after which the resources it touches finish soonest; among equal finishes, to the one
+    that leaves those resources least loaded, then to the sender assigned fewer bytes so far, whose copies
+    the model does not price, then to the lowest location. A holder on the target's own
+    process occupies no resource, so a local copy always wins, and the locations of one process count
+    as one sender. Only link bandwidth is estimated here, not rounds or copy launches;
+    ``affine_transfer_cost.cheapest_plans`` prices those on whole plans.
+
+    With ``min_split_bytes``, a region of two or more rows may also be cut along axis 0 into ``m``
+    near-equal parts, read from the ``m`` holders that would finish its whole read soonest, when that
+    finishes sooner than any single read. No part is smaller than ``min_split_bytes``; pass the same
+    value to ``plan_transfers``. A cut that finishes no sooner is never taken, as when every part would
+    queue on the receiver's one link, since it only adds copies.
+    """
+    if min_split_bytes is not None and (type(min_split_bytes) is not int or min_split_bytes <= 0):
+        raise AffineTransferError(f'min_split_bytes is {min_split_bytes!r}, not a positive int')
+    from .affine_transfer_cost import _capacity
+
+    def policy(requests: Sequence[ReplicaRequest]) -> List[ReplicaAnswer]:
+        for request in requests:
+            if request.target_process is None or None in request.candidate_processes or request.bytes is None:
+                raise AffineTransferError('least_time needs source_processes, target_processes and element_size '
+                                          'passed to plan_transfers')
+        load: Dict[Hashable, int] = {}
+        # Bytes each process sends. A sender's copies queue on it even where the model sees separate links, so
+        # these break the ties the model leaves.
+        sent: Dict[int, int] = {}
+
+        def added_load(parts: Sequence[Tuple[int, int]], target_process: int) -> Dict[Hashable, int]:
+            added: Dict[Hashable, int] = {}
+            for process, size in parts:
+                # A copy on the target's own process uses no link.
+                routed = () if process == target_process else model.route(process, target_process)
+                for resource in routed:
+                    added[resource] = added.get(resource, 0) + size
+            return added
+
+        def score(added: Dict[Hashable, int], parts: int, senders: Sequence[int]) -> Tuple:
+            times = []
+            for resource, size in added.items():
+                times.append((load.get(resource, 0) + size) / _capacity(model, resource))
+            times.sort(reverse=True)
+            finish = times[0] if times else 0.0
+            busiest_sender = max((sent.get(process, 0) for process in senders), default=0)
+            return (finish, parts, tuple(times), busiest_sender)
+
+        def assign(added: Dict[Hashable, int], parts: Sequence[Tuple[int, int]], target_process: int) -> None:
+            for resource, size in added.items():
+                load[resource] = load.get(resource, 0) + size
+            for process, size in parts:
+                if process != target_process:
+                    sent[process] = sent.get(process, 0) + size
+
+        def spreads(request: ReplicaRequest, ranked: Sequence[Tuple[int, int]]) -> List[Tuple]:
+            # ``ranked`` lists each sender's (location, process), best single read first.
+            rows = request.shape[0]
+            row_bytes = request.bytes // rows
+            options = []
+            for count in range(2, min(len(ranked), rows) + 1):
+                base, extra = divmod(rows, count)
+                # Parts only shrink as the count grows.
+                if base * row_bytes < min_split_bytes:
+                    break
+                chosen = sorted(ranked[:count])
+                parts, answer = [], []
+                start = request.logical_origin[0]
+                for position, (location, process) in enumerate(chosen):
+                    height = base + 1 if position < extra else base
+                    parts.append((process, height * row_bytes))
+                    answer.append(
+                        ReplicaPart((start, ) + request.logical_origin[1:], (height, ) + request.shape[1:], location))
+                    start += height
+                added = added_load(parts, request.target_process)
+                locations = tuple(location for location, _ in chosen)
+                senders = [process for _, process in chosen if process != request.target_process]
+                options.append((score(added, count, senders), locations, answer, added, parts))
+            return options
+
+        senders = []
+        for request in requests:
+            lowest: Dict[int, int] = {}
+            for candidate, process in zip(request.candidates, request.candidate_processes):
+                lowest[process] = min(lowest.get(process, candidate.source_rank), candidate.source_rank)
+            senders.append(lowest)
+
+        answers: List[Optional[ReplicaAnswer]] = [None] * len(requests)
+        movable = []
+        for index, (request, lowest) in enumerate(zip(requests, senders)):
+            if len(lowest) == 1:
+                ((process, location), ) = lowest.items()
+                parts = [(process, request.bytes)]
+                assign(added_load(parts, request.target_process), parts, request.target_process)
+                answers[index] = location
+            else:
+                movable.append(index)
+
+        for index in sorted(movable, key=lambda index: (-requests[index].bytes, index)):
+            request = requests[index]
+            options = []
+            singles = []
+            for process, location in senders[index].items():
+                parts = [(process, request.bytes)]
+                added = added_load(parts, request.target_process)
+                remote = [] if process == request.target_process else [process]
+                option = (score(added, 1, remote), (location, ), location, added, parts)
+                options.append(option)
+                singles.append((option[:2], location, process))
+            if min_split_bytes is not None and request.shape and request.shape[0] >= 2:
+                singles.sort()
+                ranked = [(location, process) for _, location, process in singles]
+                options.extend(spreads(request, ranked))
+            _, _, answer, added, parts = min(options, key=lambda option: option[:2])
+            assign(added, parts, request.target_process)
+            answers[index] = answer
+        return answers
+
+    return policy
 
 
 def per_request(selector: ReplicaSelector) -> ReplicaPolicy:
