@@ -90,10 +90,11 @@ def fresh_accelerator_selection(monkeypatch):
     for module_name in ("torch_npu", "torch_sdaa", "habana_frameworks", "habana_frameworks.torch",
                         "habana_frameworks.torch.hpu", "torch_mlu", "torch_supa", "torch_xmlir"):
         monkeypatch.setitem(sys.modules, module_name, None)
-    monkeypatch.setattr(torch, "xpu", SimpleNamespace(is_available=lambda: False), raising=False)
-    mps = SimpleNamespace(current_allocated_memory=lambda: (_ for _ in ()).throw(RuntimeError("no mps")))
-    monkeypatch.setattr(torch, "mps", mps, raising=False)
-    monkeypatch.setitem(sys.modules, "torch.mps", mps)
+    if hasattr(torch, "xpu"):
+        monkeypatch.setattr(torch.xpu, "is_available", lambda: False)
+    if hasattr(torch, "mps"):
+        monkeypatch.setattr(torch.mps, "current_allocated_memory",
+                            lambda: (_ for _ in ()).throw(RuntimeError("no mps")))
     yield
     # Do not leak a selection made with faked hardware into other tests.
     real_accelerator.ds_accelerator = None
