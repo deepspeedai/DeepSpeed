@@ -161,6 +161,7 @@ def test_tp_collectives_non_contiguous_output_strides_match_fake():
     for out in (reduced, gathered):
         assert out.is_contiguous()
         assert torch.equal(out, x.contiguous())
+        assert out.data_ptr() != x.data_ptr()
 
     with torch._subclasses.fake_tensor.FakeTensorMode() as mode:
         fake_x = mode.from_tensor(x)
