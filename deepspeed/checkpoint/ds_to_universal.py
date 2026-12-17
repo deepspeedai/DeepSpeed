@@ -1402,6 +1402,21 @@ def main(args):
             autoep._stop_prestarted()
 
 
+def _clean_stale_universal_outputs(input_folder, output_folder):
+    """Remove universal checkpoint artifacts left in ``output_folder`` by an earlier conversion.
+
+    Reusing an output directory across conversions (especially across ZeRO stages, which name their
+    model-states files differently and only write per-parameter ``step.pt`` under ZeRO-1/2) would otherwise
+    leave stale files that a subsequent universal load can pick up ahead of the newly converted state.
+    """
+    shutil.rmtree(os.path.join(output_folder, 'tmp'), ignore_errors=True)
+    shutil.rmtree(os.path.join(output_folder, 'zero'), ignore_errors=True)
+    if os.path.realpath(output_folder) != os.path.realpath(input_folder):
+        for pattern in ('mp_rank_*_model_states.pt', 'zero_pp_rank_*_mp_rank_*_model_states.pt'):
+            for stale_file in glob.glob(os.path.join(output_folder, pattern)):
+                os.remove(stale_file)
+
+
 def _convert(args):
     print('Convert DeepSpeed Checkpoint to Universal Checkpoint')
     aio_io.configure(block_size=getattr(args, 'aio_block_size', None),
@@ -1440,8 +1455,8 @@ def _convert(args):
         # which matters for uneven TP splits.
         slice_shapes = _group_per_tp_shapes(slice_shapes_by_tp, ds_checkpoint.pp_degree, ds_checkpoint.tp_degree)
         temp_dir = os.path.join(args.output_folder, 'tmp')
-        # Fragments a kept temp folder holds from an earlier conversion would be merged as this one's.
-        shutil.rmtree(temp_dir, ignore_errors=True)
+        # Clear artifacts (tmp/, zero/, and model-states files) left by any earlier conversion into this folder.
+        _clean_stale_universal_outputs(args.input_folder, args.output_folder)
 
         from deepspeed.checkpoint.autoep_universal import (consolidate_autoep_zero12_expert_states,
                                                            get_autoep_zero12_fp32_fallback_param_names,
