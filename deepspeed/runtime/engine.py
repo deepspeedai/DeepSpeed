@@ -6,6 +6,7 @@
 import os
 import re
 import stat
+import sys
 import torch
 import hashlib
 import logging
@@ -28,7 +29,9 @@ from typing import Callable, Dict, Union, Iterable, Container, List, Optional
 import deepspeed
 
 from deepspeed import comm as dist
-from deepspeed.runtime.utils import see_memory_usage, DummyOptim, register_output_backward_hooks, check_internal_apis_for_count_used_parameters, view_as_uint8
+from deepspeed.runtime.utils import (see_memory_usage, DummyOptim, register_output_backward_hooks,
+                                     check_internal_apis_for_count_used_parameters, view_as_uint8,
+                                     get_tp_replicated_flat_range, validate_muon_tp_replicated_param)
 from .zero.offload_config import OffloadDeviceEnum, OffloadStateTypeEnum
 from deepspeed.runtime.base_optimizer import ZeROOptimizer
 from deepspeed.runtime.zero.stage_1_and_2 import DeepSpeedZeroOptimizer
@@ -747,11 +750,13 @@ class DeepSpeedEngine(Module):
             self._configure_optimizer(optimizer, model_parameters)
             self._configure_lr_scheduler()
             self._report_progress(0)
-        elif self.zero_optimization():
-            # no optim selected but zero is enabled
-            self.optimizer = self._configure_zero_optimizer(optimizer=None)
-        elif self.bfloat16_enabled():
-            self.optimizer = self._configure_bf16_optimizer(optimizer=None)
+        else:
+            self._validate_muon_tp_replicated_groups(None)
+            if self.zero_optimization():
+                # no optim selected but zero is enabled
+                self.optimizer = self._configure_zero_optimizer(optimizer=None)
+            elif self.bfloat16_enabled():
+                self.optimizer = self._configure_bf16_optimizer(optimizer=None)
 
         self._optimized_linear_offload_setup()
 
@@ -2539,6 +2544,7 @@ class DeepSpeedEngine(Module):
             basic_optimizer = reflow_engine.maybe_remap_client_optimizer(self, basic_optimizer)
 
         self._check_for_duplicates(basic_optimizer)
+        self._validate_muon_tp_replicated_groups(basic_optimizer)
 
         self.basic_optimizer = basic_optimizer
         log_dist(f"DeepSpeed Basic Optimizer = {basic_optimizer.__class__.__name__}", ranks=[0])
@@ -2746,6 +2752,74 @@ class DeepSpeedEngine(Module):
             torch_optimizer = getattr(torch.optim, self.optimizer_name())
             optimizer = torch_optimizer(model_parameters, **optimizer_parameters)
         return optimizer
+
+    @staticmethod
+    def _muon_tp_replicated_param(basic_optimizer):
+        if basic_optimizer is None:
+            return None
+        hybrid_classes = []
+        pure_classes = []
+        for mod_name, cls_name in (
+            ("deepspeed.runtime.zero.muon.muon_optimizer", "MuonWithAuxAdam"),
+            ("deepspeed.runtime.zero.muon.original_muon", "MuonWithAuxAdam"),
+            ("deepspeed.runtime.zero.muon.original_muon", "SingleDeviceMuonWithAuxAdam"),
+        ):
+            mod = sys.modules.get(mod_name)
+            cls = getattr(mod, cls_name, None) if mod is not None else None
+            if cls is not None:
+                hybrid_classes.append(cls)
+        native_muon = getattr(torch.optim, "Muon", None)
+        if native_muon is not None:
+            pure_classes.append(native_muon)
+        for mod_name, cls_name in (
+            ("deepspeed.runtime.zero.muon.original_muon", "Muon"),
+            ("deepspeed.runtime.zero.muon.original_muon", "SingleDeviceMuon"),
+        ):
+            mod = sys.modules.get(mod_name)
+            cls = getattr(mod, cls_name, None) if mod is not None else None
+            if cls is not None:
+                pure_classes.append(cls)
+        if hybrid_classes and isinstance(basic_optimizer, tuple(hybrid_classes)):
+            groups = [pg for pg in basic_optimizer.param_groups if pg.get("use_muon")]
+        elif pure_classes and isinstance(basic_optimizer, tuple(pure_classes)):
+            groups = basic_optimizer.param_groups
+        else:
+            return None
+        return next(
+            (p for pg in groups
+             for p in pg.get("params", ()) if p.requires_grad and get_tp_replicated_flat_range(p) is not None),
+            None,
+        )
+
+    def _validate_muon_tp_replicated_groups(self, basic_optimizer):
+        bad_param = self._muon_tp_replicated_param(basic_optimizer)
+        should_reject = bad_param is not None
+        if dist.is_initialized():
+            flag = torch.tensor(
+                [1 if should_reject else 0],
+                dtype=torch.int,
+                device=get_accelerator().current_device_name(),
+            )
+            groups_to_check = [
+                self.data_parallel_group,
+                self.mpu.get_model_parallel_group()
+                if self.mpu is not None and hasattr(self.mpu, "get_model_parallel_group") else None,
+                self.mpu.get_pipe_parallel_group()
+                if self.mpu is not None and hasattr(self.mpu, "get_pipe_parallel_group") else None,
+            ]
+            seen_groups = set()
+            for pg_group in groups_to_check:
+                if pg_group is None or pg_group in seen_groups:
+                    continue
+                seen_groups.add(pg_group)
+                if dist.get_world_size(group=pg_group) > 1:
+                    dist.all_reduce(flag, op=dist.ReduceOp.MAX, group=pg_group)
+            should_reject = bool(flag.item() > 0)
+        if should_reject:
+            if bad_param is not None:
+                validate_muon_tp_replicated_param(bad_param)
+            raise NotImplementedError("Muon optimizer is not supported with AutoTP parameters that contain "
+                                      "tensor-parallel replicated slices (e.g., GPTBigCode multi-query fused c_attn).")
 
     def _configure_random_ltd_scheduler(self, configs):
         return RandomLTDScheduler(configs)

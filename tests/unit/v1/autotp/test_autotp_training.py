@@ -33,7 +33,10 @@ from deepspeed.module_inject.layers import (LinearAllreduce, LinearLayer, VocabP
 from deepspeed.module_inject.tp_shard import AutoTPMeta, get_shard_size_list
 from unit.checkpoint.common import compare_lr_scheduler_states, compare_optimizer_states
 import os
-from deepspeed.runtime.utils import is_model_parallel_parameter
+from deepspeed.runtime.utils import (is_model_parallel_parameter, get_tp_replicated_flat_range,
+                                     iter_tp_replicated_slices, nonfinite_sentinel_for_slices,
+                                     slice_non_replicated_tp_tensor, split_tp_replicated_tensor,
+                                     validate_muon_tp_replicated_param)
 from deepspeed.utils import logger as ds_logger
 
 
@@ -1729,6 +1732,1827 @@ class TestGPTBigCodeMultiQueryTraining(DistributedTest):
                 assert all(torch.equal(kv, kv_on_ranks[0]) for kv in kv_on_ranks)
         finally:
             reset_tp_model_init_state()
+
+    @pytest.mark.parametrize("zero_stage,bf16,offload_optimizer,grad_accum_fp32", [
+        (0, False, False, False),
+        (1, False, False, False),
+        (2, False, False, False),
+        (3, False, False, False),
+        (3, False, True, False),
+        (0, True, False, False),
+        (1, True, False, True),
+        (2, True, True, False),
+    ])
+    def test_global_grad_norm_matches_single_device_tp2(self, zero_stage, bf16, offload_optimizer, grad_accum_fp32):
+        """Replicated K/V rows in fused c_attn must be counted once in the global gradient norm."""
+        skip_on_device()
+        if bf16 and not get_accelerator().is_bf16_supported():
+            pytest.skip("bf16 is not supported on this accelerator")
+        assert dist.get_world_size() == 4
+        transformers = pytest.importorskip("transformers")
+        hidden, heads, steps, lr = 32, 4, 3, 0.2
+        kv_rows = 2 * (hidden // heads)
+        device = torch.device(get_accelerator().current_device_name())
+
+        def build_model():
+            torch.manual_seed(0)
+            config = transformers.GPTBigCodeConfig(vocab_size=64,
+                                                   n_positions=32,
+                                                   n_embd=hidden,
+                                                   n_layer=2,
+                                                   n_head=heads,
+                                                   multi_query=True,
+                                                   attn_pdrop=0.0,
+                                                   resid_pdrop=0.0,
+                                                   embd_pdrop=0.0)
+            return transformers.GPTBigCodeForCausalLM(config)
+
+        batches = [
+            torch.randint(0, 64, (2, 16), generator=torch.Generator().manual_seed(step + 10)).to(device)
+            for step in range(steps)
+        ]
+
+        # Compare global norm and multi-step clipped trajectory against an unsharded reference.
+        ref_dtype = torch.bfloat16 if bf16 else torch.float32
+        reference = build_model().to(device=device, dtype=ref_dtype)
+        ref_params = list(reference.parameters())
+        ref_optimizer = torch.optim.SGD(ref_params, lr=lr)
+        max_norm = 0.5
+        ref_norms = []
+        ref_losses = []
+        for input_ids in batches:
+            loss = reference(input_ids=input_ids, labels=input_ids).loss
+            loss.backward()
+            total_norm = torch.sqrt(sum((p.grad.detach().cpu().double()**2).sum() for p in ref_params))
+            ref_norms.append(float(total_norm))
+            clip_coef = min(1.0, max_norm / (float(total_norm) + 1e-6))
+            for p in ref_params:
+                p.grad.detach().mul_(clip_coef)
+            ref_optimizer.step()
+            ref_optimizer.zero_grad()
+            ref_losses.append(loss.item())
+
+        ds_config = {
+            "train_micro_batch_size_per_gpu": 2,
+            "optimizer": {
+                "type": "SGD",
+                "params": {
+                    "lr": lr,
+                },
+            },
+            "bf16": {
+                "enabled": bf16,
+            },
+            "gradient_clipping": max_norm,
+            "zero_allow_untested_optimizer": True,
+            "tensor_parallel": {
+                "autotp_size": 2,
+            },
+            "zero_optimization": {
+                "stage": zero_stage,
+            },
+        }
+        if offload_optimizer:
+            ds_config["zero_optimization"]["offload_optimizer"] = {
+                "device": "cpu",
+                "pin_memory": False,
+            }
+        if grad_accum_fp32:
+            ds_config["data_types"] = {"grad_accum_dtype": "fp32"}
+
+        engine = None
+        try:
+            try:
+                engine, _, _, _ = deepspeed.initialize(model=build_model(), config=ds_config)
+                c_attn = engine.module.transformer.h[0].attn.c_attn
+                w_shape = getattr(c_attn.weight, "ds_shape", c_attn.weight.shape)
+                w_numel = getattr(c_attn.weight, "ds_numel", c_attn.weight.numel())
+                expected_kv_start = w_shape[0] - kv_rows
+                expected_w_range = (expected_kv_start * hidden, w_numel)
+                assert get_tp_replicated_flat_range(c_attn.weight) == expected_w_range
+                if c_attn.bias is not None:
+                    b_numel = getattr(c_attn.bias, "ds_numel", c_attn.bias.numel())
+                    assert get_tp_replicated_flat_range(c_attn.bias) == (expected_kv_start, b_numel)
+
+                ds_losses = []
+                for step, input_ids in enumerate(batches):
+                    loss = engine(input_ids=input_ids, labels=input_ids).loss
+                    engine.backward(loss)
+                    engine.step()
+                    norm = engine.get_global_grad_norm()
+                    atol = 5e-2 if bf16 else 1e-4
+                    torch.testing.assert_close(torch.tensor(float(norm)),
+                                               torch.tensor(ref_norms[step]),
+                                               atol=atol,
+                                               rtol=1e-2 if bf16 else 1e-4)
+                    ds_losses.append(loss.item())
+
+                torch.testing.assert_close(torch.tensor(ds_losses),
+                                           torch.tensor(ref_losses),
+                                           atol=5e-2 if bf16 else 1e-5,
+                                           rtol=1e-2 if bf16 else 0)
+                if zero_stage == 0:
+                    # Clipping must scale full K/V gradients so replicated rows remain identical across TP ranks.
+                    kv_on_ranks = [None] * dist.get_world_size()
+                    dist.all_gather_object(kv_on_ranks, c_attn.weight.detach()[-kv_rows:].cpu())
+                    assert all(torch.equal(kv, kv_on_ranks[0]) for kv in kv_on_ranks)
+            finally:
+                if engine is not None:
+                    engine.destroy()
+        finally:
+            reset_tp_model_init_state()
+
+    @pytest.mark.parametrize("zero_stage,bf16,offload_optimizer,grad_accum_fp32", [
+        (0, False, False, False),
+        (0, True, False, False),
+        (1, True, False, True),
+        (2, True, True, False),
+        (2, True, True, True),
+        (3, False, True, False),
+    ])
+    def test_kv_dominant_clipping_and_weight_updates_tp2(self, zero_stage, bf16, offload_optimizer, grad_accum_fp32):
+        """When replicated K/V gradients dominate the norm, BF16 and offload paths must clip and update accurately."""
+        skip_on_device()
+        if bf16 and not get_accelerator().is_bf16_supported():
+            pytest.skip("bf16 is not supported on this accelerator")
+        assert dist.get_world_size() == 4
+        transformers = pytest.importorskip("transformers")
+        hidden, heads, lr = 32, 4, 0.25
+        kv_rows = 2 * (hidden // heads)
+        device = torch.device(get_accelerator().current_device_name())
+
+        def build_kv_only_model():
+            torch.manual_seed(0)
+            config = transformers.GPTBigCodeConfig(vocab_size=64,
+                                                   n_positions=32,
+                                                   n_embd=hidden,
+                                                   n_layer=1,
+                                                   n_head=heads,
+                                                   multi_query=True,
+                                                   attn_pdrop=0.0,
+                                                   resid_pdrop=0.0,
+                                                   embd_pdrop=0.0)
+            model = transformers.GPTBigCodeForCausalLM(config)
+            c_attn = model.transformer.h[0].attn.c_attn
+            for p in model.parameters():
+                p.requires_grad_(p is c_attn.weight or p is c_attn.bias)
+            return model
+
+        input_ids = torch.randint(0, 64, (2, 16), generator=torch.Generator().manual_seed(42)).to(device)
+        ref_dtype = torch.bfloat16 if bf16 else torch.float32
+        reference = build_kv_only_model().to(device=device, dtype=ref_dtype)
+        ref_c_attn = reference.transformer.h[0].attn.c_attn
+        loss = (reference(input_ids=input_ids, labels=input_ids).loss * 100.0)
+        loss.backward()
+        ref_params = [p for p in reference.parameters() if p.requires_grad]
+        ref_norm = float(torch.sqrt(sum((p.grad.detach().cpu().double()**2).sum() for p in ref_params)))
+        max_norm = ref_norm * 0.5
+        clip_coef = max_norm / (ref_norm + 1e-6)
+        assert clip_coef < 0.6
+        with torch.no_grad():
+            for p in ref_params:
+                p.sub_(p.grad * (clip_coef * lr))
+
+        ds_config = {
+            "train_micro_batch_size_per_gpu": 2,
+            "optimizer": {
+                "type": "SGD",
+                "params": {
+                    "lr": lr,
+                },
+            },
+            "bf16": {
+                "enabled": bf16,
+            },
+            "gradient_clipping": max_norm,
+            "zero_allow_untested_optimizer": True,
+            "tensor_parallel": {
+                "autotp_size": 2,
+            },
+            "zero_optimization": {
+                "stage": zero_stage,
+            },
+        }
+        if offload_optimizer:
+            ds_config["zero_optimization"]["offload_optimizer"] = {
+                "device": "cpu",
+                "pin_memory": False,
+            }
+        if grad_accum_fp32:
+            ds_config["data_types"] = {"grad_accum_dtype": "fp32"}
+
+        engine = None
+        try:
+            try:
+                engine, _, _, _ = deepspeed.initialize(model=build_kv_only_model(), config=ds_config)
+                loss = (engine(input_ids=input_ids, labels=input_ids).loss * 100.0)
+                engine.backward(loss)
+                engine.step()
+
+                norm = float(engine.get_global_grad_norm())
+                torch.testing.assert_close(torch.tensor(norm),
+                                           torch.tensor(ref_norm),
+                                           atol=2e-2 if bf16 else 1e-4,
+                                           rtol=2e-2 if bf16 else 1e-4)
+
+                c_attn = engine.module.transformer.h[0].attn.c_attn
+                if zero_stage == 3:
+                    with deepspeed.zero.GatheredParameters([c_attn.weight, c_attn.bias]):
+                        w_kv = c_attn.weight.detach()[-kv_rows:].cpu()
+                        b_kv = c_attn.bias.detach()[-kv_rows:].cpu()
+                else:
+                    w_kv = c_attn.weight.detach()[-kv_rows:].cpu()
+                    b_kv = c_attn.bias.detach()[-kv_rows:].cpu()
+
+                update_tol = 1e-2 if bf16 else 1e-5
+                torch.testing.assert_close(w_kv.float(),
+                                           ref_c_attn.weight.detach()[-kv_rows:].cpu().float(),
+                                           atol=update_tol,
+                                           rtol=update_tol)
+                torch.testing.assert_close(b_kv.float(),
+                                           ref_c_attn.bias.detach()[-kv_rows:].cpu().float(),
+                                           atol=update_tol,
+                                           rtol=update_tol)
+            finally:
+                if engine is not None:
+                    engine.destroy()
+        finally:
+            reset_tp_model_init_state()
+
+    @pytest.mark.parametrize("zero_stage,bf16,grad_accum_fp32", [
+        (1, True, True),
+        (2, False, False),
+        (3, False, False),
+        (3, True, False),
+    ])
+    def test_nonfinite_excluded_kv_grad_triggers_overflow_tp2(self, zero_stage, bf16, grad_accum_fp32):
+        """A nonfinite value in excluded K/V elements on TP rank > 0 must still trigger overflow."""
+        skip_on_device()
+        if bf16 and not get_accelerator().is_bf16_supported():
+            pytest.skip("bf16 is not supported on this accelerator")
+        assert dist.get_world_size() == 4
+        transformers = pytest.importorskip("transformers")
+        hidden, heads = 32, 4
+        device = torch.device(get_accelerator().current_device_name())
+
+        def build_model():
+            torch.manual_seed(0)
+            config = transformers.GPTBigCodeConfig(vocab_size=64,
+                                                   n_positions=32,
+                                                   n_embd=hidden,
+                                                   n_layer=1,
+                                                   n_head=heads,
+                                                   multi_query=True,
+                                                   attn_pdrop=0.0,
+                                                   resid_pdrop=0.0,
+                                                   embd_pdrop=0.0)
+            return transformers.GPTBigCodeForCausalLM(config)
+
+        input_ids = torch.randint(0, 64, (2, 16), generator=torch.Generator().manual_seed(7)).to(device)
+        ds_config = {
+            "train_micro_batch_size_per_gpu": 2,
+            "optimizer": {
+                "type": "SGD",
+                "params": {
+                    "lr": 0.1
+                }
+            },
+            "bf16": {
+                "enabled": bf16
+            },
+            "gradient_clipping": 1.0,
+            "zero_allow_untested_optimizer": True,
+            "tensor_parallel": {
+                "autotp_size": 2
+            },
+            "zero_optimization": {
+                "stage": zero_stage
+            },
+        }
+        if grad_accum_fp32:
+            ds_config["data_types"] = {"grad_accum_dtype": "fp32"}
+
+        engine = None
+        try:
+            try:
+                engine, _, _, _ = deepspeed.initialize(model=build_model(), config=ds_config)
+                c_attn = engine.module.transformer.h[0].attn.c_attn
+                loss = engine(input_ids=input_ids, labels=input_ids).loss
+                engine.backward(loss)
+
+                if engine.mpu.get_tensor_model_parallel_rank() == 1:
+                    if zero_stage == 1 and bf16 and grad_accum_fp32:
+                        for i, group in enumerate(engine.optimizer.bf16_groups):
+                            for j, lp in enumerate(group):
+                                if lp is c_attn.weight:
+                                    engine.optimizer.fp32_groups_gradients[i][j].view(-1)[-1] = float("inf")
+                    elif zero_stage == 2:
+                        pid = engine.optimizer.get_param_id(c_attn.weight)
+                        part_id = dist.get_rank(group=engine.optimizer.real_dp_process_group[0])
+                        grad_start = engine.optimizer.grad_start_offset[0][part_id].get(pid)
+                        rep_start, rep_end = get_tp_replicated_flat_range(c_attn.weight)
+                        for p, g in zip(engine.optimizer.params_in_partition[0],
+                                        engine.optimizer.averaged_gradients[0]):
+                            if p is c_attn.weight:
+                                ov_start = max(grad_start, rep_start)
+                                if ov_start < min(grad_start + g.numel(), rep_end):
+                                    g.view(-1)[ov_start - grad_start] = float("inf")
+                    elif zero_stage == 3:
+                        part_rank = engine.optimizer._get_param_partition_rank(c_attn.weight)
+                        flat_offset = c_attn.weight.partition_numel() * part_rank
+                        rep_start, rep_end = get_tp_replicated_flat_range(c_attn.weight)
+                        for p, g in zip(engine.optimizer.fp16_groups[0], engine.optimizer.averaged_gradients[0]):
+                            if p is c_attn.weight:
+                                ov_start = max(flat_offset, rep_start)
+                                if ov_start < min(flat_offset + g.numel(), rep_end):
+                                    g.view(-1)[ov_start - flat_offset] = float("inf")
+
+                engine.step()
+                assert engine.optimizer.overflow is True
+                if zero_stage == 3:
+                    with deepspeed.zero.GatheredParameters([c_attn.weight]):
+                        assert torch.isfinite(c_attn.weight).all()
+                else:
+                    assert torch.isfinite(c_attn.weight).all()
+            finally:
+                if engine is not None:
+                    engine.destroy()
+        finally:
+            reset_tp_model_init_state()
+
+    @pytest.mark.parametrize("zero_stage", [1, 2])
+    def test_zero_multigroup_direct_grad_norm_tp2(self, zero_stage):
+        """Direct get_grad_norm_direct(grads, params) without group_idx must resolve multi-group offsets."""
+        skip_on_device()
+        assert dist.get_world_size() == 4
+        transformers = pytest.importorskip("transformers")
+        hidden, heads = 32, 4
+        device = torch.device(get_accelerator().current_device_name())
+        torch.manual_seed(0)
+        config = transformers.GPTBigCodeConfig(vocab_size=64,
+                                               n_positions=32,
+                                               n_embd=hidden,
+                                               n_layer=1,
+                                               n_head=heads,
+                                               multi_query=True,
+                                               attn_pdrop=0.0,
+                                               resid_pdrop=0.0,
+                                               embd_pdrop=0.0)
+        model = transformers.GPTBigCodeForCausalLM(config)
+        c_attn_w = model.transformer.h[0].attn.c_attn.weight
+        param_groups = [
+            {
+                "params": [p for p in model.parameters() if p is not c_attn_w],
+                "lr": 0.1
+            },
+            {
+                "params": [c_attn_w],
+                "lr": 0.1
+            },
+        ]
+        ds_config = {
+            "train_micro_batch_size_per_gpu": 2,
+            "optimizer": {
+                "type": "SGD",
+                "params": {
+                    "lr": 0.1
+                }
+            },
+            "gradient_clipping": 1.0,
+            "zero_allow_untested_optimizer": True,
+            "tensor_parallel": {
+                "autotp_size": 2
+            },
+            "zero_optimization": {
+                "stage": zero_stage
+            },
+        }
+        engine = None
+        try:
+            try:
+                engine, _, _, _ = deepspeed.initialize(model=model, model_parameters=param_groups, config=ds_config)
+                input_ids = torch.randint(0, 64, (2, 16), generator=torch.Generator().manual_seed(3)).to(device)
+                loss = engine(input_ids=input_ids, labels=input_ids).loss
+                engine.backward(loss)
+                opt = engine.optimizer
+                norm_no_group_idx = opt.get_grad_norm_direct(opt.averaged_gradients[1], opt.params_in_partition[1])
+                norm_with_group_idx = opt.get_grad_norm_direct(opt.averaged_gradients[1],
+                                                               opt.params_in_partition[1],
+                                                               process_group=opt.real_dp_process_group[1],
+                                                               group_idx=1)
+                torch.testing.assert_close(norm_no_group_idx.cpu(), norm_with_group_idx.cpu(), atol=1e-6, rtol=1e-6)
+            finally:
+                if engine is not None:
+                    engine.destroy()
+        finally:
+            reset_tp_model_init_state()
+
+    def test_zero3_nonzero_padding_excluded_tp2(self):
+        """ZeRO-3 norm helpers must ignore partition padding elements beyond ds_numel."""
+        skip_on_device()
+        assert dist.get_world_size() == 4
+
+        transformers = pytest.importorskip("transformers")
+        config = transformers.GPTBigCodeConfig(vocab_size=64,
+                                               n_positions=32,
+                                               n_embd=14,
+                                               n_layer=1,
+                                               n_head=2,
+                                               multi_query=True,
+                                               attn_pdrop=0.0,
+                                               resid_pdrop=0.0,
+                                               embd_pdrop=0.0)
+        model = transformers.GPTBigCodeForCausalLM(config)
+        ds_config = {
+            "train_micro_batch_size_per_gpu": 1,
+            "optimizer": {
+                "type": "SGD",
+                "params": {
+                    "lr": 0.1
+                }
+            },
+            "gradient_clipping": 1.0,
+            "zero_allow_untested_optimizer": True,
+            "tensor_parallel": {
+                "autotp_size": 2
+            },
+            "zero_optimization": {
+                "stage": 3
+            },
+        }
+        engine = None
+        try:
+            try:
+                engine, _, _, _ = deepspeed.initialize(model=model, config=ds_config)
+                p = engine.module.transformer.h[0].attn.c_attn.bias
+                # hidden=14, heads=2, TP=2 -> Q=7 + K=7 + V=7 -> ds_numel=21; DP=2 -> partition_numel=11 (1 pad elem).
+                assert p.ds_numel == 21 and p.partition_numel() == 11
+                part_ones = torch.ones_like(p.ds_tensor)
+                # TP0 contributes all 21 logical elements (11 on DP0, 10 on DP1; pad excluded).
+                # TP1 contributes 7 Q elements (7 on DP0, 0 on DP1; pad excluded). Total = 28.
+                direct_norm = engine.optimizer.get_grad_norm_direct([part_ones], [p])
+                torch.testing.assert_close(direct_norm.cpu().float()**2,
+                                           torch.tensor(float(28.0)),
+                                           atol=1e-4,
+                                           rtol=1e-4)
+                part_norm = engine.optimizer._param_partition_norm2(p, part_ones)
+                local_sq = part_norm.float().square()
+                dist.all_reduce(local_sq, op=dist.ReduceOp.SUM)
+                torch.testing.assert_close(local_sq.cpu(), torch.tensor(float(28.0)), atol=1e-4, rtol=1e-4)
+                # Asymmetric single-rank NaN checks: [Inf, NaN] on rank 0 and [1.0, NaN] on rank 1
+                # must survive MAX reduction against finite peers and return -1.0 on every rank.
+                rank = dist.get_rank()
+                part_inf = part_ones.clone()
+                part_nan = part_ones.clone()
+                if rank == 0:
+                    part_inf[0] = float("inf")
+                    part_nan[0] = float("nan")
+                inf_norm = engine.optimizer.get_grad_norm_direct([part_inf, part_nan], [p, p], norm_type=float("inf"))
+                assert float(inf_norm.item()) == -1.0
+                part_only_nan = part_ones.clone()
+                if rank == 1:
+                    part_only_nan[0] = float("nan")
+                inf_norm_rank1 = engine.optimizer.get_grad_norm_direct([part_ones, part_only_nan], [p, p],
+                                                                       norm_type=float("inf"))
+                assert float(inf_norm_rank1.item()) == -1.0
+            finally:
+                if engine is not None:
+                    engine.destroy()
+        finally:
+            reset_tp_model_init_state()
+
+    @pytest.mark.parametrize("zero_stage", [0, 1, 2])
+    def test_muon_engine_rejects_tp_replicated_param_all_ranks(self, zero_stage):
+        """All ranks must agree before backward to reject trainable Muon weights with replicated TP slices."""
+        skip_on_device()
+        assert dist.get_world_size() == 4
+        transformers = pytest.importorskip("transformers")
+        from deepspeed.runtime.zero.muon.muon_optimizer import MuonWithAuxAdam
+        device = torch.device(get_accelerator().current_device_name())
+
+        def build_model():
+            config = transformers.GPTBigCodeConfig(vocab_size=64,
+                                                   n_positions=32,
+                                                   n_embd=32,
+                                                   n_layer=1,
+                                                   n_head=4,
+                                                   multi_query=True,
+                                                   attn_pdrop=0.0,
+                                                   resid_pdrop=0.0,
+                                                   embd_pdrop=0.0)
+            return transformers.GPTBigCodeForCausalLM(config)
+
+        ds_config = {
+            "train_micro_batch_size_per_gpu": 2,
+            "optimizer": {
+                "type": "Muon",
+                "params": {
+                    "lr": 0.02,
+                    "torch_adam": True,
+                },
+            },
+            "zero_allow_untested_optimizer": True,
+            "tensor_parallel": {
+                "autotp_size": 2,
+            },
+            "zero_optimization": {
+                "stage": zero_stage,
+            },
+        }
+        if zero_stage > 0:
+            ds_config["zero_optimization"]["reduce_scatter"] = False
+
+        prev_dynamo_disable = torch._dynamo.config.disable
+        if device.type == "cpu":
+            torch._dynamo.config.disable = True
+        try:
+            # Trainable c_attn.weight under Muon must raise on every rank before backward.
+            engine = None
+            try:
+                with pytest.raises(NotImplementedError, match="Muon optimizer is not supported"):
+                    engine, _, _, _ = deepspeed.initialize(model=build_model(), config=ds_config)
+            finally:
+                if engine is not None:
+                    engine.destroy()
+                reset_tp_model_init_state()
+
+            # Frozen c_attn.weight must initialize and step cleanly.
+            frozen_model = build_model()
+            frozen_model.transformer.h[0].attn.c_attn.weight.requires_grad_(False)
+            engine = None
+            try:
+                engine, _, _, _ = deepspeed.initialize(model=frozen_model, config=ds_config)
+                input_ids = torch.randint(0, 64, (2, 16), generator=torch.Generator().manual_seed(7)).to(device)
+                loss = engine(input_ids=input_ids, labels=input_ids).loss
+                engine.backward(loss)
+                engine.step()
+            finally:
+                if engine is not None:
+                    engine.destroy()
+                reset_tp_model_init_state()
+
+            # Assigning c_attn.weight to the Adam half (use_muon=False) must also succeed.
+            adam_half_cfg = {
+                "train_micro_batch_size_per_gpu": 2,
+                "zero_allow_untested_optimizer": True,
+                "tensor_parallel": {
+                    "autotp_size": 2,
+                },
+                "zero_optimization": {
+                    "stage": zero_stage,
+                },
+            }
+            if zero_stage > 0:
+                adam_half_cfg["zero_optimization"]["reduce_scatter"] = False
+
+            def make_client_muon(model_params):
+                muon_p, adam_p = [], []
+                for p in model_params:
+                    if not p.requires_grad:
+                        continue
+                    if p.ndim >= 2 and get_tp_replicated_flat_range(p) is None:
+                        p.use_muon = True
+                        muon_p.append(p)
+                    else:
+                        p.use_muon = False
+                        adam_p.append(p)
+                return MuonWithAuxAdam(
+                    [
+                        {
+                            "params": muon_p,
+                            "use_muon": True,
+                            "lr": 0.02,
+                            "momentum": 0.95,
+                            "weight_decay": 0.0,
+                        },
+                        {
+                            "params": adam_p,
+                            "use_muon": False,
+                            "lr": 0.02,
+                            "betas": (0.9, 0.95),
+                            "eps": 1e-8,
+                            "weight_decay": 0.0,
+                        },
+                    ],
+                    adam_optimizer=torch.optim.AdamW,
+                    adam_optimizer_kwargs={},
+                )
+
+            engine = None
+            try:
+                engine, _, _, _ = deepspeed.initialize(model=build_model(),
+                                                       optimizer=make_client_muon,
+                                                       config=adam_half_cfg)
+                input_ids = torch.randint(0, 64, (2, 16), generator=torch.Generator().manual_seed(9)).to(device)
+                loss = engine(input_ids=input_ids, labels=input_ids).loss
+                engine.backward(loss)
+                engine.step()
+            finally:
+                if engine is not None:
+                    engine.destroy()
+                reset_tp_model_init_state()
+        finally:
+            torch._dynamo.config.disable = prev_dynamo_disable
+
+    def test_muon_client_frozen_mixed_group_and_native_torch_muon_tp2(self):
+        """Client mixed frozen+trainable Muon group must skip frozen weights; native torch.optim.Muon must reject."""
+        skip_on_device()
+        assert dist.get_world_size() == 4
+        transformers = pytest.importorskip("transformers")
+        from deepspeed.runtime.zero.muon.muon_optimizer import MuonWithAuxAdam
+        device = torch.device(get_accelerator().current_device_name())
+
+        def build_model():
+            config = transformers.GPTBigCodeConfig(vocab_size=64,
+                                                   n_positions=32,
+                                                   n_embd=32,
+                                                   n_layer=1,
+                                                   n_head=4,
+                                                   multi_query=True,
+                                                   attn_pdrop=0.0,
+                                                   resid_pdrop=0.0,
+                                                   embd_pdrop=0.0)
+            return transformers.GPTBigCodeForCausalLM(config)
+
+        base_cfg = {
+            "train_micro_batch_size_per_gpu": 2,
+            "zero_allow_untested_optimizer": True,
+            "tensor_parallel": {
+                "autotp_size": 2,
+            },
+            "zero_optimization": {
+                "stage": 0,
+            },
+        }
+        prev_dynamo_disable = torch._dynamo.config.disable
+        if device.type == "cpu":
+            torch._dynamo.config.disable = True
+        try:
+            # P1.2: Frozen c_attn.weight mixed into a client use_muon=True group alongside trainable c_fc.weight.
+            model = build_model()
+            for p in model.parameters():
+                p.requires_grad_(False)
+            model.transformer.h[0].mlp.c_fc.weight.requires_grad_(True)
+            model.transformer.h[0].mlp.c_fc.weight.use_muon = True
+            model.transformer.h[0].attn.c_attn.weight.use_muon = True
+
+            def make_mixed_frozen_muon(model_params):
+                params_list = list(model_params)
+                return MuonWithAuxAdam(
+                    [{
+                        "params": [p for p in params_list if getattr(p, "use_muon", False)],
+                        "use_muon": True,
+                        "lr": 0.02,
+                        "momentum": 0.95,
+                        "weight_decay": 0.0,
+                    }],
+                    adam_optimizer=torch.optim.AdamW,
+                    adam_optimizer_kwargs={},
+                )
+
+            engine = None
+            try:
+                engine, _, _, _ = deepspeed.initialize(model=model, optimizer=make_mixed_frozen_muon, config=base_cfg)
+                c_fc_w = engine.module.transformer.h[0].mlp.c_fc.weight
+                c_attn_w = engine.module.transformer.h[0].attn.c_attn.weight
+                fc_before = c_fc_w.detach().clone()
+                attn_before = c_attn_w.detach().clone()
+
+                input_ids = torch.randint(0, 64, (2, 16), generator=torch.Generator().manual_seed(11)).to(device)
+                loss = engine(input_ids=input_ids, labels=input_ids).loss
+                engine.backward(loss)
+                engine.step()
+
+                assert (c_fc_w.detach() - fc_before).abs().max().item() > 0.0
+                assert torch.equal(c_attn_w.detach(), attn_before)
+                assert c_attn_w.grad is None
+            finally:
+                if engine is not None:
+                    engine.destroy()
+                reset_tp_model_init_state()
+
+            # P1.3: Native torch.optim.Muon instance and factory must both reject consistently across all 4 ranks.
+            native_muon = getattr(torch.optim, "Muon", None)
+            if native_muon is not None:
+                # Client factory path (note: GPTBigCodeForCausalLM forwards c_attn inside AutoTP)
+                engine = None
+                try:
+                    with pytest.raises(NotImplementedError, match="Muon optimizer is not supported"):
+                        engine, _, _, _ = deepspeed.initialize(
+                            model=build_model(),
+                            optimizer=lambda params: native_muon(
+                                [p for p in params if p.ndim >= 2 and p.requires_grad], lr=0.02),
+                            config=base_cfg,
+                        )
+                finally:
+                    if engine is not None:
+                        engine.destroy()
+                    reset_tp_model_init_state()
+
+                # Client optimizer instance path (model initialized under TP without zero.Init so c_attn remaps)
+                inst_model = build_model()
+                inst_opt = native_muon([inst_model.transformer.h[0].attn.c_attn.weight], lr=0.02)
+                engine = None
+                try:
+                    with pytest.raises(NotImplementedError, match="Muon optimizer is not supported"):
+                        engine, _, _, _ = deepspeed.initialize(model=inst_model, optimizer=inst_opt, config=base_cfg)
+                finally:
+                    if engine is not None:
+                        engine.destroy()
+                    reset_tp_model_init_state()
+
+            # Bundled distributed/single-device Muon classes must also reject consistently across all 4 ranks.
+            from deepspeed.runtime.zero.muon.original_muon import (
+                Muon as BundledMuon,
+                SingleDeviceMuon,
+                SingleDeviceMuonWithAuxAdam,
+            )
+            for opt_factory in (
+                    lambda params: BundledMuon([p for p in params if p.ndim >= 2 and p.requires_grad], lr=0.02),
+                    lambda params: SingleDeviceMuon([p for p in params if p.ndim >= 2 and p.requires_grad], lr=0.02),
+                    lambda params: SingleDeviceMuonWithAuxAdam(
+                        [{
+                            "params": [p for p in params if p.ndim >= 2 and p.requires_grad],
+                            "use_muon": True,
+                            "lr": 0.02,
+                            "momentum": 0.95,
+                            "weight_decay": 0.0,
+                        }]),
+            ):
+                engine = None
+                try:
+                    with pytest.raises(NotImplementedError, match="Muon optimizer is not supported"):
+                        engine, _, _, _ = deepspeed.initialize(model=build_model(),
+                                                               optimizer=opt_factory,
+                                                               config=base_cfg)
+                finally:
+                    if engine is not None:
+                        engine.destroy()
+                    reset_tp_model_init_state()
+        finally:
+            torch._dynamo.config.disable = prev_dynamo_disable
+
+
+def test_slice_non_replicated_tp_tensor():
+    param = nn.Parameter(torch.arange(12.0).reshape(3, 4))
+    param.ds_tp_replicated_flat_range = (4, 12)
+
+    assert len(slice_non_replicated_tp_tensor(param, param, tensor_mp_rank=0)) == 1
+    assert torch.equal(
+        slice_non_replicated_tp_tensor(param, param, tensor_mp_rank=1)[0].reshape(-1),
+        param.reshape(-1)[:4])
+
+    # Non-contiguous transposed 2D whole-row suffix split must return a zero-copy view.
+    non_contig = torch.arange(12.0).reshape(4, 3).t()
+    assert not non_contig.is_contiguous()
+    nc_param = nn.Parameter(non_contig.clone())
+    nc_param.ds_tp_replicated_flat_range = (4, 12)
+    nc_slices = slice_non_replicated_tp_tensor(non_contig, nc_param, tensor_mp_rank=1)
+    assert len(nc_slices) == 1
+    assert nc_slices[0].untyped_storage().data_ptr() == non_contig.untyped_storage().data_ptr()
+    assert torch.equal(nc_slices[0], non_contig[:1])
+
+    # DP sub-slices: partial overlap, complete overlap, and non-overlapping interior.
+    partial_dp = param.reshape(-1)[2:6]
+    partial_slices = slice_non_replicated_tp_tensor(partial_dp, param, tensor_mp_rank=1, flat_offset=2)
+    assert len(partial_slices) == 1 and torch.equal(partial_slices[0], torch.tensor([2.0, 3.0]))
+    assert slice_non_replicated_tp_tensor(param.reshape(-1)[4:10], param, tensor_mp_rank=1, flat_offset=4) == []
+
+    interior = nn.Parameter(torch.arange(12.0))
+    interior.ds_tp_replicated_flat_range = (4, 8)
+    interior_slices = slice_non_replicated_tp_tensor(interior, interior, tensor_mp_rank=1)
+    assert len(interior_slices) == 2
+    assert torch.equal(interior_slices[0], torch.arange(4.0))
+    assert torch.equal(interior_slices[1], torch.arange(8.0, 12.0))
+
+    # Transposed (ZenFlow) 32x32 shard: original (0, 31) with unique query grad 3.0 maps to
+    # transposed flat offset 992, while replicated (16, 0) with value 5.0 maps to offset 16.
+    zf_param = nn.Parameter(torch.zeros(32, 32))
+    zf_param.ds_tp_replicated_flat_range = (512, 1024)
+    zf_grad_orig = torch.zeros(32, 32)
+    zf_grad_orig[0, 31] = 3.0
+    zf_grad_orig[16, 0] = 5.0
+    zf_flat = zf_grad_orig.t().contiguous().view(-1)
+    inc0, exc0 = split_tp_replicated_tensor(zf_flat[:512],
+                                            zf_param,
+                                            tensor_mp_rank=1,
+                                            flat_offset=0,
+                                            transposed_shape=(32, 32))
+    inc1, exc1 = split_tp_replicated_tensor(zf_flat[512:],
+                                            zf_param,
+                                            tensor_mp_rank=1,
+                                            flat_offset=512,
+                                            transposed_shape=(32, 32))
+    assert float(inc0[0].norm(2).item()) == pytest.approx(0.0)
+    assert float(inc1[0].norm(2).item()) == pytest.approx(3.0)
+    assert float(exc0[0].norm(2).item()) == pytest.approx(5.0)
+    assert float(exc1[0].norm(2).item()) == pytest.approx(0.0)
+
+    # Non-square (6, 4) transposed to (4, 6) with rep_range=(16, 24) and NaN in excluded K/V entry.
+    ns_param = nn.Parameter(torch.zeros(6, 4))
+    ns_param.ds_tp_replicated_flat_range = (16, 24)
+    ns_grad_orig = torch.zeros(6, 4)
+    ns_grad_orig[0, 3] = 3.0  # transposed flat index 18 -> included
+    ns_grad_orig[4, 0] = float("nan")  # transposed flat index 4 -> excluded
+    ns_flat = ns_grad_orig.t().contiguous().view(-1)
+    ns_inc0, ns_exc0 = split_tp_replicated_tensor(ns_flat[:12],
+                                                  ns_param,
+                                                  tensor_mp_rank=1,
+                                                  flat_offset=0,
+                                                  transposed_shape=(4, 6))
+    ns_inc1, ns_exc1 = split_tp_replicated_tensor(ns_flat[12:],
+                                                  ns_param,
+                                                  tensor_mp_rank=1,
+                                                  flat_offset=12,
+                                                  transposed_shape=(4, 6))
+    assert torch.isfinite(ns_inc0[0]).all() and float(ns_inc0[0].norm(2).item()) == pytest.approx(0.0)
+    assert torch.isfinite(ns_inc1[0]).all() and float(ns_inc1[0].norm(2).item()) == pytest.approx(3.0)
+    assert math.isinf(float(nonfinite_sentinel_for_slices(ns_exc0).item()))
+    assert float(nonfinite_sentinel_for_slices(ns_exc1).item()) == pytest.approx(0.0)
+
+    # Chunked streaming with a non-divisible chunk_size preserves finite norm and NaN detection.
+    chunk_norms = []
+    chunk_invalid = False
+    chunk_count = 0
+    for c_inc, c_exc in iter_tp_replicated_slices(ns_flat,
+                                                  ns_param,
+                                                  tensor_mp_rank=1,
+                                                  flat_offset=0,
+                                                  transposed_shape=(4, 6),
+                                                  chunk_size=7):
+        chunk_count += 1
+        for sub in c_inc:
+            assert torch.isfinite(sub).all()
+            chunk_norms.append(sub.float().norm(2))
+        sentinel = nonfinite_sentinel_for_slices(c_exc)
+        if sentinel is not None and math.isinf(float(sentinel.item())):
+            chunk_invalid = True
+    assert chunk_count == 4
+    assert float(torch.linalg.vector_norm(torch.stack(chunk_norms), ord=2).item()) == pytest.approx(3.0)
+    assert chunk_invalid is True
+
+
+def test_muon_rejects_tp_replicated_param():
+    from deepspeed.runtime.zero.muon.muon_optimizer import MuonWithAuxAdam
+
+    p = nn.Parameter(torch.ones(3, 4))
+    p.ds_tp_replicated_flat_range = (4, 12)
+    with pytest.raises(NotImplementedError, match="Muon optimizer is not supported"):
+        validate_muon_tp_replicated_param(p)
+
+    normal = nn.Parameter(torch.ones(3, 4))
+    validate_muon_tp_replicated_param(normal)
+
+    # Standalone MuonWithAuxAdam.step must reject atomically before updating an earlier matrix.
+    w_ok = nn.Parameter(torch.ones(8, 8))
+    w_bad = nn.Parameter(torch.ones(4, 4))
+    w_bad.ds_tp_replicated_flat_range = (8, 16)
+    w_ok.grad = torch.full_like(w_ok, 0.5)
+    w_bad.grad = torch.full_like(w_bad, 0.5)
+    w_ok_before = w_ok.detach().clone()
+    w_bad_before = w_bad.detach().clone()
+    opt = MuonWithAuxAdam(
+        [{
+            "params": [w_ok, w_bad],
+            "use_muon": True,
+            "lr": 0.02,
+            "momentum": 0.95,
+            "weight_decay": 0.01,
+        }],
+        adam_optimizer=torch.optim.AdamW,
+        adam_optimizer_kwargs={},
+    )
+    prev_dynamo = torch._dynamo.config.disable
+    torch._dynamo.config.disable = True
+    try:
+        with pytest.raises(NotImplementedError, match="Muon optimizer is not supported"):
+            opt.step()
+    finally:
+        torch._dynamo.config.disable = prev_dynamo
+    assert torch.equal(w_ok.detach(), w_ok_before)
+    assert torch.equal(w_bad.detach(), w_bad_before)
+    assert len(opt.state) == 0
+
+
+class TestFusedFP16AndPipelineGradNorm(DistributedTest):
+    """Covers real FP16_Optimizer, FP16_UnfusedOptimizer, inf-norm minimal MPU compat, and tied pipeline stages."""
+
+    world_size = 2
+    reuse_dist_env = False
+
+    def test_fused_fp16_cached_mask_handles_absent_first_step_grad(self):
+        from deepspeed.runtime.fp16.fused_optimizer import FP16_Optimizer
+
+        class _SimpleMPU:
+
+            def __init__(self, rank, group):
+                self._rank = rank
+                self._group = group
+
+            def get_tensor_model_parallel_rank(self):
+                return self._rank
+
+            def get_model_parallel_rank(self):
+                return self._rank
+
+            def get_model_parallel_group(self):
+                return self._group
+
+        rank = dist.get_rank()
+        tp_group = dist.new_group(ranks=[0, 1])
+        mpu = _SimpleMPU(rank, tp_group)
+        device = get_accelerator().current_device_name()
+
+        dtype = torch.float16
+        # Param p has 1 Q element (4 on rank 0, 3 on rank 1) and 1 replicated K/V element (6 on both).
+        # Step 1: p.grad is None, other.grad = 1.0 -> caches mask.
+        # Step 2: p.grad gets populated -> sqrt(4^2 + 3^2 + 6^2) = sqrt(61) with clipping active.
+        p = nn.Parameter(torch.ones(2, dtype=dtype, device=device))
+        p.tensor_model_parallel = True
+        p.ds_tp_replicated_flat_range = (1, 2)
+        other = nn.Parameter(torch.ones(1, dtype=dtype, device=device))
+
+        base_opt = torch.optim.SGD([{"params": [p, other]}], lr=0.1)
+        fp16_opt = FP16_Optimizer(base_opt, mpu=mpu, clip_grad=1.0, static_loss_scale=1.0, dynamic_loss_scale=False)
+
+        other.grad = other.new_tensor([1.0])
+        fp16_opt.step()
+        assert fp16_opt.overflow is False
+
+        q_val = 4.0 if rank == 0 else 3.0
+        p.grad = p.new_tensor([q_val, 6.0])
+        other.grad = None
+        fp16_opt.step()
+        assert fp16_opt.overflow is False
+        expected_norm = math.sqrt(61.0)
+        torch.testing.assert_close(torch.tensor(float(fp16_opt._global_grad_norm)),
+                                   torch.tensor(expected_norm),
+                                   atol=1e-4,
+                                   rtol=1e-4)
+        expected_kv = 1.0 - 0.1 * (6.0 / (expected_norm + 1e-6))
+        torch.testing.assert_close(p.detach()[1].float().cpu(), torch.tensor(expected_kv), atol=1e-3, rtol=1e-3)
+
+        # Step 2b: Both partially replicated p and adjacent replicated other populated simultaneously
+        # verify merged mask intervals through the real FP16_Optimizer.step() contract.
+        kv_before_merged = float(p.detach()[1].item())
+        p.grad = p.new_tensor([q_val, 6.0])
+        other.grad = other.new_tensor([2.0])
+        fp16_opt.step()
+        assert fp16_opt.overflow is False
+        expected_merged_norm = math.sqrt(65.0)
+        torch.testing.assert_close(torch.tensor(float(fp16_opt._global_grad_norm)),
+                                   torch.tensor(expected_merged_norm),
+                                   atol=1e-4,
+                                   rtol=1e-4)
+        expected_kv_after_merged = kv_before_merged - 0.1 * (6.0 / (expected_merged_norm + 1e-6))
+        torch.testing.assert_close(p.detach()[1].float().cpu(),
+                                   torch.tensor(expected_kv_after_merged),
+                                   atol=1e-3,
+                                   rtol=1e-3)
+
+        # Step 3: Inf in excluded K/V slice on rank 1 triggers overflow and skips update.
+        kv_before_inf = p.detach()[1].clone()
+        p.grad = p.new_tensor([q_val, float("inf") if rank == 1 else 6.0])
+        other.grad = None
+        fp16_opt.step()
+        assert fp16_opt.overflow is True
+        torch.testing.assert_close(p.detach()[1].cpu(), kv_before_inf.cpu())
+
+        # Step 4: Subsequent finite step recovers cleanly and updates weights.
+        p.grad = p.new_tensor([q_val, 6.0])
+        fp16_opt.step()
+        assert fp16_opt.overflow is False
+        expected_kv_after = float(kv_before_inf.item()) - 0.1 * (6.0 / (expected_norm + 1e-6))
+        torch.testing.assert_close(p.detach()[1].float().cpu(), torch.tensor(expected_kv_after), atol=1e-3, rtol=1e-3)
+
+    def test_fused_adam_legacy_tp_replicated_kv_and_moe(self, monkeypatch):
+        from deepspeed.moe.experts import Experts
+        from deepspeed.runtime.fp16.fused_optimizer import FP16_Optimizer
+
+        class _SimpleMPU:
+
+            def __init__(self, rank, group):
+                self._rank = rank
+                self._group = group
+
+            def get_tensor_model_parallel_rank(self):
+                return self._rank
+
+            def get_model_parallel_rank(self):
+                return self._rank
+
+            def get_model_parallel_group(self):
+                return self._group
+
+        class _LegacyApexFusedAdamStub:
+            """Models legacy apex.optimizers.FusedAdam.step(grads, output_params, scale, grad_norms).
+
+            DeepSpeed invokes this interface only when ``fused_adam_legacy=True``; the bundled
+            ``deepspeed.ops.adam.FusedAdam`` uses the ``fused_adam_legacy=False`` path.
+            """
+
+            def __init__(self, param_groups):
+                self.param_groups = param_groups
+                self.step_calls = 0
+                self.last_scale = None
+                self.last_grad_norms = None
+
+            def step(self, grads=None, output_params=None, scale=None, grad_norms=None):
+                if grads is not None:
+                    self.step_calls += 1
+                    self.last_scale = scale
+                    self.last_grad_norms = grad_norms
+
+        rank = dist.get_rank()
+        tp_group = dist.new_group(ranks=[0, 1])
+        mpu = _SimpleMPU(rank, tp_group)
+        device = get_accelerator().current_device_name()
+
+        # Sub-case 1: TP=2 replicated K/V slice and excluded-slice Inf overflow.
+        p = nn.Parameter(torch.ones(2, dtype=torch.float16, device=device))
+        p.tensor_model_parallel = True
+        p.ds_tp_replicated_flat_range = (1, 2)
+        stub_kv = _LegacyApexFusedAdamStub([{"params": [p]}])
+        opt_kv = FP16_Optimizer(stub_kv,
+                                mpu=mpu,
+                                clip_grad=1.0,
+                                static_loss_scale=1.0,
+                                dynamic_loss_scale=False,
+                                fused_adam_legacy=True)
+
+        q_val = 4.0 if rank == 0 else 3.0
+        p.grad = p.new_tensor([q_val, 6.0])
+        overflow = opt_kv.step()
+        expected_kv_norm = math.sqrt(61.0)
+        assert overflow is False
+        assert stub_kv.step_calls == 1
+        assert stub_kv.last_scale is not None
+        assert stub_kv.last_grad_norms is not None
+        torch.testing.assert_close(torch.tensor(float(stub_kv.last_grad_norms[0])),
+                                   torch.tensor(expected_kv_norm),
+                                   atol=1e-4,
+                                   rtol=1e-4)
+        torch.testing.assert_close(torch.tensor(float(stub_kv.last_scale)),
+                                   torch.tensor(expected_kv_norm + 1e-6),
+                                   atol=1e-4,
+                                   rtol=1e-4)
+
+        p.grad = p.new_tensor([q_val, float("inf") if rank == 1 else 6.0])
+        overflow = opt_kv.step()
+        assert overflow is True
+        assert opt_kv.overflow is True
+        assert stub_kv.step_calls == 1
+
+        # Sub-case 1b: Excluded replicated non-TP and pipeline-replicated params must still trigger overflow.
+        rep = nn.Parameter(torch.ones(1, dtype=torch.float16, device=device))
+        pipe_rep = nn.Parameter(torch.ones(1, dtype=torch.float16, device=device))
+        pipe_rep.ds_pipe_replicated = True
+        stub_excl = _LegacyApexFusedAdamStub([{"params": [rep, pipe_rep]}])
+        opt_excl = FP16_Optimizer(stub_excl,
+                                  mpu=mpu,
+                                  clip_grad=1.0,
+                                  static_loss_scale=1.0,
+                                  dynamic_loss_scale=False,
+                                  fused_adam_legacy=True)
+        rep.grad = rep.new_tensor([3.0])
+        pipe_rep.grad = pipe_rep.new_tensor([4.0])
+        overflow = opt_excl.step()
+        assert overflow is False
+        assert stub_excl.step_calls == 1
+        torch.testing.assert_close(torch.tensor(float(stub_excl.last_grad_norms[0])),
+                                   torch.tensor(3.0),
+                                   atol=1e-4,
+                                   rtol=1e-4)
+        torch.testing.assert_close(torch.tensor(float(stub_excl.last_scale)),
+                                   torch.tensor(3.0 + 1e-6),
+                                   atol=1e-4,
+                                   rtol=1e-4)
+
+        rep.grad = rep.new_tensor([float("inf") if rank == 1 else 3.0])
+        pipe_rep.grad = pipe_rep.new_tensor([4.0])
+        overflow = opt_excl.step()
+        assert overflow is True
+        assert opt_excl.overflow is True
+        assert stub_excl.step_calls == 1
+
+        rep.grad = rep.new_tensor([3.0])
+        pipe_rep.grad = pipe_rep.new_tensor([float("inf") if rank == 1 else 4.0])
+        overflow = opt_excl.step()
+        assert overflow is True
+        assert opt_excl.overflow is True
+        assert stub_excl.step_calls == 1
+
+        # Sub-case 2: TP=2, EP=1 replicated MoE expert must not double-count across TP ranks.
+        ep1_group = [dist.new_group(ranks=[r]) for r in range(2)][rank]
+        monkeypatch.setattr(groups, "_EXPERT_PARALLEL_GROUP", {"ep_size_1": ep1_group})
+        monkeypatch.setattr(groups, "expert_tensor_parallel_world_size", 1)
+        expert_layer = Experts(nn.Linear(2, 1, bias=False, dtype=torch.float16, device=device),
+                               num_local_experts=1,
+                               expert_group_name="ep_size_1")
+        expert_p = next(expert_layer.parameters())
+        stub_ep1 = _LegacyApexFusedAdamStub([{"params": [expert_p], "name": "ep_size_1", "moe": True}])
+        opt_ep1 = FP16_Optimizer(stub_ep1,
+                                 mpu=mpu,
+                                 clip_grad=1.0,
+                                 static_loss_scale=1.0,
+                                 dynamic_loss_scale=False,
+                                 fused_adam_legacy=True,
+                                 has_moe_layers=True)
+        expert_p.grad = expert_p.new_tensor([[3.0, 4.0]])
+        overflow = opt_ep1.step()
+        assert overflow is False
+        assert stub_ep1.step_calls == 1
+        assert stub_ep1.last_scale is not None
+        assert stub_ep1.last_grad_norms is not None
+        torch.testing.assert_close(torch.tensor(float(stub_ep1.last_grad_norms[0])),
+                                   torch.tensor(5.0),
+                                   atol=1e-4,
+                                   rtol=1e-4)
+        torch.testing.assert_close(torch.tensor(float(stub_ep1.last_scale)),
+                                   torch.tensor(5.0 + 1e-6),
+                                   atol=1e-4,
+                                   rtol=1e-4)
+
+        # Sub-case 3: TP=2, EP=2 sharded MoE experts reduce across the EP group.
+        ep2_group = dist.new_group(ranks=[0, 1])
+        monkeypatch.setattr(groups, "_EXPERT_PARALLEL_GROUP", {"ep_size_2": ep2_group})
+        expert_layer2 = Experts(nn.Linear(2, 1, bias=False, dtype=torch.float16, device=device),
+                                num_local_experts=1,
+                                expert_group_name="ep_size_2")
+        expert_p2 = next(expert_layer2.parameters())
+        stub_ep2 = _LegacyApexFusedAdamStub([{"params": [expert_p2], "name": "ep_size_2", "moe": True}])
+        opt_ep2 = FP16_Optimizer(stub_ep2,
+                                 mpu=mpu,
+                                 clip_grad=1.0,
+                                 static_loss_scale=1.0,
+                                 dynamic_loss_scale=False,
+                                 fused_adam_legacy=True,
+                                 has_moe_layers=True)
+        expert_p2.grad = expert_p2.new_tensor([[3.0, 0.0]] if rank == 0 else [[0.0, 4.0]])
+        overflow = opt_ep2.step()
+        assert overflow is False
+        assert stub_ep2.step_calls == 1
+        assert stub_ep2.last_scale is not None
+        assert stub_ep2.last_grad_norms is not None
+        torch.testing.assert_close(torch.tensor(float(stub_ep2.last_grad_norms[0])),
+                                   torch.tensor(5.0),
+                                   atol=1e-4,
+                                   rtol=1e-4)
+        torch.testing.assert_close(torch.tensor(float(stub_ep2.last_scale)),
+                                   torch.tensor(5.0 + 1e-6),
+                                   atol=1e-4,
+                                   rtol=1e-4)
+
+    def test_fused_adam_legacy_pipeline_asymmetric_dense_moe_groups_no_deadlock(self, monkeypatch):
+        from deepspeed.moe.experts import Experts
+        from deepspeed.runtime.fp16.fused_optimizer import FP16_Optimizer
+
+        class _PipelineMPU:
+
+            def __init__(self, mp_group, pp_group):
+                self._mp_group = mp_group
+                self._pp_group = pp_group
+
+            def get_tensor_model_parallel_rank(self):
+                return 0
+
+            def get_model_parallel_rank(self):
+                return 0
+
+            def get_model_parallel_group(self):
+                return self._mp_group
+
+            def get_pipeline_model_parallel_world_size(self):
+                return 2
+
+            def get_pipeline_model_parallel_group(self):
+                return self._pp_group
+
+        class _LegacyApexFusedAdamStub:
+
+            def __init__(self, param_groups):
+                self.param_groups = param_groups
+                self.step_calls = 0
+                self.last_scale = None
+                self.last_grad_norms = None
+
+            def step(self, grads=None, output_params=None, scale=None, grad_norms=None):
+                if grads is not None:
+                    self.step_calls += 1
+                    self.last_scale = scale
+                    self.last_grad_norms = grad_norms
+
+        rank = dist.get_rank()
+        device = get_accelerator().current_device_name()
+        mp_group = dist.new_group(ranks=[0, 1])
+        pp_group = dist.new_group(ranks=[0, 1])
+        ep1_group = [dist.new_group(ranks=[r]) for r in range(2)][rank]
+        mpu = _PipelineMPU(mp_group, pp_group)
+        monkeypatch.setattr(groups, "_EXPERT_PARALLEL_GROUP", {"ep_size_1": ep1_group})
+        monkeypatch.setattr(groups, "expert_tensor_parallel_world_size", 1)
+
+        def _make_dense_group():
+            p = nn.Parameter(torch.ones(4, dtype=torch.float16, device=device))
+            return {"params": [p]}, p
+
+        def _make_moe_group():
+            layer = Experts(nn.Linear(4, 1, bias=False, dtype=torch.float16, device=device),
+                            num_local_experts=1,
+                            expert_group_name="ep_size_1")
+            p = next(layer.parameters())
+            return {"params": [p], "name": "ep_size_1", "moe": True}, p
+
+        if rank == 0:
+            g0, p0 = _make_dense_group()
+            g1, p1 = _make_dense_group()
+            g2, p2 = _make_moe_group()
+        else:
+            g0, p0 = _make_dense_group()
+            g1, p1 = _make_moe_group()
+            g2, p2 = _make_moe_group()
+
+        stub = _LegacyApexFusedAdamStub([g0, g1, g2])
+        opt = FP16_Optimizer(stub,
+                             mpu=mpu,
+                             clip_grad=1.0,
+                             static_loss_scale=1.0,
+                             dynamic_loss_scale=False,
+                             fused_adam_legacy=True,
+                             has_moe_layers=True)
+
+        for p in (p0, p1, p2):
+            p.grad = torch.ones_like(p)
+
+        overflow = opt.step()
+        assert overflow is False
+        assert stub.step_calls == 1
+        assert stub.last_grad_norms is not None
+        assert len(stub.last_grad_norms) == 3
+        torch.testing.assert_close(torch.tensor([float(n) for n in stub.last_grad_norms]),
+                                   torch.tensor([2.0, 2.0, 2.0]),
+                                   atol=1e-4,
+                                   rtol=1e-4)
+        assert stub.last_scale is not None
+        torch.testing.assert_close(torch.tensor(float(stub.last_scale)),
+                                   torch.tensor(math.sqrt(24.0) + 1e-6),
+                                   atol=1e-4,
+                                   rtol=1e-4)
+
+        # Sub-case B: Dense-only stage 0 (has_moe_layers=False) paired with stage 1 owning 1 dense + 1 MoE group.
+        if rank == 0:
+            gb0, pb0 = _make_dense_group()
+            gb1, pb1 = _make_dense_group()
+        else:
+            gb0, pb0 = _make_dense_group()
+            gb1, pb1 = _make_moe_group()
+
+        stub_b = _LegacyApexFusedAdamStub([gb0, gb1])
+        opt_b = FP16_Optimizer(stub_b,
+                               mpu=mpu,
+                               clip_grad=1.0,
+                               static_loss_scale=1.0,
+                               dynamic_loss_scale=False,
+                               fused_adam_legacy=True,
+                               has_moe_layers=(rank == 1))
+
+        for p in (pb0, pb1):
+            p.grad = torch.ones_like(p)
+
+        overflow_b = opt_b.step()
+        assert overflow_b is False
+        assert stub_b.step_calls == 1
+        assert stub_b.last_grad_norms is not None
+        assert len(stub_b.last_grad_norms) == 2
+        torch.testing.assert_close(torch.tensor([float(n) for n in stub_b.last_grad_norms]),
+                                   torch.tensor([2.0, 2.0]),
+                                   atol=1e-4,
+                                   rtol=1e-4)
+        assert stub_b.last_scale is not None
+        torch.testing.assert_close(torch.tensor(float(stub_b.last_scale)),
+                                   torch.tensor(4.0 + 1e-6),
+                                   atol=1e-4,
+                                   rtol=1e-4)
+
+        pb0.grad = torch.ones_like(pb0)
+        pb1.grad = torch.full_like(pb1, float("inf") if rank == 1 else 1.0)
+        overflow_b = opt_b.step()
+        assert overflow_b is True
+        assert opt_b.overflow is True
+        assert stub_b.step_calls == 1
+
+    def test_unfused_fp16_optimizer_clips_with_replicated_kv(self):
+        from deepspeed.runtime.fp16.unfused_optimizer import FP16_UnfusedOptimizer
+
+        class _SimpleMPU:
+
+            def __init__(self, rank, group):
+                self._rank = rank
+                self._group = group
+
+            def get_tensor_model_parallel_rank(self):
+                return self._rank
+
+            def get_model_parallel_rank(self):
+                return self._rank
+
+            def get_model_parallel_group(self):
+                return self._group
+
+        rank = dist.get_rank()
+        tp_group = dist.new_group(ranks=[0, 1])
+        mpu = _SimpleMPU(rank, tp_group)
+        device = get_accelerator().current_device_name()
+
+        p = nn.Parameter(torch.ones(2, dtype=torch.float16, device=device))
+        p.tensor_model_parallel = True
+        p.ds_tp_replicated_flat_range = (1, 2)
+        base_opt = torch.optim.SGD([{"params": [p]}], lr=0.1)
+        unfused_opt = FP16_UnfusedOptimizer(base_opt,
+                                            mpu=mpu,
+                                            clip_grad=1.0,
+                                            static_loss_scale=1.0,
+                                            dynamic_loss_scale=False)
+
+        q_val = 4.0 if rank == 0 else 3.0
+        p.grad = p.new_tensor([q_val, 6.0])
+        unfused_opt.step()
+        expected_norm = math.sqrt(61.0)
+        torch.testing.assert_close(torch.tensor(float(unfused_opt._global_grad_norm)),
+                                   torch.tensor(expected_norm),
+                                   atol=1e-4,
+                                   rtol=1e-4)
+        expected_kv = 1.0 - 0.1 * (6.0 / (expected_norm + 1e-6))
+        torch.testing.assert_close(p.detach()[1].float().cpu(), torch.tensor(expected_kv), atol=1e-3, rtol=1e-3)
+
+        class _StubFusedLamb:
+
+            def __init__(self, params):
+                self.param_groups = [{"params": params}]
+                self.step_calls = 0
+                self.last_scale = None
+
+            def step(self, grads=None, output_params=None, scale=None):
+                if grads is not None:
+                    self.step_calls += 1
+                    self.last_scale = scale
+
+        p_lamb = nn.Parameter(torch.ones(2, dtype=torch.float16, device=device))
+        p_lamb.tensor_model_parallel = True
+        p_lamb.ds_tp_replicated_flat_range = (1, 2)
+        rep_lamb = nn.Parameter(torch.ones(1, dtype=torch.float16, device=device))
+        stub_lamb = _StubFusedLamb([p_lamb, rep_lamb])
+        lamb_opt = FP16_UnfusedOptimizer(stub_lamb,
+                                         mpu=mpu,
+                                         clip_grad=1.0,
+                                         static_loss_scale=1.0,
+                                         dynamic_loss_scale=False,
+                                         fused_lamb_legacy=True)
+
+        p_lamb.grad = p_lamb.new_tensor([q_val, 6.0])
+        rep_lamb.grad = rep_lamb.new_tensor([0.0])
+        overflow = lamb_opt.step()
+        assert overflow is False
+        assert lamb_opt.overflow is False
+        assert stub_lamb.step_calls == 1
+        expected_scale = expected_norm + 1e-6
+        assert stub_lamb.last_scale is not None
+        torch.testing.assert_close(torch.tensor(float(stub_lamb.last_scale)),
+                                   torch.tensor(expected_scale),
+                                   atol=1e-4,
+                                   rtol=1e-4)
+
+        p_lamb.grad = p_lamb.new_tensor([q_val, float("inf") if rank == 1 else 6.0])
+        rep_lamb.grad = rep_lamb.new_tensor([0.0])
+        overflow = lamb_opt.step()
+        assert overflow is True
+        assert lamb_opt.overflow is True
+        assert stub_lamb.step_calls == 1
+
+        p_lamb.grad = p_lamb.new_tensor([q_val, 6.0])
+        rep_lamb.grad = rep_lamb.new_tensor([float("inf") if rank == 1 else 0.0])
+        overflow = lamb_opt.step()
+        assert overflow is True
+        assert lamb_opt.overflow is True
+        assert stub_lamb.step_calls == 1
+
+    def test_inf_norm_with_minimal_mpu(self):
+        from deepspeed.runtime.utils import clip_grad_norm_, get_weight_norm
+
+        class _MinimalMPU:
+
+            def __init__(self, group):
+                self._group = group
+
+            def get_model_parallel_group(self):
+                return self._group
+
+        rank = dist.get_rank()
+        tp_group = dist.new_group(ranks=[0, 1])
+        mpu = _MinimalMPU(tp_group)
+        device = get_accelerator().current_device_name()
+
+        p = nn.Parameter(torch.full((2, ), 2.0 if rank == 0 else 3.0, device=device))
+        p.grad = torch.full_like(p, 2.0 if rank == 0 else 3.0)
+        assert get_weight_norm([p], norm_type=float("inf"), mpu=mpu) == pytest.approx(3.0)
+        norm = clip_grad_norm_([p], max_norm=1.5, norm_type=float("inf"), mpu=mpu)
+        assert float(norm.item()) == pytest.approx(3.0)
+
+    def test_pipeline_tied_weight_clip_grad_norm_not_double_counted(self):
+        from deepspeed.pipe import PipelineModule, TiedLayerSpec
+        from deepspeed.runtime.pipe.topology import PipeDataParallelTopology
+        from deepspeed.runtime.utils import clip_grad_norm_
+
+        rank = dist.get_rank()
+        topo = PipeDataParallelTopology(num_pp=2, num_dp=1)
+        pipe = PipelineModule(layers=[TiedLayerSpec("shared", nn.Linear, 1, 1) for _ in (0, 1)],
+                              num_stages=2,
+                              partition_method="uniform",
+                              topology=topo)
+        mpu = pipe._grid
+        layer = pipe.tied_modules["shared"]
+        assert layer.weight.ds_pipe_replicated == (rank == 1)
+        assert layer.bias.ds_pipe_replicated is False
+
+        layer.weight.grad = layer.weight.new_tensor([[1.0 if rank == 0 else 2.0]])
+        layer.bias.grad = layer.bias.new_tensor([0.0 if rank == 0 else 4.0])
+        pipe.allreduce_tied_weight_gradients()
+
+        norm = clip_grad_norm_(parameters=pipe.parameters(), max_norm=1.0, mpu=mpu)
+        assert norm.shape == torch.Size([])
+        torch.testing.assert_close(norm.cpu(), torch.tensor(5.0), atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(layer.weight.grad.detach().cpu(), torch.tensor([[3.0 / 5.0]]), atol=1e-5, rtol=1e-5)
+        if rank == 1:
+            torch.testing.assert_close(layer.bias.grad.detach().cpu(), torch.tensor([4.0 / 5.0]), atol=1e-5, rtol=1e-5)
+
+        # Rank-1-only Inf on a tied (ds_pipe_replicated) parameter must still invalidate the norm.
+        layer.weight.grad = layer.weight.new_tensor([[float("inf") if rank == 1 else 3.0]])
+        layer.bias.grad = layer.bias.new_tensor([1.0])
+        inf_norm = clip_grad_norm_(parameters=pipe.parameters(), max_norm=1.0, mpu=mpu)
+        assert not math.isfinite(float(inf_norm.item()))
+
+    def test_pipeline_mixed_client_optimizers_and_single_stage_muon_rejection(self):
+        from deepspeed.pipe import PipelineModule
+        from deepspeed.runtime.pipe.topology import PipeDataParallelTopology
+        from deepspeed.runtime.zero.muon.muon_optimizer import MuonWithAuxAdam
+
+        rank = dist.get_rank()
+        base_cfg = {
+            "train_micro_batch_size_per_gpu": 1,
+            "zero_optimization": {
+                "stage": 0,
+            },
+        }
+        prev_dynamo = torch._dynamo.config.disable
+        torch._dynamo.config.disable = True
+        try:
+            # Subcase A: Stage 0 uses MuonWithAuxAdam, stage 1 uses AdamW -> both initialize cleanly.
+            pipe_a = PipelineModule(
+                layers=[nn.Linear(4, 4, bias=False), nn.Linear(4, 4, bias=False)],
+                num_stages=2,
+                partition_method="uniform",
+                topology=PipeDataParallelTopology(num_pp=2, num_dp=1),
+                loss_fn=nn.MSELoss(),
+            )
+            opt_a = (MuonWithAuxAdam(
+                [{
+                    "params": list(pipe_a.parameters()),
+                    "use_muon": True,
+                    "lr": 0.02,
+                    "momentum": 0.95,
+                    "weight_decay": 0.0,
+                }],
+                adam_optimizer=torch.optim.AdamW,
+                adam_optimizer_kwargs={},
+            ) if rank == 0 else torch.optim.AdamW(list(pipe_a.parameters()), lr=1e-3))
+            engine_a = None
+            try:
+                engine_a, _, _, _ = deepspeed.initialize(model=pipe_a, optimizer=opt_a, config=base_cfg)
+                dist.barrier()
+            finally:
+                if engine_a is not None:
+                    engine_a.destroy()
+
+            # Subcase B: Both use AdamW, only stage 0 sets optional "use_muon": False -> both initialize cleanly.
+            pipe_b = PipelineModule(
+                layers=[nn.Linear(4, 4, bias=False), nn.Linear(4, 4, bias=False)],
+                num_stages=2,
+                partition_method="uniform",
+                topology=PipeDataParallelTopology(num_pp=2, num_dp=1),
+                loss_fn=nn.MSELoss(),
+            )
+            opt_b = torch.optim.AdamW([{
+                "params": list(pipe_b.parameters()),
+                "lr": 1e-3,
+                **({
+                    "use_muon": False
+                } if rank == 0 else {}),
+            }])
+            engine_b = None
+            try:
+                engine_b, _, _, _ = deepspeed.initialize(model=pipe_b, optimizer=opt_b, config=base_cfg)
+                dist.barrier()
+            finally:
+                if engine_b is not None:
+                    engine_b.destroy()
+
+            # Subcase C: Stage 0 uses MuonWithAuxAdam on a TP-replicated matrix, stage 1 uses AdamW -> both reject.
+            pipe_c = PipelineModule(
+                layers=[nn.Linear(4, 4, bias=False), nn.Linear(4, 4, bias=False)],
+                num_stages=2,
+                partition_method="uniform",
+                topology=PipeDataParallelTopology(num_pp=2, num_dp=1),
+                loss_fn=nn.MSELoss(),
+            )
+            if rank == 0:
+                stage0_p = next(pipe_c.parameters())
+                stage0_p.ds_tp_replicated_flat_range = (8, 16)
+                opt_c = MuonWithAuxAdam(
+                    [{
+                        "params": [stage0_p],
+                        "use_muon": True,
+                        "lr": 0.02,
+                        "momentum": 0.95,
+                        "weight_decay": 0.0,
+                    }],
+                    adam_optimizer=torch.optim.AdamW,
+                    adam_optimizer_kwargs={},
+                )
+            else:
+                opt_c = torch.optim.AdamW(list(pipe_c.parameters()), lr=1e-3)
+            engine_c = None
+            try:
+                with pytest.raises(NotImplementedError, match="Muon optimizer is not supported"):
+                    engine_c, _, _, _ = deepspeed.initialize(model=pipe_c, optimizer=opt_c, config=base_cfg)
+            finally:
+                if engine_c is not None:
+                    engine_c.destroy()
+
+            # Subcase D: Optimizer-free evaluation stage (linear on stage 0, identity on stage 1 with optimizer=None).
+            pipe_d = PipelineModule(
+                layers=[nn.Linear(4, 4, bias=False), nn.Identity()],
+                num_stages=2,
+                partition_method="uniform",
+                topology=PipeDataParallelTopology(num_pp=2, num_dp=1),
+                loss_fn=nn.MSELoss(),
+            )
+            opt_d = torch.optim.AdamW(list(pipe_d.parameters()), lr=1e-3) if rank == 0 else None
+            engine_d = None
+            try:
+                engine_d, _, _, _ = deepspeed.initialize(model=pipe_d, optimizer=opt_d, config=base_cfg)
+                loss_d = engine_d.eval_batch(iter([(torch.ones(1, 4), torch.zeros(1, 4))]),
+                                             compute_loss=True,
+                                             bcast_loss=False)
+                if engine_d.is_last_stage():
+                    assert loss_d is not None and torch.isfinite(loss_d)
+                else:
+                    assert loss_d is None
+            finally:
+                if engine_d is not None:
+                    engine_d.destroy()
+
+            # Subcase E: Same optimizer-free stage 1 topology where stage 0 holds an offending Muon weight -> both reject.
+            pipe_e = PipelineModule(
+                layers=[nn.Linear(4, 4, bias=False), nn.Identity()],
+                num_stages=2,
+                partition_method="uniform",
+                topology=PipeDataParallelTopology(num_pp=2, num_dp=1),
+                loss_fn=nn.MSELoss(),
+            )
+            if rank == 0:
+                stage0_e = next(pipe_e.parameters())
+                stage0_e.ds_tp_replicated_flat_range = (8, 16)
+                opt_e = MuonWithAuxAdam(
+                    [{
+                        "params": [stage0_e],
+                        "use_muon": True,
+                        "lr": 0.02,
+                        "momentum": 0.95,
+                        "weight_decay": 0.0,
+                    }],
+                    adam_optimizer=torch.optim.AdamW,
+                    adam_optimizer_kwargs={},
+                )
+            else:
+                opt_e = None
+            engine_e = None
+            try:
+                with pytest.raises(NotImplementedError, match="Muon optimizer is not supported"):
+                    engine_e, _, _, _ = deepspeed.initialize(model=pipe_e, optimizer=opt_e, config=base_cfg)
+            finally:
+                if engine_e is not None:
+                    engine_e.destroy()
+        finally:
+            torch._dynamo.config.disable = prev_dynamo
+
+    def test_zenflow_stage2_and_stage3_tp_replicated_grad_norm(self):
+
+        class _TpOnlyMPU:
+
+            def __init__(self, rank, tp_group, dp_group):
+                self._rank = rank
+                self._tp_group = tp_group
+                self._dp_group = dp_group
+
+            def get_model_parallel_rank(self):
+                return self._rank
+
+            def get_model_parallel_world_size(self):
+                return 2
+
+            def get_model_parallel_group(self):
+                return self._tp_group
+
+            def get_tensor_model_parallel_rank(self):
+                return self._rank
+
+            def get_tensor_model_parallel_world_size(self):
+                return 2
+
+            def get_tensor_model_parallel_group(self):
+                return self._tp_group
+
+            def get_data_parallel_rank(self):
+                return 0
+
+            def get_data_parallel_world_size(self):
+                return 1
+
+            def get_data_parallel_group(self):
+                return self._dp_group
+
+        class _ZenFlowAdamW(torch.optim.AdamW):
+
+            def step(self, closure=None, step_id=None):
+                return super().step(closure=closure)
+
+        rank = dist.get_rank()
+        device = get_accelerator().current_device_name()
+        tp_group = dist.new_group(ranks=[0, 1])
+        dp_groups = [dist.new_group(ranks=[r]) for r in range(2)]
+        mpu = _TpOnlyMPU(rank, tp_group, dp_groups[rank])
+
+        for stage in (2, 3):
+            model = nn.Linear(4, 6, bias=False, device=device)
+            model.weight.tensor_model_parallel = True
+            model.weight.ds_tp_replicated_flat_range = (16, 24)
+            opt = _ZenFlowAdamW(model.parameters(), lr=1e-3)
+            cfg = {
+                "train_micro_batch_size_per_gpu": 2,
+                "gradient_clipping": 1.0,
+                "optimizer": {
+                    "type": "AdamW",
+                    "params": {
+                        "lr": 1e-3
+                    }
+                },
+                "zero_allow_untested_optimizer": True,
+                "zero_force_ds_cpu_optimizer": False,
+                "zero_optimization": {
+                    "stage": stage,
+                    "offload_optimizer": {
+                        "device": "cpu"
+                    },
+                    "overlap_comm": True,
+                    "zenflow": {
+                        "topk_ratio": 0.5,
+                        "select_strategy": "step",
+                        "select_interval": 1,
+                        "update_interval": 1,
+                        "overlap_step": False,
+                        "offload": False,
+                        # Keep step 0 in warmup to avoid the pre-existing group-local src bug
+                        # in zenflow_stage_1_and_2.py:249 when DP size is 1 on TP rank > 0.
+                        "full_warm_up_rounds": 1,
+                    },
+                },
+            }
+            engine = None
+            try:
+                engine, zero_opt, _, _ = deepspeed.initialize(model=model, optimizer=opt, mpu=mpu, config=cfg)
+                # Row 0 triggers dL/dW[0, 3] = 3.0 on rank 1 -> transposed flat idx 18 (unique Q).
+                # Row 1 triggers dL/dW[4, 0] = 4.0 on both ranks -> transposed flat idx 4 (replicated K/V).
+                x = torch.tensor([[0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 0.0]], device=device)
+                y = engine(x)
+                loss = (3.0 if rank == 1 else 0.0) * y[0, 0] + 4.0 * y[1, 4]
+                engine.backward(loss)
+
+                expected_local = 4.0 if rank == 0 else 3.0
+                torch.testing.assert_close(zero_opt.norm_for_param_grads[0].float().cpu(),
+                                           torch.tensor(expected_local),
+                                           atol=1e-4,
+                                           rtol=1e-4)
+
+                # Also verify get_grad_norm_direct directly uses the transposed layout.
+                p = next(engine.module.parameters())
+                transposed_grad = torch.zeros(4, 6, device=device)
+                if rank == 1:
+                    transposed_grad[3, 0] = 3.0  # orig (0, 3) -> included
+                transposed_grad[0, 4] = 4.0  # orig (4, 0) -> excluded on rank 1
+                direct_norm = zero_opt.get_grad_norm_direct([transposed_grad.reshape(-1)], [p])
+                torch.testing.assert_close(torch.as_tensor(direct_norm).float().cpu(),
+                                           torch.tensor(5.0),
+                                           atol=1e-4,
+                                           rtol=1e-4)
+
+                engine.step()
+                torch.testing.assert_close(torch.as_tensor(engine.get_global_grad_norm()).float().cpu(),
+                                           torch.tensor(5.0),
+                                           atol=1e-4,
+                                           rtol=1e-4)
+            finally:
+                if engine is not None:
+                    engine.destroy()
+
+
+class TestFusedAdamLegacyMultiEPOrder(DistributedTest):
+    """Overlapping EP=2/EP=4 groups in reversed param_group order must not deadlock legacy FusedAdam."""
+
+    world_size = 4
+    reuse_dist_env = False
+
+    def test_reversed_overlapping_ep2_ep4_groups_no_deadlock(self, monkeypatch):
+        from deepspeed.moe.experts import Experts
+        from deepspeed.runtime.fp16.fused_optimizer import FP16_Optimizer
+
+        class _SimpleMPU:
+
+            def __init__(self, rank, group):
+                self._rank = rank
+                self._group = group
+
+            def get_tensor_model_parallel_rank(self):
+                return self._rank
+
+            def get_model_parallel_rank(self):
+                return self._rank
+
+            def get_model_parallel_group(self):
+                return self._group
+
+        class _LegacyApexFusedAdamStub:
+
+            def __init__(self, param_groups):
+                self.param_groups = param_groups
+                self.step_calls = 0
+                self.last_scale = None
+                self.last_grad_norms = None
+
+            def step(self, grads=None, output_params=None, scale=None, grad_norms=None):
+                if grads is not None:
+                    self.step_calls += 1
+                    self.last_scale = scale
+                    self.last_grad_norms = grad_norms
+
+        rank = dist.get_rank()
+        device = get_accelerator().current_device_name()
+        ep2_groups = [dist.new_group(ranks=[0, 1]), dist.new_group(ranks=[2, 3])]
+        ep2_group = ep2_groups[rank // 2]
+        ep4_group = dist.new_group(ranks=[0, 1, 2, 3])
+        tp_groups = [dist.new_group(ranks=[0, 1]), dist.new_group(ranks=[2, 3])]
+        tp_group = tp_groups[rank // 2]
+        mpu = _SimpleMPU(rank % 2, tp_group)
+
+        monkeypatch.setattr(groups, "_EXPERT_PARALLEL_GROUP", {"ep_size_2": ep2_group, "ep_size_4": ep4_group})
+        monkeypatch.setattr(groups, "expert_tensor_parallel_world_size", 1)
+
+        e2_layer = Experts(nn.Linear(2, 1, bias=False, dtype=torch.float16, device=device),
+                           num_local_experts=1,
+                           expert_group_name="ep_size_2")
+        e4_layer = Experts(nn.Linear(2, 1, bias=False, dtype=torch.float16, device=device),
+                           num_local_experts=1,
+                           expert_group_name="ep_size_4")
+        e2 = next(e2_layer.parameters())
+        e4 = next(e4_layer.parameters())
+        g_ep2 = {"params": [e2], "name": "ep_size_2", "moe": True}
+        g_ep4 = {"params": [e4], "name": "ep_size_4", "moe": True}
+        ordered_groups = [g_ep2, g_ep4] if rank % 2 == 0 else [g_ep4, g_ep2]
+        stub = _LegacyApexFusedAdamStub(ordered_groups)
+        opt = FP16_Optimizer(stub,
+                             mpu=mpu,
+                             clip_grad=1.0,
+                             static_loss_scale=1.0,
+                             dynamic_loss_scale=False,
+                             fused_adam_legacy=True,
+                             has_moe_layers=True)
+
+        e2.grad = e2.new_tensor([[3.0, 0.0]] if rank % 2 == 0 else [[0.0, 4.0]])
+        e4_vals = {0: [3.0, 0.0], 1: [4.0, 0.0], 2: [12.0, 0.0], 3: [0.0, 0.0]}
+        e4.grad = e4.new_tensor([e4_vals[rank]])
+
+        overflow = opt.step()
+        assert overflow is False
+        assert stub.step_calls == 1
+        assert stub.last_grad_norms is not None
+        assert stub.last_scale is not None
+        expected_norms = [5.0, 13.0] if rank % 2 == 0 else [13.0, 5.0]
+        torch.testing.assert_close(torch.tensor([float(n) for n in stub.last_grad_norms]),
+                                   torch.tensor(expected_norms),
+                                   atol=1e-4,
+                                   rtol=1e-4)
+        torch.testing.assert_close(torch.tensor(float(stub.last_scale)),
+                                   torch.tensor(math.sqrt(194.0) + 1e-6),
+                                   atol=1e-4,
+                                   rtol=1e-4)
 
 
 class TestGPTBigCodeMultiQueryAccumulation(DistributedTest):
