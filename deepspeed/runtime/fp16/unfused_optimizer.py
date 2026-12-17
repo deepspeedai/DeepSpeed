@@ -7,12 +7,11 @@ Copyright NVIDIA/apex
 This file is adapted from FP16_Optimizer in NVIDIA/apex
 """
 
-from deepspeed.moe.utils import split_params_grads_into_shared_and_expert_params
+from deepspeed.moe.utils import is_moe_param
 import torch
-from torch._utils import _flatten_dense_tensors
 
 from deepspeed.runtime.base_optimizer import DeepSpeedOptimizer
-from deepspeed.runtime.utils import (CheckOverflow, get_global_norm, get_weight_norm, is_invalid_grad_norm,
+from deepspeed.runtime.utils import (CheckOverflow, get_global_norm, get_param_grad_norm, is_invalid_grad_norm,
                                      is_optimized_parameter)
 from deepspeed.runtime.fp16.loss_scaler import LossScaleConfig, LossScaleProfile
 from deepspeed.utils import logger
@@ -137,7 +136,6 @@ class FP16_UnfusedOptimizer(DeepSpeedOptimizer):
         Not supporting closure.
         """
         # First compute norm for all group so we know if there is overflow
-        grads_groups_flat = []
         grads_groups = []
         norm_groups = []
         expert_norm_groups = []
@@ -146,15 +144,15 @@ class FP16_UnfusedOptimizer(DeepSpeedOptimizer):
                 torch.zeros(p.size(), dtype=p.dtype, device=p.device) if p.grad is None else p.grad for p in group
             ]
             grads_groups.append(grads)
-            grads_groups_flat.append(_flatten_dense_tensors(grads))
-            grads_for_norm, expert_grads_for_norm = split_params_grads_into_shared_and_expert_params(group)
+            shared_params = [p for p in group if not is_moe_param(p)]
+            expert_params = [p for p in group if is_moe_param(p)]
             norm_group_value = 0.0
-            if len(grads_for_norm) > 0:
-                norm_group_value = get_weight_norm(_flatten_dense_tensors(grads_for_norm), mpu=self.mpu)
+            if len(shared_params) > 0:
+                norm_group_value = get_param_grad_norm(shared_params, mpu=self.mpu)
             norm_groups.append(norm_group_value)
             expert_norm_group_value = 0.0
-            if len(expert_grads_for_norm) > 0:
-                expert_norm_group_value = get_weight_norm(_flatten_dense_tensors(expert_grads_for_norm), mpu=self.mpu)
+            if len(expert_params) > 0:
+                expert_norm_group_value = get_param_grad_norm(expert_params, mpu=self.mpu)
             expert_norm_groups.append(expert_norm_group_value)
 
         self.overflow = self.overflow_checker.check_using_norm(norm_groups + expert_norm_groups)
@@ -208,10 +206,10 @@ class FP16_UnfusedOptimizer(DeepSpeedOptimizer):
 
         norm_groups = []
         for i, group in enumerate(self.fp16_groups):
-            grads_for_norm, _ = split_params_grads_into_shared_and_expert_params(group)
+            shared_params = [p for p in group if not is_moe_param(p)]
             norm_group_value = 0.0
-            if len(grads_for_norm) > 0:
-                norm_group_value = get_weight_norm(grads_for_norm, mpu=self.mpu)
+            if len(shared_params) > 0:
+                norm_group_value = get_param_grad_norm(shared_params, mpu=self.mpu)
             norm_groups.append(norm_group_value)
 
             # copying gradients to fp32 to work with fp32 parameters
