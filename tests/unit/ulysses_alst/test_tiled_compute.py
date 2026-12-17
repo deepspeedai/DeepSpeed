@@ -325,6 +325,49 @@ class TestTiledMLPInputLayout:
             torch_assert_close(grad_tiled, param.grad)
 
 
+@pytest.mark.parametrize("seqlen,shards,expected_ready", [
+    (5, 4, [False, False, True]),
+    (8, 4, [False, False, False, True]),
+])
+def test_tiled_mlp_grad_ready_on_last_chunk(seqlen, shards, expected_ready):
+    dtype = torch.float32
+    hidden_dim = 8
+    torch.manual_seed(42)
+    mlp = SimpleMLP(hidden_dim).to(dtype)
+    compute_params = [mlp.down_proj.weight, mlp.up_proj.weight]
+
+    # Pin the ds_grad_is_ready contract ZeRO reads in its grad hooks (#9321): when torch.chunk
+    # produces fewer than `shards` pieces, the flag must still flip to True on the final piece.
+    seen_ready = {p: [] for p in compute_params}
+    handles = [
+        p.register_hook(lambda _grad, p=p: seen_ready[p].append(getattr(p, "ds_grad_is_ready", None)))
+        for p in compute_params
+    ]
+    try:
+        x_tiled = torch.rand((1, seqlen, hidden_dim), dtype=dtype, requires_grad=True)
+        x_reference = x_tiled.detach().clone().requires_grad_(True)
+
+        output_tiled = TiledMLP.apply(mlp_forward_orig, mlp, x_tiled, shards, compute_params)
+        output_tiled.sum().backward()
+        grads_tiled = [p.grad.clone() for p in compute_params]
+    finally:
+        for handle in handles:
+            handle.remove()
+
+    for p in compute_params:
+        assert seen_ready[p] == expected_ready
+        assert p.ds_grad_is_ready is True
+        p.grad = None
+
+    output_reference = mlp_forward_orig(mlp, x_reference)
+    output_reference.sum().backward()
+
+    torch_assert_close(output_tiled, output_reference)
+    torch_assert_close(x_tiled.grad, x_reference.grad)
+    for grad_tiled, param in zip(grads_tiled, compute_params):
+        torch_assert_close(grad_tiled, param.grad)
+
+
 @pytest.mark.parametrize("batch_size", [1, 2])
 @pytest.mark.parametrize("zero_stage", [2, 3])
 class TestTiledFusedLogitsLoss(DistributedTest):
