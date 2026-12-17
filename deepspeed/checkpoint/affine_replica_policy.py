@@ -80,7 +80,8 @@ def least_time(model, *, min_split_bytes: Optional[int] = None) -> ReplicaPolicy
     that leaves those resources least loaded, then to the sender assigned fewer bytes so far, whose copies
     the model does not price, then to the lowest location. A holder on the target's own
     process occupies no resource, so a local copy always wins, and the locations of one process count
-    as one sender. Only link bandwidth is estimated here, not rounds or copy launches.
+    as one sender. Only link bandwidth is estimated here, not rounds or copy launches;
+    ``affine_transfer_cost.cheapest_plans`` prices those on whole plans.
 
     With ``min_split_bytes``, a region of two or more rows may also be cut along axis 0 into ``m``
     near-equal parts, read from the ``m`` holders that would finish its whole read soonest, when that

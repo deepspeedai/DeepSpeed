@@ -405,3 +405,25 @@ The capacities and costs are calibrated for each machine, transport
 configuration and executor. Every rank must build the same model and the same
 candidates, so that every rank chooses the same plan. A plan's one-time
 preparation, and overlap between two stages, are not priced yet.
+
+``cheapest_plans`` builds the candidates from replica policies: it plans the
+move once with each policy and prices each result as one call::
+
+    from deepspeed.checkpoint.affine_replica_policy import least_time, local_first_least_loaded
+    from deepspeed.checkpoint.affine_transfer_cost import cheapest_plans
+
+    plans, choice = cheapest_plans(pairs, model,
+                                   {'default': local_first_least_loaded,
+                                    'least_time': least_time(model, min_split_bytes=1 << 20)},
+                                   source_processes=source_processes,
+                                   target_processes=target_processes,
+                                   element_size=2,
+                                   min_split_bytes=1 << 20)
+
+When the replicas agree, every candidate moves the same data, since
+``plan_transfers`` checks every answer, and the estimate counts the rounds and
+copy launches that
+``least_time`` does not see. ``element_size`` is one value because one call
+moves one dtype. ``order`` names the parameters in the order they are handed to
+``execute_transfers``, since that order packs their chunks into rounds; it
+defaults to sorted names. Maintenance contact: ``@Achyuthan-S``.
