@@ -343,7 +343,8 @@ so check the file rather than trusting its name:
 - `formatting` (pre-commit) and `dco` run on every PR. `python` and `cpu-torch-latest` run on every
   PR except documentation-only changes (`docs/`, `blogs/`, and Markdown files, as decided by
   `ci/check_paths.py`). `no-torch` (torch-free import of the sdist) runs on PRs that touch
-  `accelerator/` or `op_builder/`.
+  `accelerator/` or `op_builder/`. `nv-pre-compile-ops` (builds the CUDA ops without a GPU) runs
+  only when a PR or merge queue entry changes one of the `paths` its workflow lists.
 - The remaining NVIDIA workflows are path-filtered: `nv-a6000` (inference v2), `nv-flash-attn`
   (sequence parallelism), and `nv-sd` (stable diffusion) each run only on PRs that touch their
   declared paths.

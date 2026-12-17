@@ -26,8 +26,9 @@ the same pattern serves every family that lays out its MLP as
 gate_proj/up_proj/down_proj.
 """
 
+import inspect
 from dataclasses import dataclass
-from typing import List
+from typing import Callable, List
 
 import torch
 import torch.nn.functional as F
@@ -41,6 +42,13 @@ from deepspeed.module_inject.layers import LinearAllreduce, SubParamLinearAllred
 # automatically (e.g., Yuan_LinearAllreduce and Conv_LinearALlreduce are
 # caught via LinearAllreduce). Do not add subclasses to this tuple.
 _ALLREDUCE_LAYERS = (LinearAllreduce, SubParamLinearAllreduce)
+
+
+def _register_refresh(module: torch.nn.Module, fn: Callable[[torch.nn.Module], None]) -> None:
+    """Register an injector's unbound refresh function once on the module that owns the cache."""
+    callbacks = module.__dict__.get("_ki_refresh_fns", ())
+    if fn not in callbacks:
+        module._ki_refresh_fns = (*callbacks, fn)
 
 
 def carries_collective(module: torch.nn.Module) -> bool:
@@ -318,7 +326,13 @@ def _fused_gdn_forward(self, hidden_states, *args, **kwargs):
     # Consume the layer-level kwargs so they cannot leak into the scan call
     # (the native forward's named parameters absorb them; ours must too).
     attention_mask = kwargs.pop("attention_mask", None)
-    cache_params = kwargs.pop("cache_params", None) or (args[0] if args else None)
+    # Transformers >= 5.24 passes `cache=` instead of `cache_params=`; consume
+    # both so neither leaks into downstream calls and precomputed states work
+    # across Transformers versions.
+    cache_params = kwargs.pop("cache_params", None)
+    cache_kw = kwargs.pop("cache", None)
+    if cache_params is None:
+        cache_params = cache_kw if cache_kw is not None else (args[0] if args else None)
     hidden_states = apply_mask_to_padding_states(hidden_states, attention_mask)
 
     batch_size, seq_len, _ = hidden_states.shape
@@ -584,6 +598,11 @@ def _fla_recurrent_inplace(query, key, value, **kw):
     return o, None  # None: the state is already in the cache slot
 
 
+def _refresh_gdn(module: torch.nn.Module) -> None:
+    for name in ("_ki_tp_cat_w", "_ki_conv_w_local", "_ki_gates_cache"):
+        module.__dict__.pop(name, None)
+
+
 def _install_gdn_segment(seg: GDNSegment) -> bool:
     """Wire the fused forward onto a GDN block, binding its original helpers.
 
@@ -745,6 +764,11 @@ def _install_gdn_segment(seg: GDNSegment) -> bool:
     parent._ki_gdn_scan = scan
     fwd = _fused_gdn_forward.__get__(parent, type(parent))
 
+    # Keep the native forward so `_detect_child_cache_kwarg` can still read its
+    # signature after `forward` is replaced by the `**kwargs` wrapper below.
+    if getattr(parent, "_ki_orig_gdn_forward", None) is None:
+        parent._ki_orig_gdn_forward = parent.forward
+    _register_refresh(parent, _refresh_gdn)
     parent.forward = fwd
     return True
 
@@ -770,29 +794,24 @@ def segki_injected(model: torch.nn.Module) -> bool:
     # The markers are plain attributes, so they live in __dict__. hasattr would
     # route every miss through nn.Module.__getattr__, which is ~5x slower on
     # the common uninjected scan.
-    return any(any(marker in module.__dict__ for marker in _INJECTION_MARKERS) for module in model.modules())
+    return any("_ki_refresh_fns" in module.__dict__ or any(marker in module.__dict__ for marker in _INJECTION_MARKERS)
+               for module in model.modules())
 
 
 def segki_refresh(model: torch.nn.Module) -> None:
-    """Drop every derived-weight cache after an in-place weight write.
+    """Drop or recompute every derived-weight cache after an in-place weight write.
 
     The injected forwards cache tensors derived from the weights (concat
-    groups, sliced conv weights, fp32 gate constants) keyed by weight
-    identity/pointer. An arena or reshard sync that updates weights in
-    place keeps those keys valid while the VALUES change, so the caches
-    would serve stale copies mixed with fresh direct reads. Call this
-    after every in-place weight update; a fresh injection rebuilds the
-    same state automatically.
+    groups, sliced conv weights, fp32 gate constants, fp32 Q/K RMSNorm
+    scales) keyed by weight identity/pointer. An arena or reshard sync that
+    updates weights in place keeps those keys valid while the VALUES change,
+    so the caches would serve stale copies mixed with fresh direct reads.
+    Call this after every in-place weight update; a fresh injection rebuilds
+    the same state automatically.
 
-    Two tiers: Python-side ``_ki_*`` module attributes are deleted here;
-    backend-side caches are left to each injected opbuilder, reached only
-    through its ``refresh_weights()`` contract method (see segki_design.md
-    §2.4). No backend-internal hook names appear in this file.
-
-    NOTE: this explicit-call contract is PROVISIONAL — the final
-    weight-sync handshake (automatic detection vs explicit call vs a
-    redesigned cache scheme) is still under design; expect this entry
-    point to change.
+    Each injector registers its Python cache refresh on the owning module.
+    Distinct backend handles refresh their own caches via refresh_weights().
+    Callers must release graphs that captured old cache addresses before refreshing.
     """
     global _BACKEND_GENERATION
 
@@ -800,9 +819,8 @@ def segki_refresh(model: torch.nn.Module) -> None:
     model._ki_refresh_generation = getattr(model, "_ki_refresh_generation", 0) + 1
     backend_ops = []
     for module in model.modules():
-        for attr in ("_ki_tp_cat_w", "_ki_attn_cat_w", "_ki_conv_w_local", "_ki_gates_cache"):
-            if hasattr(module, attr):
-                delattr(module, attr)
+        for refresh in module.__dict__.get("_ki_refresh_fns", ()):
+            refresh(module)
         for attr in _INJECTION_MARKERS:
             backend_op = getattr(module, attr, None)
             if backend_op is not None and backend_op not in backend_ops:
@@ -1133,6 +1151,16 @@ except ImportError:
     pass
 
 
+def _refresh_decode_attention(module: torch.nn.Module) -> None:
+    module.__dict__.pop("_ki_attn_cat_w", None)
+    # A missing scale means fusion for that side was disabled at installation.
+    for cache_attr, norm_attr in (("_ki_q_norm_w", "q_norm"), ("_ki_k_norm_w", "k_norm")):
+        if module.__dict__.get(cache_attr) is not None:
+            norm_weight = getattr(getattr(module, norm_attr, None), "weight", None)
+            if isinstance(norm_weight, torch.Tensor):
+                setattr(module, cache_attr, (1.0 + norm_weight.detach().float()).contiguous())
+
+
 def install_decode_attention(model: torch.nn.Module,
                              write_pos: torch.Tensor,
                              kernel_op,
@@ -1191,12 +1219,27 @@ def install_decode_attention(model: torch.nn.Module,
         module._ki_rope = apply_rotary_pos_emb
         module._ki_num_q_heads = num_q_heads
         module._ki_num_kv_heads = num_kv_heads
+        _register_refresh(module, _refresh_decode_attention)
         module.forward = _decode_attn_forward.__get__(module, type(module))
         patched += 1
     return patched
 
 
 # ─── Fused residual-add + RMSNorm in the decoder-layer forward ───
+
+
+def _detect_child_cache_kwarg(child, default_kwarg: str) -> str:
+    """Return the cache keyword name expected by ``child.forward`` (``cache``
+    on Transformers >= 5.24, otherwise ``default_kwarg``)."""
+    fn = (getattr(child, "_ki_orig_attn_forward", None) or getattr(child, "_ki_orig_gdn_forward", None)
+          or getattr(child, "forward", None))
+    if fn is None:
+        return default_kwarg
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return default_kwarg
+    return "cache" if "cache" in params else default_kwarg
 
 
 def _fused_norm_layer_forward(self,
@@ -1214,6 +1257,13 @@ def _fused_norm_layer_forward(self,
     state there, with no add to fuse — and the final post-MLP add stays a
     plain add for the same reason. Attention and MLP are called unchanged,
     so attention-level patches (decode_attn / grouped_linear) still apply."""
+    # Transformers >= 5.24 passes `cache=` instead of `past_key_values=`;
+    # normalize it up front for the positional fallback to
+    # `_ki_orig_layer_forward` and dispatch to child attention using the
+    # child's expected cache keyword so native Transformers >= 5.24 children
+    # keep receiving `cache=`.
+    use_cache_kwarg = "cache" in kwargs
+    past_key_values = kwargs.pop("cache", past_key_values)
     if (hidden_states.shape[1] > 1 or hidden_states.dtype is not torch.bfloat16 or not hidden_states.is_contiguous()
             or getattr(self, "_ki_norm_op", None) is None or torch.is_grad_enabled()):
         # Prefill, a non-graph path, or any grad-enabled
@@ -1229,19 +1279,21 @@ def _fused_norm_layer_forward(self,
     hidden_states = self.input_layernorm(hidden_states)
 
     if self.block_type == "linear_attention":
+        cache_kwarg = getattr(self, "_ki_child_cache_kwarg", "cache" if use_cache_kwarg else "cache_params")
         hidden_states = self.linear_attn(
             hidden_states=hidden_states,
-            cache_params=past_key_values,
             attention_mask=attention_mask,
+            **{cache_kwarg: past_key_values},
             **kwargs,
         )
     else:
+        cache_kwarg = getattr(self, "_ki_child_cache_kwarg", "cache" if use_cache_kwarg else "past_key_values")
         hidden_states, _ = self.self_attn(
             hidden_states=hidden_states,
             attention_mask=attention_mask,
             position_ids=position_ids,
-            past_key_values=past_key_values,
             position_embeddings=position_embeddings,
+            **{cache_kwarg: past_key_values},
             **kwargs,
         )
 
@@ -1278,6 +1330,13 @@ def install_fused_norm(model: torch.nn.Module, kernel_op) -> int:
             continue
         if getattr(module, "_ki_orig_layer_forward", None) is None:
             module._ki_orig_layer_forward = module.forward
+        if module.block_type == "linear_attention":
+            child = getattr(module, "linear_attn", None)
+            default_kwarg = "cache_params"
+        else:
+            child = getattr(module, "self_attn", None)
+            default_kwarg = "past_key_values"
+        module._ki_child_cache_kwarg = _detect_child_cache_kwarg(child, default_kwarg)
         module._ki_norm_op = kernel_op
         module.forward = _fused_norm_layer_forward.__get__(module, type(module))
         patched += 1
