@@ -281,6 +281,14 @@ def load_universal_optimizer_step(optim_sd, checkpoint_dir, param_names):
                 for sub_group_id, names in sub_group_params.items()
                 for name in names
             }
+        if param_names:
+            stale_step_files = [
+                name for name in param_names if os.path.isfile(os.path.join(checkpoint_dir, name, 'step.pt'))
+            ]
+            if stale_step_files:
+                raise ValueError(f"Universal checkpoint {checkpoint_dir} contains both ZeRO-3 optimizer steps in "
+                                 f"optimizer_state.pt and per-parameter step.pt files from a ZeRO-1/2 conversion "
+                                 f"(e.g. {stale_step_files[0]}); reconvert into a clean directory.")
         return steps
     steps = {}
     for name in param_names:
@@ -438,17 +446,79 @@ SCHEDULER_PER_GROUP_KEYS = ("base_lrs", "_last_lr", "lr_lambdas", "max_lrs", "mi
                             "max_momentums")
 
 
+def _same_scheduler_value(value, other):
+    if torch.is_tensor(value) or torch.is_tensor(other):
+        return (torch.is_tensor(value) and torch.is_tensor(other) and value.dtype == other.dtype
+                and torch.equal(value, other))
+    if isinstance(value, (list, tuple)):
+        return (type(value) is type(other) and len(value) == len(other)
+                and all(_same_scheduler_value(v, o) for v, o in zip(value, other)))
+    if isinstance(value, dict):
+        return (isinstance(other, dict) and value.keys() == other.keys()
+                and all(_same_scheduler_value(value[k], other[k]) for k in value))
+    return value == other
+
+
 def merge_scheduler_states(stage_states):
     """One learning-rate scheduler state for the parameter groups of every pipeline stage, in stage order.
 
     Each stage's scheduler holds per-group entries for its own optimizer's groups only; the saved optimizer
-    groups list every stage's in this same order. Other entries are taken from the first stage.
+    groups list every stage's in this same order. Non-per-group entries must agree across stages.
     """
+    if not stage_states or any(not isinstance(state, dict) for state in stage_states):
+        raise ValueError("Each pipeline stage's lr_scheduler state must be a dictionary; "
+                         "load the checkpoint with load_lr_scheduler_states=False.")
+    expected_keys = set(stage_states[0].keys())
+    if any(set(state.keys()) != expected_keys for state in stage_states[1:]):
+        raise ValueError("Pipeline stages saved incompatible lr_scheduler states; "
+                         "load the checkpoint with load_lr_scheduler_states=False.")
     merged = dict(stage_states[0])
+    merged_keys = set()
+    # SequentialLR and ChainedScheduler keep each combined scheduler under _schedulers with its own per-group entries.
+    if "_schedulers" in expected_keys:
+        if any(not isinstance(state["_schedulers"], (list, tuple)) for state in stage_states):
+            raise ValueError("Pipeline stages saved incompatible combined lr_scheduler states; "
+                             "load the checkpoint with load_lr_scheduler_states=False.")
+        if len({len(state["_schedulers"]) for state in stage_states}) != 1:
+            raise ValueError("Pipeline stages saved different numbers of combined lr_schedulers; "
+                             "load the checkpoint with load_lr_scheduler_states=False.")
+        merged["_schedulers"] = type(merged["_schedulers"])(
+            merge_scheduler_states([state["_schedulers"][idx] for state in stage_states])
+            for idx in range(len(merged["_schedulers"])))
+        merged_keys.add("_schedulers")
     for key in SCHEDULER_PER_GROUP_KEYS:
-        if key in merged:
-            merged[key] = [value for state in stage_states for value in state[key]]
+        if not any(isinstance(state.get(key), (list, tuple)) for state in stage_states):
+            continue
+        if any(not isinstance(state.get(key), (list, tuple)) for state in stage_states):
+            raise ValueError(f"Pipeline stages disagree on per-group lr_scheduler entry {key!r}; "
+                             "load the checkpoint with load_lr_scheduler_states=False.")
+        merged[key] = type(merged[key])(value for state in stage_states for value in state[key])
+        merged_keys.add(key)
+    for key in sorted(expected_keys - merged_keys):
+        if not all(_same_scheduler_value(merged[key], state[key]) for state in stage_states[1:]):
+            raise ValueError(f"Pipeline stages disagree on lr_scheduler entry {key!r}; "
+                             "load the checkpoint with load_lr_scheduler_states=False.")
     return merged
+
+
+def _check_scheduler_group_entry(key, value, saved_group_count):
+    if len(value) != saved_group_count:
+        raise ValueError(f"The learning-rate scheduler state holds {len(value)} values of {key} for "
+                         f"{saved_group_count} saved optimizer parameter groups, so they cannot be matched to "
+                         "this optimizer's groups; load the checkpoint with load_lr_scheduler_states=False.")
+
+
+def _validate_scheduler_group_counts(state, saved_group_count):
+    """Ensure every known per-group entry in ``state`` and its combined schedulers matches ``saved_group_count``."""
+    if not isinstance(state, dict):
+        return
+    if isinstance(state.get("_schedulers"), (list, tuple)):
+        for child in state["_schedulers"]:
+            _validate_scheduler_group_counts(child, saved_group_count)
+    for key in SCHEDULER_PER_GROUP_KEYS:
+        value = state.get(key)
+        if isinstance(value, (list, tuple)):
+            _check_scheduler_group_entry(key, value, saved_group_count)
 
 
 def reorder_universal_scheduler_state(state, group_order, saved_group_count):
@@ -463,17 +533,13 @@ def reorder_universal_scheduler_state(state, group_order, saved_group_count):
     reordered = dict(state)
     # SequentialLR and ChainedScheduler keep each scheduler they combine, with its own per-group entries.
     if isinstance(state.get("_schedulers"), (list, tuple)):
-        reordered["_schedulers"] = [
-            reorder_universal_scheduler_state(child, group_order, saved_group_count) for child in state["_schedulers"]
-        ]
+        reordered["_schedulers"] = type(state["_schedulers"])(
+            reorder_universal_scheduler_state(child, group_order, saved_group_count) for child in state["_schedulers"])
     for key in SCHEDULER_PER_GROUP_KEYS:
         value = state.get(key)
         if not isinstance(value, (list, tuple)):
             continue
-        if len(value) != saved_group_count:
-            raise ValueError(f"The learning-rate scheduler state holds {len(value)} values of {key} for "
-                             f"{saved_group_count} saved optimizer parameter groups, so they cannot be matched to "
-                             "this optimizer's groups; load the checkpoint with load_lr_scheduler_states=False.")
+        _check_scheduler_group_entry(key, value, saved_group_count)
         reordered[key] = type(value)(value[saved_idx] for saved_idx in group_order)
     return reordered
 
@@ -490,10 +556,13 @@ def restore_universal_scheduler_order(scheduler, group_order, saved_group_count)
     """Put ``scheduler``'s per-group state, restored by position, in the order of the matched optimizer groups.
 
     A universal load matches optimizer parameter groups by parameter name; ``group_order[i]`` is the saved group
-    of target group ``i``, out of ``saved_group_count``. Nothing changes when the groups kept their order. Otherwise
-    only schedulers whose per-group state is known can follow; any other would silently keep the source's order.
+    of target group ``i``, out of ``saved_group_count``. Nothing changes when the groups kept their order, except
+    checking known schedulers for stale per-group entry counts. Otherwise only schedulers whose per-group state is
+    known can follow; any other would silently keep the source's order.
     """
     if list(group_order) == list(range(saved_group_count)):
+        if _known_scheduler(scheduler):
+            _validate_scheduler_group_counts(scheduler.state_dict(), saved_group_count)
         return
     if not _known_scheduler(scheduler):
         raise ValueError(f"The optimizer parameter groups were matched to the checkpoint's in another order, which "

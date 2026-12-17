@@ -444,6 +444,10 @@ class ZeROOptimizer(DeepSpeedOptimizer):
                 raise ValueError(
                     "Cannot restore universal checkpoint: parameters sharing one optimizer step counter have "
                     f"different saved steps (from {-negated_smallest_step} to {largest_step}).")
+            if is_zero3_source and largest_step != no_step:
+                raise ValueError(f"Universal checkpoint {checkpoint_dir} contains both ZeRO-3 optimizer steps in "
+                                 "optimizer_state.pt and per-parameter step.pt files from a ZeRO-1/2 conversion; "
+                                 "reconvert into a clean directory.")
 
             # Validate ZeRO-3 source steps for the whole group on every rank so parameters with differing
             # saved steps cannot silently collapse onto one flat group counter.

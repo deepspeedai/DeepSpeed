@@ -4670,15 +4670,22 @@ class DeepSpeedEngine(Module):
         import glob
 
         ckpt_files = glob.glob(ckpt_file_pattern)
-        if not ckpt_files and self.load_universal_checkpoint():
+        if self.load_universal_checkpoint():
             # The source's ZeRO stage named these files, and it may differ from ours. A universal load reads
-            # only metadata from them, so the other stage's naming serves as well.
+            # only metadata from them, so the other stage's naming serves as well, unless both exist together.
             other_pattern = self._get_ckpt_name(checkpoints_path,
                                                 tag,
                                                 mp_placeholder="*",
                                                 pp_placeholder="0",
                                                 partition_weights=not self.zero_optimization_partition_weights())
-            ckpt_files = glob.glob(other_pattern)
+            other_files = glob.glob(other_pattern)
+            if ckpt_files and other_files:
+                raise ValueError(
+                    f"Universal checkpoint directory {os.path.join(checkpoints_path, str(tag))} contains "
+                    "both ZeRO-1/2 (mp_rank_*_model_states.pt) and ZeRO-3 (zero_pp_rank_*_model_states.pt) "
+                    "model state files; reconvert into a clean directory.")
+            if not ckpt_files:
+                ckpt_files = other_files
         ckpt_files.sort()
         return ckpt_files
 
@@ -4761,7 +4768,7 @@ class DeepSpeedEngine(Module):
         if load_zero_checkpoint and not self.zero_nvme_offload_optimizer():
             self._load_zero_checkpoint(load_dir, tag, load_optimizer_states=load_zero_optimizer_states)
             group_order = getattr(self.optimizer, 'universal_param_group_order', None)
-            if universal and load_lr_scheduler_states and not load_module_only and self.lr_scheduler is not None \
+            if universal and load_lr_scheduler_states and load_zero_optimizer_states and self.lr_scheduler is not None \
                     and group_order is not None:
                 # The load matched the optimizer's groups to the saved ones by parameter name, possibly in another
                 # order; the scheduler's per-group entries, restored above by position, must follow them.

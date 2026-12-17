@@ -212,11 +212,13 @@ def extract_zero_shards(dir, ds_checkpoint, indices_3D, pointers=False):
             if state_key in group_state:
                 flat_state[state_key] = group_state[state_key]
 
-        group_param_names[param_group_id] = list(param_slice_mappings[param_group_id].keys())
+        group_names = []
+        group_param_names[param_group_id] = group_names
         for name, fragment_mapping in param_slice_mappings[param_group_id].items():
             if pp_index > 0 and any(re.match(pattern, name) for pattern in pipeline_replicated_params):
                 # Skip tied weights that are replicated in first and last pp stages
                 continue
+            group_names.append(name)
 
             for state_key in flat_state.keys():
                 if (param_group_id, state_key) in aio_offsets and fragment_mapping.numel > 0:
@@ -1190,7 +1192,7 @@ def _get_pipeline_scheduler_state(ds_checkpoint):
     for pp_index in range(ds_checkpoint.pp_degree):
         mp_file = ds_checkpoint.mp_rank_files[pp_index * ds_checkpoint.tp_degree]
         stage_states.append(torch.load(mp_file, map_location='cpu', weights_only=False).get('lr_scheduler'))
-    if any(state is None for state in stage_states):
+    if all(state is None for state in stage_states):
         return None
     from deepspeed.checkpoint.universal_checkpoint import merge_scheduler_states
     return merge_scheduler_states(stage_states)
@@ -1412,8 +1414,8 @@ def _clean_stale_universal_outputs(input_folder, output_folder):
     shutil.rmtree(os.path.join(output_folder, 'tmp'), ignore_errors=True)
     shutil.rmtree(os.path.join(output_folder, 'zero'), ignore_errors=True)
     if os.path.realpath(output_folder) != os.path.realpath(input_folder):
-        for pattern in ('mp_rank_*_model_states.pt', 'zero_pp_rank_*_mp_rank_*_model_states.pt'):
-            for stale_file in glob.glob(os.path.join(output_folder, pattern)):
+        for stale_file in glob.glob(os.path.join(output_folder, '*model_states.pt')):
+            if os.path.isfile(stale_file):
                 os.remove(stale_file)
 
 
@@ -1613,8 +1615,8 @@ def _convert(args):
             _validate_autotp_conversion_support(uc_info)
 
         temp_dir = os.path.join(args.output_folder, 'tmp')
-        # Fragments a kept temp folder holds from an earlier conversion would be merged as this one's.
-        shutil.rmtree(temp_dir, ignore_errors=True)
+        # Clear artifacts (tmp/, zero/, and model-states files) left by any earlier conversion into this folder.
+        _clean_stale_universal_outputs(args.input_folder, args.output_folder)
         _choose_io(args, optim_files[0])
 
         print('*** 1. Extracting ZeRO fragments')

@@ -10,6 +10,7 @@ resumed as ZeRO-3, and the mismatched or damaged checkpoints the loaders reject.
 import glob
 import os
 import re
+import shutil
 import traceback
 from types import SimpleNamespace
 
@@ -25,7 +26,8 @@ from deepspeed.checkpoint.constants import (AFFINE_MAP, AFFINE_MAP_PARAMS, AFFIN
                                             TP_REPLICATED_PARAMETER_PATTERNS, VOCABULARY_PARAMETER_PATTERNS,
                                             ZERO3_SUB_GROUP_PARAMS)
 from deepspeed.checkpoint.ds_to_universal import main as convert_to_universal
-from deepspeed.checkpoint.universal_checkpoint import _shape_flat_universal_state
+from deepspeed.checkpoint.universal_checkpoint import (_shape_flat_universal_state, merge_scheduler_states,
+                                                       restore_universal_scheduler_order)
 from deepspeed.pipe import PipelineModule
 from deepspeed.runtime.pipe.topology import PipeModelDataParallelTopology
 from deepspeed.runtime.zero.utils import ZeRORuntimeException
@@ -1337,6 +1339,415 @@ class TestUniversalCheckpointConversionIntoUsedFolder(DistributedTest):
         assert param_dirs
         for param_dir in param_dirs:
             assert sorted(os.listdir(param_dir)) == ["fp32.pt"], param_dir
+
+    def test_reused_folder_zero1_then_zero3_loads_into_zero2(self, tmpdir):
+        """Reusing an output folder from ZeRO-1 (step 2) for ZeRO-3 (step 1) must not leave stale ZeRO-1 files."""
+        hidden_dim = 10
+
+        def save(tag, stage, steps):
+            model = SimpleModel(hidden_dim, nlayers=1)
+            engine, _, _, _ = deepspeed.initialize(config={
+                "train_batch_size": 1,
+                "zero_optimization": {
+                    "stage": stage
+                }
+            },
+                                                   model=model,
+                                                   optimizer=torch.optim.Adam(model.parameters(), lr=0.1))
+            _train(engine, hidden_dim, steps)
+            engine.save_checkpoint(tmpdir, tag=tag, client_state={UNIVERSAL_CHECKPOINT_INFO: {}})
+            engine.destroy()
+            return os.path.join(tmpdir, tag)
+
+        output = os.path.join(tmpdir, "universal")
+        for input_folder in (save("zero1", 1, 2), save("zero3", 3, 1)):
+            convert_to_universal(
+                SimpleNamespace(input_folder=input_folder,
+                                output_folder=output,
+                                num_extract_workers=1,
+                                num_merge_workers=1,
+                                keep_temp_folder=False,
+                                strict=True,
+                                inject_missing_state=False))
+
+        assert not glob.glob(os.path.join(output, "mp_rank_*_model_states.pt"))
+        assert not glob.glob(os.path.join(output, "zero", "*", "step.pt"))
+
+        target_model = SimpleModel(hidden_dim, nlayers=1)
+        target, _, _, _ = deepspeed.initialize(config={
+            "train_batch_size": 1,
+            "zero_optimization": {
+                "stage": 2
+            },
+            "checkpoint": {
+                "load_universal": True
+            }
+        },
+                                               model=target_model,
+                                               optimizer=torch.optim.Adam(target_model.parameters(), lr=0.1))
+        target.load_checkpoint(tmpdir, tag="universal")
+        assert target.global_steps == 1
+        for state in target.optimizer.optimizer.state.values():
+            assert int(state["step"]) == 1
+        target.destroy()
+
+    def test_inplace_conversion_preserves_source_model_states(self, tmpdir):
+        """Converting with input_folder == output_folder does not delete source *model_states.pt files."""
+        hidden_dim = 10
+        model = SimpleModel(hidden_dim, nlayers=1)
+        source, _, _, _ = deepspeed.initialize(config={
+            "train_batch_size": 1,
+            "zero_optimization": {
+                "stage": 1
+            }
+        },
+                                               model=model,
+                                               optimizer=torch.optim.Adam(model.parameters(), lr=0.1))
+        _train(source, hidden_dim, 1)
+        source.save_checkpoint(tmpdir, tag="inplace", client_state={UNIVERSAL_CHECKPOINT_INFO: {}})
+        source.destroy()
+
+        cp_dir = os.path.join(tmpdir, "inplace")
+        with pytest.raises(shutil.SameFileError):
+            convert_to_universal(
+                SimpleNamespace(input_folder=cp_dir,
+                                output_folder=cp_dir,
+                                num_extract_workers=1,
+                                num_merge_workers=1,
+                                keep_temp_folder=False,
+                                strict=True,
+                                inject_missing_state=False))
+
+        model_state_path = os.path.join(cp_dir, "mp_rank_00_model_states.pt")
+        assert os.path.isfile(model_state_path)
+        assert torch.load(model_state_path, map_location="cpu", weights_only=False)["global_steps"] == 1
+
+    def test_mixed_stage_model_states_rejected(self, tmpdir):
+        """A directory mixing ZeRO-1/2 and ZeRO-3 *model_states.pt files must be rejected."""
+        hidden_dim = 10
+        model = SimpleModel(hidden_dim, nlayers=1)
+        source, _, _, _ = deepspeed.initialize(config={
+            "train_batch_size": 1,
+            "zero_optimization": {
+                "stage": 3
+            }
+        },
+                                               model=model,
+                                               optimizer=torch.optim.Adam(model.parameters(), lr=0.1))
+        _train(source, hidden_dim, 1)
+        universal_tag = _save_as_universal(source, tmpdir)
+
+        torch.save({"global_steps": 99}, os.path.join(tmpdir, universal_tag, "mp_rank_00_model_states.pt"))
+
+        target_model = SimpleModel(hidden_dim, nlayers=1)
+        target, _, _, _ = deepspeed.initialize(config={
+            "train_batch_size": 1,
+            "zero_optimization": {
+                "stage": 2
+            },
+            "checkpoint": {
+                "load_universal": True
+            }
+        },
+                                               model=target_model,
+                                               optimizer=torch.optim.Adam(target_model.parameters(), lr=0.1))
+        with pytest.raises(ValueError, match="reconvert into a clean directory"):
+            target.load_checkpoint(tmpdir, tag=universal_tag)
+        target.destroy()
+
+    @pytest.mark.parametrize("target_stage", [2, 3])
+    def test_stale_step_file_in_zero3_checkpoint_rejected(self, tmpdir, target_stage):
+        """A ZeRO-3 universal checkpoint carrying a leftover step.pt must be rejected."""
+        hidden_dim = 10
+        model = SimpleModel(hidden_dim, nlayers=1)
+        source, _, _, _ = deepspeed.initialize(config={
+            "train_batch_size": 1,
+            "zero_optimization": {
+                "stage": 3
+            }
+        },
+                                               model=model,
+                                               optimizer=torch.optim.Adam(model.parameters(), lr=0.1))
+        _train(source, hidden_dim, 1)
+        universal_tag = _save_as_universal(source, tmpdir)
+
+        param_dirs = sorted(d for d in glob.glob(os.path.join(tmpdir, universal_tag, "zero", "*")) if os.path.isdir(d))
+        assert param_dirs
+        torch.save(torch.tensor(2.0), os.path.join(param_dirs[0], "step.pt"))
+
+        target_model = SimpleModel(hidden_dim, nlayers=1)
+        target, _, _, _ = deepspeed.initialize(config={
+            "train_batch_size": 1,
+            "zero_optimization": {
+                "stage": target_stage
+            },
+            "checkpoint": {
+                "load_universal": True
+            }
+        },
+                                               model=target_model,
+                                               optimizer=torch.optim.Adam(target_model.parameters(), lr=0.1))
+        with pytest.raises(ValueError, match="step.pt"):
+            target.load_checkpoint(tmpdir, tag=universal_tag)
+        target.destroy()
+
+
+class TestUniversalCheckpointPipelineCombinedSchedulers(DistributedTest):
+    """Combined schedulers (SequentialLR, ChainedScheduler) across pipeline stages restore every group's LR."""
+    world_size = 2
+
+    @pytest.mark.parametrize("scheduler_kind", ["sequential", "chained"])
+    @pytest.mark.parametrize("reverse_groups", [False, True])
+    def test_load_combined_scheduler(self, tmpdir, scheduler_kind, reverse_groups):
+        hidden, steps_before_save = 6, 2
+        stage_lrs = [0.01, 0.02]
+
+        def make_layers():
+            torch.manual_seed(0)
+            return [torch.nn.Linear(hidden, hidden), torch.nn.Linear(hidden, hidden)]
+
+        def make_scheduler(optimizer):
+            s1 = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda step: 1.0)
+            s2 = torch.optim.lr_scheduler.ExponentialLR(optimizer, gamma=0.9)
+            if scheduler_kind == "sequential":
+                return torch.optim.lr_scheduler.SequentialLR(optimizer, [s1, s2], milestones=[steps_before_save + 1])
+            return torch.optim.lr_scheduler.ChainedScheduler([s1, s2])
+
+        topology = PipeModelDataParallelTopology(num_pp=2, num_mp=1, num_dp=1)
+        coord = topology.get_coord(dist.get_rank())
+        model = PipelineModule(layers=make_layers(),
+                               topology=topology,
+                               loss_fn=torch.nn.MSELoss(),
+                               partition_method="parameters")
+        source, _, _, _ = deepspeed.initialize(config={
+            "train_micro_batch_size_per_gpu": 2,
+            "gradient_accumulation_steps": 1,
+            "gradient_clipping": 0.0,
+            "zero_optimization": {
+                "stage": 1
+            },
+            "pipeline": {
+                "activation_checkpoint_interval": 0
+            },
+        },
+                                               model=model,
+                                               optimizer=torch.optim.Adam(model.parameters(),
+                                                                          lr=stage_lrs[coord.pipe]),
+                                               lr_scheduler=make_scheduler)
+
+        generator = torch.Generator().manual_seed(3)
+        batches = [(torch.randn(2, hidden, generator=generator), torch.randn(2, hidden, generator=generator))
+                   for _ in range(steps_before_save)]
+        loader = iter([(x.to(source.device), y.to(source.device)) for x, y in batches])
+        for _ in range(steps_before_save):
+            source.train_batch(data_iter=loader)
+
+        universal_tag = _save_as_universal(source, tmpdir)
+        groups.mpu = None
+
+        dense = _DenseStack(make_layers())
+        stage_indices = (1, 0) if reverse_groups else (0, 1)
+        target_groups = [{
+            "params": list(getattr(dense, str(stage)).parameters()),
+            "lr": 1.0
+        } for stage in stage_indices]
+        target, _, _, _ = deepspeed.initialize(config={
+            "train_batch_size": 2 * self.world_size,
+            "gradient_clipping": 0.0,
+            "zero_optimization": {
+                "stage": 3
+            },
+            "checkpoint": {
+                "load_universal": True
+            },
+        },
+                                               model=dense,
+                                               optimizer=torch.optim.Adam(target_groups),
+                                               lr_scheduler=make_scheduler)
+        target.load_checkpoint(tmpdir, tag=universal_tag)
+
+        ref_opt = torch.optim.Adam([{
+            "params": [torch.nn.Parameter(torch.zeros(1))],
+            "lr": stage_lrs[stage]
+        } for stage in stage_indices])
+        ref_sched = make_scheduler(ref_opt)
+        for _ in range(steps_before_save):
+            ref_opt.step()
+            ref_sched.step()
+
+        assert [g["lr"]
+                for g in target.optimizer.param_groups] == pytest.approx([g["lr"] for g in ref_opt.param_groups])
+        for _ in range(2):
+            target.lr_scheduler.step()
+            ref_sched.step()
+            assert [g["lr"]
+                    for g in target.optimizer.param_groups] == pytest.approx([g["lr"] for g in ref_opt.param_groups])
+        target.destroy()
+
+
+def test_merge_scheduler_states_rejects_mismatched_combined_children():
+    stage0 = {
+        "base_lrs": [0.01],
+        "_schedulers": [{
+            "base_lrs": [0.01]
+        }, {
+            "base_lrs": [0.01]
+        }],
+    }
+    stage1 = {
+        "base_lrs": [0.02],
+        "_schedulers": [{
+            "base_lrs": [0.02]
+        }],
+    }
+    with pytest.raises(ValueError, match="load_lr_scheduler_states=False"):
+        merge_scheduler_states([stage0, stage1])
+
+
+def test_restore_universal_scheduler_order_validates_identity_order():
+    opt = torch.optim.Adam([{
+        "params": [torch.nn.Parameter(torch.zeros(1))],
+        "lr": 0.01
+    }, {
+        "params": [torch.nn.Parameter(torch.zeros(1))],
+        "lr": 0.02
+    }])
+    sched = torch.optim.lr_scheduler.SequentialLR(
+        opt,
+        [
+            torch.optim.lr_scheduler.LambdaLR(opt, lambda step: 1.0),
+            torch.optim.lr_scheduler.ExponentialLR(opt, gamma=0.9)
+        ],
+        milestones=[1],
+    )
+    sched._schedulers[0].base_lrs = [0.01]
+    with pytest.raises(ValueError, match="load_lr_scheduler_states=False"):
+        restore_universal_scheduler_order(sched, [0, 1], 2)
+
+
+@pytest.mark.parametrize("stage_states", [
+    [{
+        "base_lrs": [0.01],
+        "step_size": 2
+    }, {
+        "base_lrs": [0.02],
+        "gamma": 0.9
+    }],
+    [{
+        "base_lrs": [0.01],
+        "gamma": 0.9
+    }, {
+        "base_lrs": [0.02],
+        "gamma": 0.5
+    }],
+    [{
+        "base_lrs": [0.01],
+        "my_scales": [0.1]
+    }, {
+        "base_lrs": [0.02],
+        "my_scales": [0.2]
+    }],
+    [{
+        "base_lrs": [0.01]
+    }, None],
+])
+def test_merge_scheduler_states_rejects_mismatched_stage_entries(stage_states):
+    with pytest.raises(ValueError, match="load_lr_scheduler_states=False"):
+        merge_scheduler_states(stage_states)
+
+
+def test_extract_zero_shards_skips_replicated_pipeline_params_in_group_names(tmpdir):
+    from deepspeed.checkpoint.constants import (BASE_OPTIMIZER_STATE, PARAM_SLICE_MAPPINGS,
+                                                PIPELINE_REPLICATED_PARAMETER_PATTERNS,
+                                                SINGLE_PARTITION_OF_FP32_GROUPS)
+    from deepspeed.checkpoint.ds_to_universal import _get_pipeline_scheduler_state, extract_zero_shards
+
+    class _FakeCheckpoint:
+
+        def get_zero_checkpoint_state(self, pp_index, tp_index, dp_index):
+            return {
+                OPTIMIZER_STATE_DICT: {
+                    PARAM_SLICE_MAPPINGS: [{
+                        "tied.weight": SimpleNamespace(start=0, numel=2),
+                        f"stage{pp_index}.weight": SimpleNamespace(start=2, numel=2),
+                    }],
+                    BASE_OPTIMIZER_STATE: {
+                        "state": {},
+                        "param_groups": [{
+                            "lr": 0.01
+                        }]
+                    },
+                    SINGLE_PARTITION_OF_FP32_GROUPS: [torch.zeros(4)],
+                }
+            }
+
+        def get_checkpoint_info(self, key):
+            return {PIPELINE_REPLICATED_PARAMETER_PATTERNS: [r"^tied\.weight$"]}
+
+    fake = _FakeCheckpoint()
+    _, _, pp0_names = extract_zero_shards(str(tmpdir), fake, (0, 0, 0))
+    _, _, pp1_names = extract_zero_shards(str(tmpdir), fake, (1, 0, 0))
+    assert pp0_names[0] == ["tied.weight", "stage0.weight"]
+    assert pp1_names[0] == ["stage1.weight"]
+
+    mp0 = os.path.join(tmpdir, "mp_0.pt")
+    mp1 = os.path.join(tmpdir, "mp_1.pt")
+    torch.save({"lr_scheduler": {"base_lrs": [0.01]}}, mp0)
+    torch.save({}, mp1)
+    pipe_ckpt = SimpleNamespace(pp_degree=2, tp_degree=1, mp_rank_files=[mp0, mp1])
+    with pytest.raises(ValueError, match="load_lr_scheduler_states=False"):
+        _get_pipeline_scheduler_state(pipe_ckpt)
+
+
+class TestUniversalCheckpointReloadWithoutOptimizerStates(DistributedTest):
+    world_size = 1
+
+    def test_reload_without_optimizer_states_ignores_stale_group_order(self, tmpdir):
+        hidden_dim = 6
+
+        class _CustomLambdaLR(torch.optim.lr_scheduler.LambdaLR):
+            pass
+
+        def make_groups(model, reverse=False):
+            params = list(model.parameters())
+            groups_cfg = [{"params": params[:1], "lr": 0.01}, {"params": params[1:], "lr": 0.02}]
+            return groups_cfg[::-1] if reverse else groups_cfg
+
+        src_model = SimpleModel(hidden_dim, nlayers=1)
+        source, _, _, _ = deepspeed.initialize(
+            config={
+                "train_batch_size": 1,
+                "zero_optimization": {
+                    "stage": 1
+                }
+            },
+            model=src_model,
+            optimizer=torch.optim.Adam(make_groups(src_model)),
+            lr_scheduler=lambda opt: torch.optim.lr_scheduler.LambdaLR(opt, lambda step: 1.0))
+        _train(source, hidden_dim, 1)
+        universal_tag = _save_as_universal(source, tmpdir)
+
+        tgt_model = SimpleModel(hidden_dim, nlayers=1)
+        target, _, _, _ = deepspeed.initialize(
+            config={
+                "train_batch_size": 1,
+                "zero_optimization": {
+                    "stage": 2
+                },
+                "checkpoint": {
+                    "load_universal": True
+                }
+            },
+            model=tgt_model,
+            optimizer=torch.optim.Adam(make_groups(tgt_model, reverse=True)),
+            lr_scheduler=lambda opt: torch.optim.lr_scheduler.LambdaLR(opt, lambda step: 1.0))
+        target.load_checkpoint(tmpdir, tag=universal_tag, load_optimizer_states=True)
+        assert target.optimizer.universal_param_group_order == [1, 0]
+
+        # A subsequent reload with load_optimizer_states=False must not reuse the stale group order on the scheduler.
+        target.lr_scheduler = _CustomLambdaLR(target.optimizer.optimizer, lambda step: 1.0)
+        target.load_checkpoint(tmpdir, tag=universal_tag, load_optimizer_states=False, load_lr_scheduler_states=True)
+        target.destroy()
 
 
 class _PaddedVocabulary(torch.nn.Module):
