@@ -136,3 +136,44 @@ def test_hip_override_rejected_on_non_rocm_torch(monkeypatch, fresh_accelerator_
     with pytest.raises(ValueError, match="ROCm"):
         real_accelerator.get_accelerator()
     assert real_accelerator.ds_accelerator is None
+
+
+@pytest.mark.parametrize("visible_devices,device_count,expected_slots", [
+    ("2,3", 2, [2, 3]),
+    ("3,1", 2, [3, 1]),
+    ("GPU-0123456789abcdef", 1, ["GPU-0123456789abcdef"]),
+])
+def test_runner_preserves_hip_visible_devices_with_masked_device_count(monkeypatch, visible_devices, device_count,
+                                                                       expected_slots):
+    import base64
+    import json
+    from deepspeed.launcher import runner
+
+    accelerator = make_accelerator()
+    monkeypatch.setattr(accelerator, "device_count", lambda: device_count)
+    monkeypatch.setattr(runner, "get_accelerator", lambda: accelerator)
+    monkeypatch.setattr(runner, "fetch_hostfile", lambda hostfile: None)
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", visible_devices)
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+
+    launched = {}
+
+    class FakePopen:
+
+        def __init__(self, cmd, env=None):
+            launched["cmd"] = cmd
+            launched["env"] = env
+            self.returncode = 0
+
+        def wait(self):
+            return 0
+
+    monkeypatch.setattr(runner.subprocess, "Popen", FakePopen)
+
+    runner.main(["train.py"])
+
+    world_info_arg = next(arg for arg in launched["cmd"] if arg.startswith("--world_info="))
+    world_info = json.loads(base64.urlsafe_b64decode(world_info_arg.split("=", 1)[1]).decode("utf-8"))
+    assert world_info == {"localhost": expected_slots}
+    assert "HIP_VISIBLE_DEVICES" not in launched["env"]
+    assert "CUDA_VISIBLE_DEVICES" not in launched["env"]
