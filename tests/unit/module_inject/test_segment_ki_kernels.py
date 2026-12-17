@@ -653,47 +653,6 @@ class TestInjectionInvariants:
         model = Qwen3_5MoeForCausalLM(cfg).bfloat16().eval()
         ref_model = copy.deepcopy(model).eval()
 
-        class RecordingDecodeAttnOp:
-
-            def __init__(self):
-                self.calls = 0
-
-            def decode_attn(self,
-                            q,
-                            k,
-                            v,
-                            pos,
-                            out,
-                            nq,
-                            nkv,
-                            hd,
-                            maxlen,
-                            q_norm_w=None,
-                            cos_t=None,
-                            sin_t=None,
-                            gate=None,
-                            eps=1e-6,
-                            rope_dim=None,
-                            **kwargs):
-                self.calls += 1
-                ref_pos = int(pos[0]) if pos.dim() > 0 else int(pos)
-                q_cur = q.float()
-                if q_norm_w is not None:
-                    variance = q_cur.pow(2).mean(-1, keepdim=True)
-                    q_cur = q_cur * torch.rsqrt(variance + eps) * q_norm_w
-                    if cos_t is not None and sin_t is not None:
-                        cos = cos_t[ref_pos:ref_pos + 1, :rope_dim].unsqueeze(1)
-                        sin = sin_t[ref_pos:ref_pos + 1, :rope_dim].unsqueeze(1)
-                        q_rot = q_cur[..., :rope_dim]
-                        q_pass = q_cur[..., rope_dim:]
-                        q_rot_half = torch.cat([-q_rot[..., rope_dim // 2:], q_rot[..., :rope_dim // 2]], dim=-1)
-                        q_rot = (q_rot * cos) + (q_rot_half * sin)
-                        q_cur = torch.cat([q_rot, q_pass], dim=-1)
-                attn_out = ref_decode_attn(q_cur, k.float(), v.float(), ref_pos)
-                if gate is not None:
-                    attn_out = attn_out * torch.sigmoid(gate.float())
-                out.copy_(attn_out.to(out.dtype))
-
         prefill_ids = torch.tensor([[1, 2, 3]], dtype=torch.long)
         decode_id = torch.tensor([[4]], dtype=torch.long)
 
@@ -701,7 +660,7 @@ class TestInjectionInvariants:
             # Prefill on native and patched models (install before prefill to
             # verify the fallback branch also handles `cache=` cleanly).
             write_pos = torch.tensor([prefill_ids.shape[1]], dtype=torch.int32)
-            op = RecordingDecodeAttnOp()
+            op = _RecordingDecodeAttnOp()
 
             rotary = model.model.rotary_emb
             pos_all = torch.arange(64)[None, None, :].expand(3, 1, -1)
@@ -1040,6 +999,48 @@ class TestGdnWeightRefresh(DistributedTest):
         decode_conv.assert_not_called()
 
 
+class _RecordingDecodeAttnOp:
+
+    def __init__(self):
+        self.calls = 0
+
+    def decode_attn(self,
+                    q,
+                    k,
+                    v,
+                    pos,
+                    out,
+                    nq,
+                    nkv,
+                    hd,
+                    maxlen,
+                    q_norm_w=None,
+                    cos_t=None,
+                    sin_t=None,
+                    gate=None,
+                    eps=1e-6,
+                    rope_dim=None,
+                    **kwargs):
+        self.calls += 1
+        ref_pos = int(pos[0]) if pos.dim() > 0 else int(pos)
+        q_cur = q.float()
+        if q_norm_w is not None:
+            variance = q_cur.pow(2).mean(-1, keepdim=True)
+            q_cur = q_cur * torch.rsqrt(variance + eps) * q_norm_w
+            if cos_t is not None and sin_t is not None:
+                cos = cos_t[ref_pos:ref_pos + 1, :rope_dim].unsqueeze(1)
+                sin = sin_t[ref_pos:ref_pos + 1, :rope_dim].unsqueeze(1)
+                q_rot = q_cur[..., :rope_dim]
+                q_pass = q_cur[..., rope_dim:]
+                q_rot_half = torch.cat([-q_rot[..., rope_dim // 2:], q_rot[..., :rope_dim // 2]], dim=-1)
+                q_rot = (q_rot * cos) + (q_rot_half * sin)
+                q_cur = torch.cat([q_rot, q_pass], dim=-1)
+        attn_out = ref_decode_attn(q_cur, k.float(), v.float(), ref_pos)
+        if gate is not None:
+            attn_out = attn_out * torch.sigmoid(gate.float())
+        out.copy_(attn_out.to(out.dtype))
+
+
 class TestLmHeadSplitsOverTheTensorParallelGroup(DistributedTest):
     """The vocab-parallel lm_head splits over the ranks that share hidden states."""
     world_size = 2
@@ -1118,6 +1119,88 @@ class TestLmHeadSplitsOverTheTensorParallelGroup(DistributedTest):
         expected.backward(grad)
         torch.testing.assert_close(hidden.grad, hidden_ref.grad)
         torch.testing.assert_close(weight.grad, reference.weight.grad)
+
+    def test_cached_training_between_tp_rollouts(self):
+        import copy
+        pytest.importorskip("transformers.models.qwen3_5.modeling_qwen3_5")
+        from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
+        from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5ForCausalLM
+        from deepspeed.module_inject.layers import LinearAllreduceWithReplicatedInput
+        from deepspeed.module_inject.tp_shard import AutoTPMeta
+        from deepspeed.module_inject.segment_ki import install_decode_attention, segki_refresh
+
+        torch.manual_seed(123)
+        device = get_accelerator().current_device_name()
+        cfg = Qwen3_5TextConfig(vocab_size=64,
+                                hidden_size=128,
+                                intermediate_size=256,
+                                num_attention_heads=4,
+                                num_key_value_heads=2,
+                                head_dim=64,
+                                layer_types=["full_attention"],
+                                num_hidden_layers=1)
+        model = Qwen3_5ForCausalLM(cfg).bfloat16().to(device)
+        reference = copy.deepcopy(model)
+        group = dist.new_group(ranks=[0, 1])
+        for net in (model, reference):
+            mlp = net.model.layers[0].mlp
+            mlp.down_proj = LinearAllreduceWithReplicatedInput(mlp.down_proj, group, tp_meta=AutoTPMeta(training=True))
+            assert mlp.down_proj.weight.shape[1] == cfg.intermediate_size // 2
+
+        self._install(model)
+        assert model.lm_head._ki_tp_group is group
+        prompt = torch.tensor([[1, 2, 3]], device=device)
+        pos = torch.tensor([prompt.size(1)], dtype=torch.int32, device=device)
+        op = _RecordingDecodeAttnOp()
+        positions = torch.arange(8, device=device)[None, None, :].expand(3, 1, -1)
+        cos, sin = model.model.rotary_emb(model.model.embed_tokens(prompt), position_ids=positions)
+        assert install_decode_attention(model, pos, op, cos_table=cos[0], sin_table=sin[0]) == 1
+        # DynamicCache uses update() instead of the fused static K/V write.
+        model.model.layers[0].self_attn._ki_k_norm_w = None
+
+        @torch.no_grad()
+        def rollout(net):
+            net.eval()
+            pos.fill_(prompt.size(1))
+            prefill = net(input_ids=prompt, use_cache=True)
+            cache = prefill.past_key_values
+            cache._write_position = pos
+            token = prefill.logits[:, -1].argmax(-1, keepdim=True)
+            decoded = net(input_ids=token, past_key_values=cache, use_cache=True)
+            return decoded.logits.float(), decoded.past_key_values
+
+        logits, cache = rollout(model)
+        ref_logits, ref_cache = rollout(reference)
+        assert op.calls == 1
+        torch.testing.assert_close(logits, ref_logits, atol=2e-2, rtol=2e-2)
+        # Score the same sampled token on both models, retaining the rollout prefix.
+        token = logits[:, -1].argmax(-1, keepdim=True)
+        pos.add_(1)
+
+        def step(net, past):
+            net.train()
+            optimizer = torch.optim.SGD(net.parameters(), lr=0.1)
+            logits = net(input_ids=token, past_key_values=past, use_cache=True).logits
+            loss = torch.nn.functional.cross_entropy(logits[:, -1].float(), prompt[:, 0])
+            loss.backward()
+            optimizer.step()
+            return loss.detach()
+
+        before = model.lm_head.weight.detach().clone()
+        torch.testing.assert_close(step(model, cache), step(reference, ref_cache))
+        assert op.calls == 1
+        assert not torch.equal(before, model.lm_head.weight)
+        for name, param in model.named_parameters():
+            ref = reference.get_parameter(name)
+            assert ref.grad is not None, name
+            torch.testing.assert_close(param.grad, ref.grad)
+            torch.testing.assert_close(param, ref)
+
+        segki_refresh(model)
+        actual, _ = rollout(model)
+        expected, _ = rollout(reference)
+        assert op.calls == 2
+        torch.testing.assert_close(actual, expected, atol=2e-2, rtol=2e-2)
 
 
 # ---------------------------------------------------------------------------
