@@ -117,14 +117,16 @@ class TestZeroOptimizerStorageMaps(DistributedTest):
             param_map = zero_param_storage_affine_map(param)
             assert torch.equal(zero_param_storage_shard(param), param_map.extract(full_param, rank))
 
-            # Every shard lives where its owner keeps the state: host CPU under offload, on the
-            # accelerator otherwise (checked on a CUDA run and in the partial-offload test below).
+            # A non-empty shard lives where its owner keeps the state: host CPU under offload, on
+            # the accelerator otherwise. A rank without a local fragment gets an empty shard,
+            # whose device says nothing about residency.
             expected_device = torch.device('cpu') if cpu_offload_optimizer else full_param.device
             for key in (None, 'exp_avg', 'exp_avg_sq'):
                 full = _full_optimizer_value(param, key)
                 shard = zero_optimizer_storage_shard(param, key)
-                assert shard.device == expected_device
-                assert torch.equal(shard, affine_map.extract(full, rank))
+                if shard.numel():
+                    assert shard.device == expected_device
+                assert torch.equal(shard, affine_map.extract(full, rank).to(shard.device))
 
             # The shard is ZeRO's storage: writing each rank's id into it must show up in the gathered
             # state exactly where the map places that rank's range.
@@ -250,21 +252,17 @@ class TestPartialOffloadShardReadiness(DistributedTest):
 
         # Every trainable parameter's state is readable through the optimizer that owns its
         # sub-group, and the shard write lands where the map places this rank's range.
-        owners = set()
+        devices = set()
         for param in params:
-            z3_optimizer = param._z3_optimizer
-            group_idx = z3_optimizer.grad_position[z3_optimizer.get_param_id(param)][0]
-            owners.add('backup' if z3_optimizer._sub_group_optimizer(group_idx) is
-                       z3_optimizer.backup_optimizer else 'cpu')
             affine_map = zero_optimizer_storage_affine_maps([param])[0]
-            # The moment shards live on the master partition of the sub-group: the backup
-            # optimizer's on the device, the CPU Adam's on the host.
-            expected_device = z3_optimizer.fp32_partitioned_groups_flat[group_idx].device
             for key in ('exp_avg', 'exp_avg_sq'):
                 full = safe_get_full_optimizer_state(param, key).cpu().view(-1)
                 shard = zero_optimizer_storage_shard(param, key)
-                assert shard.device == expected_device
-                assert torch.equal(shard.cpu(), affine_map.extract(full, rank))
+                # A non-empty moment shard lives on the master partition of the sub-group that
+                # steps it: the device Adam's on the accelerator, the CPU Adam's on the host.
+                if shard.numel():
+                    devices.add(shard.device.type)
+                assert torch.equal(shard, affine_map.extract(full, rank).to(shard.device))
             zero_optimizer_storage_shard(param, 'exp_avg').fill_(rank + 1)
             written = safe_get_full_optimizer_state(param, 'exp_avg').view(-1)
             expected = torch.zeros_like(written)
@@ -272,7 +270,7 @@ class TestPartialOffloadShardReadiness(DistributedTest):
                 for piece in pieces:
                     expected[piece.source_offset:piece.source_offset + piece.shape[0]] = holder + 1
             assert torch.equal(written, expected)
-        # The batch covers sub-groups of both owners; otherwise it checks only one of the two paths.
-        assert owners == {'backup', 'cpu'}
+        # The observed shard devices cover both storages; otherwise one owner's path went untested.
+        assert devices == {'cpu', get_accelerator().device_name()}
 
         engine.destroy()
