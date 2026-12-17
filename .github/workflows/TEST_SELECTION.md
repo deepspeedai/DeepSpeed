@@ -74,7 +74,8 @@ the reusable `check-paths.yml` gate. Disabled legacy workflows are left unchange
 
 The shared gate also skips root `version.txt` changes on both PRs and merge queue
 entries, including diffs mixing version and documentation changes. Any other
-changed path still requires CI unless explicitly excluded for that workflow.
+changed path still requires CI unless explicitly excluded for that workflow or
+outside its `paths` list.
 The Modal selector already selects no tests for a version-only diff.
 
 The optional `mps-torch-latest` and `no-torch` workflows rely on their PR trigger
@@ -103,8 +104,18 @@ fails or exceeds its 10-minute limit, the required jobs fail instead of skipping
 Callers may pass `pr-ignore` (files, or directories ending in `/`, such as
 `deepspeed/inference/v2/`) to skip more paths on pull requests only; merge queue
 entries use only the shared documentation and root `version.txt` exclusions.
+Callers may also pass `paths` (same format) so that only changes to those paths
+need CI, on pull requests and merge queue entries alike. Both lists accept
+repository-relative paths with or without a leading `./`.
+If a `paths` entry is missing from the checkout or a directory is listed
+without its trailing `/`, change detection fails and CI runs.
 Preview the decision with
 `python ci/check_paths.py --base "$(git merge-base origin/master HEAD)"`.
+
+For `nv-pre-compile-ops`, the formatting self-test checks that `paths` covers
+the sources and in-repository include directories of every enabled CUDA op
+builder without installing PyTorch. The nightly build runs unconditionally and
+can catch build failures caused by changes outside `paths` after merge.
 
 Scheduled, manual, and push runs retain their existing behavior. Required
 workflows still start and report their statuses; only their heavy jobs or steps
