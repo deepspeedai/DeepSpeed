@@ -146,6 +146,20 @@ This is also recommended to ensure your exact architecture is used. Due to a var
 
 The full list of Nvidia GPUs and their compute capabilities can be found [here](https://developer.nvidia.com/cuda-gpus).
 
+### CPU instructions on login and compute nodes
+
+Some ops are built with CPU-specific compiler flags such as `-march=native`.
+A wheel with these ops prebuilt on a login node can fail with an illegal
+instruction on a compute node that lacks CPU instructions used by the build.
+The same applies to compiled extensions reused from a shared JIT cache.
+
+If the login and compute nodes have different CPU instruction sets, install
+without prebuilding the ops and let the job JIT-compile them on the compute
+node. If you share a JIT cache across nodes, set `TORCH_EXTENSIONS_DIR` to a
+separate directory for each group of nodes with compatible CPUs and software
+environments. If you need prebuilt ops, build them on a host whose CPU
+instruction set is supported by the target nodes.
+
 ## Installing on AMD GPUs (ROCm)
 
 DeepSpeed runs on AMD GPUs through a ROCm build of PyTorch; `ds_report` shows a `torch hip version` when PyTorch is one. Install PyTorch for ROCm first, then DeepSpeed with build isolation turned off, so that the install can see that PyTorch:

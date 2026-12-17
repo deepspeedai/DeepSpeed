@@ -1,11 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # DeepSpeed Team
 
-try:
-    from op_builder import __deepspeed__  # noqa: F401 # type: ignore
-    from op_builder.builder import OpBuilder
-except ImportError:
-    from deepspeed.ops.op_builder.builder import OpBuilder
+from ..builder import OpBuilder
 
 
 class SUPAOpBuilder(OpBuilder):
