@@ -256,6 +256,87 @@ def test_load_after_close_allocates_the_buffers_again(make_reader, tmp_path):
     assert len(reader.lbuf) == 2
 
 
+def _thp_eligible(address):
+    """THPeligible of the mapping that holds ``address``; None if the kernel does not report it."""
+    in_mapping = False
+    with open("/proc/self/smaps") as f:
+        for line in f:
+            first = line.split()[0]
+            if first.endswith(":"):
+                if in_mapping and first == "THPeligible:":
+                    return int(line.split()[1])
+            else:
+                low, high = (int(x, 16) for x in first.split("-"))
+                in_mapping = low <= address < high
+    return None
+
+
+def test_large_host_tensors_are_loaded_into_huge_page_memory(make_reader, tmp_path):
+    """First-touch faults of 4 KiB pages limit host loads, so the destinations must be eligible for huge pages."""
+    with open("/sys/kernel/mm/transparent_hugepage/enabled") as f:
+        if "[never]" in f.read():
+            pytest.skip("transparent huge pages are disabled")
+    reader = make_reader()
+    path = _save(tmp_path, {"x": torch.randn(16 << 20)})
+    x = reader.load(path)["x"]
+    eligible = _thp_eligible(x.data_ptr() + x.nbytes // 2)
+    if eligible is None:
+        pytest.skip("the kernel does not report THPeligible")
+    assert eligible == 1
+
+
+@pytest.fixture
+def torch_threads():
+    """Sets torch's thread count to 8 for a test, and records every later ``set_num_threads`` call."""
+    original, calls, real = torch.get_num_threads(), [], torch.set_num_threads
+    torch.set_num_threads(8)
+
+    def record(n):
+        calls.append(n)
+        real(n)
+
+    torch.set_num_threads = record
+    yield calls
+    torch.set_num_threads = real
+    real(original)
+
+
+@pytest.mark.parametrize("cpus", [100, 16, 12, 10, 2])
+def test_host_copies_leave_a_core_for_each_deepnvme_thread(make_reader, tmp_path, monkeypatch, torch_threads, cpus):
+    """With 8 torch threads, 2 * par DeepNVMe threads and ``cpus`` allowed CPUs, the copies use
+    ``max(4, cpus - 2 * par)`` threads when that is fewer than 8, and torch's setting is restored after the load."""
+    reader = make_reader()
+    path = _save(tmp_path, _object())
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: set(range(cpus)))
+    cap = max(fast_file_reader._MIN_COPY_THREADS, cpus - len(reader.handles) * reader.par)
+    _same(torch.load(path), reader.load(path))
+    assert torch_threads == ([cap, 8] if cap < 8 else [])
+    assert torch.get_num_threads() == 8
+
+
+def test_a_failed_host_load_restores_the_torch_threads(make_reader, tmp_path, monkeypatch, torch_threads):
+    reader = make_reader()
+    path = _save(tmp_path, _object())
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: set(range(6)))  # a cap of 4 for par 1 and par 4
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("injected")
+
+    monkeypatch.setattr(reader, "_submit", fail)
+    with pytest.raises(RuntimeError, match="injected"):
+        reader.load(path)
+    assert torch_threads[-1] == 8 and torch.get_num_threads() == 8
+
+
+@pytest.mark.skipif(not _have_gpu(), reason="needs an accelerator")
+def test_device_copies_do_not_change_the_torch_threads(make_reader, tmp_path, monkeypatch, torch_threads):
+    reader = make_reader()
+    path = _save(tmp_path, _object())
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: set(range(6)))
+    reader.load(path, map_location=get_accelerator().device_name())
+    assert torch_threads == []
+
+
 def test_a_module_loaded_without_weights_only(reader, tmp_path):
     model = torch.nn.Sequential(torch.nn.Linear(64, 128), torch.nn.ReLU(), torch.nn.Linear(128, 10))
     path = _save(tmp_path, model, "module.pt")

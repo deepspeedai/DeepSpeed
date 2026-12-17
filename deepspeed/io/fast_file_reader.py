@@ -11,7 +11,9 @@ from that file window by window while the previous window is written, so re-savi
 its pages. Such tensors must not have been modified in place.
 """
 
+import ctypes
 import errno
+import functools
 import os
 import sys
 import time
@@ -26,10 +28,30 @@ from deepspeed.utils.torch import required_torch_version
 BLOCK = 4096
 _GAP = 1 << 20  # source ranges this close together are read as one
 LOAD_BUFFER_BYTES = 512 << 20  # page-locked bytes of FastFileReader.load
+_MIN_COPY_THREADS = 4  # torch threads that copy into host memory, at least
+_HUGE_PAGE = 2 << 20
+_MADV_HUGEPAGE = 14  # Linux
 
 
 def _round_up(n, unit):
     return -(-n // unit) * unit
+
+
+@functools.lru_cache(maxsize=None)
+def _madvise():
+    madvise = ctypes.CDLL(None, use_errno=True).madvise
+    madvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+    return madvise
+
+
+def _advise_huge_pages(storage):
+    """Asks for transparent huge pages for the 2 MiB-aligned part of a host storage that nothing has written yet. The
+    first-touch faults of 4 KiB pages are what limits copies into fresh memory (25 GiB/s against 48 GiB/s with huge pages
+    on an H200 node). Only a hint: the kernel can refuse it (huge pages disabled), and the result is the same."""
+    start = _round_up(storage.data_ptr(), _HUGE_PAGE)
+    end = (storage.data_ptr() + storage.nbytes()) // _HUGE_PAGE * _HUGE_PAGE
+    if end > start:
+        _madvise()(start, end - start, _MADV_HUGEPAGE)
 
 
 def _load_device(map_location):
@@ -298,6 +320,11 @@ class FastFileReader:
         memcpy, or an asynchronous copy to an accelerator, complete when ``load`` returns). Tensor data is therefore not valid while unpickling: with ``weights_only=False``,
         a ``__setstate__`` that reads tensor values sees uninitialized memory.
 
+        Host copies use torch's intra-op threads, lowered during the load to the number of CPUs the process may run on
+        less a core per DeepNVMe thread. With several processes on a node, give each its share of the cores
+        (``deepspeed --bind_cores_to_rank``, or ``OMP_NUM_THREADS`` of about 12 for 8 processes); without it each
+        process starts a thread per core and a host load is several times slower.
+
         ``map_location`` can be None (each storage returns to the device it was saved from), a device string, or a
         ``torch.device``. There is no fallback to ``torch.load``: ``load`` raises, before reading anything, for any other
         ``map_location``, a ``path`` that is not a file name, a legacy-format file, a file whose byte order is not this
@@ -314,6 +341,8 @@ class FastFileReader:
         def place(storage, location):
             nbytes = storage.nbytes()
             out = torch.UntypedStorage(nbytes, device=device if device is not None else torch.device(location))
+            if out.device.type == "cpu":
+                _advise_huge_pages(out)
             if nbytes and out.device.type != "meta":
                 if not fmap:
                     fmap.append(FileMap(path))
@@ -354,11 +383,35 @@ class FastFileReader:
             windows.append(cur)
         return windows
 
+    def _copy_threads(self, items):
+        """The number of torch threads for the host copies of ``items``, or None to leave torch's setting. Torch's
+        threads spin while they wait for each other, so one per allowed CPU starves the DeepNVMe threads and the
+        submitting thread of this process, and every copy runs at the speed of its slowest chunk. That is what a CPU
+        binding that sets ``OMP_NUM_THREADS`` to the number of its cores does (``deepspeed --bind_cores_to_rank``): a host
+        load of a 50 GiB checkpoint bound to the 48 cores of one socket took 3.8 s with 48 threads and 1.7 s with 40. The
+        cap leaves a core for each DeepNVMe thread, but at least ``_MIN_COPY_THREADS`` threads copy. ``_fill`` applies
+        it for the duration of the load and restores torch's setting, which is process-wide."""
+        if not any(storage.device.type == "cpu" for _, _, storage in items):
+            return None
+        cap = max(_MIN_COPY_THREADS, len(os.sched_getaffinity(0)) - len(self.handles) * self.par)
+        return cap if torch.get_num_threads() > cap else None
+
     def _fill(self, path, items):
         """Reads ``items`` (``[(file offset, nbytes, destination storage)]``) into their storages."""
         windows = self._windows(items)
         if not windows:
             return
+        threads = self._copy_threads(items)
+        if threads is None:
+            return self._fill_windows(path, windows)
+        previous = torch.get_num_threads()
+        torch.set_num_threads(threads)
+        try:
+            return self._fill_windows(path, windows)
+        finally:
+            torch.set_num_threads(previous)
+
+    def _fill_windows(self, path, windows):
         self._ensure_lbuf()
         bufs, nps, count = self.lbuf, self.lnp, self.lcount
 
