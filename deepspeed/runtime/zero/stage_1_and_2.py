@@ -2473,6 +2473,8 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
                          log=None,
                          divide=True,
                          process_group=None):
+        # Averaging (`divide=True`) always uses the full data-parallel world size, not `process_group`.
+        # Expert-DP subgroups still divide by full DP so the mean matches `average_tensor`.
 
         tensor = self.flatten(bucket)
 
