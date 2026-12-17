@@ -18,6 +18,7 @@ from .reshape_meg_2d import reshape_meg_2d_parallel, meg_2d_parallel_map
 from .zero_checkpoint import ZeROCheckpoint
 from .utils import torch_load_mmap
 from .constants import *
+from deepspeed.runtime.constants import CHECKPOINT, UNIVERSAL_SKIP_EXPERT_FP32
 
 EMBEDDING_LAYER_INDEX = 0
 FINAL_LAYER_NORM_INDEX = -1
@@ -112,7 +113,14 @@ class DeepSpeedCheckpoint(object):
         ordering = ds_config.get(USE_DATA_BEFORE_EXPERT_PARALLELISM, False)
         if not isinstance(ordering, bool):
             ordering = type(ordering).__name__
-        return {USE_DATA_BEFORE_EXPERT_PARALLELISM: ordering}
+        lightweight = {USE_DATA_BEFORE_EXPERT_PARALLELISM: ordering}
+        checkpoint_config = ds_config.get(CHECKPOINT)
+        if isinstance(checkpoint_config, dict) and UNIVERSAL_SKIP_EXPERT_FP32 in checkpoint_config:
+            skip = checkpoint_config[UNIVERSAL_SKIP_EXPERT_FP32]
+            lightweight[CHECKPOINT] = {
+                UNIVERSAL_SKIP_EXPERT_FP32: skip if isinstance(skip, bool) else type(skip).__name__
+            }
+        return lightweight
 
     @staticmethod
     def _lightweight_param_shapes(model_state):

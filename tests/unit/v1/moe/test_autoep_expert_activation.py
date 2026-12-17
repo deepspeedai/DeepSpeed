@@ -403,11 +403,21 @@ class TestGroupedExpertsActivation:
             with pytest.raises(ValueError, match="gate and up of one shape"):
                 apply_expert_activation(torch.ones(2, 4), up, activation, fused=fused, row_weights=weights)
 
-    def test_row_weights_reject_a_replaced_grouped_mm(self):
-        # Quantized GEMMs replace the expert GEMMs; weighting rows ahead of them has not been validated.
+    @pytest.mark.parametrize("module_override", [False, True])
+    def test_row_weights_reject_a_replaced_grouped_mm(self, module_override):
+        # Both replacement interfaces must reject row weighting before executing an unvalidated GEMM.
         experts = GroupedExperts(dim=8, hidden_dim=16, num_experts=2, use_grouped_mm=False)
-        experts.grouped_mm_fn = lambda *args: pytest.fail("the replaced GEMM must not run")
-        with pytest.raises(ValueError, match="row_weights.*grouped_mm_fn"):
+        if module_override:
+
+            class ReplacedGemm(torch.nn.Module):
+
+                def forward(self, *args, **kwargs):
+                    pytest.fail("the replaced GEMM must not run")
+
+            experts.grouped_mm = ReplacedGemm()
+        else:
+            experts.grouped_mm_fn = lambda *args: pytest.fail("the replaced GEMM must not run")
+        with pytest.raises(ValueError, match="row_weights"):
             experts(torch.ones(4, 8), torch.tensor([2, 2]), row_weights=torch.ones(4))
 
     @pytest.mark.parametrize("activation", tuple(EXPERT_ACTIVATIONS))
@@ -569,6 +579,41 @@ class TestFusedGateUp:
                               use_grouped_mm=True,
                               disable_triton_grouped_mm=True,
                               gate_up_impl="fused").gate_up_impl == "fused"
+
+    def test_fused_gate_up_keeps_torch_grouped_mm_with_native_override(self, monkeypatch):
+        if not _grouped_mm_runs_on("cpu"):
+            pytest.skip("this PyTorch build has no CPU torch._grouped_mm")
+
+        def separate_only(*args, **kwargs):
+            pytest.fail("the separate-projection GEMM cannot serve a fused request")
+
+        accelerator = get_accelerator()
+        monkeypatch.setattr(accelerator, "get_grouped_mm", lambda: separate_only)
+        monkeypatch.setattr(accelerator, "on_accelerator", lambda tensor: tensor.device.type == "cpu")
+        torch.manual_seed(42)
+        fused = GroupedExperts(16, 32, 2, gate_up_impl="fused", disable_triton_grouped_mm=True)
+        reference = GroupedExperts(16, 32, 2, use_grouped_mm=False)
+        for weight in fused.parameters():
+            nn.init.normal_(weight, std=0.1)
+        reference.load_state_dict(fused.state_dict())
+        counts = torch.tensor([5, 3])
+        x = torch.randn(8, 16, requires_grad=True)
+        ref_x = x.detach().clone().requires_grad_()
+        actual = fused(x, counts)
+        expected = reference(ref_x, counts)
+        torch.testing.assert_close(actual, expected)
+        grad = torch.randn_like(actual)
+        actual.backward(grad)
+        expected.backward(grad)
+        torch.testing.assert_close(x.grad, ref_x.grad)
+        for param, ref_param in zip(fused.parameters(), reference.parameters()):
+            torch.testing.assert_close(param.grad, ref_param.grad)
+
+    def test_fused_gate_up_needs_torch_grouped_mm_even_with_native_override(self, monkeypatch):
+        monkeypatch.delattr(torch, "_grouped_mm", raising=False)
+        monkeypatch.setattr(get_accelerator(), "get_grouped_mm", lambda: torch.matmul)
+        with pytest.raises(RuntimeError, match="torch._grouped_mm"):
+            GroupedExperts(16, 32, 2, gate_up_impl="fused", disable_triton_grouped_mm=True)
 
     def test_overlap_weight_grad_settings_are_validated(self, monkeypatch):
 

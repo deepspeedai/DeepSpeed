@@ -29,6 +29,7 @@ from inspect import signature
 from typing import Dict, Optional, Set, Tuple
 
 import torch
+from torch.multiprocessing.reductions import StorageWeakRef
 
 import deepspeed.comm as dist
 from deepspeed.accelerator import get_accelerator
@@ -329,8 +330,8 @@ class HybridEngineRollout(RolloutEngine):
         segKI), the graphs read only the parameters, which an in-place
         update keeps at their captured addresses, so they are kept.
 
-        PROVISIONAL contract — see segki_refresh; the final weight-sync
-        handshake is still under design.
+        Installed modules refresh their registered weight caches, and each
+        shared backend with derived state is refreshed once.
         """
         from deepspeed.module_inject.segment_ki import segki_injected, segki_refresh
         # Resolve through the engine like every other module access; unit
@@ -1415,12 +1416,6 @@ class HybridEngineRollout(RolloutEngine):
         return output.logits
 
     def _graph_signature(self, module, max_batch_size, max_cache_len, device, model_dtype, extra=()):
-        # Replay reads parameters and buffers through the address and layout fixed
-        # at capture, so in-place value updates need no recapture, but a moved or
-        # re-laid-out tensor does. Prefill runs eagerly, so the prompt width only
-        # matters through max_cache_len.
-        tensor_signature = tuple((tensor.data_ptr(), tensor.device, tensor.dtype, tuple(tensor.shape), tensor.stride())
-                                 for tensor in itertools.chain(module.parameters(), module.buffers()))
         module_modes = tuple(child.training for child in module.modules())
         device_index = device.index
         if device_index is None and device.type == get_accelerator().device_name():
@@ -1438,6 +1433,14 @@ class HybridEngineRollout(RolloutEngine):
         segki_generation = 0
         if self.use_segki or segki_injected(module):
             segki_generation = (getattr(module, "_ki_refresh_generation", 0), segki_backend_generation())
+        # Direct graph reads depend on address and layout. A segKI graph may
+        # instead read a cached transform owned by the original storage. A
+        # recycled address must not select that graph. Keep only weak identities
+        # so signatures do not keep the old model allocations alive.
+        tensor_signature = tuple(
+            (tensor.data_ptr(), tensor.device, tensor.dtype, tuple(tensor.shape), tensor.stride(),
+             (StorageWeakRef(tensor.untyped_storage()), tensor.is_neg()) if segki_generation else None)
+            for tensor in itertools.chain(module.parameters(), module.buffers()))
         # Persistent buffers made under inference mode cannot be updated in place outside it, and
         # decode replays the attention implementation (and its mask format) chosen at capture.
         inference_mode = torch.is_inference_mode_enabled()
