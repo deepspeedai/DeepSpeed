@@ -260,13 +260,13 @@ def _autoep_zero12_dp_ranks(ep_rank, dp_degree, ep_size, use_data_before_expert_
 
 def _zero12_fragment_numel(path):
     """Element count of one ZeRO-1/2 fragment, read from its pointer file or the header of its ``torch.save`` file."""
-    pointer = aio_io.read_pointer(path) if aio_io.enabled() else None
-    if pointer is not None:
-        return pointer["numel"]
     try:
+        pointer = aio_io.read_pointer(path) if aio_io.enabled() else None
+        if pointer is not None:
+            return pointer["numel"]
         fragment = torch_load_mmap(path, map_location='cpu', weights_only=False)
     except Exception as e:
-        raise RuntimeError(f"Cannot read AutoEP fp32 fragment {path}: {e}") from e
+        raise RuntimeError(f"Cannot read AutoEP fp32 fragment {path}: {e!r}") from e
     # Report a malformed fragment here, as the merge would: counted as empty it would send the weight to the fallback,
     # whose own error (or the per-expert load) would hide the cause.
     if not torch.is_tensor(fragment):
@@ -972,8 +972,8 @@ def consolidate_autoep_expert_files(checkpoint_dir,
                                                f"got {type(sd[key]).__name__}.")
                         if sd[key].dtype != torch.float32:
                             raise RuntimeError(
-                                f"The fp32 master fragments of {prefix}.{wname} do not cover every expert, and "
-                                f"{ckpt_path} holds {sd[key].dtype} values, which cannot replace fp32 masters. "
+                                f"The fp32 master fragments of {prefix}.{wname} are short of an expert-parallel shard, "
+                                f"and {ckpt_path} holds {sd[key].dtype} values, which cannot replace fp32 masters. "
                                 "Convert a checkpoint whose optimizer states hold every fp32 master of this weight.")
                     expert_tensors[wname].append(sd[key])
             del sd

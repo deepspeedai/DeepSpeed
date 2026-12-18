@@ -212,6 +212,21 @@ def test_zero12_fallback_names_report_a_malformed_fragment(tmp_path):
         get_autoep_zero12_fp32_fallback_param_names(fragments_dir, info, {param_name: (2, 2)}, 2, False)
 
 
+@pytest.mark.parametrize("pointer_body", [b"{not json", b'{"shard": "s", "offset": 0}'])
+def test_zero12_fallback_names_report_a_malformed_pointer_file(tmp_path, monkeypatch, pointer_body):
+    param_name = "layer.experts.w1"
+    fragments_dir = str(tmp_path / "fragments")
+    _write_zero12_fragments(fragments_dir, param_name, {0: torch.zeros(4), 1: torch.zeros(4)})
+    bad = _zero12_fragment_path(fragments_dir, param_name, "fp32", 1)
+    with open(bad, "wb") as f:
+        f.write(aio_io.POINTER_MAGIC + pointer_body)
+    info = {param_name: {'num_experts': 4, 'num_local_experts': 2, 'ep_size': 2, 'expert_placement': None}}
+    monkeypatch.setattr(aio_io, "enabled", lambda: True)
+
+    with pytest.raises(RuntimeError, match="Cannot read AutoEP fp32 fragment .*fp32"):
+        get_autoep_zero12_fp32_fallback_param_names(fragments_dir, info, {param_name: (2, 2)}, 2, False)
+
+
 @pytest.mark.parametrize("dtype, loads", [(torch.float32, True), (torch.bfloat16, False)])
 def test_expert_file_fallback_never_replaces_fp32_masters_with_lower_precision_weights(tmp_path, dtype, loads):
     checkpoint_dir = tmp_path / "checkpoint"
