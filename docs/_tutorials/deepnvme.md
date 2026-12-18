@@ -146,7 +146,7 @@ True
 1073741824
 ```
 
-You can also allocate page-locked host tensors directly through the standalone `pin_memory` operator, which pins CPU memory (`posix_memalign` + `mlock`). This is useful on CPU-only hosts or when you want a pinned buffer without starting an I/O handle. Buffers allocated this way are recognized by DeepNVMe I/O handles (they share one process-wide pin manager), so DeepNVMe can still skip bounce buffers for them.
+You can also allocate page-locked host tensors directly through the standalone `pin_memory` operator, which pins CPU memory (`posix_memalign` + `mlock`). This is useful on CPU-only hosts or when you want a pinned buffer without starting an I/O handle. Buffers allocated this way are recognized by DeepNVMe I/O handles (they share one process-wide pin manager), so DeepNVMe can still skip bounce buffers for them. Page-locking is not required for that: DeepNVMe also reads into and writes from pageable CPU tensors directly, with no bounce buffer, when they are contiguous and aligned to the file's I/O alignment (4096 bytes always suffices). Page-locked buffers still avoid page faults on first use and the cost of pinning the pages of each request. As with any asynchronous I/O, do not modify, resize or free a buffer between submitting an operation and the `wait()` that completes it.
 
 ```bash
 >>> import torch
@@ -181,6 +181,17 @@ True
 1073741824
 >>> h.unpin_device_tensor(t)
 ```
+
+### Loading Checkpoints
+`FastTorchReader.load` is a drop-in for `torch.load` that reads the tensor bytes with DeepNVMe. It returns what `torch.load` returns, for checkpoints in the zipfile format, with torch 2.9 or later on Linux:
+
+```python
+>>> from deepspeed.io import FastTorchReader
+>>> with FastTorchReader(par=4) as reader:
+...     state = reader.load('/local_nvme/ckpt.pt', map_location='cuda:0')
+```
+
+Host tensors of 16 MiB or more are read straight into their memory; the others go through a page-locked buffer of `window_bytes` (512 MiB by default). Unsupported inputs (another `map_location` than None, a device string or a `torch.device`, a legacy-format file, another byte order, a file system without O_DIRECT) raise instead of falling back to `torch.load`. The reads themselves are done by `FastFileReader.batch`, which reads byte ranges of any file into new host or accelerator storages.
 
 
 ## Putting it together
