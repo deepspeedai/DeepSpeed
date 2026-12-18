@@ -2497,6 +2497,75 @@ class TestZeroPartitionCache(DistributedTest):
         model.destroy()
 
 
+class TestZero3RestartTrace(DistributedTest):
+    """Ranks in different trace states record the next trace together once each calls restart_trace() (#9098).
+
+    reset_step() compares the ranks' traces, in a collective, only on ranks whose trace is incomplete. So a rank
+    without a trace, such as one that has just joined the group, would wait in that collective alone.
+    """
+    world_size = 2
+
+    def test_matches_training_without_restart(self):
+        hidden_dim = 8
+        config = {
+            "train_micro_batch_size_per_gpu": 2,
+            "zero_allow_untested_optimizer": True,
+            "zero_optimization": {
+                "stage": 3,
+                "stage3_param_persistence_threshold": 0,
+            },
+        }
+
+        def build_engine():
+            torch.manual_seed(0)
+            model = SimpleModel(hidden_dim)
+            engine, _, _, _ = deepspeed.initialize(config=config,
+                                                   model=model,
+                                                   model_parameters=model.parameters(),
+                                                   optimizer=torch.optim.SGD(model.parameters(), lr=0.1))
+            return engine
+
+        def train(engine, batches):
+            losses = []
+            for x, y in batches:
+                loss = engine(x, y)
+                engine.backward(loss)
+                engine.step()
+                losses.append(loss.detach())
+            return losses
+
+        reference = build_engine()
+        batches = list(
+            random_dataloader(model=reference,
+                              total_samples=12,
+                              hidden_dim=hidden_dim,
+                              device=reference.device,
+                              dtype=torch.float32))
+        expected_losses = train(reference, batches)
+        expected_params = [safe_get_full_fp32_param(p).clone() for p in reference.module.parameters()]
+        reference.destroy()
+
+        engine = build_engine()
+        coordinator = engine.optimizer.parameter_offload.get_param_coordinator()
+        losses = train(engine, batches[:3])
+        assert coordinator.is_complete_trace()
+        # Rank 1 alone drops its trace, so the ranks are now in different trace states.
+        if dist.get_rank() == 1:
+            coordinator.restart_trace()
+        # Then every rank restarts. On rank 1 the trace is already invalid, which must not raise.
+        coordinator.restart_trace()
+        assert coordinator.is_invalid_trace()
+        losses += train(engine, batches[3:])
+        assert coordinator.is_complete_trace()
+
+        # The trace only decides when parameters are fetched and released, so training must not change at all.
+        for actual, expected in zip(losses, expected_losses):
+            torch_assert_equal(actual, expected)
+        for param, expected in zip(engine.module.parameters(), expected_params):
+            torch_assert_equal(safe_get_full_fp32_param(param), expected)
+        engine.destroy()
+
+
 @pytest.mark.parametrize("use_client_optimizer", [True, False])
 @pytest.mark.parametrize("empty_weight_group", [True, False])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])

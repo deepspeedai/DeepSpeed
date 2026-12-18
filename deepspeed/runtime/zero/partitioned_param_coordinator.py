@@ -221,6 +221,16 @@ class PartitionedParameterCoordinator:
         self._clear_trace_structures()
         self._clean_inflight_param_registry()
 
+    def restart_trace(self) -> None:
+        """Drop the recorded trace, if there is one, so that the coming steps record a new one.
+
+        It issues no collective. reset_step() compares the ranks' traces only on ranks whose trace is incomplete,
+        so when the ranks of a group can be in different trace states (a rank that has just joined the group has
+        none), call this on every rank of the group: they then compare and record the next trace together.
+        """
+        if not self.is_invalid_trace():
+            self._invalidate_trace()
+
     def trace_prologue(self, sub_module: Module) -> None:
         if self.is_complete_trace():
             # sub_module must match expectation else invalidate trace cache
