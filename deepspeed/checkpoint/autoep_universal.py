@@ -295,6 +295,18 @@ def _zero12_values_equal(left, right):
 _ZERO12_JOB = None
 
 
+class _Unwound(SystemExit):
+    """Raised by the SIGTERM handler of ``_exit_on_sigterm`` to unwind a worker.
+
+    ``ProcessPoolExecutor`` catches the exception of a running task, pickles it to send it back, and then waits for the
+    next task, which never comes once the executor terminates its workers. Pickling happens after the task's stack has
+    unwound, so the worker exits there.
+    """
+
+    def __reduce__(self):
+        os._exit(1)
+
+
 def _exit_on_sigterm():
     """Make SIGTERM unwind the worker instead of killing it outright: a ``ProcessPoolExecutor`` that loses a worker
     terminates the others.
@@ -303,8 +315,13 @@ def _exit_on_sigterm():
     waits for that lock forever. Unwinding runs torch's ``finally`` that releases the lock.
     """
     import signal
-    import sys
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
+
+    def unwind(*_):
+        # The executor terminates a worker again before it joins it; that SIGTERM must not interrupt the unwinding.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        raise _Unwound(1)
+
+    signal.signal(signal.SIGTERM, unwind)
 
 
 def _init_zero12_worker(info, args, aio_par=None, aio_settings=None):
@@ -739,6 +756,10 @@ def _phased_worker(task):
             sync('write_barrier')
             pending = nxt
             cycles += 1
+    except _Unwound:
+        # The executor is terminating every worker. Aborting the barrier would wait for each worker asleep at it to wake
+        # up, and one that died there never does.
+        raise
     except BaseException:
         barrier.abort()
         raise
