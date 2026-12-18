@@ -969,6 +969,14 @@ def _get_expert_model_parallel_world_size():
     return expert_tensor_parallel_world_size
 
 
+def _validate_optimizer_replica_topology(replicas, dp_group):
+    world_size = dist.get_world_size()
+    if world_size % replicas:
+        raise ValueError(f"zero_optimizer_replicas ({replicas}) must divide the world size ({world_size}).")
+    if dist.get_world_size(dp_group) != world_size or dist.get_rank(dp_group) != dist.get_rank():
+        raise ValueError("zero_optimizer_replicas requires full-world data parallelism in global rank order.")
+
+
 def _create_zero_param_parallel_group(group_size):
     """
         Create parameter partitioning group within ZeRO data parallel groups.
