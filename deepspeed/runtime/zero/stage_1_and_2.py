@@ -11,7 +11,8 @@ from collections import OrderedDict, defaultdict
 from dataclasses import dataclass, field
 from typing import List, Dict, Set
 
-from torch._utils import _flatten_dense_tensors, _unflatten_dense_tensors
+from torch._utils import _unflatten_dense_tensors
+from deepspeed.runtime.utils import flatten_dense_tensors as _flatten_dense_tensors, set_tensor_data
 from deepspeed.runtime.zenflow import zenflow_utils
 
 import gc
@@ -21,7 +22,7 @@ from deepspeed.runtime.zero.offload_states import (offload_optimizer_states, rel
                                                    unpin_offloaded_optimizer_states)
 from deepspeed.runtime.base_optimizer import ZeROOptimizer
 from deepspeed.runtime.fp16.loss_scaler import CreateLossScaler
-from deepspeed.runtime.torch_autocast import get_autocast_dtype, get_all_comm_dtypes, is_autocast_initialized, sort_dtypes
+from deepspeed.runtime.torch_autocast import get_all_comm_dtypes, sort_dtypes
 from deepspeed.runtime.utils import (empty_cache, see_memory_usage, has_inf_or_nan, inf, is_model_parallel_parameter,
                                      align_dense_tensors, all_gather_dp_groups, mask_nan_or_inf_with_val_inplace,
                                      combine_grad_norm_groups, count_used_parameters_in_backward, is_invalid_grad_norm,
@@ -206,7 +207,9 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
                  elastic_checkpoint=False,
                  check_grad_overflow=True,
                  compute_grad_norm=True,
-                 retain_gpu_grad_partition_until_step=False):
+                 retain_gpu_grad_partition_until_step=False,
+                 torch_autocast_enabled=False,
+                 torch_autocast_dtype=None):
 
         super().__init__()
 
@@ -320,6 +323,11 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
         self.overflow = False
         self.clip_grad = clip_grad
         self.communication_data_type = communication_data_type
+        # Per-engine torch_autocast settings: engines sharing a process may differ, so the
+        # optimizer must not rely on process-wide state to decide about loss scaling and
+        # gradient communication dtypes.
+        self.torch_autocast_enabled = torch_autocast_enabled
+        self.torch_autocast_dtype = torch_autocast_dtype
         self.gradient_predivide_factor = gradient_predivide_factor
         self.postscale_gradients = postscale_gradients
         self.gradient_average = gradient_average
@@ -459,7 +467,7 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
                 # move all the parameters to cpu to free up accelerator memory for creating flat buffer
                 for param in self.bit16_groups[i]:
                     param.cpu_data = param.data.cpu()
-                    param.data = torch.empty(1).to(param.device)
+                    set_tensor_data(param, torch.empty(1, dtype=param.dtype, device=param.device))
 
                 empty_cache()
                 see_memory_usage(f"After moving param group {i} to CPU", force=False)
@@ -608,9 +616,9 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
         self.is_param_in_current_partition = {}
 
         self.torch_autocast_gradscaler = None
-        if is_autocast_initialized():
+        if self.torch_autocast_enabled:
             comm_dtypes = get_all_comm_dtypes([p for params in self.bit16_groups for p in params])
-            if get_autocast_dtype() == torch.float16:
+            if self.torch_autocast_dtype == torch.float16:
                 self.torch_autocast_gradscaler = torch.amp.GradScaler(device=get_accelerator().device_name())
         else:
             comm_dtypes = {self.communication_data_type}
@@ -913,12 +921,12 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
         for p, meta, offset in zip(self.round_robin_bit16_groups[group_index],
                                    self.round_robin_bit16_meta[group_index],
                                    self.round_robin_bit16_offsets[group_index]):
-            p.data = flat_group.narrow(0, offset, meta.numel()).view(meta.shape).data
+            set_tensor_data(p, flat_group.narrow(0, offset, meta.numel()).view(meta.shape))
 
         # set model fp16 weight to slices of reordered flattened buffer
         for param_index, param in enumerate(self.bit16_groups[group_index]):
             new_index = self.round_robin_bit16_indices[group_index][param_index]
-            param.data = self.round_robin_bit16_groups[group_index][new_index].data
+            set_tensor_data(param, self.round_robin_bit16_groups[group_index][new_index].detach())
 
     def _round_robin_reorder(self, tensor_list, num_partitions):
 
@@ -3935,6 +3943,7 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
 
         if load_optimizer_states:
             self._link_all_hp_params()
+            self._relink_hp_params_optimizer_state()
 
     def _clear_hp_buffer_references(self):
         """
@@ -4027,7 +4036,7 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
             self._clear_lp_params_references()
             for group in self.bit16_groups:
                 for param in group:
-                    param.data = torch.empty(0, dtype=param.dtype, device=param.device)
+                    set_tensor_data(param, torch.empty(0, dtype=param.dtype, device=param.device))
             for group_partitions in self.parallel_partitioned_bit16_groups:
                 group_partitions.clear()
 

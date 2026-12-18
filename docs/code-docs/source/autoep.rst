@@ -1,3 +1,7 @@
+.. Copyright (c) DeepSpeed Team.
+.. SPDX-License-Identifier: Apache-2.0
+.. DeepSpeed Team
+
 AutoEP (Automatic Expert Parallelism)
 =====================================
 
@@ -33,7 +37,7 @@ Transformers build that exposes the matching config/model classes,
        but the tested ``4.x`` builds do not match the validated AutoEP layout.
    * - ``qwen3_5_moe``
      - ``5.2.0``
-     - Requires the Qwen3.5 text-backbone ``qwen3_5_moe_text`` model type;
+     - Supports text input through the text backbone or the MoE wrapper; vision input is untested;
        for performance on Qwen3.5's Gated DeltaNet layers, install optimized
        kernels. See the `Hugging Face Transformers kernel loading docs
        <https://huggingface.co/docs/transformers/kernel_doc/loading_kernels>`__
@@ -150,10 +154,32 @@ value other than ``False`` instead of silently changing the requested behavior.
 1. During ``deepspeed.initialize()``, AutoEP scans the model for MoE layers
    using preset-defined patterns (router name, expert name, weight shapes).
 2. Detected MoE blocks are replaced with ``AutoEPMoELayer``, which uses
-   TorchTitan's grouped GEMM kernels and AllToAll token dispatch.
+   grouped GEMM and AllToAll token dispatch. The accelerator may supply a
+   native grouped operation; otherwise the existing PyTorch/Triton paths apply.
 3. EP/EDP process groups are created automatically based on ``autoep_size``.
 4. Expert parameters are marked for expert-data-parallel gradient reduction;
    router and shared-expert parameters use standard data-parallel reduction.
+
+**Optional HiFloat8 training:**
+
+The ``quantization.torchao.hifloat8`` section selects Linear and GroupedExperts
+modules. On NPU the accelerator resolves the public TorchAO HiFloat8 config.
+DeepSpeed maps the selected Linear and stateless grouped GEMM leaves to
+that config and calls ``torchao.quantization.quantize_`` once. AO owns the
+config parsing and GEMM handlers. DeepSpeed keeps the expert parameters,
+routing, padding and activation on the expert container.
+
+For separate gate and up projections, the ``get_grouped_mm()`` hook supplies
+high-precision grouped GEMM. On NPU it uses TorchNPU autograd without a
+TorchAO dependency. Unquantized experts with ``gate_up_impl="fused"`` still
+require ``torch._grouped_mm``. HiFloat8 requires
+BF16 parameters and currently supports ZeRO stages 0–2; quantized checkpoint
+ingestion into ZeRO-3 remains unsupported.
+
+AutoEP builds permutation indices on the host when the token counts are on
+the CPU or the active accelerator cannot run the fused Triton index kernel.
+Otherwise, it uses the fused kernel. Both paths preserve the same expert
+ordering and padding.
 
 **Router outputs and activation checkpointing:**
 
@@ -525,15 +551,60 @@ gradient norm after backward and before optimizer clipping in ``engine.step()``.
 Adam's first update can differ on the scale of the learning rate when a
 near-zero gradient changes sign, even if the overall gradients agree closely.
 
+``"activation"`` (experimental) applies the weight inside the expert
+activation instead, between the experts' first projections and their down
+projection: ``h = act(gate, up) * weight``. The down projection is linear and has
+no bias, so this is the same mathematical function as ``"post"``, without a
+separate pass over the expert output. For ``swiglu`` a
+fused Triton kernel computes ``silu(gate) * up * weight`` in FP32 with one
+rounding and returns the weight gradient from the same backward; other
+activations compute the same product in FP32 in plain PyTorch before casting
+to the projection dtype. This changes evaluation order and intermediate
+rounding, including for FP32; BF16/FP16 results round at the weighted activation
+instead of the weighted expert output. Bitwise equality to ``"eager"`` is not
+claimed. It requires ``score_apply`` to resolve to
+``"post"``, ``comm_backend="deepep"`` and ``autoep_size > 1``, and is rejected
+otherwise.
+
+Both separate and fused gate+up projections are supported. The packed SwiGLU
+path reads the two projection halves in place and writes a packed gradient,
+using the same weighted kernel arithmetic without copying the halves.
+With ``overlap_weight_grad``, the custom expert backward returns the FP32
+row-weight gradient alongside dX; only the parameter-gradient GEMMs are deferred.
+This preserves the router gradient through DeepEP's async combine. The parent
+option's ZeRO-stage/backend restrictions still apply.
+
+Weighted Triton activations support first-order gradients only:
+``create_graph=True`` raises. Forward and backward select the input device's
+current stream and restore the caller's device. Unsupported weight shape,
+dtype or device placement is rejected before launching a kernel. Weighted
+projections must be 2-D ``[N, H]`` (packed ``[N, 2 * I]`` with an even width),
+one weight per row. The standalone weighted backward rounds an incoming gradient
+to the output dtype first, as autograd does.
+The four direct weighted SwiGLU entrypoints select Triton only for CUDA
+tensors. Valid CPU inputs use the eager expression even on a Triton-capable
+host with the CPU accelerator selected.
+Activation weighting is not yet validated with cross-backward staging
+(``deferred_dw_flush_period > 1``); that combination is rejected rather than
+silently ignoring either option. Existing ``overlap_weight_grad`` support
+at ZeRO stages 1/2 is unchanged. Subchannel-quantized expert GEMMs
+(``quantization.subchannel``) are likewise not yet validated with activation
+weighting and are rejected when converting the experts.
+
+On Qwen3-30B-A3B with 8 H100s (expert parallel size 8, micro-batch 4, 16
+accumulation steps, sequence length 4096, DeepEP with 36 SMs), an equivalent
+benchmark prototype cut the step by 685 ms (3.5%) against the separate
+weighting pass. The rest of the stack also had the fused gate+up projection,
+the backward weight-gradient overlap and the recomputed-combine skip.
+
 ``"fused"`` is rejected, rather than silently ignored, when AutoEP cannot honor
 it:
 
 - ``comm_backend`` is not ``"deepep"`` or ``autoep_size=1``, because the call
   sites exist only inside the DeepEP route;
-- Triton is unavailable, the device is not CUDA, or the build is ROCm;
+- Triton is unavailable or the device is not a CUDA or ROCm GPU;
 - rows are not bfloat16 or float16;
-- weights are not FP32 ``[N, 1]`` tensors on the same CUDA device;
-- rows or weights are not contiguous, or rows are not shaped ``[N, H]``.
+- weights are not FP32 ``[N, 1]`` tensors on the same CUDA device.
 
 The operator also accepts FP16 rows, but the current DeepEP dispatch supports
 BF16 rows only. Correct backward replay through DeepEP additionally requires
@@ -667,7 +738,7 @@ order between Transformers releases. The installer therefore replaces only
 instances of the classes in ``SUPPORTED_RMS_NORM_CLASSES``: the RMSNorm
 classes of Llama, Mistral, Mixtral, Phi-3, Qwen2, Qwen2-MoE, Qwen3, Qwen3-MoE,
 DeepSeek-V2 and DeepSeek-V3. A module is replaced only if it still runs its
-class's own ``forward`` and is at most 2048 wide, so subclasses, modules whose
+class's own ``forward`` and is at most 32768 wide, so subclasses, modules whose
 ``forward`` was already patched or wrapped (by another kernel installer or by
 an earlier call) and wider norms are left alone. Replaced modules keep their
 own weight Parameter and ``variance_epsilon``. The return value is the number
@@ -690,11 +761,11 @@ program and combine the input- and weight-gradient reads in backward. Small
 inputs cap the row tile at the next power of two of their row count, so a
 single row does not instantiate a full 4096-element tile. Larger inputs keep
 the existing tile size. Wider norms retain the one-row kernels. The numerical
-tests do not require bitwise equality with eager. For narrow input gradients
-they allow at most 8 ULPs or an absolute error of 1e-7 per element, since
-near-zero gradients can have large ULP distances after cancellation. At least
-95% must still be within one ULP; forward, weight-gradient and wide-path
-thresholds are unchanged.
+tests do not require bitwise equality with eager. For input gradients they
+allow at most 8 ULPs or an absolute error of 1e-7 per element, and for weight
+gradients at most 8 ULPs or two rounding steps of the column's largest product,
+since near-zero results can have large ULP distances after cancellation. At
+least 95% must still be within one ULP.
 At width one, the pre-gamma input derivative in exact arithmetic is
 ``eps / (x**2 + eps)**(3/2)``, which is nonzero when ``eps > 0``. With a
 very small epsilon and large ``abs(x)``, low-precision rounding can hide this
@@ -709,14 +780,13 @@ not promise a speedup on every supported device or shape.
 
 Requirements and limits:
 
-- The kernels need CUDA with Triton. On ROCm or without Triton, replaced
-  modules run eager.
+- The kernels need Triton on a CUDA or ROCm GPU; otherwise replaced modules
+  run eager.
 - bfloat16 or float16, with the input and the weight in the same dtype. Other
   inputs run eager, including float32 weights under autocast.
-- Norms wider than 2048 are not replaced. That covers the hidden size and head
-  dimension of Qwen3-30B-A3B; in models with a wider hidden size, such as
-  Qwen3-235B-A22B (4096), only the narrower norms, such as the 128-wide query
-  and key norms, are replaced.
+- Norms wider than 32768 are not replaced. That covers the hidden size and
+  head dimension of models such as Qwen3-235B-A22B (4096) and DeepSeek-V3
+  (7168).
 - Any leading shape. Non-contiguous inputs and weights are copied before the
   kernels run. The output and the input gradient the kernels produce are
   contiguous, whereas eager RMSNorm follows the strides of its input and of
@@ -824,7 +894,7 @@ applies the kernel directly and raises on unsupported inputs instead.
 
 Requirements and limits:
 
-- The kernel needs CUDA with Triton. On ROCm or without Triton, the replaced
+- The kernel needs Triton on a CUDA or ROCm GPU; otherwise the replaced
   function runs eager.
 - All four tensors must be on one device. Launches use that device's current
   stream even if another device is current, and restore the caller's current
@@ -843,6 +913,88 @@ Requirements and limits:
 - First-order gradients for the queries and keys; ``cos`` and ``sin`` are
   constants. Differentiating those gradients again (double backward) raises.
   ``torch.compile`` and ``torch.func`` transforms are not covered.
+
+**Attention outputs kept for the recompute (experimental):**
+
+Like RoPE, this belongs to the attention layers, so it is installed rather than
+configured under ``expert_parallel``:
+
+.. code-block:: python
+
+    from deepspeed.runtime.activation_checkpointing.attention_stash import install_attention_stash
+
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
+    stashed_layers = install_attention_stash(model, num_layers=30)
+
+With Hugging Face per-layer reentrant checkpointing, backward recomputes each
+decoder layer, including its attention forward. For the last ``num_layers``
+decoder layers, the first forward instead calls the cuDNN SDPA op that
+``F.scaled_dot_product_attention`` dispatches to, with the log-sum-exp its
+backward needs, and keeps the output until the layer's recompute. The recompute
+still recomputes the projections, norms and rotary embedding, then builds the
+attention node from the kept output; its backward is the call PyTorch's own
+derivative makes. Each stashed layer saves one attention forward per
+micro-batch and holds one attention output plus its FP32 log-sum-exp from its
+forward to its recompute: ``batch * seq * heads * (head_dim * 2 + 4)`` bytes for
+BF16, 136 MB per layer for Qwen3-30B-A3B at batch 4 and sequence 4096. Choose
+``num_layers`` to fit that memory.
+
+In the tested cuDNN configuration, the attention output and key/value
+gradients were numerically equal under ``torch.equal`` to Hugging Face's SDPA
+call; this is not a guarantee of matching signed-zero bit patterns. cuDNN accumulates the query
+gradient non-deterministically, which is why PyTorch does not select cuDNN SDPA
+under ``torch.use_deterministic_algorithms(True)``. The query gradient from a
+kept output is as accurate as a normal recompute's against an FP32 reference,
+and differs from one only as much as two normal recomputes differ from each
+other.
+
+Measured with an equivalent benchmark prototype on Qwen3-30B-A3B, 8 H100
+GPUs, ``autoep_size=8`` with DeepEP, sequence 4096, micro-batch 4, 16
+accumulation steps: 30 stashed layers took
+528 ms (2.8%) off a 18.7 s step and raised peak allocated memory by 4.1 GB;
+all 48 layers took 826 ms (4.4%) for 6.5 GB.
+
+Each kept output belongs to one checkpoint call of its decoder layer. The stash
+records the call inside the callable the layer's reentrant checkpoint runs, and
+the recompute runs that same callable again, so a backward can only use the
+output its own forward kept. This holds whether Transformers checkpoints the
+layer's ``__call__`` or only its ``forward``, and when several live forwards
+read the same input tensor, such as one ``inputs_embeds`` passed twice; their
+backwards may run in any order. The output of a forward whose graph is freed
+without a backward is released with that graph. A checkpoint call made without
+grad, such as generation or a ``torch.no_grad()`` forward in training mode,
+builds no graph and uses the normal attention.
+
+Requirements and limits:
+
+- A Hugging Face model with ``attn_implementation="sdpa"``, whose decoder
+  layers are ``GradientCheckpointingLayer`` modules with a ``self_attn``
+  submodule, trained with Hugging Face per-layer gradient checkpointing and
+  ``use_reentrant=True``, enabled before installing; installation raises
+  otherwise. Each stashed layer's checkpoint function becomes the same
+  reentrant ``torch.utils.checkpoint`` call that also records the layer's input.
+  Enabling or disabling checkpointing afterwards replaces it, and the next
+  training forward or recompute of a stashed layer raises, as does a training
+  forward outside such a checkpoint.
+- PyTorch must select cuDNN SDPA for the layer's inputs, which needs CUDA with
+  cuDNN and depends on the GPU; causal self-attention without an attention mask
+  (no padding), attention dropout, a KV cache, a ``position_bias`` or a
+  ``softcap``. Anything else raises when the layer runs.
+- First-order query/key/value gradients only; ``create_graph=True`` raises.
+  A saved output is consumed once, so repeated backward through a retained
+  graph is not supported. Evaluation, including under ``torch.inference_mode()``,
+  bypasses the stash.
+- The installer wraps Hugging Face's ``"sdpa"`` entry in
+  ``ALL_ATTENTION_FUNCTIONS`` for the whole process; attention modules without a
+  stash call the original function. Installing twice on one layer raises
+  before changing any other selected layer. Pending inputs are released even
+  when the decoder forward raises.
+- The registry entry must be the canonical Hugging Face SDPA function, or
+  this installer's own wrapper around it. Existing Ulysses or custom SDPA
+  wrappers are rejected before any patch is installed; bypassing their
+  communication or attention semantics would be incorrect.
+- ``torch.compile`` and DeepSpeed's own activation checkpointing are not
+  covered.
 
 **Constraints:**
 
@@ -905,12 +1057,11 @@ which is where AutoEP training memory peaks.
 ``install_chunked_causal_lm_loss`` replaces that loss with one that computes
 the same FP32 cross entropy without them: forward keeps only the logits it was
 given plus one FP32 value per token, and backward recomputes the softmax and
-writes the gradient directly in the logits' dtype. On CUDA a Triton kernel does
-each pass in a single read of the logits (``backend="triton"``); the PyTorch
-backend (``backend="torch"``) does the same arithmetic in blocks of rows and
-runs anywhere. The default ``"auto"`` picks Triton when it can run; naming a
-backend that cannot run raises. The
-loss, the label shifting, ``ignore_index`` and ``num_items_in_batch``
+writes the gradient directly in the logits' dtype. With ``backend="triton"``,
+the default, a Triton kernel does each pass in a single read of the logits on
+CUDA and ROCm GPUs. With ``backend="torch"``, or where Triton cannot run, a
+PyTorch implementation does the same arithmetic in blocks of rows.
+The loss, the label shifting, ``ignore_index`` and ``num_items_in_batch``
 normalization follow ``ForCausalLMLoss``; gradients may differ from it by one
 BF16/FP16 rounding step where the FP32 evaluation order lands on a rounding
 boundary. It has no second derivative: backward with ``create_graph=True``
@@ -919,7 +1070,7 @@ the stock ``ForCausalLMLoss``:
 
 .. code-block:: python
 
-    from deepspeed.runtime.chunked_cross_entropy import install_chunked_causal_lm_loss
+    from deepspeed.ops.triton_ops.chunked_cross_entropy import install_chunked_causal_lm_loss
 
     install_chunked_causal_lm_loss(model)
     engine, optimizer, _, _ = deepspeed.initialize(model=model, config=ds_config)
