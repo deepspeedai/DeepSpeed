@@ -56,7 +56,10 @@ class CPUAdamBuilder(MPSOpBuilder):
         return args
 
     def extra_ldflags(self):
+        import torch
         libomp = self._libomp_prefix()
-        if libomp is None:
+        # A second OpenMP runtime next to the one PyTorch has loaded aborts the process with "OMP: Error #15",
+        # so when PyTorch has one, link none: the kernel's OpenMP symbols bind to PyTorch's at load time.
+        if libomp is None or torch.backends.openmp.is_available():
             return []
         return [f'-L{libomp}/lib', '-lomp']

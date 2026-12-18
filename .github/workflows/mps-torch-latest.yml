@@ -51,6 +51,10 @@ jobs:
           pip install "torch<2.15" torchvision
           python -c "import torch; assert torch.backends.mps.is_available(), 'no MPS device on this runner'; print(torch.__version__)"
 
+      - name: Install libomp
+        # Apple clang ships without OpenMP; the threaded CPU Adam build and its test need libomp.
+        run: brew install libomp
+
       - name: Install DeepSpeed
         run: |
           pip install -r requirements/requirements.txt
@@ -69,5 +73,6 @@ jobs:
             -n 3 --max-worker-restart=2 \
             unit/accelerator/test_mps_accelerator.py \
             unit/ops/adam/test_adamw.py \
+            unit/ops/adam/test_cpu_adam_mps_builder.py \
             unit/comm/test_dist.py \
             unit/runtime/test_ds_config_dict.py
