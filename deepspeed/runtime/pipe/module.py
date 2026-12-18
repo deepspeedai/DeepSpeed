@@ -520,10 +520,12 @@ class PipelineModule(nn.Module):
                                 'weight_attr': self.tied_weight_attrs[key],
                                 'module': self.tied_modules[key],
                             }
-                            # Only count the tied module once in the eyes of the FP16 optimizer
+                            # Only count the tied weights once in the eyes of the optimizers. The rest of
+                            # the module is not synchronized, so every stage's copy has to be counted.
                             if self.global_rank != tied_ranks[0]:
-                                for p in self.tied_modules[key].parameters():
-                                    p.ds_pipe_replicated = True
+                                for attr_name in self.tied_weight_attrs[key]:
+                                    weight = self._recursive_getattr(self.tied_modules[key], attr_name)
+                                    weight.ds_pipe_replicated = True
 
         return tied_comms
 

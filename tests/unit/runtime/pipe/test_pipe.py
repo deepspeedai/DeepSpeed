@@ -12,7 +12,7 @@ import torch
 import deepspeed
 import deepspeed.comm as dist
 from deepspeed.runtime.pipe.topology import PipeDataParallelTopology
-from deepspeed.runtime.pipe.module import PipelineModule
+from deepspeed.runtime.pipe.module import PipelineModule, TiedLayerSpec
 from deepspeed.utils import RepeatingLoader
 from unit.alexnet_model import AlexNetPipe, train_cifar
 from unit.common import DistributedTest
@@ -86,6 +86,74 @@ class TestPipeGradientAccumulationScaling(DistributedTest):
         expected_weight = torch.tensor([[1.0 - 2.0 * learning_rate]], device=engine.device)
         actual_weight = next(engine.module.parameters())
         assert torch.allclose(actual_weight, expected_weight)
+
+
+@pytest.mark.parametrize("precision_config", [
+    {},
+    {
+        "bf16": {
+            "enabled": True
+        }
+    },
+    {
+        "zero_optimization": {
+            "stage": 1
+        }
+    },
+    {
+        "zero_optimization": {
+            "stage": 1
+        },
+        "bf16": {
+            "enabled": True
+        }
+    },
+],
+                         ids=["fp32", "bf16", "zero1", "zero1_bf16"])
+class TestPipeTiedWeightGradientClipping(DistributedTest):
+    world_size = 2
+
+    def test_untied_parameters_count_on_every_stage(self, precision_config):
+        config = {
+            "train_batch_size": 1,
+            "train_micro_batch_size_per_gpu": 1,
+            "gradient_clipping": 1.0,
+            "optimizer": {
+                "type": "SGD",
+                "params": {
+                    "lr": 1.0
+                }
+            },
+            "zero_allow_untested_optimizer": True,
+            "pipeline": {
+                "activation_checkpoint_interval": 0
+            },
+            **precision_config,
+        }
+
+        # Both stages share the weight, and each stage keeps its own bias.
+        layers = [TiedLayerSpec("shared", nn.Linear, 1, 1, tied_weight_attr=["weight"]) for _ in range(2)]
+        model = PipelineModule(layers=layers, num_stages=2, loss_fn=lambda output, label: (output * label).sum())
+        linear = model.tied_modules["shared"]
+        stage = dist.get_rank()
+        with torch.no_grad():
+            linear.weight.fill_(0.75)
+            linear.bias.fill_(1.5 if stage == 0 else 0.0)
+
+        engine, _, _, _ = deepspeed.initialize(config=config, model=model, model_parameters=model.parameters())
+        dtype = linear.weight.dtype
+        batch = (torch.ones(1, 1, dtype=dtype), torch.full((1, 1), 4.0, dtype=dtype))
+        engine.set_dataiterator(RepeatingLoader([batch]))
+        weight_before = linear.weight.item()
+        bias_before = linear.bias.item()
+
+        engine.train_batch()
+
+        # The weight gradient is 3 + 9 = 12 and the bias gradients are 3 and 4, so the norm is 13.
+        bias_grad = 3.0 if stage == 0 else 4.0
+        # abs covers bf16 rounding; dropping a stage's bias shifts these updates by more than 0.01.
+        assert bias_before - linear.bias.item() == pytest.approx(bias_grad / 13.0, abs=5e-3)
+        assert weight_before - linear.weight.item() == pytest.approx(12.0 / 13.0, abs=5e-3)
 
 
 @pytest.mark.parametrize('topo_config', [
