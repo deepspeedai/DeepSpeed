@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # DeepSpeed Team
-"""``FastFileReader.load`` must return what ``torch.load`` returns, with the tensor bytes read by DeepNVMe."""
+"""``FastTorchReader.load`` must return what ``torch.load`` returns, with the tensor bytes read by DeepNVMe through a
+``FastFileReader``; ``FastTorchReader`` exposes only ``load`` and ``close``."""
 import errno
 import io
 import os
@@ -15,8 +16,8 @@ import torch
 
 import deepspeed
 from deepspeed.accelerator import get_accelerator
-from deepspeed.io import FastFileReader
-from deepspeed.io import fast_file_reader
+from deepspeed.io import FastFileReader, FastTorchReader
+from deepspeed.io import fast_file_reader, fast_torch_reader
 from deepspeed.ops.op_builder import AsyncIOBuilder
 
 
@@ -27,18 +28,32 @@ def _require_aio():
         pytest.skip("O_DIRECT and /proc/self/maps are Linux-only")
 
 
+class _Reader:
+    """A ``FastFileReader`` whose ``load`` is that of a ``FastTorchReader`` reading with it: the tests check ``load``,
+    and look at the state of the reader under it (``stat``, buffers, handles) through the same object."""
+
+    def __init__(self, **kwargs):
+        object.__setattr__(self, "file", FastFileReader(**kwargs))
+        object.__setattr__(self, "torch", FastTorchReader(reader=self.file))
+
+    def load(self, *args, **kwargs):
+        return self.torch.load(*args, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self.file, name)
+
+    def __setattr__(self, name, value):
+        setattr(self.file, name, value)
+
+
 @pytest.fixture(params=[1, 4], ids=["par1", "par4"])
 def make_reader(request):
-    """``make_reader(load_buffer_bytes, double_buffer)``: readers that the fixture closes."""
+    """``make_reader(window_bytes, double_buffer)``: readers that the fixture closes."""
     _require_aio()
     readers = []
 
-    def make(load_buffer_bytes=8 << 20, double_buffer=True, **kwargs):
-        readers.append(
-            FastFileReader(par=request.param,
-                           load_buffer_bytes=load_buffer_bytes,
-                           double_buffer=double_buffer,
-                           **kwargs))
+    def make(window_bytes=8 << 20, double_buffer=True, **kwargs):
+        readers.append(_Reader(par=request.param, window_bytes=window_bytes, double_buffer=double_buffer, **kwargs))
         return readers[-1]
 
     yield make
@@ -126,9 +141,9 @@ def _devices():
     return ["cpu"] + (["cuda"] if _have_gpu() else [])
 
 
-@pytest.mark.parametrize("load_buffer_bytes", [128 << 10, 2 << 20, fast_file_reader.LOAD_BUFFER_BYTES])
-def test_load_equals_torch_load_and_reads_with_deepnvme(make_reader, tmp_path, load_buffer_bytes):
-    reader = make_reader(load_buffer_bytes)
+@pytest.mark.parametrize("window_bytes", [128 << 10, 2 << 20, fast_file_reader.WINDOW_BYTES])
+def test_load_equals_torch_load_and_reads_with_deepnvme(make_reader, tmp_path, window_bytes):
+    reader = make_reader(window_bytes)
     path = _save(tmp_path, _object())
     expected = torch.load(path)
     got = reader.load(path)
@@ -213,9 +228,12 @@ def _raw(tmp_path, nbytes):
 
 
 def _fill(reader, path, data, ranges):
-    """``ranges`` of the file ``path`` (holding ``data``) read by ``load``'s windows into storages of their own."""
-    items = [(off, n, torch.UntypedStorage(n)) for off, n in ranges]
-    reader._fill(path, items)
+    """``ranges`` of the file ``path`` (holding ``data``) read by a batch into host storages of their own, through the
+    windows (none of the ranges is as large as ``direct_min_bytes``)."""
+    assert all(n < reader.direct_min_bytes for _, n in ranges)
+    batch = reader.batch(path)
+    items = [(off, n, batch.add(off, n, "cpu")) for off, n in ranges]
+    batch.read()
     for off, n, storage in items:
         assert torch.equal(torch.empty(0, dtype=torch.uint8).set_(storage, 0, (n, )), data[off:off + n])
     assert reader.stat["bytes"] == sum(n for _, n in ranges)
@@ -241,11 +259,9 @@ def test_an_unaligned_range_that_ends_at_the_end_of_the_file(make_reader, tmp_pa
     _fill(reader, path, data, [(4097, 3000), (size - nbytes, nbytes)])
 
 
-@pytest.mark.parametrize("kwargs",
-                         [dict(load_buffer_bytes=3 * 4 * 4096),
-                          dict(load_buffer_bytes=7 * 4096, double_buffer=False)])
+@pytest.mark.parametrize("kwargs", [dict(window_bytes=3 * 4 * 4096), dict(window_bytes=7 * 4096, double_buffer=False)])
 def test_too_small_load_buffers_raise(kwargs):
-    with pytest.raises(ValueError, match="load_buffer_bytes"):
+    with pytest.raises(ValueError, match="window_bytes"):
         FastFileReader(par=4, **kwargs)
 
 
@@ -481,7 +497,7 @@ def test_a_file_system_without_o_direct_raises(reader, tmp_path, monkeypatch):
 
 def test_torch_older_than_2_9_raises(reader, tmp_path, monkeypatch):
     path = _save(tmp_path, _object())
-    monkeypatch.setattr(fast_file_reader, "required_torch_version", lambda **kwargs: False)
+    monkeypatch.setattr(fast_torch_reader, "required_torch_version", lambda **kwargs: False)
     _raises_early(reader, "torch 2.9", RuntimeError, path)
 
 
@@ -607,3 +623,128 @@ def test_one_reader_loads_to_the_host_and_the_gpu(make_reader, tmp_path):
         _same_on_another_stream(torch.load(path, map_location=device), reader.load(path, map_location=device))
     assert reader.llocked is None  # pinned by the accelerator
     assert all(b.is_pinned() and b.data_ptr() % 4096 == 0 for b in reader.lbuf)
+
+
+# -- FastTorchReader and FastFileReader.batch ------------------------------------------------------------------------
+
+API_KWARGS = dict(par=2, window_bytes=4 << 20, direct_min_bytes=64 << 10)
+
+
+def _api_object(tmp_path):
+    base = torch.arange(100_000, dtype=torch.float32)  # large enough to be read directly
+    obj = {"base": base, "view": base[10:500], "small": torch.randn(33), "n": 3}
+    path = tmp_path / "api.pt"
+    torch.save(obj, path)
+    return path, obj
+
+
+def test_a_path_object_loads(tmp_path):
+    """``load`` takes an ``os.PathLike`` as ``torch.load`` does, and DeepNVMe gets its name."""
+    _require_aio()
+    path, obj = _api_object(tmp_path)
+    with FastTorchReader(**API_KWARGS) as reader:
+        _same(torch.load(path), reader.load(path))
+
+
+def test_an_owned_reader_is_closed_and_a_shared_one_is_not(tmp_path, monkeypatch):
+    _require_aio()
+    path, obj = _api_object(tmp_path)
+    closed = []
+    real_close = FastFileReader.close
+    monkeypatch.setattr(FastFileReader, "close", lambda self: closed.append(self) or real_close(self))
+    with FastTorchReader(**API_KWARGS) as reader:
+        _same(obj, reader.load(path))
+    assert len(closed) == 1
+    shared = FastFileReader(**API_KWARGS)
+    with FastTorchReader(reader=shared) as reader:
+        _same(obj, reader.load(path))
+    assert len(closed) == 1 and shared.stat["bytes"] > 0
+    shared.close()
+
+
+def test_a_reader_and_arguments_together_raise():
+    _require_aio()
+    shared = FastFileReader(**API_KWARGS)
+    try:
+        with pytest.raises(TypeError, match="not both"):
+            FastTorchReader(reader=shared, par=4)
+        with pytest.raises(TypeError):
+            FastTorchReader(shared)  # reader is keyword-only
+    finally:
+        shared.close()
+
+
+@pytest.mark.parametrize("device", _devices())
+def test_a_batch_reads_ranges_of_any_file_into_new_storages(tmp_path, device):
+    """``FastFileReader.batch`` knows nothing of torch's file format: it reads byte ranges of any file."""
+    _require_aio()
+    path, data = _raw(tmp_path, 3 << 20)
+    reader = FastFileReader(par=2, window_bytes=1 << 20, direct_min_bytes=1 << 20)
+    try:
+        batch = reader.batch(tmp_path / "raw.bin")
+        ranges = [(0, 100), (4097, 5000), (1 << 20, 2 << 20), ((3 << 20) - 10, 10), (5, 0)]
+        storages = [batch.add(off, n, device) for off, n in ranges]
+        batch.read()
+        for (off, n), s in zip(ranges, storages):
+            assert s.nbytes() == n and s.device.type == device
+            got = torch.empty(0, dtype=torch.uint8, device=device).set_(s, 0, (n, ))
+            assert torch.equal(got.cpu(), data[off:off + n])
+        assert reader.stat["bytes"] == sum(n for _, n in ranges)
+    finally:
+        reader.close()
+
+
+def test_a_batch_rejects_bad_ranges_before_reading(tmp_path):
+    _require_aio()
+    path, _ = _raw(tmp_path, 10_000)
+    reader = FastFileReader(par=2, window_bytes=1 << 20)
+    try:
+        batch = reader.batch(path)
+        for offset, nbytes in [(-1, 10), (9_000, 1_001), (10_001, 0), (0, -1)]:
+            with pytest.raises(ValueError, match="not within"):
+                batch.add(offset, nbytes, "cpu")
+        with pytest.raises(ValueError, match="meta"):
+            batch.add(0, 10, "meta")
+        batch.add(9_000, 1_000, "cpu")
+        batch.read()
+        assert reader.stat["bytes"] == 1_000
+    finally:
+        reader.close()
+
+
+def test_a_batch_is_read_once(tmp_path, monkeypatch):
+    """A batch whose read failed must not be read again: its storages would be returned without their bytes."""
+    _require_aio()
+    path, _ = _raw(tmp_path, 1 << 20)
+    reader = FastFileReader(par=2, window_bytes=1 << 20)
+    try:
+        batch = reader.batch(path)
+        batch.add(0, 4096, "cpu")
+        batch.read()
+        with pytest.raises(RuntimeError, match="has been read"):
+            batch.read()
+        with pytest.raises(RuntimeError, match="has been read"):
+            batch.add(0, 10, "cpu")
+
+        def fail(*args, **kwargs):
+            raise RuntimeError("injected")
+
+        batch = reader.batch(path)
+        batch.add(0, 4096, "cpu")
+        monkeypatch.setattr(reader, "_fill", fail)
+        with pytest.raises(RuntimeError, match="injected"):
+            batch.read()
+        with pytest.raises(RuntimeError, match="has been read"):
+            batch.read()
+    finally:
+        reader.close()
+
+
+def test_a_batch_of_a_missing_file_raises(tmp_path):
+    _require_aio()
+    reader = FastFileReader(par=2, window_bytes=1 << 20)
+    try:
+        with pytest.raises(FileNotFoundError):
+            reader.batch(tmp_path / "missing.bin")
+    finally:
+        reader.close()

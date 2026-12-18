@@ -8,7 +8,8 @@
 reading a large file moves its bytes once, without filling the page cache. ``FastFileReader.mapped_source`` is a ``source`` for
 ``FastFileWriter.save``: tensors that are views of a memory-mapped file (a checkpoint loaded with ``mmap=True``) are read
 from that file window by window while the previous window is written, so re-saving a loaded checkpoint faults in none of
-its pages. Such tensors must not have been modified in place.
+its pages. Such tensors must not have been modified in place. ``FastFileReader.batch`` reads ranges of a file into new
+storages (host memory or an accelerator); ``FastTorchReader.load`` uses it to read the tensors of a checkpoint.
 """
 
 import ctypes
@@ -16,22 +17,19 @@ import errno
 import functools
 import mmap
 import os
-import sys
 import time
-import zipfile
 
 import numpy as np
 import torch
 from deepspeed.accelerator import get_accelerator
 from deepspeed.ops.op_builder import AsyncIOBuilder
-from deepspeed.utils.torch import required_torch_version
 
 BLOCK = 4096
 _GAP = 1 << 20  # source ranges this close together are read as one
-LOAD_BUFFER_BYTES = 512 << 20  # page-locked bytes of FastFileReader.load
+WINDOW_BYTES = 512 << 20  # page-locked bytes of the windows of FastFileReader.batch
 _HUGE_PAGE = 2 << 20
 _MADV_HUGEPAGE = 14  # Linux
-DIRECT_MIN_BYTES = 16 << 20  # host storages at least this large are read straight into their memory by FastFileReader.load
+DIRECT_MIN_BYTES = 16 << 20  # host storages at least this large are read straight into their memory by a batch
 DIRECT_PAR = 16  # intra-op parallelism of the handles of those reads: how many threads fault in the memory at once
 _DIRECT_BATCH_OPS, _DIRECT_BATCH_BYTES = 16, 512 << 20  # a batch of direct reads: the reads in flight on one handle
 
@@ -57,35 +55,8 @@ def _advise_huge_pages(ptr, nbytes):
         _madvise()(start, end - start, _MADV_HUGEPAGE)
 
 
-def _load_device(map_location):
-    """The one device that ``FastFileReader.load`` copies every storage to: None for the device each storage was saved
-    from."""
-    if map_location is None:
-        return None
-    if isinstance(map_location, (str, torch.device)):
-        return torch.device(map_location)
-    raise TypeError("FastFileReader.load needs map_location to be None, a device string or a torch.device, "
-                    f"not {type(map_location).__name__}")
-
-
-def _check_loadable(path):
-    """Raises if ``FastFileReader.load`` cannot read the checkpoint ``path`` (a missing file raises as in ``open``)."""
-    if not isinstance(path, (str, os.PathLike)):
-        raise TypeError(f"FastFileReader.load needs a file name, not {type(path).__name__}")
-    if not required_torch_version(min_version=2.9):
-        raise RuntimeError(f"FastFileReader.load needs torch 2.9 or later, not {torch.__version__}")
-    try:
-        with zipfile.ZipFile(path) as z:
-            names = [n for n in z.namelist() if n.endswith("/byteorder") and n.count("/") == 1]
-            order = z.read(names[0]).decode() if names else None
-    except zipfile.BadZipFile as e:
-        raise ValueError(f"{path} is not in the zipfile format (the legacy torch.save format is not supported)") from e
-    if order is None:  # the byte order torch assumes for a checkpoint without a byteorder record
-        default = torch.serialization.get_default_load_endianness()
-        if default != torch.serialization.LoadEndianness.NATIVE:
-            order = "big" if default == torch.serialization.LoadEndianness.BIG else "little"
-    if order is not None and order != sys.byteorder:  # torch byteswaps the mapped bytes, not the file
-        raise NotImplementedError(f"{path} has {order}-endian tensors, but this machine is {sys.byteorder}-endian")
+def _require_direct_io(path):
+    """Raises if the file system of ``path`` does not support O_DIRECT (a missing file raises as in ``open``)."""
     try:
         os.close(os.open(path, os.O_RDONLY | os.O_DIRECT))
     except OSError as e:
@@ -124,36 +95,88 @@ class FileMap:
         return None
 
 
+class _ReadBatch:
+    """Ranges of one file, read with O_DIRECT into new storages: ``add`` each range, then ``read`` them all. Made by
+    ``FastFileReader.batch``.
+
+    ``add(offset, nbytes, device)`` returns the uninitialized storage that holds the bytes after ``read``. Bytes of an
+    accelerator are read into the reader's page-locked windows, with ``double_buffer`` one window ahead of the copies
+    into the storages (asynchronous on the current stream of the device, and complete when ``read`` returns). A host
+    storage of at least ``direct_min_bytes`` (16 MiB; 0 turns this off) is not copied: it is an anonymous mapping, placed
+    so that DeepNVMe reads the file straight into it, from the page that holds its first byte, in a read rounded up to a
+    multiple of ``4096 * direct_par`` bytes (``direct_par`` is 16 by default: that many threads fault in its memory as
+    they submit their shares, while the reads they submitted before are running). These storages cannot be resized
+    (``resize_`` raises). Smaller host storages are copied from the windows with torch's intra-op threads.
+
+    ``add`` raises for a range that is not within the file, so every error but a failed read raises before anything is
+    read. A batch is read once: ``add`` and ``read`` raise after ``read``, even if it failed. The storages must be left
+    alone until ``read`` returns. ``read`` raises for every failed DeepNVMe read, after waiting for the reads and copies
+    already queued."""
+
+    def __init__(self, reader, path):
+        self.reader, self.path, self.size = reader, path, os.path.getsize(path)
+        self.items, self.directs, self.done = [], [], False
+
+    def _check_open(self):
+        if self.done:
+            raise RuntimeError(f"this batch of {self.path} has been read; make another with FastFileReader.batch")
+
+    def add(self, offset, nbytes, device):
+        self._check_open()
+        device = torch.device(device)
+        if device.type == "meta":
+            raise ValueError("a batch cannot read into meta storages")
+        if offset < 0 or nbytes < 0 or offset + nbytes > self.size:
+            raise ValueError(f"bytes [{offset}, {offset + nbytes}) are not within {self.path} ({self.size} bytes)")
+        if not nbytes:
+            return torch.UntypedStorage(0, device=device)
+        reader = self.reader
+        if device.type == "cpu" and reader.direct_min_bytes and nbytes >= reader.direct_min_bytes:
+            out, whole = reader._direct_storage(nbytes, offset % BLOCK)
+            self.directs.append((offset, nbytes, whole))
+            return out
+        out = torch.UntypedStorage(nbytes, device=device)
+        self.items.append((offset, nbytes, out))
+        return out
+
+    def read(self):
+        """Reads the bytes of every range into its storage."""
+        self._check_open()
+        self.done = True
+        items, directs, self.items, self.directs = self.items, self.directs, None, None
+        self.reader._fill(self.path, items, directs)
+
+
 class FastFileReader:
     """Per-process read handles and page-locked buffers. ``par`` is the handles' intra-op parallelism: reads are aligned
     to ``4096 * par`` bytes. The buffers of ``read_ranges``, ``read_tensors`` and ``mapped_source`` grow on demand and
-    never shrink; ``load`` reads through ``load_buffer_bytes`` of page-locked memory (pinned by the accelerator runtime),
-    allocated by the first ``load`` and never grown: two windows of half of it with ``double_buffer`` (reads overlap copies), one window otherwise (reads and
-    copies take turns). Windows are rounded down to ``4096 * par`` bytes."""
+    never shrink; ``batch`` reads through ``window_bytes`` of page-locked memory (pinned by the accelerator runtime),
+    allocated by the first read and never grown: two windows of half of it with ``double_buffer`` (reads overlap
+    copies), one window otherwise (reads and copies take turns). Windows are rounded down to ``4096 * par`` bytes.
+    Host storages of ``direct_min_bytes`` or more are read without the windows (see ``_ReadBatch``)."""
 
     def __init__(self,
                  par=4,
                  block_size=1 << 20,
                  queue_depth=128,
-                 load_buffer_bytes=LOAD_BUFFER_BYTES,
+                 window_bytes=WINDOW_BYTES,
                  double_buffer=True,
                  direct_min_bytes=DIRECT_MIN_BYTES,
                  direct_par=DIRECT_PAR):
         self.par = par
         self.direct_min_bytes, self.direct_par = direct_min_bytes, direct_par
-        self.dhandles = None  # two handles for the direct reads of load(), made by the first one
+        self.dhandles = None  # two handles for the direct reads of a batch, made by the first one
         self.unit = BLOCK * par
         self.lcount = 2 if double_buffer else 1
-        self.lwin = load_buffer_bytes // self.lcount // self.unit * self.unit
+        self.lwin = window_bytes // self.lcount // self.unit * self.unit
         if self.lwin < 2 * self.unit:
-            raise ValueError(
-                f"load_buffer_bytes={load_buffer_bytes} makes load windows of {self.lwin} bytes; each needs "
-                f"at least {2 * self.unit} (2 * 4096 * par)")
+            raise ValueError(f"window_bytes={window_bytes} makes windows of {self.lwin} bytes; each needs "
+                             f"at least {2 * self.unit} (2 * 4096 * par)")
         self.block_size, self.queue_depth = block_size, queue_depth
-        self.handles = [self._new_handle() for _ in range(2)]  # one per slot of a source or window of load()
+        self.handles = [self._new_handle() for _ in range(2)]  # one per slot of a source or window of a batch
         self.sbuf, self.snp, self.scap = [None, None], [None, None], [0, 0]  # one per slot of a source
         self.xbuf, self.xnp, self.xcap = None, None, 0  # read_ranges and read_tensors
-        self.lbuf, self.lnp, self.llocked = None, None, None  # windows of load()
+        self.lbuf, self.lnp, self.llocked = None, None, None  # windows of a batch
         self.stat = dict(read=0.0, bytes=0)
 
     def _new_handle(self, par=None):
@@ -177,7 +200,7 @@ class FastFileReader:
             self.handles[0].free_cpu_locked_tensor(t)
 
     def _ensure_lbuf(self):
-        """One allocation for the load windows, each page-aligned so that DeepNVMe reads into it directly. Pinned by the
+        """One allocation for the windows of a batch, each page-aligned so that DeepNVMe reads into it directly. Pinned by the
         accelerator (torch or DeepSpeed native pinning), so that copies to a device are asynchronous, when the
         accelerator pins host memory (the CPU accelerator's ``pin_empty`` is ordinary memory); locked by DeepNVMe
         otherwise."""
@@ -213,7 +236,7 @@ class FastFileReader:
         self.xnp, self.xcap = self.xbuf.numpy(), nbytes
 
     def close(self):
-        """Free the page-locked buffers (a later read or ``load`` allocates them again)."""
+        """Free the page-locked buffers (a later read allocates them again)."""
         for t in self.sbuf + [self.xbuf, self.llocked]:
             self._free(t)
         self.sbuf, self.snp, self.scap = [None, None], [None, None], [0, 0]
@@ -315,65 +338,16 @@ class FastFileReader:
             out[i] = torch.from_numpy(self.xnp[place[i]:place[i] + n]).view(t.dtype).view(t.shape)
         return out
 
-    # -- load ---------------------------------------------------------------------------------------------------------
+    # -- reads into new storages --------------------------------------------------------------------------------------
 
-    def load(self, path, map_location=None, pickle_module=None, *, weights_only=None, **pickle_load_args):
-        """``torch.load(path, map_location, pickle_module, weights_only=weights_only, **pickle_load_args)`` with the
-        tensor bytes read by DeepNVMe. ``path`` is the name of a file on Linux.
-
-        ``torch.load`` runs with ``mmap=True``, so it builds the object and finds each storage in the file without
-        reading its bytes. Its ``map_location`` hook hands every storage an uninitialized storage of the same size on the
-        destination device, and records where in the file the data is (from the address of the mapped storage, as in
-        ``read_tensors``). After ``torch.load`` returns, the bytes are read with O_DIRECT reads into the reader's
-        page-locked windows, with ``double_buffer`` one window ahead of the copies into the destination storages (host
-        memcpy, or an asynchronous copy to an accelerator, complete when ``load`` returns). Tensor data is therefore not valid while unpickling: with ``weights_only=False``,
-        a ``__setstate__`` that reads tensor values sees uninitialized memory.
-
-        Host storages of at least ``direct_min_bytes`` (16 MiB; 0 turns this off) are not copied: each is an anonymous
-        mapping, placed so that DeepNVMe reads the file straight into it, from the page that holds its first byte, in
-        a read rounded up to a multiple of ``4096 * direct_par`` bytes (``direct_par`` is 16 by default: that many threads
-        fault in its memory as they submit their shares, while the reads they submitted before are running). These
-        storages cannot be resized (``resize_`` raises). Loading the 50 GiB of qwen3.8-27B this way takes 1.3 s against
-        2.2 s through the page-locked windows on an H200 node.
-
-        Smaller host storages, and ones that ``direct_min_bytes`` leaves out, are copied from the windows with torch's
-        intra-op threads.
-
-        ``map_location`` can be None (each storage returns to the device it was saved from), a device string, or a
-        ``torch.device``. There is no fallback to ``torch.load``: ``load`` raises, before reading anything, for any other
-        ``map_location``, a ``path`` that is not a file name, a legacy-format file, a file whose byte order is not this
-        machine's, a file system without O_DIRECT, and torch older than 2.9. It also raises for tensors that torch
-        cannot rebuild with a ``map_location`` hook (wrapper subclasses, numpy-backed device tensors), and for every
-        error that ``torch.load`` or a DeepNVMe read raises."""
-        device = _load_device(map_location)
-        _check_loadable(path)
-        kwargs = dict(pickle_load_args, weights_only=weights_only)
-        if pickle_module is not None:
-            kwargs["pickle_module"] = pickle_module
-        items, directs, fmap = [], [], []
-
-        def place(storage, location):
-            nbytes = storage.nbytes()
-            target = device if device is not None else torch.device(location)
-            off = None
-            if nbytes and target.type != "meta":
-                if not fmap:
-                    fmap.append(FileMap(path))
-                off = fmap[0].offset(storage.data_ptr(), nbytes)
-                if off is None:
-                    raise RuntimeError(f"a storage of {path} is not a mapping of the file")
-            if off is not None and target.type == "cpu" and self.direct_min_bytes and nbytes >= self.direct_min_bytes:
-                out, whole = self._direct_storage(nbytes, off % BLOCK)
-                directs.append((off, nbytes, whole))
-                return out
-            out = torch.UntypedStorage(nbytes, device=target)
-            if off is not None:
-                items.append((off, nbytes, out))
-            return out
-
-        obj = torch.load(path, map_location=place, mmap=True, **kwargs)
-        self._fill(path, items, directs)
-        return obj
+    def batch(self, path):
+        """A batch of reads of ranges of the file ``path`` (a ``str`` or ``os.PathLike``) into new storages: ``add``
+        each range, then ``read`` them all (see ``_ReadBatch``). Raises, before anything is read, for a missing file
+        and for a file system without O_DIRECT. Not thread-safe, and not to be used while a ``mapped_source`` of this
+        reader is being read: they share its handles."""
+        path = os.fspath(path)
+        _require_direct_io(path)
+        return _ReadBatch(self, path)
 
     def _direct_storage(self, nbytes, head):
         """A host storage of ``nbytes`` bytes whose memory DeepNVMe can read the file into directly, and the whole uint8
@@ -499,7 +473,7 @@ class FastFileReader:
                     dst[a:a + n].copy_(src)
                 else:
                     dst[a:a + n].copy_(src, non_blocking=True)
-                    streams[dst.device] = torch.accelerator.current_stream(dst.device)
+                    streams[dst.device] = get_accelerator().current_stream(dst.device.index)
             return [s.record_event() for s in streams.values()]
 
         def release(events):
@@ -511,7 +485,7 @@ class FastFileReader:
 
         def ensure(nbytes):
             if nbytes > self.lwin:
-                raise RuntimeError(f"internal error: a load window needs {nbytes} bytes, more than its {self.lwin}")
+                raise RuntimeError(f"internal error: a window needs {nbytes} bytes, more than its {self.lwin}")
 
         def request(i):  # queue the reads of window i into its slot, once the copies from that slot are done
             slot = i % count

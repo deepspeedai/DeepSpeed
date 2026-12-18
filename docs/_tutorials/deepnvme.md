@@ -182,6 +182,17 @@ True
 >>> h.unpin_device_tensor(t)
 ```
 
+### Loading Checkpoints
+`FastTorchReader.load` is a drop-in for `torch.load` that reads the tensor bytes with DeepNVMe. It returns what `torch.load` returns, for checkpoints in the zipfile format, with torch 2.9 or later on Linux:
+
+```python
+>>> from deepspeed.io import FastTorchReader
+>>> with FastTorchReader(par=4) as reader:
+...     state = reader.load('/local_nvme/ckpt.pt', map_location='cuda:0')
+```
+
+Host tensors of 16 MiB or more are read straight into their memory; the others go through a page-locked buffer of `window_bytes` (512 MiB by default). Unsupported inputs (another `map_location` than None, a device string or a `torch.device`, a legacy-format file, another byte order, a file system without O_DIRECT) raise instead of falling back to `torch.load`. The reads themselves are done by `FastFileReader.batch`, which reads byte ranges of any file into new host or accelerator storages.
+
 
 ## Putting it together
 We hope that the above material helps you to get started with DeepNVMe. You can also use the following links to see DeepNVMe usage in real-world Deep Learning applications.
