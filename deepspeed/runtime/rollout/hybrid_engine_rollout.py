@@ -21,7 +21,7 @@ Two generation paths:
 import itertools
 import math
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from copy import copy
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
@@ -33,7 +33,8 @@ from torch.multiprocessing.reductions import StorageWeakRef
 
 import deepspeed.comm as dist
 from deepspeed.accelerator import get_accelerator
-from deepspeed.module_inject.segment_ki import segki_capture, segki_graph_valid, segki_replay
+from deepspeed.module_inject.segment_ki import (RolloutInvalidatedError, segki_capture, segki_graph_valid,
+                                                segki_refresh_pending, segki_replay, segki_tp_rollout)
 from deepspeed.runtime.rollout.base import RolloutBatch, RolloutEngine, RolloutRequest, SamplingConfig
 from deepspeed.runtime.rollout.continuous_batching import (ContinuousBatchRequest, ContinuousBatchScheduler,
                                                            plan_prefill_buckets)
@@ -43,14 +44,20 @@ from deepspeed.utils import logger
 
 @contextmanager
 def _full_vocabulary_logits(module):
-    """Have AutoTP's vocabulary-parallel output heads gather their logits while the rollout decodes."""
+    """Gather vocabulary logits and find cache users in the same traversal."""
     modules = getattr(module, "modules", None)
-    heads = [m for m in modules() if getattr(m, "is_vocab_parallel_lm_head", False)] if callable(modules) else []
+    heads = []
+    cached = []
+    for child in modules() if callable(modules) else ():
+        if getattr(child, "is_vocab_parallel_lm_head", False):
+            heads.append(child)
+        if "_ki_refresh_fns" in vars(child):
+            cached.append(child)
     previous = [getattr(head, "gather_output", False) for head in heads]
     for head in heads:
         head.gather_output = True
     try:
-        yield
+        yield cached
     finally:
         for head, gather_output in zip(heads, previous):
             head.gather_output = gather_output
@@ -68,6 +75,40 @@ def _disable_autocast_weight_cache():
     finally:
         if cache_setter is not None and previous is not None:
             cache_setter(previous)
+
+
+def _agree_on_forward(decision, groups, device):
+    """Reach all ranks of a forward, even across partially overlapping groups."""
+    # A single ordinary group needs just this reduction. A member in
+    # multiple groups asks its single-group peers to propagate further.
+    propagate = 3
+    if len(groups) > 1:
+        groups = sorted(groups, key=lambda group: tuple(dist.get_all_ranks_from_group(group)))
+    flag = torch.full((), decision if len(groups) == 1 else propagate, dtype=torch.int32, device=device)
+    for group in groups:
+        dist.all_reduce(flag, op=dist.ReduceOp.MAX, group=group)
+    if len(groups) == 1:
+        result = flag.item()
+        if result != propagate:
+            return result
+
+    # Each rank advertises the peers it needs (1) and its own vote (2).
+    # When no outstanding peer remains, the whole connected component has
+    # voted. Every participant retires that group at the same collective.
+    peers = [0] * dist.get_world_size()
+    for group in groups:
+        for rank in dist.get_all_ranks_from_group(group):
+            peers[rank] = 1
+    peers[dist.get_rank()] = 2
+    votes = torch.tensor([decision, *peers], dtype=torch.int32, device=device)
+    while groups:
+        remaining = []
+        for group in groups:
+            dist.all_reduce(votes, op=dist.ReduceOp.MAX, group=group)
+            if (votes[1:] == 1).any().item():
+                remaining.append(group)
+        groups = remaining
+    return votes[0].item()
 
 
 class _GraphCaptureFailed(Exception):
@@ -329,16 +370,19 @@ class HybridEngineRollout(RolloutEngine):
         addresses, so they are released here too (re-captured on the next
         rollout) -- replays would otherwise read freed memory. Interim
         cost: that rollout re-captures each ladder bucket it uses, so up
-        to one capture per width in ``graph_capture_batch_sizes``; remove
-        when refresh refills the derived tensors in place and graphs
-        survive by construction. Composite fallbacks and stateless kernels
-        read the live parameters directly, so in-place updates preserve
-        their graphs when no other installer holds derived weights.
+        to one capture per width in ``graph_capture_batch_sizes``.
+        Composite fallbacks and stateless kernels read live parameters,
+        so in-place updates preserve their graphs when no other installer
+        holds derived weights.
 
         Installed modules refresh their registered weight caches, and each
-        shared backend with derived state is refreshed once.
+        shared backend with derived state is refreshed once. A concurrent
+        tensor-parallel graph can keep its old allocations if the backend
+        supports it. Otherwise the refresh waits for that rollout to exit
+        and generate() rejects requests that need the pending weights.
+        Keep each model's weights stable until its participating ranks finish.
         """
-        from deepspeed.module_inject.segment_ki import segki_injected, segki_refresh
+        from deepspeed.module_inject.segment_ki import _refresh_at_boundary, segki_injected
         # Resolve through the engine like every other module access; unit
         # tests hand us SimpleNamespace(module=...) engines.
         module = getattr(self.engine, "module", None)
@@ -348,12 +392,11 @@ class HybridEngineRollout(RolloutEngine):
         if module is None or not segki_injected(module):
             return
 
-        # The shared refresh drains outstanding reads before releasing any tensors.
-        try:
-            segki_refresh(module)
-        finally:
-            self._continuous_graph_state = None
-            self._static_graph_state = None
+        _refresh_at_boundary(module, self._release_graphs)
+
+    def _release_graphs(self):
+        self._continuous_graph_state = None
+        self._static_graph_state = None
 
     def _apply_segki(self):
         """Apply segment-KI kernel injection to the wrapped module.
@@ -374,20 +417,33 @@ class HybridEngineRollout(RolloutEngine):
 
     @torch.no_grad()
     def generate(self, request: RolloutRequest, sampling: SamplingConfig) -> RolloutBatch:
+        """Generate a batch. Keep the weights stable for the entire call.
+
+        Raises:
+            RolloutInvalidatedError: Derived weights are awaiting refresh,
+                or an active graph or its KV state became invalid. No partial
+                batch is returned. Coordinate retries across ranks and restart
+                from the prompt after a successful update.
+        """
         # Once per call is enough: the ranks then run the same forwards and draw the same samples.
         self._sync_rng_across_tp()
-        with _full_vocabulary_logits(self.engine.module):
-            if sampling.continuous_batch_size is not None:
-                return self._generate_continuous(request, sampling, sampling.continuous_batch_size)
-            return self._generate_batched(request, sampling)
+        module = self.engine.module
+        with _full_vocabulary_logits(module) as cached:
+            access = nullcontext()
+            if cached:
+                local_graph = self.use_graph_capture and not self._capture_groups(module)
+                access = segki_tp_rollout(module, layers=cached, interruptible=local_graph)
+            with access:
+                if sampling.continuous_batch_size is not None:
+                    return self._generate_continuous(request, sampling, sampling.continuous_batch_size)
+                return self._generate_batched(request, sampling)
 
     def _tensor_parallel_size(self):
         """Return the AutoTP size from the engine, or from DeepSpeed's tensor-parallel group for wrapped engines."""
         autotp_size = getattr(self.engine, "autotp_size", None)
-        if callable(autotp_size):
-            size = autotp_size()
-            if isinstance(size, int):
-                return size
+        size = autotp_size() if callable(autotp_size) else autotp_size
+        if isinstance(size, int):
+            return size
         if not dist.is_initialized():
             return 1
         from deepspeed.utils import groups
@@ -525,6 +581,7 @@ class HybridEngineRollout(RolloutEngine):
                 output_ids = self._generate_graph(prompt_ids, prompt_attn, max_new_tokens, pad_token_id, module,
                                                   device, sampling)
             else:
+                self._check_eager_refresh(module, device)
                 generate_kwargs = self._generation_kwargs(sampling, prompt_attn, pad_token_id,
                                                           module if self.adaptive_prefill else None)
                 output_ids = module.generate(prompt_ids, **generate_kwargs)
@@ -776,6 +833,7 @@ class HybridEngineRollout(RolloutEngine):
                 profile["continuous_batch_size"] = max_batch_size
             return output
 
+        self._check_eager_refresh(module, request.prompt_ids.device)
         if self.enable_profiling and profile is None:
             profile = self._start_continuous_profile()
         profile_accelerator = profile["accelerator"] if profile is not None else None
@@ -1276,7 +1334,7 @@ class HybridEngineRollout(RolloutEngine):
         signature = self._graph_signature(module, max_batch_size, max_cache_len, device, model_dtype, extra=(ladder, ))
         state = self._continuous_graph_state
         stale = state is None or state.signature != signature or not state.graphs_valid()
-        if self._group_needs_capture(stale, module, device):
+        if self._group_needs_capture(stale, module, device, check_refresh=True):
             # Free the stale cache and graph pool before allocating replacements. Every
             # capture group rebuilds when any of its ranks does, so the buckets the loop
             # captures below stay in step: a rank that kept its graphs while a peer
@@ -1321,7 +1379,7 @@ class HybridEngineRollout(RolloutEngine):
 
     def _check_continuous_state(self, state):
         if state is not self._continuous_graph_state or not state.graphs_valid():
-            raise RuntimeError("segKI weights changed during graph generation. Retry the rollout.")
+            raise RolloutInvalidatedError("segKI weights changed during graph generation. Retry the rollout.")
 
     def _decode_bucket(self, state, highest_row):
         """Return the decode bucket covering the rows that are decoding, allocating it if new.
@@ -1459,10 +1517,7 @@ class HybridEngineRollout(RolloutEngine):
     def _capture_groups(self, module=None):
         """The tensor-parallel groups whose collectives a decode forward runs."""
         capture_groups = []
-        autotp_size = getattr(self.engine, "autotp_size", None)
-        if callable(autotp_size):
-            autotp_size = autotp_size()
-        if isinstance(autotp_size, int) and autotp_size > 1:
+        if self._tensor_parallel_size() > 1:
             from deepspeed.utils import groups
             capture_groups.append(groups.get_tensor_model_parallel_group())
         # DeepSpeedHybridEngine with inference_tp_size > 1 shards the inference
@@ -1478,7 +1533,12 @@ class HybridEngineRollout(RolloutEngine):
             capture_groups.append(lm_head_group)
         return capture_groups
 
-    def _group_needs_capture(self, local_needs_capture, module=None, device=None):
+    def _check_eager_refresh(self, module, device):
+        # Eager forwards have no capture decision to carry a pending refresh.
+        if dist.is_initialized() or segki_refresh_pending(module):
+            self._group_needs_capture(False, module, device, check_refresh=True)
+
+    def _group_needs_capture(self, local_needs_capture, module=None, device=None, *, check_refresh=False):
         """Return whether any rank of the decode forward's process groups must capture again.
 
         Capture runs forwards that hold collectives, so a rank whose own state changed must
@@ -1486,15 +1546,24 @@ class HybridEngineRollout(RolloutEngine):
         same path. ``device`` is the device the rendezvous flag is reduced on; it must match
         the groups' backend, so the capture path passes the model device.
         """
+        # A deferred refresh takes precedence over recapture. Reuse the
+        # prefill rendezvous so no rank starts decoding an older version.
+        pending = check_refresh and segki_refresh_pending(module)
+        decision = 2 if pending else int(local_needs_capture)
         capture_groups = self._capture_groups(module)
-        if not capture_groups:
-            return local_needs_capture
-        if device is None:
-            device = get_accelerator().current_device_name()
-        flag = torch.tensor(int(local_needs_capture), dtype=torch.int32, device=device)
-        for group in capture_groups:
-            dist.all_reduce(flag, op=dist.ReduceOp.MAX, group=group)
-        return bool(flag.item())
+        if check_refresh and dist.is_initialized():
+            # Eager ZeRO-3 forwards also gather parameters. A local veto
+            # must reach that group before any peer starts its first gather.
+            zero = self._zero3_work_remaining()
+            if zero is not None and zero.process_group not in capture_groups:
+                capture_groups.append(zero.process_group)
+        if capture_groups:
+            if device is None:
+                device = get_accelerator().current_device_name()
+            decision = _agree_on_forward(decision, capture_groups, device)
+        if decision == 2:
+            raise RolloutInvalidatedError("Derived weights are not ready. Retry after a successful refresh.")
+        return bool(decision)
 
     def _capture_on_all_ranks(self, module, capture, device=None):
         """Run ``capture``, failing it on every rank of the capture groups if it failed on any.
@@ -2490,7 +2559,7 @@ class HybridEngineRollout(RolloutEngine):
                                                  eos_ids,
                                                  cache=state_cache)
         stale = state is None or state.signature != signature or not segki_graph_valid(state.graph)
-        if self._group_needs_capture(stale, module):
+        if self._group_needs_capture(stale, module, device, check_refresh=True):
             # Free the stale cache and graph pool before allocating replacements.
             self._static_graph_state = None
             state = None
@@ -2763,7 +2832,11 @@ class HybridEngineRollout(RolloutEngine):
         derived from the weights, and an in-place write (arena or reshard
         sync) leaves those stale. Every training-step entry goes through
         here, so each sync source invalidates uniformly instead of
-        relying on callers to remember refresh_weights().
+        relying on callers to remember refresh_weights(). If another rollout
+        holds an incompatible cache, generate() raises RolloutInvalidatedError
+        until the deferred refresh succeeds. A partial refill also blocks
+        other modules using that cache. A deferred failure is logged.
+        Correct the failure and repeat sync_weights() before retrying.
         """
         self.refresh_weights()
 
@@ -2777,5 +2850,4 @@ class HybridEngineRollout(RolloutEngine):
         if self._continuous_graph_state is None and self._static_graph_state is None:
             return
         get_accelerator().synchronize()
-        self._continuous_graph_state = None
-        self._static_graph_state = None
+        self._release_graphs()

@@ -2,6 +2,8 @@
 # DeepSpeed Team
 """Storage ownership and ordering of native segment-KI GLU projections."""
 
+from contextlib import ExitStack
+
 import pytest
 import torch
 
@@ -150,3 +152,38 @@ def test_glu_capture_does_not_publish_uninitialized_weights():
     torch.testing.assert_close(eager.float(), expected, atol=5e-3, rtol=5e-3)
     accelerator.replay_graph(graph)
     torch.testing.assert_close(captured.float(), expected, atol=5e-3, rtol=5e-3)
+
+
+@torch.no_grad()
+def test_glu_refresh_preserves_concurrent_tp_replay():
+    """A second model can use its new projections before the first one finishes decoding."""
+    from deepspeed.module_inject import segment_ki as ki
+
+    accelerator = get_accelerator()
+    op = get_fused_glu_op()
+    first, second = torch.nn.Module(), torch.nn.Module()
+    for model in (first, second):
+        ki._bind_backend(model, "_op", op, {}, lambda m: (m._op, ))
+    x = torch.ones(8, 128, device=DEV, dtype=torch.bfloat16)
+    a = [torch.full((64, 128), 1 / 128, device=DEV, dtype=x.dtype) for _ in range(2)]
+    b = [w.clone() for w in a]
+    op.refresh_weights()
+    expected = op.grouped_linear(x, a, True)[0].clone()
+    op.grouped_linear(x, b, True)
+    accelerator.current_stream().synchronize()
+    with ki.segki_capture(first, accelerator) as graph:
+        captured = op.grouped_linear(x, a, True)[0]
+    with ExitStack() as other_reader:
+        with ki.segki_tp_rollout(first):
+            for _ in range(2):
+                b[1].neg_()
+                ki.segki_refresh(second)
+                actual = op.grouped_linear(x, b, True)[0]
+                reference = ref_grouped_linear(x.float(), [w.float() for w in b], True)[0]
+                torch.testing.assert_close(actual.float(), reference, atol=5e-3, rtol=5e-3)
+                ki.segki_replay(graph, accelerator)
+                torch.testing.assert_close(captured, expected)
+            # A second reader starts after the refresh and outlives the first.
+            other_reader.enter_context(ki.segki_tp_rollout(first))
+        ki.segki_replay(graph, accelerator)
+        torch.testing.assert_close(captured, expected)
