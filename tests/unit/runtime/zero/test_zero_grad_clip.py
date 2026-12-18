@@ -81,6 +81,31 @@ class TestZeroGradNormPNorm(DistributedTest):
         assert torch.allclose(torch.as_tensor(actual).float().cpu(), expected.float().cpu())
 
 
+@pytest.mark.parametrize("norm_type", [2, float("inf")])
+@pytest.mark.parametrize("bad_value", [float("inf"), float("nan")])
+class TestZero3NonFiniteGradNorm(DistributedTest):
+    world_size = 1
+
+    def test_non_finite_norm_is_minus_one(self, norm_type, bad_value):
+        # A norm that overflows is reported as -1, which the optimizer treats as "skip clipping".
+        config = {
+            "train_batch_size": 1,
+            "zero_optimization": {
+                "stage": 3
+            },
+            "zero_allow_untested_optimizer": True,
+        }
+        model = SimpleModel(hidden_dim=4, nlayers=2)
+        sgd = torch.optim.SGD(model.parameters(), lr=1e-4)
+        engine, optimizer, _, _ = deepspeed.initialize(model=model, optimizer=sgd, config=config)
+
+        gradients = [torch.Tensor([bad_value, -4.0]), torch.Tensor([2.0])]
+        params = list(model.parameters())[:len(gradients)]
+
+        actual = optimizer.get_grad_norm_direct(gradients, params, norm_type=norm_type)
+        assert actual.item() == -1.0
+
+
 @pytest.mark.parametrize("precision,clip_value,offload_device", [
     ("fp16", 0.5, "cpu"),
     ("bf16", 0.05, "cpu"),

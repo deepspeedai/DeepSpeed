@@ -2732,12 +2732,7 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
 
             total_norm = total_norm_cuda**(1. / norm_type)
 
-        norm_is_inf = total_norm.isinf()
-        norm_is_nan = total_norm.isnan()
-        inf_or_nan = norm_is_nan.logical_or(norm_is_inf)
-
-        err = torch.tensor(-1.0, device=self.device, dtype=torch.float)
-        total_norm = torch.where(inf_or_nan, err, total_norm)
+        mask_nan_or_inf_with_val_inplace(total_norm, device=self.device)
 
         return total_norm
 
