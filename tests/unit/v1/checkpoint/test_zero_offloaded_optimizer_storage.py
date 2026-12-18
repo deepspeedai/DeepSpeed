@@ -274,3 +274,73 @@ class TestPartialOffloadShardReadiness(DistributedTest):
         assert devices == {'cpu', get_accelerator().device_name()}
 
         engine.destroy()
+
+
+class TestSuperOffloadRefused(DistributedTest):
+    """``super_offload`` keeps the Adam state with its worker-process optimizer.
+
+    The moments of a SuperOffload sub-group live in ``superoffload_cpu_optimizer``, not in the
+    state dict the live-state shard path reads through, so that path must refuse them instead of
+    claiming, before or after the first optimizer step alike, that ZeRO has not linked them yet.
+    """
+
+    world_size = 1
+    # SuperOffload starts its CPU worker process, which a daemonic test process cannot do.
+    non_daemonic_procs = True
+
+    def test_moments_are_refused_with_a_clear_error(self):
+        if not get_accelerator().is_bf16_supported():
+            pytest.skip('the engine trains in bf16')
+        if not deepspeed.ops.__compatible_ops__[CPUAdamBuilder.NAME]:
+            pytest.skip('cpu-adam is not compatible')
+        if get_accelerator().device_name() != 'cuda':
+            pytest.skip('SuperOffload supports only CUDA')
+        hidden_dim = 64
+        config = {
+            'train_micro_batch_size_per_gpu': 4,
+            'optimizer': {
+                'type': 'AdamW',
+                'params': {
+                    'lr': 3e-3,
+                    'weight_decay': 0.01
+                }
+            },
+            'zero_optimization': {
+                'stage': 3,
+                'sub_group_size': 4500,
+                'offload_optimizer': {
+                    'device': OffloadDeviceEnum.cpu,
+                    'super_offload': True
+                },
+            },
+            'bf16': {
+                'enabled': True
+            },
+        }
+        torch.manual_seed(0)
+        model = StraddlingModel(hidden_dim)
+        engine, _, _, _ = deepspeed.initialize(model=model, model_parameters=model.parameters(), config=config)
+        try:
+            params = [param for param in engine.module.parameters() if param.requires_grad]
+
+            # Before the first optimizer step, where the old path claimed the states were not
+            # linked yet even though SuperOffload never links them into the state dict at all.
+            with pytest.raises(RuntimeError, match='SuperOffload ZeRO-3'):
+                zero_optimizer_storage_shard(params[0], 'exp_avg')
+
+            for x, y in random_dataloader(engine, 1, hidden_dim, engine.device, torch.bfloat16):
+                engine.backward(engine(x, y))
+                engine.step()
+
+            # After the step the moments live with the worker-process optimizer, so the refusal
+            # stands for every moment of every trainable parameter.
+            for param in params:
+                with pytest.raises(RuntimeError, match='SuperOffload ZeRO-3'):
+                    zero_optimizer_storage_shard(param, 'exp_avg')
+                with pytest.raises(RuntimeError, match='SuperOffload ZeRO-3'):
+                    zero_optimizer_storage_shard(param, 'exp_avg_sq')
+        finally:
+            # The worker process must be shut down before the test process exits.
+            if hasattr(engine.optimizer, 'superoffload_cpu_optimizer'):
+                engine.optimizer.superoffload_cpu_optimizer.close()
+            engine.destroy()

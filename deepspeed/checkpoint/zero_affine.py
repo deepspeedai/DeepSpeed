@@ -227,6 +227,11 @@ def zero_optimizer_storage_shard(param, optim_state_key=None):
         if getattr(z3_optimizer, 'swap_optimizer', False):
             raise NotImplementedError('NVMe-swapped ZeRO-3 optimizer states have no affine storage map.')
         if optim_state_key is not None:
+            # SuperOffload keeps the moments with its worker-process optimizer, not in the state
+            # dict the readiness check and the read below go through, so refuse it the way NVMe
+            # swap does instead of claiming the states are not linked yet.
+            if getattr(z3_optimizer, 'superoffload_cpu_optimizer', None) is not None:
+                raise RuntimeError('SuperOffload ZeRO-3 optimizer states have no affine storage map.')
             # ZeRO links the optimizer states to the flat partitions at the first optimizer step. A
             # sub-group's state lives on the optimizer that steps it, which under partial offload is
             # the backup optimizer, so the check goes through the same owner the read below does.
