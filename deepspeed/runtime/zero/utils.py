@@ -267,23 +267,36 @@ def defragment(tensors: List[torch.Tensor]) -> torch.Tensor:
     assert len(set(t.dtype for t in tensors)) == 1
     assert len(set(t.device for t in tensors)) == 1
 
-    cpu_buffer = torch.empty(sum(p.numel() for p in tensors),
-                             dtype=get_only_unique_item(t.dtype for t in tensors),
-                             device="cpu")
+    dtype = get_only_unique_item(t.dtype for t in tensors)
+    total_numel = sum(p.numel() for p in tensors)
     tensor_infos: List[Tuple[torch.Tensor, int, int]] = get_mapping_to_flat_buffer(tensors)
     orig_device = get_only_unique_item(t.device for t in tensors)
 
-    offset = 0
-    for tensor, offset, tensor_numel in tensor_infos:
-        # move the tensor from device memory to host memory
-        cpu_buffer.narrow(0, offset, tensor_numel).copy_(tensor)
-        tensor.data = torch.empty(0, dtype=tensor.dtype, device=tensor.device)
+    # Flatten on the device when it can hold the buffer next to the tensors, as ZeRO-1/2 do. The host path below
+    # never holds both, but copies every byte to the host and back.
+    accelerator = get_accelerator()
+    accelerator.empty_cache()
+    flat_buffer_bytes = total_numel * tensors[0].element_size()
+    flatten_on_accelerator = accelerator.is_available() and accelerator.available_memory() >= flat_buffer_bytes
 
-    gc.collect()
-    get_accelerator().empty_cache()
+    if flatten_on_accelerator:
+        device_buffer = torch.empty(total_numel, dtype=dtype, device=orig_device)
+        for tensor, offset, tensor_numel in tensor_infos:
+            device_buffer.narrow(0, offset, tensor_numel).copy_(tensor)
+            tensor.data = torch.empty(0, dtype=tensor.dtype, device=tensor.device)
+        accelerator.empty_cache()
+    else:
+        cpu_buffer = torch.empty(total_numel, dtype=dtype, device="cpu")
+        for tensor, offset, tensor_numel in tensor_infos:
+            # move the tensor from device memory to host memory
+            cpu_buffer.narrow(0, offset, tensor_numel).copy_(tensor)
+            tensor.data = torch.empty(0, dtype=tensor.dtype, device=tensor.device)
 
-    # copy tensors (now flattened and contiguous) back to GPU
-    device_buffer = cpu_buffer.to(orig_device)
+        gc.collect()
+        accelerator.empty_cache()
+
+        # copy tensors (now flattened and contiguous) back to GPU
+        device_buffer = cpu_buffer.to(orig_device)
 
     # restore device tensors
     for tensor, offset, tensor_numel in tensor_infos:
