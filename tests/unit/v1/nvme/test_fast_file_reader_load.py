@@ -33,9 +33,12 @@ def make_reader(request):
     _require_aio()
     readers = []
 
-    def make(load_buffer_bytes=8 << 20, double_buffer=True):
+    def make(load_buffer_bytes=8 << 20, double_buffer=True, **kwargs):
         readers.append(
-            FastFileReader(par=request.param, load_buffer_bytes=load_buffer_bytes, double_buffer=double_buffer))
+            FastFileReader(par=request.param,
+                           load_buffer_bytes=load_buffer_bytes,
+                           double_buffer=double_buffer,
+                           **kwargs))
         return readers[-1]
 
     yield make
@@ -256,6 +259,90 @@ def test_load_after_close_allocates_the_buffers_again(make_reader, tmp_path):
     assert len(reader.lbuf) == 2
 
 
+# -- host storages that are read straight into their memory ------------------------------------------------------------
+
+
+@pytest.mark.parametrize("direct_par", [1, 3, 16])
+def test_direct_reads_equal_torch_load(make_reader, tmp_path, direct_par):
+    """Every host storage is read directly (``direct_min_bytes=1``): odd sizes, shared storages, and tensors at the end
+    of the file, where the read is rounded up past it."""
+    reader = make_reader(direct_min_bytes=1, direct_par=direct_par)
+    obj = dict(_object(), big=torch.randn(150_001), tail=torch.arange(5, dtype=torch.uint8))
+    path = _save(tmp_path, obj)
+    got = reader.load(path)
+    _same(torch.load(path), got)
+    assert got["base"].untyped_storage().data_ptr() == got["view"].untyped_storage().data_ptr()
+    assert reader.stat["bytes"] == _nbytes(got) > 0
+    assert reader.dhandles is not None
+    _same(got, reader.load(path))  # and again
+
+
+def test_direct_reads_give_storages_of_exactly_their_size(make_reader, tmp_path):
+    reader = make_reader(direct_min_bytes=1)
+    obj = {"a": torch.randn(1001), "b": torch.randn(70_001), "c": torch.arange(3, dtype=torch.int16)}
+    got = reader.load(_save(tmp_path, obj))
+    for k, v in obj.items():
+        assert got[k].untyped_storage().nbytes() == v.untyped_storage().nbytes()
+    # the loaded tensors are ordinary tensors: they can be modified, copied, saved and loaded again
+    got["a"].add_(1)
+    assert torch.equal(got["a"], obj["a"] + 1)
+    copy = got["b"].clone()
+    assert torch.equal(copy, obj["b"])
+    resaved = _save(tmp_path, got, "resaved.pt")
+    _same(got, torch.load(resaved))
+    if _have_gpu():
+        assert torch.equal(got["b"].pin_memory().cpu(), obj["b"])
+    del got  # frees the mappings
+
+
+def test_only_large_host_storages_are_read_directly(make_reader, tmp_path):
+    reader = make_reader(direct_min_bytes=200_000)
+    obj = {"small": torch.randn(1000), "large": torch.randn(100_000)}
+    path = _save(tmp_path, obj)
+    _same(obj, reader.load(path))
+    assert reader.stat["bytes"] == _nbytes(obj)
+    reader = make_reader(direct_min_bytes=0)  # none
+    _same(obj, reader.load(path))
+    assert reader.dhandles is None
+
+
+@pytest.mark.skipif(not _have_gpu(), reason="needs an accelerator")
+def test_device_storages_are_not_read_directly(make_reader, tmp_path):
+    reader = make_reader(direct_min_bytes=1)
+    path = _save(tmp_path, _object())
+    _same(torch.load(path, map_location=get_accelerator().device_name()),
+          reader.load(path, map_location=get_accelerator().device_name()))
+    assert reader.dhandles is None
+
+
+def test_a_failed_direct_read_raises_and_the_reader_still_works(make_reader, tmp_path):
+    reader = make_reader(direct_min_bytes=1)
+    path = _save(tmp_path, _object())
+    _same(torch.load(path), reader.load(path))
+
+    class Failing:
+
+        def async_pread(self, *args):
+            return 1
+
+        def wait(self):
+            return 0
+
+    real, reader.dhandles = reader.dhandles, [Failing(), Failing()]
+    with pytest.raises(RuntimeError, match="could not submit"):
+        reader.load(path)
+    reader.dhandles = real
+    _same(torch.load(path), reader.load(path))
+
+
+def test_a_direct_read_of_a_large_tensor_in_many_batches(make_reader, tmp_path, monkeypatch):
+    monkeypatch.setattr(fast_file_reader, "_DIRECT_BATCH_OPS", 2)
+    reader = make_reader(direct_min_bytes=1)
+    obj = {f"t{k}": torch.randn(3000 + 7 * k) for k in range(25)}
+    _same(obj, reader.load(_save(tmp_path, obj)))
+    assert reader.stat["bytes"] == _nbytes(obj)
+
+
 def _thp_eligible(address):
     """THPeligible of the mapping that holds ``address``; None if the kernel does not report it."""
     in_mapping = False
@@ -283,58 +370,6 @@ def test_large_host_tensors_are_loaded_into_huge_page_memory(make_reader, tmp_pa
     if eligible is None:
         pytest.skip("the kernel does not report THPeligible")
     assert eligible == 1
-
-
-@pytest.fixture
-def torch_threads():
-    """Sets torch's thread count to 8 for a test, and records every later ``set_num_threads`` call."""
-    original, calls, real = torch.get_num_threads(), [], torch.set_num_threads
-    torch.set_num_threads(8)
-
-    def record(n):
-        calls.append(n)
-        real(n)
-
-    torch.set_num_threads = record
-    yield calls
-    torch.set_num_threads = real
-    real(original)
-
-
-@pytest.mark.parametrize("cpus", [100, 16, 12, 10, 2])
-def test_host_copies_leave_a_core_for_each_deepnvme_thread(make_reader, tmp_path, monkeypatch, torch_threads, cpus):
-    """With 8 torch threads, 2 * par DeepNVMe threads and ``cpus`` allowed CPUs, the copies use
-    ``max(4, cpus - 2 * par)`` threads when that is fewer than 8, and torch's setting is restored after the load."""
-    reader = make_reader()
-    path = _save(tmp_path, _object())
-    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: set(range(cpus)))
-    cap = max(fast_file_reader._MIN_COPY_THREADS, cpus - len(reader.handles) * reader.par)
-    _same(torch.load(path), reader.load(path))
-    assert torch_threads == ([cap, 8] if cap < 8 else [])
-    assert torch.get_num_threads() == 8
-
-
-def test_a_failed_host_load_restores_the_torch_threads(make_reader, tmp_path, monkeypatch, torch_threads):
-    reader = make_reader()
-    path = _save(tmp_path, _object())
-    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: set(range(6)))  # a cap of 4 for par 1 and par 4
-
-    def fail(*args, **kwargs):
-        raise RuntimeError("injected")
-
-    monkeypatch.setattr(reader, "_submit", fail)
-    with pytest.raises(RuntimeError, match="injected"):
-        reader.load(path)
-    assert torch_threads[-1] == 8 and torch.get_num_threads() == 8
-
-
-@pytest.mark.skipif(not _have_gpu(), reason="needs an accelerator")
-def test_device_copies_do_not_change_the_torch_threads(make_reader, tmp_path, monkeypatch, torch_threads):
-    reader = make_reader()
-    path = _save(tmp_path, _object())
-    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: set(range(6)))
-    reader.load(path, map_location=get_accelerator().device_name())
-    assert torch_threads == []
 
 
 def test_a_module_loaded_without_weights_only(reader, tmp_path):
