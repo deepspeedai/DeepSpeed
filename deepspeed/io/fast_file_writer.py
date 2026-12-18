@@ -36,6 +36,15 @@ def _round_up(n, unit):
     return -(-n // unit) * unit
 
 
+def _default_num_threads():
+    return min(8, os.cpu_count() or 1)
+
+
+def _piece_bytes(window, num_threads):
+    """Pieces small enough that the threads share a window out, whatever the buffer size."""
+    return max(1 << 20, min(PIECE_BYTES, window // max(1, num_threads)))
+
+
 FASTIO_STAT_KEYS = [
     AIO_WRITE_SEC_KEY,
     AIO_WRITE_BYTES_KEY,
@@ -76,7 +85,7 @@ class FastFileWriter(BaseFileWriter):
         # bigger (4 KiB), and ``save`` aligns the shares of its writes to them.
         block = min(max(os.fstat(self._aio_fd).st_blksize, DIRECT_BLOCK_BYTES), MAX_BLOCK_BYTES)
         self._block_multiple = block // DIRECT_BLOCK_BYTES
-        self._num_threads = num_threads if num_threads is not None else min(8, os.cpu_count() or 1)
+        self._num_threads = num_threads if num_threads is not None else _default_num_threads()
         self._num_parallel_writers = config.num_parallel_writers
         self._writer_rank = config.writer_rank
         self._global_rank = config.global_rank
@@ -137,9 +146,8 @@ class FastFileWriter(BaseFileWriter):
         return align, per_window // align * align
 
     def _piece_bytes(self):
-        """Pieces small enough that the threads share a window out, whatever the buffer size."""
         _, window = self._window_bytes()
-        return max(1 << 20, min(PIECE_BYTES, window // max(1, self._num_threads)))
+        return _piece_bytes(window, self._num_threads)
 
     def _save_plan(self, plan, source=None):
         st = time.time()
