@@ -36,7 +36,7 @@ from deepspeed.runtime.zero.parameter_offload import DeepSpeedZeRoOffload
 import deepspeed.runtime.zenflow.engine_stage3 as zf_engine_stage3
 from deepspeed.runtime.zero.utils import (ZeRORuntimeException, get_mapping_to_flat_buffer, defragment, get_norm_dtype,
                                           is_quantized_partition, should_quantize_nontrainable_partition,
-                                          QUANT_SCALE_ATTR)
+                                          QUANT_SCALE_ATTR, per_tensor_norm)
 from deepspeed.runtime.zero.offload_states import (offload_adam_states, reload_adam_states,
                                                    unpin_offloaded_optimizer_states)
 from deepspeed.ops.adam import DeepSpeedCPUAdam
@@ -2706,11 +2706,11 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
             total_norm = total_norm_cuda[0]
         else:
             counts_every_rank = self._grad_norm_counts_every_rank(params, process_group)
-            grad_norms = []
+            grads = []
             for g, p in zip(gradients, params):
                 if counts_every_rank or is_model_parallel_parameter(p) or (self.model_parallel_rank == 0):
-                    grad_norms.append(
-                        g.to(get_accelerator().device_name(), non_blocking=True).to(get_norm_dtype()).norm(norm_type))
+                    grads.append(g.to(get_accelerator().device_name(), non_blocking=True))
+            grad_norms = per_tensor_norm(grads, norm_type)
 
             # Sum across all model parallel GPUs.
             if len(grad_norms) == 0:
