@@ -6,11 +6,12 @@
 import os
 import pkgutil
 import importlib
-try:
-    # during installation time accelerator is visible, otherwise return deepspeed.accelerator
-    from accelerator import get_accelerator
-except ImportError:
+# setup.py loads the top-level op_builder and accelerator packages of the source tree, and at runtime both are under
+# deepspeed. Use the accelerator that pairs with this module, so ALL_OPS holds the builders of this same package.
+if __name__.startswith("deepspeed."):
     from deepspeed.accelerator import get_accelerator
+else:
+    from accelerator import get_accelerator
 
 # List of all available ops
 
