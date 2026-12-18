@@ -3,6 +3,7 @@
 
 # DeepSpeed Team
 
+import importlib.util
 from functools import partial
 from threading import Lock
 
@@ -82,6 +83,19 @@ def _resolve_expected_grad_dtype(param):
     if grad_dtype is not _MISSING:
         return grad_dtype
     return param.dtype
+
+
+def _require_scipy_for_prefetch(schedule):
+    # The prefetch pass fits its collectives with a communication bandwidth predictor that
+    # imports scipy lazily on first use (profilers/comm_profile.py). Without a check, a
+    # missing scipy only surfaces several steps into training, as a BackendCompilerFailed
+    # inside Dynamo. The resolved schedule is the ground truth for whether prefetch runs:
+    # offload-default schedules and custom schedules may not contain it and stay scipy-free.
+    passes_in_schedule = [p for _, passes in schedule for p in passes]
+    if prefetch.schedule_prefetch in passes_in_schedule and importlib.util.find_spec("scipy") is None:
+        raise ValueError("The compiled schedule uses the prefetch pass, which requires scipy for its "
+                         "communication profiler. Install scipy, or remove prefetch.schedule_prefetch "
+                         "from the compile schedule.")
 
 
 def init_z3(engine, backend, compile_config, compile_kwargs, schedule=None):
@@ -182,6 +196,8 @@ def init_z3(engine, backend, compile_config, compile_kwargs, schedule=None):
             schedule.append(
                 (WARMUP,
                  [zero3_compile.add_z3_gather_release, prefetch.schedule_prefetch, selective_gather.selective_gather]))
+
+    _require_scipy_for_prefetch(schedule)
 
     init_schedule(schedule)
 
