@@ -786,6 +786,14 @@ def get_global_rank(group: Optional[Any] = None, group_rank: int = 0) -> int:
     return cdb.get_global_rank(group, group_rank)
 
 
+def get_backend(group: Optional[Any] = None) -> str:
+    """Name of the backend that runs ``group``'s collectives, the default group's if none is given."""
+    global cdb
+    assert cdb is not None and cdb.is_initialized(
+    ), 'DeepSpeed backend not set, please initialize it using init_process_group()'
+    return cdb.get_backend(group)
+
+
 def get_all_ranks_from_group(group=None):
     global cdb
     assert cdb is not None and cdb.is_initialized(
@@ -825,6 +833,31 @@ def enable_symm_mem_for_group(group_name: str):
         cdb.enable_symm_mem_for_group(group_name)
     else:
         raise RuntimeError(f"Backend {cdb.name} does not support symmetric memory initialization")
+
+
+def symm_mem_empty(numel: int, dtype):
+    global cdb
+    assert cdb is not None and cdb.is_initialized(
+    ), 'DeepSpeed backend not set, please initialize it using init_process_group()'
+    if not hasattr(cdb, 'symm_mem_empty'):
+        raise RuntimeError(f"Backend {cdb.name} does not support symmetric memory")
+    return cdb.symm_mem_empty(numel, dtype)
+
+
+def symm_mem_rendezvous(buffer, group=None):
+    global cdb
+    assert cdb is not None and cdb.is_initialized(
+    ), 'DeepSpeed backend not set, please initialize it using init_process_group()'
+    if not hasattr(cdb, 'symm_mem_rendezvous'):
+        raise RuntimeError(f"Backend {cdb.name} does not support symmetric memory")
+    return cdb.symm_mem_rendezvous(buffer, group)
+
+
+def symm_mem_peer_tensor(handle, peer: int, numel: int, dtype):
+    global cdb
+    if not hasattr(cdb, 'symm_mem_peer_tensor'):
+        raise RuntimeError(f"Backend {cdb.name} does not support symmetric memory")
+    return cdb.symm_mem_peer_tensor(handle, peer, numel, dtype)
 
 
 # Main DeepSpeed Comms. public API.

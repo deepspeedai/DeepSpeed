@@ -6,7 +6,8 @@
 from collections import OrderedDict
 import torch
 import sys
-from torch._utils import _flatten_dense_tensors, _unflatten_dense_tensors
+from torch._utils import _unflatten_dense_tensors
+from deepspeed.runtime.utils import flatten_dense_tensors as _flatten_dense_tensors, set_tensor_data
 from deepspeed import comm as dist
 from deepspeed.runtime.constants import PIPE_REPLICATED
 from deepspeed.runtime.base_optimizer import ZeROOptimizer
@@ -49,8 +50,12 @@ class BF16_Optimizer(ZeROOptimizer):
                  dp_process_group=None,
                  timers=None,
                  grad_acc_dtype=None,
-                 has_moe_layers=False):
+                 has_moe_layers=False,
+                 torch_autocast_enabled=False,
+                 communication_data_type=None):
         super().__init__()
+        self.torch_autocast_enabled = torch_autocast_enabled
+        self.communication_data_type = communication_data_type
         see_memory_usage('begin bf16_optimizer', force=True)
         self.timers = timers
         self.optimizer = init_optimizer
@@ -365,6 +370,14 @@ class BF16_Optimizer(ZeROOptimizer):
                                                     self.optimizer.state)
             self._hp_optimizer_states_linked = True
 
+    def _relink_hp_params_optimizer_state(self):
+        """Link the optimizer state into the params' fragments again: loading a checkpoint replaces the state's
+        tensors, and _link_all_hp_params() rebuilds the fragments without it. Before the first step the state is
+        empty, and step() links it."""
+        self._hp_optimizer_states_linked = False
+        if any(self.optimizer.state.values()):
+            self._lazy_init_hp_params_optimizer_state()
+
     def _split_flat_tensor(self, flat_tensor, num_elem_list):
         assert sum(num_elem_list) <= flat_tensor.numel()
         tensor_list = []
@@ -379,7 +392,7 @@ class BF16_Optimizer(ZeROOptimizer):
     def _update_storage_to_flattened_tensor(self, tensor_list, flat_tensor):
         updated_params = self.unflatten(flat_tensor, tensor_list)
         for p, q in zip(tensor_list, updated_params):
-            p.data = q.data
+            set_tensor_data(p, q)
 
     def _flatten_dense_tensors_aligned(self, tensor_list, alignment):
         return self.flatten(align_dense_tensors(tensor_list, alignment))
@@ -490,7 +503,8 @@ class BF16_Optimizer(ZeROOptimizer):
                 update = muon_update(gradients[param_index].view(param.shape).clone(),
                                      momentum.view(param.shape),
                                      beta=group['momentum'],
-                                     ns_method=group.get('ns_method', 'gram'))
+                                     ns_method=group.get('ns_method', 'gram'),
+                                     num_heads=getattr(param, 'muon_num_heads', None))
                 partition.grad.narrow(0, local_offset,
                                       length).copy_(update.reshape(-1).narrow(0, matrix_offset, length))
                 committed.narrow(0, local_offset, length).copy_(momentum.narrow(0, matrix_offset, length))
@@ -691,6 +705,7 @@ class BF16_Optimizer(ZeROOptimizer):
 
         if load_optimizer_states:
             self._link_all_hp_params()
+            self._relink_hp_params_optimizer_state()
 
     def _load_universal_checkpoint(self, checkpoint_folder, load_optimizer_states, load_from_fp32_weights):
         self.load_hp_checkpoint_state_from_checkpoint_dir("bf16_groups",
