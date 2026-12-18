@@ -87,30 +87,71 @@ because in-place writes keep addresses.
 
 Derived caches (concat groups, conv slices, fp32 gate constants) are keyed by
 weight identity/pointer. In-place syncs keep keys valid while values change.
-The mechanism to drop stale ones is single-trigger, two-tier by which side of
-the opbuilder boundary the cache lives on:
+Pass the installer's unbound refresh function to `_bind_backend`. It
+registers the callback with `_register_refresh(module, fn)` on the owner
+of the derived state. Separate callbacks can still register directly.
+When their backend dependencies are unknown, capture conservatively
+retires their graphs on any backend refresh.
 
-- **Python-side caches** (`_ki_*` module attributes): an installer with
-  derived weights calls `_register_refresh(module, fn)`. The function takes
-  the live module as its only argument and drops or recomputes its caches.
-  Register the same unbound function on each install. Reinstalling a module
-  registers it only once; replacing a module removes it from the next scan.
-- **Backend-side caches** (inside the compiled extension): invisible to the
-  Python registry by design — reaching in would expose internal state. The
-  backend owns them and implements a uniform `refresh_weights()` opbuilder
-  method; what it clears and how is private knowledge (the FusedGLU
-  backend's `refresh_weights` drops its concat cache via a file-private
-  helper — nothing non-contractual is exported). `segki_refresh()` walks the
-  injected modules, collects the backend handles listed in
-  `_INJECTION_MARKERS`, and calls `refresh_weights()` once per distinct
-  handle. It names no backend-internal hook. A stateless backend simply
-  does not implement it (hasattr discovery): *no derived state, no refresh obligation; own a
-  cache, own its invalidation.*
+- **Python-side caches.** Use `python_cache=True` even on fallback. The callback
+  takes the live module as its only argument, drops or recomputes its caches
+  and optionally returns an iterable of its current backend handles. A
+  Python-only callback can return `None`.
+- **Backend-only caches.** Register only when the bound backend exposes
+  `refresh_weights()`. On a successful rebind to a stateless backend or a
+  composite fallback, the last stateful binding going away removes just
+  that installer's callback. A rejected install that leaves the old binding intact also
+  leaves its callback intact.
 
-`segki_refresh()` (engine entry: `refresh_weights`) is the pure dispatcher
-over both tiers. Continuous-batching graphs capture derived-tensor addresses;
-refresh currently releases those graphs. Refilling the tensors in place
-would allow the graphs to survive weight updates.
+Use `_bind_backend` to replace a handle. Another module sharing the weights
+can refill a detached backend's cache before an in-place update. On a
+switch, refresh both outgoing and incoming stateful handles, once per
+distinct handle in that installation pass. Reinstalling the same handle
+preserves its binding and backend cache. Installing new decode state
+invalidates the local packed QKV tensor, rebuilt lazily on first use.
+
+Register the same function on each install. Registration is idempotent.
+Read handles from the module at refresh time so replacing a module or
+rebinding a kernel cannot leave an old handle in a separate registry.
+`segki_refresh()` walks the live modules, runs their callbacks and calls
+`refresh_weights()` once per distinct backend object, even if several
+callbacks return the same handle. The backend owns its cache internals.
+
+`segki_injected(model)` checks for these registrations across all rollouts
+sharing the model. Static and continuous decode graphs track the modules
+and cached backends they read. Refresh stops new launches of affected
+graphs and drains their replay streams before releasing derived tensors.
+Changing batch width does not make a retired graph's KV cache reusable.
+
+A tensor-parallel rollout cannot drop a collective on just one rank.
+When another model refreshes a shared backend, the backend can implement
+`_retain_graph_weights()` to return an object that keeps the old allocations
+alive and immutable through replay. Concurrent requests over the same
+model root keep these references until the last reader exits. A submodule
+can be a dependency without owning the graph. The native GLU backend retains
+references to the cached tensors. No device data is copied. Do not implement this hook
+for a cache that overwrites those allocations in place.
+
+Register each mutable cache with its owning layers before use. Refresh
+reserves these layers and handles before the first write. It waits for
+outstanding reads on the affected streams. A conflicting active rollout
+defers the refill until its last reader exits. A failed in-place refill
+blocks all users of the same handle until a successful refill, even if
+the initiating wrapper has gone away. An unrelated model can still run.
+
+Graph generation carries the availability check in the existing capture
+agreement. Eager forwards check before prefill. A single group needs one
+reduction. If groups overlap, each rank advertises its direct peers until
+all connected ranks have voted. Independent groups do not participate.
+
+Keep live parameters stable for a request. A notification after an
+external write cannot protect a reader that already saw the write.
+Callbacks using private streams must join the calling stream before
+returning. A backend that mutates shared storage must bind the handle
+before the callback runs, not just return it after writing.
+
+A stateless kernel can reuse its graph after an in-place update at fixed
+addresses. Changing a binding or a lazy view flag requires recapture.
 
 **End state, two tiers:**
 
@@ -132,6 +173,15 @@ would allow the graphs to survive weight updates.
    syncs (no realloc/rehash) and single-writer discipline (sync writes, the
    kernel only reads). Backends that do not implement it keep the
    refresh-and-recompute path; implementing it removes the recompute.
+
+Address stability alone does not make a concurrent refill safe. A direct
+writer must exclude new readers and drain outstanding reads **before** its
+first write. A module callback can write its own cache and caches on its
+declared bindings only. An undeclared handle must wait for backend dispatch
+to fill its cache. Publish the completed update to all reader streams before
+resuming generation. Use the boundary between rollouts on all participating
+ranks so that KV state never spans two weight versions. A post-write
+`segki_refresh()` cannot enforce this ordering retroactively.
 
 With tier 2, "nothing derived → nothing cached → nothing to refresh" holds
 for sync-driven updates: affine targets are written in place, and the
@@ -385,10 +435,11 @@ admission, never correctness.
    invoke a corresponding validator before binding (§3.7). Reuse a validator
    for compatible model classes; keep model-specific adaptation in adapters
    or registration entries. Do not rely on structural similarity alone.
-2. Installer sets `_ki_*` attributes on the target module.
-3. Register a refresh function for any Python-side derived weights. For a new
-   backend handle attribute, include it in `_INJECTION_MARKERS` so shared
-   handles receive one `refresh_weights()` call per refresh.
+2. Use `_bind_backend` for backend attributes so capture can identify shared
+   handles and a reinstall can retire their readers.
+3. Return live backend handles from the refresh function (§2.4).
+   If the installer also caches derived tensors in Python, pass
+   `python_cache=True` for all its bindings.
 4. Wire the `hasattr` eager fallback (composite path must keep autograd).
 
 ### Adding a new model

@@ -1888,6 +1888,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
           py::arg("glu_epilogue") = false);
     m.def("repeat_qk", &repeat_qk, "fused q/k head-repeat for the scan (one launch)");
     m.def("silu_mul", &silu_mul, "native GLU epilogue: silu(g)*u from a [M,2N] buffer");
+    // A concurrent rollout can still replay the old addresses after a refresh.
+    // Keep the original allocations alive without copying any device data.
+    m.def("_retain_graph_weights", []() {
+        std::vector<at::Tensor> weights;
+        weights.reserve(g_glu_cat_cache.size());
+        for (const auto& kv : g_glu_cat_cache) weights.push_back(kv.second.cat);
+        return weights;
+    });
     m.def("refresh_weights",
           &refresh_weights,
           "segKI refresh contract: drop backend-owned derived-state caches after in-place weight "

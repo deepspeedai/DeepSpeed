@@ -14,6 +14,33 @@ Forward Propagation
 -------------------
 .. autofunction:: deepspeed.InferenceEngine.forward
 
+HybridEngine Rollout Weight Updates
+-----------------------------------
+
+When training and rollout share weights, finish generation on all participating
+ranks before changing the weights. Order writes after outstanding reads on
+other streams and make the completed update visible to every reader before
+starting the next rollout. Call ``sync_weights(step)`` after the update to
+invalidate derived caches. It cannot protect reads that overlapped the write.
+
+Two models can share a backend. The native GLU backend keeps old tensors
+alive for an active tensor-parallel graph while the other model refreshes.
+If a refresh cannot run safely, it is deferred until the active request
+finishes. A deferred failure is logged and blocks generation on the
+updated model until a successful refresh. A partial refill blocks all
+users of the affected cache. Do not switch backends or write to weights
+used by an active request.
+
+``HybridEngineRollout.generate()`` raises
+``deepspeed.runtime.rollout.RolloutInvalidatedError``, a subclass of
+``RuntimeError``, if the required refresh is pending or an active graph
+or its KV state becomes invalid. No partial batch is returned. Wait for
+the active request to finish. If the update failed, correct the failure
+and call ``sync_weights()`` again. Resubmit the original prompts with
+fresh KV state after the refresh succeeds. The engine does not retry
+automatically. Coordinate updates and retries across the participating
+ranks. A local exception cannot cancel a peer's collectives.
+
 HybridEngine Rollout Profiling
 ------------------------------
 
