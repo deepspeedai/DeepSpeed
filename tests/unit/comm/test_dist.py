@@ -476,8 +476,12 @@ class TestInferenceAllReduceDispatch:
             assert routes == ['shm', 'shm']
             # Replacing the group without changing its size must not reuse that mapping.
             replacement = object()
-            monkeypatch.setattr(TorchBackend, "get_world_group", lambda self: replacement)
-            backend.inference_all_reduce(torch.ones(1, 4, dtype=dtype), torch.distributed.ReduceOp.SUM)
+            original_world = torch.distributed.group.WORLD
+            try:
+                torch.distributed.group.WORLD = replacement
+                backend.inference_all_reduce(torch.ones(1, 4, dtype=dtype), torch.distributed.ReduceOp.SUM)
+            finally:
+                torch.distributed.group.WORLD = original_world
             assert routes == ['shm', 'shm', 'process-group']
             assert len(init_calls) == 1
 
