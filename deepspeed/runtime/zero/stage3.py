@@ -2706,11 +2706,21 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
             total_norm = total_norm_cuda[0]
         else:
             counts_every_rank = self._grad_norm_counts_every_rank(params, process_group)
-            grads = []
-            for g, p in zip(gradients, params):
-                if counts_every_rank or is_model_parallel_parameter(p) or (self.model_parallel_rank == 0):
-                    grads.append(g.to(get_accelerator().device_name(), non_blocking=True))
-            grad_norms = per_tensor_norm(grads, norm_type)
+            grads = [
+                g for g, p in zip(gradients, params)
+                if counts_every_rank or is_model_parallel_parameter(p) or (self.model_parallel_rank == 0)
+            ]
+            if all(get_accelerator().on_accelerator(g) for g in grads):
+                # grads are already on the compute device (the normal ZeRO-3 path): batch the
+                # per-tensor norms, and .to(device) would be a no-op anyway.
+                grad_norms = per_tensor_norm(grads, norm_type)
+            else:
+                # Off-device inputs (e.g. CPU grads from external callers): keep the streaming
+                # per-tensor path so at most one device copy is alive, as before.
+                grad_norms = [
+                    g.to(get_accelerator().device_name(), non_blocking=True).to(get_norm_dtype()).norm(norm_type)
+                    for g in grads
+                ]
 
             # Sum across all model parallel GPUs.
             if len(grad_norms) == 0:
