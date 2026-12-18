@@ -24,6 +24,7 @@ from typing import Callable
 
 import torch
 
+from deepspeed.accelerator import get_accelerator
 from deepspeed.ops.triton_ops._triton import _TRITON_AVAILABLE, triton, tl
 
 logger = logging.getLogger(__name__)
@@ -33,8 +34,7 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 if not _TRITON_AVAILABLE:
-    logger.info("Triton not available; using pure-PyTorch CPU fallback for "
-                "permutation index generation.")
+    logger.info("Triton not available; using the available PyTorch permutation-index backend.")
 
 # ---------------------------------------------------------------------------
 # Alignment constant
@@ -47,6 +47,13 @@ TOKEN_GROUP_ALIGN_SIZE_M = 8
  - fp8:  16 (16 bytes / 1 byte per elem)
  - mxfp8: 32 (scaling block size)
 """
+
+
+def permutation_indices_supported(device_type: str) -> bool:
+    """Whether the active accelerator can execute the fused index kernel on this device."""
+    accelerator = get_accelerator()
+    return (_TRITON_AVAILABLE and device_type == accelerator.device_name() and accelerator.is_triton_supported())
+
 
 # ---------------------------------------------------------------------------
 # Utility: round up
@@ -111,19 +118,16 @@ def fill_indices_wrapper(
     block_size: int = 128,
     max_blocks: int = 1024,
 ) -> torch.Tensor:
-    """Launch the Triton kernel to fill permutation indices.
-
-    Falls back to :func:`fill_indices_cpu` when Triton is unavailable.
-    """
-    if not _TRITON_AVAILABLE:
+    """Fill permutation indices with the available device implementation."""
+    if not permutation_indices_supported(tokens_per_expert_group.device.type):
         return fill_indices_cpu(
-            tokens_per_expert_group,
-            start_index_values,
-            write_offsets,
+            tokens_per_expert_group.cpu(),
+            start_index_values.cpu(),
+            write_offsets.cpu(),
             experts_per_rank,
             num_ranks,
             max_len,
-        )
+        ).to(tokens_per_expert_group.device)
 
     permuted_indices = torch.full((max_len, ), -1, dtype=torch.int32, device=tokens_per_expert_group.device)
 
@@ -156,25 +160,16 @@ def fill_indices_cpu(
     max_len: int,
 ) -> torch.Tensor:
     """Pure-PyTorch CPU reference for filling permutation indices."""
-    permuted_indices = torch.full(
-        (max_len, ),
-        -1,
-        dtype=torch.int32,
-    )
-    for e in range(experts_per_rank):
-        write_start = write_offsets[e].item()
-        for r in range(num_ranks):
-            i = r * experts_per_rank + e
-            start_index = start_index_values[i].item()
-            length = tokens_per_expert_group[i].item()
-            if length > 0:
-                end_idx = min(write_start + length, max_len)
-                permuted_indices[write_start:end_idx] = torch.arange(
-                    start_index,
-                    start_index + (end_idx - write_start),
-                    dtype=torch.int32,
-                )
-            write_start += length
+    counts = tokens_per_expert_group.to(torch.int64)
+    source_ends = start_index_values + counts
+    source_prefix = counts.view(num_ranks, experts_per_rank).cumsum(0) - counts.view(num_ranks, experts_per_rank)
+    rows = torch.arange(int(source_ends[-1].item()), dtype=torch.int64)
+    # Search past empty groups while retaining source-rank order within each expert.
+    groups = torch.searchsorted(source_ends, rows, right=True)
+    experts = groups.remainder(experts_per_rank)
+    destinations = write_offsets[experts] + source_prefix.reshape(-1)[groups] + rows - start_index_values[groups]
+    permuted_indices = torch.full((max_len, ), -1, dtype=torch.int32)
+    permuted_indices[destinations] = rows.to(torch.int32)
     return permuted_indices
 
 
@@ -208,6 +203,9 @@ def generate_permute_indices(
             - m_sizes: Aligned token counts per expert.
             - m_offsets: Cumulative sum of m_sizes.
     """
+    if use_cpu:
+        tokens_per_expert_group = tokens_per_expert_group.cpu()
+
     # Prefix sum for start indices
     start_index_values = (torch.cumsum(tokens_per_expert_group, 0) - tokens_per_expert_group)
 
