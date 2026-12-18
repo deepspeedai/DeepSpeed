@@ -171,6 +171,91 @@ def is_model_parallel_parameter(p) -> bool:
     return False
 
 
+def get_tp_replicated_flat_range(p):
+    """Return ``(start, end)`` flat element range replicated across TP ranks, or ``None``."""
+    rep_range = getattr(p, 'ds_tp_replicated_flat_range', None)
+    if rep_range is None:
+        return None
+    rep_start, rep_end = int(rep_range[0]), int(rep_range[1])
+    if rep_start >= rep_end:
+        return None
+    return rep_start, rep_end
+
+
+def split_tp_replicated_tensor(tensor, param, tensor_mp_rank, flat_offset=0):
+    """Split ``tensor`` into ``(included_slices, excluded_slices)`` for TP norm accounting.
+
+    Partial-replicated model-parallel parameters (e.g. GPTBigCode's fused ``c_attn``
+    with a shared K/V block) hold identical values and identical reduced gradients for
+    the replicated range on every TP rank. Counting ``included_slices`` across TP ranks
+    and only counting ``excluded_slices`` on TP rank 0 avoids inflating finite norms by
+    ``TP`` while allowing callers to retain full-tensor gradient clipping and nonfinite
+    detection on the excluded slices.
+
+    Returns zero-copy ``narrow`` views for the common unpartitioned whole-row suffix
+    case (including non-contiguous 2D+ tensors). General flat or partitioned ranges use
+    ``reshape(-1)``, which may allocate a contiguous view/copy on non-contiguous inputs.
+    """
+    if tensor_mp_rank == 0:
+        return [tensor], []
+    rep_range = get_tp_replicated_flat_range(param)
+    if rep_range is None:
+        return [tensor], []
+    rep_start, rep_end = rep_range
+    total_numel = tensor.numel()
+    if (flat_offset == 0 and tensor.ndim >= 1 and tensor.shape[0] > 0 and total_numel > 0 and rep_end >= total_numel):
+        row_stride = total_numel // tensor.shape[0]
+        if row_stride > 0 and 0 <= rep_start < total_numel and rep_start % row_stride == 0:
+            split_row = rep_start // row_stride
+            included = [tensor.narrow(0, 0, split_row)] if split_row > 0 else []
+            excluded = [tensor.narrow(0, split_row, tensor.shape[0] - split_row)]
+            return included, excluded
+
+    slice_end = flat_offset + total_numel
+    ov_start = max(flat_offset, rep_start)
+    ov_end = min(slice_end, rep_end)
+    if ov_start >= ov_end:
+        return [tensor], []
+
+    flat = tensor.reshape(-1)
+    included = []
+    if ov_start > flat_offset:
+        included.append(flat.narrow(0, 0, ov_start - flat_offset))
+    if ov_end < slice_end:
+        included.append(flat.narrow(0, ov_end - flat_offset, slice_end - ov_end))
+    excluded = [flat.narrow(0, ov_start - flat_offset, ov_end - ov_start)]
+    return included, excluded
+
+
+def slice_non_replicated_tp_tensor(tensor, param, tensor_mp_rank, flat_offset=0):
+    """Return slices of ``tensor`` excluding elements replicated across all TP ranks."""
+    included, _ = split_tp_replicated_tensor(tensor, param, tensor_mp_rank, flat_offset=flat_offset)
+    return included
+
+
+def nonfinite_sentinel_for_slices(excluded_slices, dtype=None, device=None):
+    """Return a 1-element sentinel tensor (``0.0`` if finite, ``inf`` if NaN/Inf) for excluded slices."""
+    non_empty = [s for s in excluded_slices if s.numel() > 0]
+    if not non_empty:
+        return None
+    invalid = has_inf_or_nan(non_empty[0])
+    for s in non_empty[1:]:
+        invalid = invalid.logical_or(has_inf_or_nan(s.to(invalid.device)))
+    out_device = device if device is not None else non_empty[0].device
+    out_dtype = dtype if dtype is not None else torch.float32
+    return torch.where(invalid.to(out_device), torch.tensor([float('inf')], dtype=out_dtype, device=out_device),
+                       torch.zeros((1, ), dtype=out_dtype, device=out_device))
+
+
+def validate_muon_tp_replicated_param(param):
+    """Reject Muon on TP parameters with replicated rows since local orthogonalization diverges."""
+    if get_tp_replicated_flat_range(param) is not None:
+        raise NotImplementedError(
+            "Muon optimizer is not supported for tensor-parallel parameters with partially replicated rows "
+            "(e.g. GPTBigCode fused QKV), as local full-matrix orthogonalization causes replicated K/V rows to "
+            "diverge across TP ranks.")
+
+
 def copy_to_device(item, device, criterion_func):
     """
     Return a copy of tensor on specified device.
@@ -474,12 +559,19 @@ def clip_grad_norm_(parameters, max_norm, norm_type=2, mpu=None):
         if mpu is not None:
             dist.all_reduce(total_norm, op=dist.ReduceOp.MAX, group=mpu.get_model_parallel_group())
     else:
+        tensor_mp_rank = bwc_tensor_model_parallel_rank(mpu=mpu) if mpu is not None else 0
         total_norm = 0
         for p in norm_parameters:
+            if hasattr(p, PIPE_REPLICATED) and p.ds_pipe_replicated:
+                continue
             if mpu is not None:
-                if (mpu.get_model_parallel_rank() == 0) or is_model_parallel_parameter(p):
-                    param_norm = p.grad.data.detach().float().norm(norm_type)
-                    all_norms.append(param_norm)
+                if (tensor_mp_rank == 0) or is_model_parallel_parameter(p):
+                    included, excluded = split_tp_replicated_tensor(p.grad.data.detach(), p, tensor_mp_rank)
+                    for sub in included:
+                        all_norms.append(sub.float().norm(norm_type))
+                    sentinel = nonfinite_sentinel_for_slices(excluded, dtype=torch.float32, device=p.grad.device)
+                    if sentinel is not None:
+                        all_norms.append(sentinel.squeeze(0))
             else:
                 param_norm = p.grad.data.detach().float().norm(norm_type)
                 all_norms.append(param_norm)
@@ -489,7 +581,7 @@ def clip_grad_norm_(parameters, max_norm, norm_type=2, mpu=None):
             # to norm_type here. Squaring only matches that for norm_type == 2.
             total_norm = torch.stack(all_norms).pow(norm_type).sum().float()
         else:
-            total_norm = get_accelerator().FloatTensor([0.0])
+            total_norm = torch.zeros((), dtype=torch.float32, device=get_accelerator().current_device_name())
         total_norm = total_norm.to(get_accelerator().current_device_name())
         # Sum across all model parallel GPUs.
         if mpu is not None:
@@ -526,7 +618,7 @@ def clip_grad_norm_(parameters, max_norm, norm_type=2, mpu=None):
     return total_norm
 
 
-def get_flattened_grad_norm(parameters, norm_type=2, mpu=None, grad_norm_mask=None):
+def get_flattened_grad_norm(parameters, norm_type=2, mpu=None, grad_norm_mask=None, check_nonfinite=True):
     """Get grad norm of an iterable of parameters.
 
     This is adapted from torch.nn.utils.clip_grad.clip_grad_norm_ and
@@ -575,6 +667,10 @@ def get_flattened_grad_norm(parameters, norm_type=2, mpu=None, grad_norm_mask=No
                                                    cum_sum_pairs.view(-1)).cumsum(0).bool()[:-1]
 
                 param_norm = torch.masked_fill(p.grad.data, mask_tensor, 0).float().norm(norm_type)
+                if check_nonfinite:
+                    param_norm = torch.where(
+                        has_inf_or_nan(p.grad.data),
+                        torch.tensor(float('inf'), device=param_norm.device, dtype=param_norm.dtype), param_norm)
 
             else:
                 param_norm = p.grad.data.float().norm(norm_type)
@@ -620,8 +716,9 @@ def get_grad_zeros(parameters, mpu=None):
         if (tensor_mp_rank > 0) and not is_model_parallel_parameter(p):
             continue
 
-        count_zeros = p.grad.numel() - torch.count_nonzero(p.grad)
-        total_zeros += count_zeros.item()
+        for sub in slice_non_replicated_tp_tensor(p.grad.data, p, tensor_mp_rank):
+            count_zeros = sub.numel() - torch.count_nonzero(sub)
+            total_zeros += count_zeros.item()
 
     # Sum across all model parallel GPUs.
     total_zeros_cuda = get_accelerator().FloatTensor([float(total_zeros)])
@@ -661,8 +758,8 @@ def get_weight_norm(parameters, norm_type=2, mpu=None):
             dist.all_reduce(total_norm_cuda, op=dist.ReduceOp.MAX, group=mpu.get_model_parallel_group())
         total_norm = total_norm_cuda[0].item()
     else:
-        total_norm = 0.
         tensor_mp_rank = bwc_tensor_model_parallel_rank(mpu=mpu)
+        total_norm = 0.
         for p in parameters:
             # Pipeline parallelism may replicate parameters. Avoid multi-counting.
             if hasattr(p, PIPE_REPLICATED) and p.ds_pipe_replicated:
@@ -673,10 +770,57 @@ def get_weight_norm(parameters, norm_type=2, mpu=None):
             if (tensor_mp_rank > 0) and not is_model_parallel_parameter(p):
                 continue
 
-            param_norm = p.data.float().norm(norm_type)
-            total_norm += param_norm**norm_type
+            included, excluded = split_tp_replicated_tensor(p.data, p, tensor_mp_rank)
+            for sub in included:
+                param_norm = sub.float().norm(norm_type)
+                total_norm += param_norm**norm_type
+            sentinel = nonfinite_sentinel_for_slices(excluded, dtype=torch.float32, device=p.data.device)
+            if sentinel is not None:
+                total_norm += sentinel.squeeze(0)
 
         # Sum across all model parallel GPUs.
+        total_norm_cuda = get_accelerator().FloatTensor([float(total_norm)])
+        if mpu is not None:
+            dist.all_reduce(total_norm_cuda, op=dist.ReduceOp.SUM, group=mpu.get_model_parallel_group())
+        total_norm = total_norm_cuda[0].item()**(1. / norm_type)
+
+    if total_norm == float('inf') or total_norm == -float('inf') or total_norm != total_norm:
+        total_norm = -1
+
+    return total_norm
+
+
+def get_param_grad_norm(parameters, norm_type=2, mpu=None):
+    """Get gradient norm of parameter objects while preserving TP and pipeline metadata."""
+    if isinstance(parameters, torch.Tensor):
+        parameters = [parameters]
+    parameters = [p for p in parameters if p.grad is not None]
+
+    norm_type = float(norm_type)
+    if norm_type == inf:
+        total_norm = max((p.grad.to(p.dtype).abs().max() for p in parameters), default=0.0)
+        total_norm_cuda = get_accelerator().FloatTensor([float(total_norm)])
+        if mpu is not None:
+            dist.all_reduce(total_norm_cuda, op=dist.ReduceOp.MAX, group=mpu.get_model_parallel_group())
+        total_norm = total_norm_cuda[0].item()
+    else:
+        tensor_mp_rank = bwc_tensor_model_parallel_rank(mpu=mpu)
+        total_norm = 0.0
+        for p in parameters:
+            if hasattr(p, PIPE_REPLICATED) and p.ds_pipe_replicated:
+                continue
+            if (tensor_mp_rank > 0) and not (is_model_parallel_parameter(p) or is_moe_param(p)):
+                continue
+
+            grad = p.grad.to(p.dtype)
+            included, excluded = split_tp_replicated_tensor(grad, p, tensor_mp_rank)
+            for sub in included:
+                param_norm = sub.float().norm(norm_type)
+                total_norm += param_norm**norm_type
+            sentinel = nonfinite_sentinel_for_slices(excluded, dtype=torch.float32, device=grad.device)
+            if sentinel is not None:
+                total_norm += sentinel.squeeze(0)
+
         total_norm_cuda = get_accelerator().FloatTensor([float(total_norm)])
         if mpu is not None:
             dist.all_reduce(total_norm_cuda, op=dist.ReduceOp.SUM, group=mpu.get_model_parallel_group())
