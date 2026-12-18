@@ -59,14 +59,22 @@ def test_backward_through_autograd_leaves_grad_outputs_intact(device):
     w = torch.randn(E, H, D, device=device, requires_grad=True)
     out = _ZeroEmptyExpertGrad.apply(w, ne)
     g = torch.randn(E, H, D, device=device)
+    # Snapshot g before backward: with the old in-place backward, g itself was zeroed,
+    # so expectations derived from g after backward were already masked and the test
+    # could not see the mutation.
+    g_snapshot = g.clone()
 
     (grad_w, ) = torch.autograd.grad(out, w, grad_outputs=g, retain_graph=True)
+
+    assert torch.equal(g.cpu(), g_snapshot.cpu()), "backward mutated the caller's grad_outputs buffer"
 
     # The grad the engine handed to backward must not have been zeroed in place:
     # re-running with the same buffer would otherwise see zeros on empty rows.
     (grad_w2, ) = torch.autograd.grad(out, w, grad_outputs=g)
+    assert torch.equal(g.cpu(), g_snapshot.cpu()), "backward mutated the caller's grad_outputs buffer"
     assert torch.equal(grad_w, grad_w2)
-    assert torch.equal(grad_w.cpu(), (g * (ne != 0).view(-1, 1, 1).to(g.dtype)).cpu())
+    expected = g_snapshot * (ne != 0).view(-1, 1, 1).to(g_snapshot.dtype)
+    assert torch.equal(grad_w.cpu(), expected.cpu())
 
 
 @pytest.mark.parametrize("device", _DEVICES)
@@ -79,13 +87,17 @@ def test_two_roots_sharing_one_grad_buffer(device):
     c = torch.randn(E, H, D, device=device)
     b = w * c
     g = torch.randn(E, H, D, device=device)
+    # Snapshot g before backward: if the guarded root's backward mutates g, expectations
+    # derived from g after backward reproduce the corruption and the test cannot see it.
+    g_snapshot = g.clone()
 
     # Both roots are seeded with the same buffer g, as torch.autograd.backward
     # passes caller tensors through to the graph uncopied.
     torch.autograd.backward([a, b], [g, g])
 
-    masked = g * (ne != 0).view(-1, 1, 1).to(g.dtype)
-    expected = masked + g * c  # root 1 contributes masked(g), root 2 contributes g * c
+    assert torch.equal(g.cpu(), g_snapshot.cpu()), "the first root's backward corrupted the second root's seed"
+    masked = g_snapshot * (ne != 0).view(-1, 1, 1).to(g_snapshot.dtype)
+    expected = masked + g_snapshot * c  # root 1 contributes masked(g), root 2 contributes g * c
     assert torch.allclose(w.grad.cpu(), expected.cpu(), atol=1e-5)
 
 
