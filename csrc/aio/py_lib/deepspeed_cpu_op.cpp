@@ -26,16 +26,15 @@ cpu_op_desc_t::cpu_op_desc_t(
     // pageable memory too, pinning only the pages of the requests in flight. As with page-locked
     // buffers, the caller must leave the buffer alone until the operation completes (wait()).
     // A bounce buffer is needed if the buffer is on a device (the data is staged in page-locked CPU
-    // memory), or if the kernel cannot do I/O on it directly: a view into a larger tensor may not be
-    // contiguous, or not start at the address alignment the file needs. The kernel would fail such
-    // I/O, or the data would be read into a temporary copy.
+    // memory), or if the kernel cannot do I/O on it directly: a view into a larger tensor may not
+    // be contiguous, or not start at the address alignment the file needs. The kernel would fail
+    // such I/O, or the data would be read into a temporary copy.
     const auto is_locked_cpu_buffer =
         _buffer.is_cpu() && (_buffer.is_pinned() || _pinned_tensor_mgr->is_managed(_buffer));
-    _use_bounce_buffer =
-        !(_buffer.is_cpu() && _buffer.is_contiguous() &&
-          reinterpret_cast<uintptr_t>(_buffer.data_ptr()) %
-                  get_io_memory_alignment(fd, is_locked_cpu_buffer) ==
-              0);
+    _use_bounce_buffer = !(_buffer.is_cpu() && _buffer.is_contiguous() &&
+                           reinterpret_cast<uintptr_t>(_buffer.data_ptr()) %
+                                   get_io_memory_alignment(fd, is_locked_cpu_buffer) ==
+                               0);
     if (_use_bounce_buffer) {
         _alloc_bounce_buffer();
         if (!_read_op) { _cpu_buffer.copy_(_buffer); }
