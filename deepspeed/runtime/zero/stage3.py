@@ -3809,6 +3809,12 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
             })
         return metadata if has_autoep_expert_group else None
 
+    def _check_partition_group_metadata(self, state_dict):
+        saved_partition_groups = state_dict.get('ds_zero_partition_groups')
+        if saved_partition_groups is not None and saved_partition_groups != self._zero3_partition_group_metadata():
+            raise RuntimeError("AutoEP ZeRO-3 checkpoints can only be loaded with the same parameter placement "
+                               "topology in this release.")
+
     def _rigid_state_dict(self):
         state_dict = {}
         state_dict[ZERO_STAGE] = ZeroStageEnum.weights
@@ -3933,6 +3939,7 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
         saved_groups = state_dict[FP32_FLAT_GROUPS]
         if len(saved_groups) != len(self.fp32_partitioned_groups_flat):
             raise RuntimeError("NVMe module-only checkpoint load requires matching optimizer subgroups")
+        self._check_partition_group_metadata(state_dict)
         # Checkpoints written before the layout was recorded keep the size checks below.
         saved_layout = state_dict.get(FP32_SUBGROUP_LAYOUT)
         if saved_layout is not None:
@@ -4027,10 +4034,7 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
             self.loss_scaler = state_dict[LOSS_SCALER]
             self.dynamic_loss_scale = state_dict['dynamic_loss_scale']
             self.overflow = state_dict['overflow']
-        saved_partition_groups = state_dict.get('ds_zero_partition_groups')
-        if saved_partition_groups is not None and saved_partition_groups != self._zero3_partition_group_metadata():
-            raise RuntimeError("AutoEP ZeRO-3 checkpoints can only be loaded with the same parameter placement "
-                               "topology in this release.")
+        self._check_partition_group_metadata(state_dict)
 
         if load_optimizer_states:
             self._set_fp32_optimizer_param_groups()

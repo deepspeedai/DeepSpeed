@@ -272,6 +272,7 @@ class TestNVMeCheckpointing(DistributedTest):
                 finally:
                     checkpoint['param_shapes'] = shapes
                     torch.save(checkpoint, model_path)
+                train_step(target, batches[0])
                 zero_path = target._get_zero_ckpt_name(checkpoint_dir, 'module-only')
                 zero_checkpoint = torch.load(zero_path, weights_only=False)
                 optimizer_state = zero_checkpoint['optimizer_state_dict']
@@ -280,16 +281,27 @@ class TestNVMeCheckpointing(DistributedTest):
                     # Checkpoints written before the layout was recorded still load.
                     torch.save(zero_checkpoint, zero_path)
                     target.load_checkpoint(checkpoint_dir, tag='module-only', load_module_only=True)
+                    for param, master in zip(parameters, expected_masters):
+                        torch.testing.assert_close(safe_get_full_fp32_param(param), master, rtol=0, atol=0)
+                    train_step(target, batches[0])
+                    before = [safe_get_full_fp32_param(param).clone() for param in parameters]
+                    assert any(not torch.equal(value, master) for value, master in zip(before, expected_masters))
                     # Swap files of equal size pass the size checks; the recorded layout must refuse them.
                     optimizer_state['fp32_subgroup_layout'] = layout[1:] + layout[:1]
                     torch.save(zero_checkpoint, zero_path)
                     with pytest.raises(RuntimeError, match='subgroup 0'):
                         target.load_checkpoint(checkpoint_dir, tag='module-only', load_module_only=True)
+                    optimizer_state['fp32_subgroup_layout'] = layout
+                    optimizer_state['ds_zero_partition_groups'] = [{'partition_count': 2}]
+                    torch.save(zero_checkpoint, zero_path)
+                    with pytest.raises(RuntimeError, match='placement topology'):
+                        target.load_checkpoint(checkpoint_dir, tag='module-only', load_module_only=True)
                 finally:
+                    optimizer_state.pop('ds_zero_partition_groups', None)
                     optimizer_state['fp32_subgroup_layout'] = layout
                     torch.save(zero_checkpoint, zero_path)
-                for param, before in zip(parameters, expected_masters):
-                    torch.testing.assert_close(safe_get_full_fp32_param(param), before, rtol=0, atol=0)
+                for param, master in zip(parameters, before):
+                    torch.testing.assert_close(safe_get_full_fp32_param(param), master, rtol=0, atol=0)
             train_step(target, batches[0])
             after_step = [safe_get_full_fp32_param(param) for param in parameters]
             assert all(torch.isfinite(value).all() for value in after_step)
