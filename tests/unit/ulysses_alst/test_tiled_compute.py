@@ -368,6 +368,69 @@ def test_tiled_mlp_grad_ready_on_last_chunk(seqlen, shards, expected_ready):
         torch_assert_close(grad_tiled, param.grad)
 
 
+class TestTiledMLPFewerChunksZeRO3(DistributedTest):
+    # Regression test for #9321: with batch_size=1 and seqlen=5, TiledMLP asks torch.chunk for
+    # 4 shards of 5 rows and gets only 3 pieces ([2, 2, 1]). The ds_grad_is_ready flag must still
+    # flip on the final piece or ZeRO never buckets the MLP gradients, so the optimizer step
+    # silently leaves those weights stale. Comparing post-step weights against the untiled
+    # baseline catches that end to end, which gradient-only checks can mask.
+    world_size = 1
+
+    def test_tiled_mlp_fewer_chunks_than_shards(self):
+        config_dict = {
+            "train_micro_batch_size_per_gpu": 1,
+            "zero_optimization": {
+                "stage": 3
+            },
+            "optimizer": {
+                "type": "Adam",
+                "params": {
+                    "lr": 1e-2
+                }
+            },
+        }
+        dtype = preferred_dtype()
+        if dtype == torch.bfloat16:
+            config_dict["bf16"] = {"enabled": True}
+        elif dtype == torch.float16:
+            config_dict["fp16"] = {"enabled": True, "loss_scale": 1.0}
+
+        vocab_size = 10
+        seed = 42
+        hidden_dim = 32
+        seqlen = 5  # fewer rows than the 4 shards mlp_forward_tiled_mlp requests
+        torch.manual_seed(seed)
+        x = torch.rand((1, seqlen, hidden_dim), dtype=dtype, requires_grad=True)
+        y = torch.empty((1, seqlen), dtype=torch.long, requires_grad=False).random_(vocab_size)
+
+        def run_one_step(tiled):
+            torch.manual_seed(seed)
+            if tiled:
+                SimpleMLP.forward = mlp_forward_tiled_mlp
+            try:
+                model = MyModel(hidden_dim=hidden_dim, vocab_size=vocab_size).to(dtype)
+                model, _, _, _ = deepspeed.initialize(config=config_dict,
+                                                      model=model,
+                                                      model_parameters=model.parameters())
+                x_in = x.to(model.device).clone().detach().requires_grad_(True)
+                y_in = y.to(model.device).clone().detach()
+                loss = model(x_in, y_in)
+                model.backward(loss)
+                model.step()
+                with deepspeed.zero.GatheredParameters(list(model.module.parameters())):
+                    weights = [p.detach().clone() for p in model.module.parameters()]
+                return loss, weights
+            finally:
+                SimpleMLP.forward = mlp_forward_orig
+
+        loss_a, weights_a = run_one_step(tiled=False)
+        loss_b, weights_b = run_one_step(tiled=True)
+
+        torch_assert_close(loss_a, loss_b)
+        for weight_a, weight_b in zip(weights_a, weights_b):
+            torch_assert_close(weight_a, weight_b)
+
+
 @pytest.mark.parametrize("batch_size", [1, 2])
 @pytest.mark.parametrize("zero_stage", [2, 3])
 class TestTiledFusedLogitsLoss(DistributedTest):
