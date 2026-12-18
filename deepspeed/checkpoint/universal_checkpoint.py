@@ -15,7 +15,8 @@ from .constants import (FP32_WEIGHT_KEY, PARAM, VOCAB_TENSOR, CAT_DIM, PARAM_N_S
                         EP_IS_EXPERT_PARAM, EP_NUM_EXPERTS, DS_AUTOEP_UC_META, DS_AUTOTP_UC_META,
                         AUTOEP_EXPERT_PLACEMENT, AUTOEP_PARAM_EP_RANK, AUTOEP_PARAM_LOCAL_EXPERTS,
                         AUTOEP_PARAM_LOGICAL_SHAPE, AUTOEP_PLACEMENT_EXPERTS, AUTOEP_PLACEMENT_RANK,
-                        AUTOEP_PLACEMENT_RANKS, UNIVERSAL_CHECKPOINT_VERSION_KEY)
+                        AUTOEP_PLACEMENT_RANKS, UNIVERSAL_CHECKPOINT_VERSION_KEY, OPTIMIZER_STATE_DICT,
+                        ZERO3_SUB_GROUP_PARAMS, PARAM_GROUP_PARAM_NAMES)
 from .autoep_affine import autoep_metadata_to_affine_map, extract_autoep_rank_tensor
 
 
@@ -234,6 +235,343 @@ def _resolve_autotp_partition(current_param, ckpt_dict, full_hp_param, tp_rank, 
     return slice_tensor.flatten()
 
 
+def _shape_flat_universal_state(param, tensor, ckpt_file):
+    """Give a state that ds_to_universal wrote as a bare flat tensor (a ZeRO-3 source) the parameter's shape.
+
+    Such a file records no tensor-parallel layout, so it can only fill a parameter that holds the whole tensor.
+    """
+    if tensor.numel() != param.numel():
+        raise ValueError(f"{ckpt_file} holds a flat tensor of {tensor.numel()} elements with no tensor-parallel "
+                         f"layout, but the parameter loading it has shape {tuple(param.shape)}. A universal "
+                         "checkpoint converted from ZeRO-3 can be loaded into ZeRO-1/2 only without tensor "
+                         "parallelism.")
+    return tensor.view(param.shape)
+
+
+def load_universal_optimizer_step(optim_sd, checkpoint_dir, param_names):
+    """The optimizer step each parameter was saved at, whichever ZeRO stage it came from.
+
+    The optimizer advances one counter per parameter group, and a multi-task model can train its groups for
+    different numbers of steps, so restoring one shared step to every group would move some to the wrong
+    counter. Each caller therefore takes the step for the group it owns, looked up from this mapping.
+
+    A ZeRO-1/2 source writes a step.pt next to each parameter's states, so the steps are keyed by parameter
+    name. A ZeRO-3 source keeps the step in the global optimizer state, indexed by its fp32 sub-group; the
+    converter also records which parameter names each of those sub-groups holds (ZERO3_SUB_GROUP_PARAMS), so
+    the steps are re-keyed by parameter name and a caller matches its group's parameters instead of assuming
+    the source's sub-group ids line up with its own parameter-group order. A ZeRO-3 universal checkpoint
+    converted without that record keeps the sub-group keys, which no parameter name can match; callers then
+    fall back to the source's first recorded step, the pre-mapping behavior.
+
+    Returns a mapping; an entry is absent (or None) for a group the source never stepped.
+    """
+    state = optim_sd.get(OPTIMIZER_STATE_DICT, {}).get('state')
+    if state:
+        steps = {}
+        for sub_group_id, entry in state.items():
+            step = entry.get('step')
+            if step is not None:
+                steps[sub_group_id] = step
+        sub_group_params = optim_sd.get(ZERO3_SUB_GROUP_PARAMS)
+        if sub_group_params:
+            # Key by parameter name so a caller can look up its own group's step; sub-group ids mean
+            # nothing to a target whose parameter groups are ordered differently.
+            steps = {
+                name: steps.get(sub_group_id)
+                for sub_group_id, names in sub_group_params.items()
+                for name in names
+            }
+        if param_names:
+            stale_step_files = [
+                name for name in param_names if os.path.isfile(os.path.join(checkpoint_dir, name, 'step.pt'))
+            ]
+            if stale_step_files:
+                raise ValueError(f"Universal checkpoint {checkpoint_dir} contains both ZeRO-3 optimizer steps in "
+                                 f"optimizer_state.pt and per-parameter step.pt files from a ZeRO-1/2 conversion "
+                                 f"(e.g. {stale_step_files[0]}); reconvert into a clean directory.")
+        return steps
+    steps = {}
+    for name in param_names:
+        path = os.path.join(checkpoint_dir, name, 'step.pt')
+        if os.path.isfile(path):
+            steps[name] = torch.load(path, weights_only=False)
+    return steps
+
+
+def resolve_universal_optimizer_step(source_steps, param_names):
+    """Look up the saved optimizer step for a target group or sub-group.
+
+    When ``source_steps`` is keyed by parameter name (ZeRO-1/2 ``step.pt`` or ZeRO-3 with
+    ``ZERO3_SUB_GROUP_PARAMS``), verify that every parameter sharing this step counter agrees on the
+    saved step so parameters from differently stepped source groups are never silently collapsed onto
+    one counter. For legacy ZeRO-3 universal checkpoints without ``ZERO3_SUB_GROUP_PARAMS``,
+    ``source_steps`` is keyed by source sub-group id (ints): if all recorded steps agree, fall back to
+    that shared step even when target sub-group counts change; if they diverge, reject the load because
+    parameter membership cannot be matched.
+    """
+    if not source_steps:
+        return None
+    if any(isinstance(key, str) for key in source_steps):
+        matched = [(name, source_steps[name]) for name in param_names if source_steps.get(name) is not None]
+        if not matched:
+            return None
+        unique_steps = {int(step) for _, step in matched}
+        if len(unique_steps) > 1:
+            details = ", ".join(f"{name}={int(step)}" for name, step in matched)
+            raise ValueError("Cannot restore universal checkpoint: parameters sharing one optimizer step counter have "
+                             f"different saved steps ({details}). Keep them in separate optimizer parameter groups or "
+                             "sub-groups so each retains its own step counter.")
+        return matched[0][1]
+    unique_steps = {int(step) for step in source_steps.values()}
+    if len(unique_steps) > 1:
+        raise ValueError("Cannot restore legacy ZeRO-3 universal checkpoint without zero3_sub_group_params when saved "
+                         f"sub-groups have different optimizer steps ({sorted(unique_steps)}).")
+    return next(iter(source_steps.values()))
+
+
+def universal_groups_without_moments(checkpoint_dir, group_param_names, source_steps):
+    """The indices of the groups in ``group_param_names`` whose parameters have no saved Adam moments.
+
+    ZeRO creates Adam state on the first step, so ds_to_universal writes only fp32.pt for a checkpoint saved
+    before it. A group with moments for some parameters but not others, a parameter with only one of the two
+    moments, or a group with no moments even though the checkpoint records prior optimizer steps for it,
+    cannot be restored. Every rank checks every group, so all ranks reject a damaged checkpoint together.
+    """
+    from deepspeed.runtime.zero.utils import ZeRORuntimeException
+    missing = set()
+    for group_id, param_names in enumerate(group_param_names):
+        saved = []
+        for param_name in param_names:
+            param_dir = os.path.join(checkpoint_dir, param_name)
+            has_exp_avg = os.path.isfile(os.path.join(param_dir, "exp_avg.pt"))
+            has_exp_avg_sq = os.path.isfile(os.path.join(param_dir, "exp_avg_sq.pt"))
+            if has_exp_avg != has_exp_avg_sq:
+                raise ZeRORuntimeException(
+                    f"{param_dir} has only one of the Adam moments exp_avg.pt and exp_avg_sq.pt")
+            saved.append(has_exp_avg)
+        if saved and not any(saved):
+            # A ZeRO-1/2 source keeps its steps in per-parameter step.pt files, read only for these groups.
+            steps = source_steps or load_universal_optimizer_step({}, checkpoint_dir, param_names)
+            saved_step = resolve_universal_optimizer_step(steps, param_names)
+            if saved_step is not None and int(saved_step) > 0:
+                raise ZeRORuntimeException(
+                    f"The universal checkpoint in {checkpoint_dir} records optimizer step {int(saved_step)} for "
+                    f"{param_names}, but their Adam moments exp_avg.pt and exp_avg_sq.pt are missing.")
+            missing.add(group_id)
+        elif not all(saved):
+            raise ZeRORuntimeException(f"The universal checkpoint in {checkpoint_dir} has Adam moments for only "
+                                       f"some parameters of the optimizer group holding {param_names}.")
+    return missing
+
+
+def _same_group_settings(group, other):
+    keys = set(group) - {'params'}
+    if keys != set(other) - {'params'}:
+        return False
+    for key in keys:
+        value, other_value = group[key], other[key]
+        if torch.is_tensor(value) or torch.is_tensor(other_value):
+            if not (torch.is_tensor(value) and torch.is_tensor(other_value) and torch.equal(value, other_value)):
+                return False
+        elif value != other_value:
+            return False
+    return True
+
+
+def match_universal_param_groups(target_group_param_names, saved_param_groups, optim_sd, checkpoint_dir):
+    """Pair each target optimizer parameter group with its saved settings from ``optim_sd``.
+
+    Returns the matched saved groups and, for each target group, the index of the saved group it took its
+    settings from.
+
+    When the checkpoint records which parameter names each saved group holds (``PARAM_GROUP_PARAM_NAMES`` from a
+    ZeRO-1/2 source, ``ZERO3_SUB_GROUP_PARAMS`` from a ZeRO-3 source), groups are matched by parameter membership
+    rather than position so reordered groups keep their own hyperparameters (lr, weight_decay, ...) alongside their
+    step counters. A ZeRO-1/2 pipeline source saves the groups of every stage, so a target group may take its
+    parameters from several saved groups, which must then agree on their settings. Checkpoints without such a
+    record fall back to positional pairing.
+    """
+    saved_group_names = optim_sd.get(PARAM_GROUP_PARAM_NAMES)
+    sub_group_params = optim_sd.get(ZERO3_SUB_GROUP_PARAMS)
+    if saved_group_names is None and sub_group_params:
+        saved_group_names = []
+        for saved_group in saved_param_groups:
+            names = []
+            for sg_id in saved_group.get('params', ()):
+                names.extend(sub_group_params.get(sg_id, ()))
+            saved_group_names.append(names)
+    if saved_group_names is None:
+        if len(saved_param_groups) != len(target_group_param_names):
+            raise ValueError(f"The universal checkpoint in {checkpoint_dir} has {len(saved_param_groups)} optimizer "
+                             f"parameter groups, but this optimizer has {len(target_group_param_names)}.")
+        return list(saved_param_groups), list(range(len(saved_param_groups)))
+
+    saved_group_names = [set(names) for names in saved_group_names]
+    matched = [None] * len(target_group_param_names)
+    matched_indices = [None] * len(target_group_param_names)
+    used_saved = set()
+    for target_idx, target_names in enumerate(target_group_param_names):
+        if not target_names:
+            continue
+        candidates = [
+            saved_idx for saved_idx, saved_names in enumerate(saved_group_names) if target_names & saved_names
+        ]
+        covered = set().union(*(saved_group_names[saved_idx] for saved_idx in candidates))
+        if not target_names <= covered:
+            raise ValueError(f"Target optimizer parameter group {target_idx} in {checkpoint_dir} holds parameters "
+                             f"{sorted(target_names - covered)} that no saved optimizer parameter group holds.")
+        if any(saved_idx in used_saved for saved_idx in candidates):
+            raise ValueError(f"Several target optimizer parameter groups in {checkpoint_dir} match one saved "
+                             "parameter group.")
+        first_group = saved_param_groups[candidates[0]]
+        if not all(_same_group_settings(first_group, saved_param_groups[saved_idx]) for saved_idx in candidates[1:]):
+            raise ValueError(f"Target optimizer parameter group {target_idx} in {checkpoint_dir} holds parameters "
+                             "of saved optimizer parameter groups with different settings.")
+        matched[target_idx] = saved_param_groups[candidates[0]]
+        matched_indices[target_idx] = candidates[0]
+        used_saved.update(candidates)
+
+    remaining = iter(saved_idx for saved_idx in range(len(saved_param_groups)) if saved_idx not in used_saved)
+    for target_idx, group in enumerate(matched):
+        if group is None:
+            matched_indices[target_idx] = next(remaining)
+            matched[target_idx] = saved_param_groups[matched_indices[target_idx]]
+
+    return matched, matched_indices
+
+
+# The entries of PyTorch's learning-rate schedulers that hold one value per optimizer parameter group. Other
+# lists in a scheduler's state, such as OneCycleLR's phases, are not per group.
+SCHEDULER_PER_GROUP_KEYS = ("base_lrs", "_last_lr", "lr_lambdas", "max_lrs", "min_lrs", "base_momentums",
+                            "max_momentums")
+
+
+def _same_scheduler_value(value, other):
+    if torch.is_tensor(value) or torch.is_tensor(other):
+        return (torch.is_tensor(value) and torch.is_tensor(other) and value.dtype == other.dtype
+                and torch.equal(value, other))
+    if isinstance(value, (list, tuple)):
+        return (type(value) is type(other) and len(value) == len(other)
+                and all(_same_scheduler_value(v, o) for v, o in zip(value, other)))
+    if isinstance(value, dict):
+        return (isinstance(other, dict) and value.keys() == other.keys()
+                and all(_same_scheduler_value(value[k], other[k]) for k in value))
+    return value == other
+
+
+def merge_scheduler_states(stage_states):
+    """One learning-rate scheduler state for the parameter groups of every pipeline stage, in stage order.
+
+    Each stage's scheduler holds per-group entries for its own optimizer's groups only; the saved optimizer
+    groups list every stage's in this same order. Non-per-group entries must agree across stages.
+    """
+    if not stage_states or any(not isinstance(state, dict) for state in stage_states):
+        raise ValueError("Each pipeline stage's lr_scheduler state must be a dictionary; "
+                         "load the checkpoint with load_lr_scheduler_states=False.")
+    expected_keys = set(stage_states[0].keys())
+    if any(set(state.keys()) != expected_keys for state in stage_states[1:]):
+        raise ValueError("Pipeline stages saved incompatible lr_scheduler states; "
+                         "load the checkpoint with load_lr_scheduler_states=False.")
+    merged = dict(stage_states[0])
+    merged_keys = set()
+    # SequentialLR and ChainedScheduler keep each combined scheduler under _schedulers with its own per-group entries.
+    if "_schedulers" in expected_keys:
+        if any(not isinstance(state["_schedulers"], (list, tuple)) for state in stage_states):
+            raise ValueError("Pipeline stages saved incompatible combined lr_scheduler states; "
+                             "load the checkpoint with load_lr_scheduler_states=False.")
+        if len({len(state["_schedulers"]) for state in stage_states}) != 1:
+            raise ValueError("Pipeline stages saved different numbers of combined lr_schedulers; "
+                             "load the checkpoint with load_lr_scheduler_states=False.")
+        merged["_schedulers"] = type(merged["_schedulers"])(
+            merge_scheduler_states([state["_schedulers"][idx] for state in stage_states])
+            for idx in range(len(merged["_schedulers"])))
+        merged_keys.add("_schedulers")
+    for key in SCHEDULER_PER_GROUP_KEYS:
+        if not any(isinstance(state.get(key), (list, tuple)) for state in stage_states):
+            continue
+        if any(not isinstance(state.get(key), (list, tuple)) for state in stage_states):
+            raise ValueError(f"Pipeline stages disagree on per-group lr_scheduler entry {key!r}; "
+                             "load the checkpoint with load_lr_scheduler_states=False.")
+        merged[key] = type(merged[key])(value for state in stage_states for value in state[key])
+        merged_keys.add(key)
+    for key in sorted(expected_keys - merged_keys):
+        if not all(_same_scheduler_value(merged[key], state[key]) for state in stage_states[1:]):
+            raise ValueError(f"Pipeline stages disagree on lr_scheduler entry {key!r}; "
+                             "load the checkpoint with load_lr_scheduler_states=False.")
+    return merged
+
+
+def _check_scheduler_group_entry(key, value, saved_group_count):
+    if len(value) != saved_group_count:
+        raise ValueError(f"The learning-rate scheduler state holds {len(value)} values of {key} for "
+                         f"{saved_group_count} saved optimizer parameter groups, so they cannot be matched to "
+                         "this optimizer's groups; load the checkpoint with load_lr_scheduler_states=False.")
+
+
+def _validate_scheduler_group_counts(state, saved_group_count):
+    """Ensure every known per-group entry in ``state`` and its combined schedulers matches ``saved_group_count``."""
+    if not isinstance(state, dict):
+        return
+    if isinstance(state.get("_schedulers"), (list, tuple)):
+        for child in state["_schedulers"]:
+            _validate_scheduler_group_counts(child, saved_group_count)
+    for key in SCHEDULER_PER_GROUP_KEYS:
+        value = state.get(key)
+        if isinstance(value, (list, tuple)):
+            _check_scheduler_group_entry(key, value, saved_group_count)
+
+
+def reorder_universal_scheduler_state(state, group_order, saved_group_count):
+    """The source's learning-rate scheduler ``state`` with its per-group entries in this optimizer's groups.
+
+    A universal load matches optimizer parameter groups by parameter name, so this optimizer may list them in
+    another order than the source did, or take several saved groups into one; ``group_order[i]`` is the saved
+    group of target group ``i``, out of ``saved_group_count``.
+    """
+    if not isinstance(state, dict):
+        return state
+    reordered = dict(state)
+    # SequentialLR and ChainedScheduler keep each scheduler they combine, with its own per-group entries.
+    if isinstance(state.get("_schedulers"), (list, tuple)):
+        reordered["_schedulers"] = type(state["_schedulers"])(
+            reorder_universal_scheduler_state(child, group_order, saved_group_count) for child in state["_schedulers"])
+    for key in SCHEDULER_PER_GROUP_KEYS:
+        value = state.get(key)
+        if not isinstance(value, (list, tuple)):
+            continue
+        _check_scheduler_group_entry(key, value, saved_group_count)
+        reordered[key] = type(value)(value[saved_idx] for saved_idx in group_order)
+    return reordered
+
+
+def _known_scheduler(scheduler):
+    """Whether ``scheduler`` and any it combines are PyTorch's or DeepSpeed's, whose per-group state is known."""
+    module = type(scheduler).__module__
+    if not (module.startswith("torch.optim.lr_scheduler") or module == "deepspeed.runtime.lr_schedules"):
+        return False
+    return all(_known_scheduler(child) for child in getattr(scheduler, "_schedulers", ()))
+
+
+def restore_universal_scheduler_order(scheduler, group_order, saved_group_count):
+    """Put ``scheduler``'s per-group state, restored by position, in the order of the matched optimizer groups.
+
+    A universal load matches optimizer parameter groups by parameter name; ``group_order[i]`` is the saved group
+    of target group ``i``, out of ``saved_group_count``. Nothing changes when the groups kept their order, except
+    checking known schedulers for stale per-group entry counts. Otherwise only schedulers whose per-group state is
+    known can follow; any other would silently keep the source's order.
+    """
+    if list(group_order) == list(range(saved_group_count)):
+        if _known_scheduler(scheduler):
+            _validate_scheduler_group_counts(scheduler.state_dict(), saved_group_count)
+        return
+    if not _known_scheduler(scheduler):
+        raise ValueError(f"The optimizer parameter groups were matched to the checkpoint's in another order, which "
+                         f"the state of {type(scheduler).__name__} cannot follow; load the checkpoint with "
+                         "load_lr_scheduler_states=False, or keep the source's group order.")
+    scheduler.load_state_dict(reorder_universal_scheduler_state(scheduler.state_dict(), group_order,
+                                                                saved_group_count))
+
+
 def load_hp_checkpoint_state(self, folder, tp_rank, tp_world_size, ep_rank=0, ep_size=1, load_optimizer_states=True):
     hp_mapping = self._hp_mapping
     if load_optimizer_states:
@@ -266,6 +604,8 @@ def load_hp_checkpoint_state(self, folder, tp_rank, tp_world_size, ep_rank=0, ep
             step = ckpt_dict
             continue
 
+        if torch.is_tensor(ckpt_dict):
+            ckpt_dict = {PARAM: _shape_flat_universal_state(self, ckpt_dict, ckpt_file)}
         full_hp_param = ckpt_dict[PARAM]
 
         # EP-aware slicing for expert parameters saved in universal format.
@@ -369,6 +709,9 @@ def load_hp_checkpoint_state(self, folder, tp_rank, tp_world_size, ep_rank=0, ep
                 sub_params = full_hp_param.chunk(n_sub_params, dim=chunk_dim)
                 sub_params_tp_slice = [p.chunk(tp_world_size, dim=chunk_dim)[tp_rank] for p in sub_params]
                 tp_hp_slice = torch.cat(sub_params_tp_slice, dim=chunk_dim)
+            elif tp_world_size == 1:
+                # chunk rejects a 0-D tensor, such as a scalar parameter.
+                tp_hp_slice = full_hp_param
             else:
                 # this performs the opposite of cat when merging TP slices
                 tp_hp_slice = full_hp_param.chunk(tp_world_size, chunk_dim)[tp_rank]
