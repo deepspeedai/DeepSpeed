@@ -46,15 +46,39 @@ def _check_loadable(path):
 
 
 class FastTorchReader:
-    """``torch.load`` with the tensor bytes read by DeepNVMe: ``FastTorchReader(...).load(path, ...)`` returns what
-    ``torch.load(path, ...)`` returns. It is the torch-specific face of ``FastFileReader``, which does the reading and
-    owns the DeepNVMe handles and page-locked buffers, and exposes nothing else of it.
+    """``torch.load`` with the tensor bytes read by DeepNVMe.
 
-    ``reader`` is a ``FastFileReader`` to read with, shared with other users of it (``FastFileWriter.save`` with
-    ``mapped_source``, for example, but not at the same time: they share its handles), which ``close`` then leaves
-    open; without it, a ``FastFileReader(**kwargs)`` made by this object and closed by ``close``. ``kwargs`` are the
-    arguments of ``FastFileReader`` (``par``, ``window_bytes``, ``double_buffer``, ``direct_min_bytes``, ...); passing
-    them together with ``reader`` is an error."""
+    ``FastTorchReader(...).load(path, ...)`` returns what ``torch.load(path, ...)`` returns. This is the torch-specific
+    face of ``FastFileReader``, which does the reading and owns the DeepNVMe handles and the page-locked buffers;
+    ``FastTorchReader`` exposes only ``load`` and ``close`` (it is also a context manager, which closes it).
+
+    Args:
+        reader: A ``FastFileReader`` to read with. It can be shared with other users, such as ``FastFileWriter.save``
+            with ``mapped_source``, but not at the same time: they share its handles. ``close`` leaves it open.
+            Without it, this object makes a ``FastFileReader`` from ``**kwargs`` and ``close`` closes it. Keyword-only,
+            and an error together with ``**kwargs``.
+        **kwargs: The arguments of ``FastFileReader``:
+
+            - ``par`` (int, default 4): intra-op parallelism of the DeepNVMe handles. Reads are aligned to
+              ``4096 * par`` bytes.
+            - ``block_size`` (int, default 1 MiB): the size of each I/O request.
+            - ``queue_depth`` (int, default 128): the requests in flight per handle.
+            - ``window_bytes`` (int, default 512 MiB): the page-locked memory that the reads of storages not read
+              directly (those on an accelerator, and small host ones) go through. It is allocated by the first
+              ``load`` and never grown, and rounded down to whole windows of a multiple of ``4096 * par`` bytes. It
+              must hold two such windows of at least ``2 * 4096 * par`` bytes (one with ``double_buffer=False``), or
+              the constructor raises ``ValueError``.
+            - ``double_buffer`` (bool, default True): split ``window_bytes`` into two windows, so that the next one
+              is read while the previous one is copied to its destinations. With False, reads and copies take turns.
+            - ``direct_min_bytes`` (int, default 16 MiB): host storages of at least this many bytes are read straight
+              into their memory instead of through the windows. 0 turns this off. Such storages cannot be resized
+              (``resize_`` raises).
+            - ``direct_par`` (int, default 16): intra-op parallelism of the handles of those direct reads, which is
+              how many threads fault in the memory at once.
+
+    Raises:
+        TypeError: ``reader`` is given together with ``kwargs``.
+        ValueError: ``window_bytes`` is too small for ``par``."""
 
     def __init__(self, *, reader=None, **kwargs):
         if reader is not None and kwargs:
@@ -64,24 +88,43 @@ class FastTorchReader:
 
     def load(self, path, map_location=None, pickle_module=None, *, weights_only=None, **pickle_load_args):
         """``torch.load(path, map_location, pickle_module, weights_only=weights_only, **pickle_load_args)`` with the
-        tensor bytes read by DeepNVMe. ``path`` is the name of a file on Linux (a ``str`` or ``os.PathLike``).
+        tensor bytes read by DeepNVMe.
 
-        ``torch.load`` runs with ``mmap=True``, so it builds the object and finds each storage in the file without
-        reading its bytes. Its ``map_location`` hook hands every storage an uninitialized storage of the same size on
-        the destination device, and records where in the file the data is (from the address of the mapped storage). After
-        ``torch.load`` returns, the bytes are read with O_DIRECT reads (see ``FastFileReader.batch``): storages in
-        host memory of at least ``direct_min_bytes`` straight into their memory, all others through the reader's
-        page-locked windows, with ``double_buffer`` one window ahead of the copies into the destination storages (host
-        memcpy, or an asynchronous copy to an accelerator, complete when ``load`` returns). Tensor data is therefore not
-        valid while unpickling: with ``weights_only=False``, a ``__setstate__`` that reads tensor values sees
-        uninitialized memory. Storages read directly cannot be resized (``resize_`` raises).
+        Args:
+            path: The name of the checkpoint, a file on Linux (a ``str`` or ``os.PathLike``) in the zipfile format that
+                ``torch.save`` writes, on a file system that supports O_DIRECT.
+            map_location: ``None`` (each storage returns to the device it was saved from), a device string, or a
+                ``torch.device`` (every storage goes there). Callables, dicts and the like, which ``torch.load``
+                accepts, raise ``TypeError``.
+            pickle_module: The module that unpickles the checkpoint, as in ``torch.load``. Default: torch's.
+            weights_only: As in ``torch.load``. ``None`` is torch's default, including its
+                ``TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD`` override.
+            **pickle_load_args: Passed to ``torch.load`` as they are (``encoding``, ``errors``, ...). ``mmap`` is not
+                among them: ``load`` always sets it.
 
-        ``map_location`` can be None (each storage returns to the device it was saved from), a device string, or a
-        ``torch.device``. There is no fallback to ``torch.load``: ``load`` raises, before reading anything, for any other
-        ``map_location``, a ``path`` that is not a file name, a legacy-format file, a file whose byte order is not this
-        machine's, a file system without O_DIRECT, and torch older than 2.9. It also raises for tensors that torch
-        cannot rebuild with a ``map_location`` hook (wrapper subclasses, numpy-backed device tensors), and for every
-        error that ``torch.load`` or a DeepNVMe read raises."""
+        Returns:
+            What ``torch.load`` returns, with the same views, shared storages and dtypes.
+
+        Raises:
+            TypeError: ``map_location`` or ``path`` is of a type that ``load`` does not support.
+            RuntimeError: torch is older than 2.9, or a storage is not a mapping of the file, or a DeepNVMe read
+                failed.
+            ValueError: ``path`` is a legacy-format (not zipfile) checkpoint.
+            NotImplementedError: the checkpoint's byte order is not this machine's.
+            OSError: the file system of ``path`` does not support O_DIRECT.
+
+            All of these except a failed read are raised before anything is read, and there is no fallback to
+            ``torch.load``. ``load`` also raises what ``torch.load`` raises, for a missing file, an unsafe global with
+            ``weights_only=True``, and tensors that torch cannot rebuild with a ``map_location`` hook (wrapper
+            subclasses, numpy-backed device tensors), and ``MemoryError`` or ``torch.OutOfMemoryError`` for an
+            allocation that fails. After a failed read, ``load`` has waited for the reads and copies already queued.
+
+        How it works: ``torch.load`` runs with ``mmap=True``, so it builds the object and finds each storage in the
+        file without reading its bytes. Its ``map_location`` hook hands every storage an uninitialized storage of the
+        same size on the destination device and records where in the file the data is. After ``torch.load`` returns,
+        the bytes are read (see ``FastFileReader.batch``) and every copy to a destination has completed. Tensor data
+        is therefore not valid while unpickling: with ``weights_only=False``, a ``__setstate__`` that reads tensor
+        values sees uninitialized memory."""
         device = _load_device(map_location)
         _check_loadable(path)
         path = os.fspath(path)
