@@ -259,7 +259,7 @@ def _autotp_layout_map(name, param, tp_world_size):
     return ParamAffineMap.from_dict(meta['affine_map'])
 
 
-def autotp_storage_affine_maps(model, optimizer_states=False, tp_group=None):
+def autotp_storage_affine_maps(model, optimizer_states=False, tp_group=None, dp_group=None):
     """Describe what every process stores of each parameter of an AutoTP ``model`` under ZeRO.
 
     Returns ``{name: map}`` over ``model.named_parameters()``. Each map nests the parameter's
@@ -271,16 +271,34 @@ def autotp_storage_affine_maps(model, optimizer_states=False, tp_group=None):
     over the tensor-parallel group, unless it kept the partition over the whole world that
     ``zero.Init`` gave it, which describes it on its own. The experts of an AutoEP layer are
     described by its ``expert_storage_affine_maps``; their optimizer states are not supported.
+    Without ``optimizer_states``, a given ``dp_group`` is the group the non-expert parameters outside ZeRO-3
+    are replicated over.
 
     Collective: the tensor-parallel ranks exchange their shards' storage maps in one all-gather
     over ``tp_group`` (the AutoTP group by default), and every rank must call this with the same
     model. A rank's storage of a layout piece that is dense in its shard is at most
     ``2 * ndim - 1`` boxes; any other layout piece keeps one piece per row.
     """
+    from deepspeed.utils import groups
+    tp_world_size = None
     if tp_group is None:
-        from deepspeed.utils import groups
+        # What the engine recorded on the model it wrapped, which may be a submodule of ``model``.
+        for module in model.modules():
+            tp_group = groups.get_module_handle(module, '_ds_autotp_group')
+            if tp_group is not None:
+                break
+            if module.__dict__.get('_ds_autotp_tp_world_size') == 1:
+                tp_world_size = 1
+                break
+    if tp_group is None and tp_world_size is None:
+        # The group the layers were sharded over, which an engine with groups of its own does not publish.
+        from deepspeed.module_inject.layers import TensorParallel_Layer
+        tp_group = next((module.mp_group for module in model.modules()
+                         if isinstance(module, TensorParallel_Layer) and module.mp_group is not None), None)
+    if tp_group is None and tp_world_size is None:
         tp_group = groups.get_tensor_model_parallel_group()
-    tp_world_size = dist.get_world_size(group=tp_group)
+    if tp_world_size is None:
+        tp_world_size = dist.get_world_size(group=tp_group)
 
     # Some AutoTP layers publish their metadata only when asked.
     for module in model.modules():
@@ -319,10 +337,31 @@ def autotp_storage_affine_maps(model, optimizer_states=False, tp_group=None):
         if optimizer_states:
             storage_maps = zero_optimizer_storage_affine_maps(params)
         else:
-            storage_maps = [zero_param_storage_affine_map(param) for param in params]
+            default_dp_group = dp_group
+            if default_dp_group is None:
+                # The attribute may live on a submodule when the model is wrapped (e.g.,
+                # Sequential(inner_module)); search before falling back to globals.
+                for module in model.modules():
+                    default_dp_group = groups.get_module_handle(module, '_ds_autotp_dp_group')
+                    if default_dp_group is not None:
+                        break
+            if default_dp_group is None and tp_group is None and tp_world_size == 1:
+                # The model of a plain data parallel engine, which replicates it over every rank.
+                default_dp_group = dist.get_world_group()
+            from deepspeed.moe.utils import is_moe_param
+            storage_maps = []
+            for param in params:
+                replica_group = getattr(param, '_dp_group', None) or default_dp_group
+                if dp_group is not None and not is_moe_param(param):
+                    # The caller's group, rather than one an earlier engine's optimizer recorded on the parameter.
+                    replica_group = dp_group
+                storage_maps.append(zero_param_storage_affine_map(param, replica_group=replica_group))
         local = [None if storage_map is None else storage_map.to_dict() for storage_map in storage_maps]
-    gathered = [None] * tp_world_size
-    dist.all_gather_object(gathered, local, group=tp_group)
+    if tp_group is None:
+        gathered = [local]
+    else:
+        gathered = [None] * tp_world_size
+        dist.all_gather_object(gathered, local, group=tp_group)
     if local_error is not None:
         raise local_error
     for tp_rank, rank_maps in enumerate(gathered):
