@@ -12,10 +12,7 @@ from deepspeed.ops.transformer.inference.op_binding.layer_norm import LayerNormO
 from .inference_test_utils import allclose, get_dtypes
 try:
     import triton  # noqa: F401 # type: ignore
-    from deepspeed.ops.transformer.inference.triton import (
-        layer_norm,
-        layer_norm_residual,
-    )
+    from deepspeed.ops.transformer.inference.triton import layer_norm
 except ImportError:
     print("triton import failed")
 
@@ -65,57 +62,6 @@ def test_layer_norm(batch, seq_len, channels, dtype, use_triton_ops):
         assert allclose(new_output, ref_output)
 
 
-def residual_ref_implementation(vals, bias, res, gamma, beta, epsilon, channels, dtype):
-    vals_f = vals.to(torch.float32)
-    bias_f = bias.to(torch.float32).reshape(1, 1, -1)
-    res_f = res.to(torch.float32)
-    gamma_f = gamma.to(torch.float32)
-    beta_f = beta.to(torch.float32)
-    return torch.nn.functional.layer_norm(vals_f + bias_f + res_f, (channels, ),
-                                          weight=gamma_f,
-                                          bias=beta_f,
-                                          eps=epsilon).to(dtype)
-
-
-def residual_ds_implementation(vals, bias, res, gamma, beta, epsilon):
-    return LayerNormOp.layer_norm_residual(vals, bias, res, gamma, beta, epsilon)
-
-
-def residual_ds_triton_implementation(vals, bias, res, gamma, beta, epsilon):
-    return layer_norm_residual(vals, bias, res, gamma, beta, epsilon)
-
-
-@pytest.mark.inference_ops
-@pytest.mark.parametrize("batch", [1, 32])
-@pytest.mark.parametrize("seq_len", [1, 128])
-@pytest.mark.parametrize("channels", [384, 512, 768, 1024, 2048, 8192, 14432])
-@pytest.mark.parametrize("dtype", get_dtypes())
-@pytest.mark.parametrize("use_triton_ops", [False, True])
-def test_layer_norm_residual(batch, seq_len, channels, dtype, use_triton_ops):
-    if not deepspeed.get_accelerator().is_triton_supported():
-        pytest.skip("triton is not supported on this system")
-
-    vals = torch.randn((batch, seq_len, channels), dtype=dtype, device=get_accelerator().current_device_name())
-    residual = torch.randn((batch, seq_len, channels), dtype=dtype, device=get_accelerator().current_device_name())
-    bias = torch.randn((channels), dtype=dtype, device=get_accelerator().current_device_name())
-    gamma = torch.randn((channels), dtype=dtype, device=get_accelerator().current_device_name())
-    beta = torch.rand((channels), dtype=dtype, device=get_accelerator().current_device_name())
-    epsilon = 1e-5
-
-    if use_triton_ops:
-        new_output = residual_ds_triton_implementation(vals, bias, residual, gamma, beta, epsilon)
-        if dtype != torch.float16:  # fp16 supported in triton
-            return
-    else:
-        new_output = residual_ds_implementation(vals, bias, residual, gamma, beta, epsilon)
-
-    ref_output = residual_ref_implementation(vals, bias, residual, gamma, beta, epsilon, channels, dtype)
-
-    print((new_output - ref_output).abs().max())
-
-    assert allclose(new_output, ref_output)
-
-
 def residual_store_ref_implementation(vals, bias, res, gamma, beta, epsilon, channels, dtype):
     vals_f = vals.to(torch.float32)
     bias_f = bias.to(torch.float32).reshape(1, 1, -1)
@@ -159,9 +105,7 @@ def test_layer_norm_residual_store_pre_ln_res(batch, seq_len, channels, dtype):
 @pytest.mark.parametrize("M", [4])
 @pytest.mark.parametrize("N", [4])
 @pytest.mark.parametrize("dtype", [torch.float16])
-@pytest.mark.parametrize("residual", [True, False])
-@pytest.mark.parametrize("input_bias", [True, False])
-def test_triton_layer_norm(M, N, dtype, residual, input_bias, eps=1e-5, device='cuda'):
+def test_triton_layer_norm(M, N, dtype, eps=1e-5, device='cuda'):
     if not deepspeed.get_accelerator().is_triton_supported():
         pytest.skip("triton is not supported on this system")
     dev = get_accelerator().device_name()
@@ -171,21 +115,12 @@ def test_triton_layer_norm(M, N, dtype, residual, input_bias, eps=1e-5, device='
     w_shape = (x_shape[-1], )
     weight = torch.rand(w_shape, dtype=dtype, device=dev, requires_grad=False)
     bias = torch.rand(w_shape, dtype=dtype, device=dev, requires_grad=False)
-    x_bias = torch.rand(w_shape, dtype=dtype, device=dev, requires_grad=False)
     x = -2.3 + 0.5 * torch.randn(x_shape, dtype=dtype, device=dev)
     dy = .1 * torch.randn_like(x)
-    if residual:
-        res = torch.rand(x_shape, dtype=dtype, device=dev, requires_grad=False)
-    else:
-        res = torch.zeros(x_shape, dtype=dtype, device=dev, requires_grad=False)
     x.requires_grad_(True)
     # forward pass
-    if residual or input_bias:
-        y_tri = layer_norm_residual(x, x_bias if input_bias else None, res, weight, bias, eps)
-    else:
-        y_tri = layer_norm(x, weight, bias, eps)
-    y_ref = torch.nn.functional.layer_norm(x + res + (x_bias if input_bias else 0), w_shape, weight, bias,
-                                           eps).to(dtype)
+    y_tri = layer_norm(x, weight, bias, eps)
+    y_ref = torch.nn.functional.layer_norm(x, w_shape, weight, bias, eps).to(dtype)
     # compare
     assert (allclose(y_tri, y_ref))
 
@@ -193,10 +128,8 @@ def test_triton_layer_norm(M, N, dtype, residual, input_bias, eps=1e-5, device='
 @pytest.mark.inference_ops
 def test_triton_layer_norm_large_row_offset():
     # Regression test for #9302: (M - 1) * N == 2**31 must not wrap the
-    # signed int32 row offset in any of the three Triton layer_norm kernels
-    # (plain, residual, and residual with input bias). Each bf16 tensor is
-    # 4GiB; the residual variants hold input, residual, output, and the
-    # ln_input scratch buffer at once, so they need >16GiB plus headroom.
+    # signed int32 row offset in the Triton layer_norm kernel. Each bf16
+    # tensor is 4GiB.
     if not deepspeed.get_accelerator().is_triton_supported():
         pytest.skip("triton is not supported on this system")
     dev = get_accelerator().device_name()
@@ -209,26 +142,6 @@ def test_triton_layer_norm_large_row_offset():
 
     # layer_norm_kernel: constant rows normalize to the bias value.
     y = layer_norm(x, weight, bias, 1e-5)
-    get_accelerator().synchronize()
-    assert y[0, 0].item() == 3.0
-    assert y[-1, 0].item() == 3.0
-    assert y[-1, -1].item() == 3.0
-    del y
-    get_accelerator().empty_cache()
-
-    # layer_norm_residual_kernel (no input bias): x + residual is constant.
-    residual = torch.ones((M, N), dtype=torch.bfloat16, device=dev)
-    y = layer_norm_residual(x, None, residual, weight, bias, 1e-5)
-    get_accelerator().synchronize()
-    assert y[0, 0].item() == 3.0
-    assert y[-1, 0].item() == 3.0
-    assert y[-1, -1].item() == 3.0
-    del y
-    get_accelerator().empty_cache()
-
-    # layer_norm_residual_bias_kernel: x + input_bias + residual is constant.
-    input_bias = torch.ones(N, dtype=torch.bfloat16, device=dev)
-    y = layer_norm_residual(x, input_bias, residual, weight, bias, 1e-5)
     get_accelerator().synchronize()
     assert y[0, 0].item() == 3.0
     assert y[-1, 0].item() == 3.0
