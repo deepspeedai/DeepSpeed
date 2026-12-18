@@ -361,7 +361,8 @@ no ``ds_config`` field for the backend.
 The ``torch`` backend page-locks host memory for **accelerator DMA**
 (``cudaHostRegister`` / device-specific pin). The ``native`` backend
 page-locks via ``posix_memalign`` + ``mlock`` for AIO/GDS (DeepNVMe can
-skip bounce buffers) and does **not** register the allocation with CUDA/XPU,
+skip bounce buffers, as it also does for pageable CPU buffers that are
+contiguous and aligned) and does **not** register the allocation with CUDA/XPU,
 so async GPU copies to native-pinned tensors can still block. Both are
 counted by ``track_pinned_memory`` when pages are actually locked. Differences:
 

@@ -146,7 +146,7 @@ True
 1073741824
 ```
 
-You can also allocate page-locked host tensors directly through the standalone `pin_memory` operator, which pins CPU memory (`posix_memalign` + `mlock`). This is useful on CPU-only hosts or when you want a pinned buffer without starting an I/O handle. Buffers allocated this way are recognized by DeepNVMe I/O handles (they share one process-wide pin manager), so DeepNVMe can still skip bounce buffers for them.
+You can also allocate page-locked host tensors directly through the standalone `pin_memory` operator, which pins CPU memory (`posix_memalign` + `mlock`). This is useful on CPU-only hosts or when you want a pinned buffer without starting an I/O handle. Buffers allocated this way are recognized by DeepNVMe I/O handles (they share one process-wide pin manager), so DeepNVMe can still skip bounce buffers for them. Page-locking is not required for that: DeepNVMe also reads into and writes from pageable CPU tensors directly, with no bounce buffer, when they are contiguous and aligned to the file's I/O alignment (4096 bytes always suffices). Page-locked buffers still avoid page faults on first use and the cost of pinning the pages of each request. As with any asynchronous I/O, do not modify, resize or free a buffer between submitting an operation and the `wait()` that completes it.
 
 ```bash
 >>> import torch
