@@ -349,6 +349,30 @@ class AsyncPartitionedParameterSwapper(object):
             self.remove_partition_and_release_buffers([param])
 
     #assign a buffer to a param and return the buffer
+    def ensure_buffer_size(self, numel):
+        if numel <= self.elements_per_buffer:
+            return
+        assert len(self.param_id_to_buffer_id) == 0 and len(self.reserved_buffer_ids) == 0, (
+            f"Cannot resize NVMe swap buffers from {self.elements_per_buffer} to {numel} "
+            "while swap buffers are in use")
+        self.synchronize_writes()
+        self.synchronize_reads()
+        if self.use_gds:
+            self.aio_read_handle.unpin_device_tensor(self.buffers)
+        else:
+            self.aio_read_handle.free_cpu_locked_tensor(self.buffers)
+        self.elements_per_buffer = numel
+        self.aligned_elements_per_buffer = self._io_aligned_numel(self.elements_per_buffer)
+        buffer_device = get_accelerator().device_name() if self.use_gds else "cpu"
+        self.buffers = torch.empty(int(self.aligned_elements_per_buffer * self.param_buffer_count),
+                                   dtype=self.dtype,
+                                   device=buffer_device,
+                                   requires_grad=False)
+        if self.use_gds:
+            self.aio_read_handle.pin_device_tensor(self.buffers)
+        else:
+            self.buffers = self.aio_read_handle.new_cpu_locked_tensor(self.buffers.numel(), self.buffers)
+
     def get_buffer(self, param, numel):
         param_id = param.ds_id
 
