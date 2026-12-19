@@ -97,7 +97,7 @@ def parse_arguments():
     parser.add_argument('--aio_block_size',
                         type=int,
                         default=None,
-                        help='block_size in bytes of the DeepNVMe handles (default: tuned for the converter)')
+                        help=f'DeepNVMe block size in bytes, a multiple of {aio_io.BLOCK} (default: tuned)')
     parser.add_argument('--aio_queue_depth',
                         type=int,
                         default=None,
