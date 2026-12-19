@@ -11,7 +11,7 @@ free rows.
 
 from collections import deque
 from dataclasses import dataclass
-from typing import Hashable
+from typing import Hashable, Optional
 
 
 @dataclass(frozen=True)
@@ -19,6 +19,8 @@ class ContinuousBatchRequest:
     """A request waiting for a slot in a continuous decode batch."""
 
     request_id: Hashable
+    # Tokens the request may generate; None uses the scheduler's max_new_tokens.
+    max_new_tokens: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -49,8 +51,8 @@ class ContinuousBatchUpdate:
 class ContinuousBatchScheduler:
     """FIFO scheduler for bounded, slot-based continuous batching.
 
-    All submitted requests share the scheduler's ``max_new_tokens`` budget;
-    requests may still retire earlier when the model emits EOS.
+    A request generates up to its own ``max_new_tokens``, or the scheduler's when
+    it has none; requests may still retire earlier when the model emits EOS.
     ``schedule`` performs admission/retirement without advancing tokens.
     ``advance`` represents one decode step for every active request and also
     retires requests whose token budget has been consumed. A caller may pass
@@ -82,6 +84,8 @@ class ContinuousBatchScheduler:
             raise TypeError("request must be a ContinuousBatchRequest")
         if request.request_id in self._known_ids:
             raise ValueError(f"duplicate request_id: {request.request_id!r}")
+        if request.max_new_tokens is not None and request.max_new_tokens <= 0:
+            raise ValueError("max_new_tokens must be positive")
         self._known_ids.add(request.request_id)
         self._pending.append(request)
 
@@ -126,7 +130,8 @@ class ContinuousBatchScheduler:
         for request, generated in self._active:
             generated += 1
             self._generated[request.request_id] = generated
-            if generated >= self.max_new_tokens:
+            limit = request.max_new_tokens if request.max_new_tokens is not None else self.max_new_tokens
+            if generated >= limit:
                 finished.add(request.request_id)
             updated.append((request, generated))
         self._active = updated

@@ -14,6 +14,75 @@ Forward Propagation
 -------------------
 .. autofunction:: deepspeed.InferenceEngine.forward
 
+HybridEngine Rollout Configuration
+----------------------------------
+
+``HybridEngineRolloutConfig`` is the hybrid engine's subclass of
+``RolloutConfig``, so it can be passed to ``build_rollout``, which constructs
+the rollout from its ``engine``::
+
+    from deepspeed.runtime.rollout import HybridEngineRolloutConfig, build_rollout
+
+    rollout = build_rollout(HybridEngineRolloutConfig(use_graph_capture=True),
+                            generation_engine=engine,
+                            tokenizer=tokenizer)
+
+``generation_engine`` is the DeepSpeed engine wrapping the model that
+generates. Its earlier name, ``student_engine``, still works and emits a
+``DeprecationWarning``.
+
+``RolloutConfig`` itself carries only ``engine``. Backend settings such as
+``use_graph_capture``, which ``RolloutConfig`` used to hold, are set on the
+backend's config.
+
+HybridEngine Rollout Token Budgets
+----------------------------------
+
+``SamplingConfig.max_new_tokens`` is either one integer for every row or a list
+with one positive integer per prompt row of the request; every sample of a
+prompt shares its row's limit. A multi-turn loop passes each row's remaining
+budget.
+
+Continuous batching retires each row at its own limit and frees its slot. The
+static path decodes the whole batch up to the largest limit, as
+``generate()`` does: a stopping criterion finishes each row at its own limit,
+and the response is cut to it. A row may therefore still be forwarded past its
+limit within the call. Like ``generate()``, the static graph path only warns
+when the padded prompt plus the largest limit passes
+``max_position_embeddings``; continuous batching checks each row's attended
+prompt tokens plus its own limit, since positions come from the attention mask.
+
+HybridEngine Rollout Response Lengths
+-------------------------------------
+
+``RolloutBatch.response_lengths`` counts the tokens each row generated; they
+are the first ``response_lengths[i]`` positions after ``response_start_idx``,
+and ``attention_mask`` is 1 on exactly those. A generated token equal to the
+pad id therefore stays in the response. ``RolloutBatch.finish_reasons`` holds
+each row's ``FinishState``: ``EXIT`` when the row emitted an EOS id, which
+stays in the response, and ``TRUNCATED`` when it reached its ``max_new_tokens``.
+The EOS ids are the tokenizer's and those in the model's generation config.
+
+HybridEngine Rollout Log-Probabilities
+--------------------------------------
+
+``HybridEngineRolloutConfig(return_log_probs=True)`` records the
+log-probability of every generated token in
+``RolloutBatch.rollout_log_probs``, a ``[rows, response_length]`` float tensor
+aligned with ``input_ids[:, response_start_idx:]``. Positions that hold padding
+are 0. An RL trainer can use these values in its importance ratio without
+running a second forward over the rollout.
+
+The values are taken after the repetition penalty and the temperature, as
+``generate()`` samples from them; greedy decoding scores tokens at temperature
+1. Every generation path records them: ``generate()`` through a logits
+processor, and the graph and continuous paths from the logits they already
+select tokens from. Sampling with log-probabilities requires ``top_p=1`` and
+``top_k<=0``, since a training forward cannot reproduce a truncated
+distribution, and a repetition penalty logs a warning for the same reason. The
+batch-of-one graph step kernel, which picks greedy tokens inside the graph, is
+not used while log-probabilities are recorded.
+
 HybridEngine Rollout Profiling
 ------------------------------
 
