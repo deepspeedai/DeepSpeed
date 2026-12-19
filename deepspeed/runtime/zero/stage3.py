@@ -2710,9 +2710,12 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
                 g for g, p in zip(gradients, params)
                 if counts_every_rank or is_model_parallel_parameter(p) or (self.model_parallel_rank == 0)
             ]
-            if all(get_accelerator().on_accelerator(g) for g in grads):
+            compute_device = torch.device(get_accelerator().current_device_name())
+            if all(g.device == compute_device for g in grads):
                 # grads are already on the compute device (the normal ZeRO-3 path): batch the
-                # per-tensor norms, and .to(device) would be a no-op anyway.
+                # per-tensor norms, and .to(device) would be a no-op anyway. Compare the full
+                # device (index included): a cuda:1 tensor must be moved to the compute device
+                # by the streaming branch, as before.
                 grad_norms = per_tensor_norm(grads, norm_type)
             else:
                 # Off-device inputs (e.g. CPU grads from external callers): keep the streaming
