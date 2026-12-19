@@ -8,7 +8,8 @@ The writer copies a gradient into its bucket on the stream that produced the gra
 allocator hint for that copy (``record_stream`` on the copy stream), and the reduction synchronises
 with all of those streams once per bucket instead of doing a cross-stream wait per gradient. The
 accelerator is faked exactly like ``tests/unit/v1/zero/test_overlap_comm_record_stream.py``, so
-these tests need no device.
+these tests need no device. Reflow additionally reads the bucket on its copy stream; its pending
+read event has to be waited for by every producer stream of the next fill.
 """
 
 import collections
@@ -19,6 +20,8 @@ import torch
 
 from deepspeed.runtime.zero import stage3 as zero_stage3
 from deepspeed.runtime.zero.stage3 import DeepSpeedZeroOptimizer_Stage3, IPGBucketZ3
+from deepspeed.runtime.reflow import reflow_stage3 as zero_reflow_stage3
+from deepspeed.runtime.reflow.reflow_stage3 import ReflowOptimizer_Stage3
 
 
 class _FakeEvent:
@@ -107,11 +110,12 @@ class _FakeParam:
 def _build_optimizer(monkeypatch,
                      accelerator,
                      *,
+                     optimizer_cls=DeepSpeedZeroOptimizer_Stage3,
                      contiguous_gradients=True,
                      zenflow=False,
                      bucket_numel=32,
                      reduce_bucket_size=32):
-    optimizer = DeepSpeedZeroOptimizer_Stage3.__new__(DeepSpeedZeroOptimizer_Stage3)
+    optimizer = optimizer_cls.__new__(optimizer_cls)
     optimizer.contiguous_gradients = contiguous_gradients
     optimizer.zenflow = zenflow
     optimizer.reduce_scatter = False
@@ -125,6 +129,14 @@ def _build_optimizer(monkeypatch,
     optimizer.get_param_comm_dtype = lambda param: torch.float32
     optimizer._get_param_partition_group = lambda param: None
     monkeypatch.setattr(zero_stage3, "get_accelerator", lambda: accelerator)
+    return optimizer
+
+
+def _build_reflow_optimizer(monkeypatch, accelerator):
+    optimizer = _build_optimizer(monkeypatch, accelerator, optimizer_cls=ReflowOptimizer_Stage3)
+    monkeypatch.setattr(zero_reflow_stage3, "get_accelerator", lambda: accelerator)
+    optimizer._ipg_read_events = {}
+    optimizer._ipg_read_waited = {}
     return optimizer
 
 
@@ -144,7 +156,7 @@ def _make_reduce_callable(optimizer):
 
 def _add_grad(optimizer, accelerator, stream, param):
     accelerator.current = stream
-    optimizer._DeepSpeedZeroOptimizer_Stage3__add_grad_to_ipg_bucket(param)
+    optimizer._add_grad_to_ipg_bucket(param)
 
 
 def test_add_grad_copies_on_the_producing_stream(monkeypatch):
@@ -335,3 +347,36 @@ def test_no_copy_path_does_not_record_stream(monkeypatch, record_stream_calls):
     # Without the contiguous copy the gradient keeps its own storage and is never released here.
     assert record_stream_calls == []
     assert param.grad.data_ptr() != optimizer.ipg_buckets[torch.float32].buffer.data_ptr()
+
+
+def test_reflow_read_event_waits_for_every_producer_stream(monkeypatch):
+    accelerator = _FakeAccelerator()
+    optimizer = _build_reflow_optimizer(monkeypatch, accelerator)
+    event = _FakeEvent()
+    optimizer._ipg_read_events[torch.float32] = event
+    p0, p1 = _FakeStream("p0"), _FakeStream("p1")
+
+    _add_grad(optimizer, accelerator, p0, _FakeParam(4))
+    _add_grad(optimizer, accelerator, p0, _FakeParam(4))
+    _add_grad(optimizer, accelerator, p1, _FakeParam(4))
+
+    # The pending copy_grad_stream read belongs to the previous fill; every producer stream of
+    # this fill has to wait once, and the event stays live for the remaining producers.
+    assert p0.waited_events == [event]
+    assert p1.waited_events == [event]
+    assert optimizer._ipg_read_events[torch.float32] is event
+
+
+def test_reflow_new_read_event_resets_waited_streams(monkeypatch):
+    accelerator = _FakeAccelerator()
+    optimizer = _build_reflow_optimizer(monkeypatch, accelerator)
+    first, second = _FakeEvent(), _FakeEvent()
+    producer = _FakeStream("p0")
+
+    optimizer._set_ipg_read_event(torch.float32, first)
+    _add_grad(optimizer, accelerator, producer, _FakeParam(4))
+    optimizer._set_ipg_read_event(torch.float32, second)
+    _add_grad(optimizer, accelerator, producer, _FakeParam(4))
+
+    # A new pending read supersedes the old one, so a stream that already waited waits again.
+    assert producer.waited_events == [first, second]
