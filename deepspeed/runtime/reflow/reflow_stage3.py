@@ -74,6 +74,10 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         self._reflow_checkpoint_visits = {}
         self._reflow_modified_gradient_ids = set()
         self._ipg_read_events = {}
+        # Streams that already waited for the pending Reflow read of the IPG buffer. Reflow's
+        # copy_grad_stream is a second reader (besides the base reduction stream); the event stays
+        # live until a new read replaces it, so every writer stream in the next fill can wait once.
+        self._ipg_read_waited = {}
         self._last_state_update_future = None
         self._pending_state_updates_by_subgroup = {}
         self._state_commit_overlaps_forward = False
@@ -395,6 +399,7 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         try:
             super().destroy()
             self._ipg_read_events.clear()
+            self._ipg_read_waited.clear()
         except BaseException:
             # Synchronization may have failed after ZeRO cleared the mapping. Retain ownership for a retry.
             self.ipg_buckets.update(ipg_buckets)
@@ -645,6 +650,24 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
     # ------------------------------------------------------------------ #
     # gradient partitioning
     # ------------------------------------------------------------------ #
+    def _set_ipg_read_event(self, comm_dtype, event):
+        # A new read supersedes the previous event; streams that waited for the old one must wait
+        # for the new one as well.
+        self._ipg_read_events[comm_dtype] = event
+        self._ipg_read_waited.pop(comm_dtype, None)
+
+    def _wait_for_ipg_read(self, comm_dtype, stream):
+        event = self._ipg_read_events.get(comm_dtype)
+        if event is None:
+            return
+        waited = self._ipg_read_waited.get(comm_dtype)
+        if waited is None:
+            waited = set()
+            self._ipg_read_waited[comm_dtype] = waited
+        if stream not in waited:
+            stream.wait_event(event)
+            waited.add(stream)
+
     def _add_grad_to_ipg_bucket(self, param):
         # Only a write into this bucket can overwrite a still-pending copy. Oversized gradients bypass it.
         if self._ipg_read_events:
@@ -653,8 +676,14 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
             if event is not None:
                 bucket = self.ipg_buckets[dtype]
                 if bucket.elements + param.grad.numel() <= self._ipg_bucket_capacity(bucket):
-                    self.reduce_and_partition_stream.wait_event(event)
-                    del self._ipg_read_events[dtype]
+                    # Reflow's _ipg_read_events waits for the copy-stream read of the IPG buffer
+                    # into the pending grad buffer; the base reuse_event waits for the reduce-stream
+                    # read of the same buffer. A different reader each, so both stay.
+                    # The base writer now fills the bucket on the gradient's producing stream, so
+                    # every producing stream of the next fill has to wait for the pending read,
+                    # not only the first writer. Keep the event until a new read replaces it and
+                    # track which streams have already waited.
+                    self._wait_for_ipg_read(dtype, get_accelerator().current_stream())
         super()._add_grad_to_ipg_bucket(param)
 
     @staticmethod
@@ -776,7 +805,7 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
                         copy_event = get_accelerator().Event()
                         copy_event.record(copy_grad_stream)
                         if reads_ipg:
-                            self._ipg_read_events[comm_dtype] = copy_event
+                            self._set_ipg_read_event(comm_dtype, copy_event)
                 # No gradient accumulation: this micro-step is also the boundary, so use the GPU
                 # grad tensor directly for the norm/enqueue below.
                 if is_boundary:
@@ -811,7 +840,7 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
                             copy_event = get_accelerator().Event()
                             copy_event.record(copy_grad_stream)
                             if staging_read_needs_event:
-                                self._ipg_read_events[comm_dtype] = copy_event
+                                self._set_ipg_read_event(comm_dtype, copy_event)
                     if stream_needs_sync:
                         current_stream.wait_event(accum_event)
                         # A temporary allocated on the copy stream must also stay live through the norm read.
@@ -833,7 +862,7 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
                     copy_event = get_accelerator().Event()
                     copy_event.record(copy_grad_stream)
                     if reads_ipg:
-                        self._ipg_read_events[comm_dtype] = copy_event
+                        self._set_ipg_read_event(comm_dtype, copy_event)
                     if accumulate_submit is not None:
                         # Capture values eagerly via default args (avoid late-binding closure bug).
                         def _accumulate_worker(_copy_event=copy_event, _dst_slice=dst_slice, _src_slice=src_slice):
@@ -1795,10 +1824,7 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
             stream = get_accelerator().current_stream()
             if self.reduce_and_partition_stream is not None and self.reduce_and_partition_stream != stream:
                 stream.wait_stream(self.reduce_and_partition_stream)
-            event = self._ipg_read_events.get(comm_dtype)
-            if event is not None:
-                stream.wait_event(event)
-                del self._ipg_read_events[comm_dtype]
+            self._wait_for_ipg_read(comm_dtype, stream)
             break
         else:
             if src.numel() == chunk_elems:
