@@ -653,7 +653,12 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
             if event is not None:
                 bucket = self.ipg_buckets[dtype]
                 if bucket.elements + param.grad.numel() <= self._ipg_bucket_capacity(bucket):
-                    self.reduce_and_partition_stream.wait_event(event)
+                    # Reflow's _ipg_read_events waits for the copy-stream read of the IPG buffer
+                    # into the pending grad buffer; the base reuse_event waits for the reduce-stream
+                    # read of the same buffer. A different reader each, so both stay.
+                    # The base writer now fills the bucket on the gradient's producing stream, so that
+                    # is the stream which has to wait for the pending read of the previous fill.
+                    get_accelerator().current_stream().wait_event(event)
                     del self._ipg_read_events[dtype]
         super()._add_grad_to_ipg_bucket(param)
 
