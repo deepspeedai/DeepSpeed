@@ -31,7 +31,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
         .def("get_single_submit", &deepspeed_aio_handle_t::get_single_submit)
         .def("get_overlap_events", &deepspeed_aio_handle_t::get_overlap_events)
         .def("get_intra_op_parallelism", &deepspeed_aio_handle_t::get_intra_op_parallelism)
-        .def("get_alignment", &deepspeed_aio_handle_t::get_alignment)
+        .def("get_alignment",
+             py::overload_cast<>(&deepspeed_aio_handle_t::get_alignment, py::const_))
+        .def("get_alignment",
+             py::overload_cast<const int>(&deepspeed_aio_handle_t::get_alignment, py::const_),
+             "Alignment of buffer sizes and file offsets that parallel I/O on the O_DIRECT file "
+             "descriptor needs",
+             "fd"_a)
 
         .def("read",
              &deepspeed_aio_handle_t::read,
