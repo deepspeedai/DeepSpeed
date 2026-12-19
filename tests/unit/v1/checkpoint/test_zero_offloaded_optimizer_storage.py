@@ -325,7 +325,7 @@ class TestSuperOffloadRefused(DistributedTest):
 
             # Before the first optimizer step, where the old path claimed the states were not
             # linked yet even though SuperOffload never links them into the state dict at all.
-            with pytest.raises(RuntimeError, match='SuperOffload ZeRO-3'):
+            with pytest.raises(NotImplementedError, match='SuperOffload ZeRO-3'):
                 zero_optimizer_storage_shard(params[0], 'exp_avg')
 
             for x, y in random_dataloader(engine, 1, hidden_dim, engine.device, torch.bfloat16):
