@@ -15,7 +15,7 @@ from typing import Mapping, Optional, Sequence
 import torch
 
 import deepspeed.comm as dist
-from deepspeed.checkpoint.affine import ParamAffineMap
+from deepspeed.checkpoint.affine import AffinePiece, ParamAffineMap
 from deepspeed.checkpoint.affine_transfer_executor import AffineTransferExecutionError, PreparedTransfer, TransferStats
 from deepspeed.checkpoint.zero_affine import zero_param_storage_shard
 from deepspeed.runtime.rollout.affine_weight_sync import (AffineWeightSync, replicated_layout_map,
@@ -27,7 +27,8 @@ __all__ = ['weight_sync', 'WeightSync']
 def weight_sync(engine,
                 target_layouts: Mapping[str, ParamAffineMap],
                 replicas: Sequence[Sequence[int]],
-                group=None) -> 'WeightSync':
+                group=None,
+                ranks: str = 'global') -> 'WeightSync':
     """Plan the copies of a ZeRO engine's parameters into every replica of an inference copy; move nothing yet.
 
     Collective over ``group``: every rank of it calls this with the same ``target_layouts`` and ``replicas``.
@@ -38,33 +39,71 @@ def weight_sync(engine,
         target_layouts: ``{name: map}``, how one inference replica splits each of the engine's parameters, keyed by
             tensor-parallel rank ``0 .. tp - 1`` as for :func:`replicated_layout_map`. Every parameter must be named,
             so that none is left stale.
-        replicas: ``replicas[i][j]`` is the global rank that is tensor-parallel rank ``j`` of replica ``i``.
+        replicas: ``replicas[i][j]`` is the global rank that is tensor-parallel rank ``j`` of replica ``i``, or its
+            rank in ``group`` with ``ranks='group'``.
         group: the process group the copies cross, the world by default.
+        ranks: ``'global'`` (the default), or ``'group'`` when ``group`` spans several torch worlds, such as a
+            weight-update group between a trainer and a rollout that each run in their own world. Both worlds number
+            their ranks from 0, so ``replicas`` are then ranks of ``group``, and the engine's storage maps are keyed
+            by each trainer rank's rank in ``group`` instead of its rank in the trainer's world.
     """
+    if ranks not in ('global', 'group'):
+        raise ValueError(f"ranks must be 'global' or 'group', not {ranks!r}.")
+    if ranks == 'group' and group is None:
+        raise ValueError("ranks='group' keys the maps by the ranks of group, so it needs a group.")
     described = None
     if engine is not None:
         params = dict(engine.module.named_parameters())
         dtypes = sorted({param.dtype for param in params.values()}, key=str)
         try:
             maps = {name: zero_param_shaped_storage_map(param) for name, param in params.items()}
-            described = (maps, dtypes, None)
+            described = (maps, dtypes, None, dist.get_rank())
         except NotImplementedError as unsupported:
             # Raising on the engine's ranks alone would leave the other ranks waiting in the exchange below.
-            described = (None, dtypes, str(unsupported))
+            described = (None, dtypes, str(unsupported), dist.get_rank())
     # The ranks without an engine plan too, so they need its storage maps. Maps are keyed by global rank, so every
-    # rank with the engine describes the same storage.
+    # rank with the engine describes the same storage. Each description also carries its rank's global rank, for
+    # ranks='group'.
     gathered = [None] * dist.get_world_size(group=group)
     dist.all_gather_object(gathered, described, group=group)
     descriptions = [entry for entry in gathered if entry is not None]
     if not descriptions:
         raise ValueError('No rank of the group passed an engine.')
-    source_maps, dtypes, unsupported = descriptions[0]
+    source_maps, dtypes, unsupported, _ = descriptions[0]
     if unsupported is not None:
         raise NotImplementedError(unsupported)
     if len(dtypes) != 1:
         raise ValueError(f'All parameters must share one dtype to move as one batch, not {dtypes}.')
+    if ranks == 'group':
+        # The gather is in group order, so an engine rank's place in it is its rank in the group.
+        to_group = {}
+        for group_rank, entry in enumerate(gathered):
+            if entry is not None:
+                _, _, _, engine_rank = entry
+                to_group[engine_rank] = group_rank
+        holders = {rank for affine_map in source_maps.values() for rank in affine_map.shard_shapes}
+        missing = sorted(holders - set(to_group))
+        if missing:
+            raise ValueError(
+                f"The engine's ranks {missing} hold parameters but did not pass the engine in this group.")
+        source_maps = {name: _relabeled(affine_map, to_group) for name, affine_map in source_maps.items()}
     target_maps = {name: replicated_layout_map(layout, replicas) for name, layout in target_layouts.items()}
-    return WeightSync(engine, AffineWeightSync(source_maps, target_maps, dtypes[0], group=group))
+    return WeightSync(engine, AffineWeightSync(source_maps, target_maps, dtypes[0], group=group, ranks=ranks))
+
+
+def _relabeled(affine_map: ParamAffineMap, ranks: Mapping[int, int]) -> ParamAffineMap:
+    """``affine_map`` with every rank it names, as a shard's key or as a piece's holder, renamed by ``ranks``."""
+    shard_shapes = {ranks[rank]: shape for rank, shape in affine_map.shard_shapes.items()}
+    pieces_by_rank = {}
+    for rank, pieces in affine_map.pieces_by_rank.items():
+        renamed = []
+        for piece in pieces:
+            locations = [ranks[location] for location in piece.locations]
+            renamed.append(
+                AffinePiece(piece.shape, piece.source_offset, piece.source_strides, piece.dest_offset,
+                            piece.dest_strides, locations, piece.scale))
+        pieces_by_rank[ranks[rank]] = renamed
+    return ParamAffineMap(affine_map.logical_shape, shard_shapes, pieces_by_rank)
 
 
 class WeightSync:

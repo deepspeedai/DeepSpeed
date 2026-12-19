@@ -387,7 +387,8 @@ A rollout engine that generates with its own tensor-parallel copy of a ZeRO
 model refreshes that copy after every optimizer step.
 ``deepspeed.runtime.rollout.affine_weight_sync`` does it shard to shard: no
 rank gathers a whole parameter. Both sides are maps keyed by global rank, also
-when the copies run over a custom process group. The trainer side comes from
+when the copies run over a custom process group, unless ``ranks='group'`` keys
+them by that group's ranks (see below). The trainer side comes from
 ``zero_param_shaped_storage_map`` (``autotp_storage_affine_maps`` should serve
 for an AutoTP model, but that is not tested yet). The inference side is a
 tensor-parallel layout held by every replica, from
@@ -460,4 +461,12 @@ prepares again. The prepared batch keeps its buffers allocated: call
 of the group calls the sync and ``release()`` at the same points. The engine
 uses ZeRO over data parallelism alone. A ZeRO-3 engine on part of the world is
 not supported yet, since setting up its optimizer waits for every rank of the
-world. Maintenance contact: ``@Achyuthan-S``.
+world.
+
+A trainer and a rollout that each run in their own torch world, as RL frameworks
+run them, sync over a weight-update group that spans both, such as one built
+with ``_new_process_group_helper``. Both worlds number their ranks from 0, so
+pass ``ranks='group'``: ``replicas`` are then ranks of that group, and the
+engine's storage maps are keyed by each trainer rank's rank in it. There the
+trainer's world holds only the trainer, so a ZeRO-3 engine sets up its optimizer
+within it. Maintenance contact: ``@Achyuthan-S``.
