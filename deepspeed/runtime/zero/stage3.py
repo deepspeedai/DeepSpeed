@@ -36,7 +36,7 @@ from deepspeed.runtime.zero.parameter_offload import DeepSpeedZeRoOffload
 import deepspeed.runtime.zenflow.engine_stage3 as zf_engine_stage3
 from deepspeed.runtime.zero.utils import (ZeRORuntimeException, get_mapping_to_flat_buffer, defragment, get_norm_dtype,
                                           is_quantized_partition, should_quantize_nontrainable_partition,
-                                          QUANT_SCALE_ATTR)
+                                          QUANT_SCALE_ATTR, per_tensor_norm)
 from deepspeed.runtime.zero.offload_states import (offload_adam_states, reload_adam_states,
                                                    unpin_offloaded_optimizer_states)
 from deepspeed.ops.adam import DeepSpeedCPUAdam
@@ -2706,11 +2706,24 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
             total_norm = total_norm_cuda[0]
         else:
             counts_every_rank = self._grad_norm_counts_every_rank(params, process_group)
-            grad_norms = []
-            for g, p in zip(gradients, params):
-                if counts_every_rank or is_model_parallel_parameter(p) or (self.model_parallel_rank == 0):
-                    grad_norms.append(
-                        g.to(get_accelerator().device_name(), non_blocking=True).to(get_norm_dtype()).norm(norm_type))
+            grads = [
+                g for g, p in zip(gradients, params)
+                if counts_every_rank or is_model_parallel_parameter(p) or (self.model_parallel_rank == 0)
+            ]
+            compute_device = torch.device(get_accelerator().current_device_name())
+            if all(g.device == compute_device for g in grads):
+                # grads are already on the compute device (the normal ZeRO-3 path): batch the
+                # per-tensor norms, and .to(device) would be a no-op anyway. Compare the full
+                # device (index included): a cuda:1 tensor must be moved to the compute device
+                # by the streaming branch, as before.
+                grad_norms = per_tensor_norm(grads, norm_type)
+            else:
+                # Off-device inputs (e.g. CPU grads from external callers): keep the streaming
+                # per-tensor path so at most one device copy is alive, as before.
+                grad_norms = [
+                    g.to(get_accelerator().device_name(), non_blocking=True).to(get_norm_dtype()).norm(norm_type)
+                    for g in grads
+                ]
 
             # Sum across all model parallel GPUs.
             if len(grad_norms) == 0:
