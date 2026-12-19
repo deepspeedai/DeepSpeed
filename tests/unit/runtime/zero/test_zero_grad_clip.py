@@ -97,7 +97,7 @@ def _assert_norm_matches(gradients, params, optimizer, norm_type, zero_stage):
         # Stage 1/2 build the total in fp32 by construction (`...sum().float()`).
         norm_dtype = raw.dtype
     rtol = 1e-12 if norm_dtype == torch.double else 1e-6
-    torch_assert_close(raw.double().cpu(), expected.cpu(), rtol=rtol, atol=0)
+    torch_assert_close(raw.cpu().double(), expected.cpu(), rtol=rtol, atol=0)
 
 
 @pytest.mark.parametrize("zero_stage", [1, 2, 3])
