@@ -27,7 +27,6 @@ gate_proj/up_proj/down_proj.
 """
 
 import inspect
-import itertools
 import threading
 import weakref
 from contextlib import contextmanager
@@ -41,7 +40,6 @@ import torch.nn.functional as F
 # AutoTP layer classes whose forward performs an output all-reduce. These are
 # the canonical segment boundaries. Importing layers lazily keeps this module
 # importable in builds without AutoTP materialized.
-from deepspeed.accelerator import get_accelerator
 from deepspeed.module_inject.layers import LinearAllreduce, SubParamLinearAllreduce
 
 # Only list base classes here — isinstance() covers all subclasses
@@ -51,7 +49,7 @@ _ALLREDUCE_LAYERS = (LinearAllreduce, SubParamLinearAllreduce)
 
 
 class RolloutInvalidatedError(RuntimeError):
-    """A rollout cannot use the current graph or derived weights."""
+    """A decode graph was invalidated during generation."""
 
 
 def _has_backend_cache(op) -> bool:
@@ -62,20 +60,14 @@ def _has_backend_cache(op) -> bool:
 # No device-wide fence is needed: only streams that submitted affected replays wait.
 _GRAPH_LOCK = threading.RLock()
 _GRAPH_READERS = set()
-# Serialize writes without holding the graph lock over a refresh or a forward.
-_REFRESH_LOCK = threading.RLock()
-_TP_ROLLOUTS = {}
-_UPDATES = {}
-_READS = {}  # last outstanding event and affected owners, per stream
-_FAILED = weakref.WeakValueDictionary()
-_FAILED_OPAQUE = {}  # handles that cannot be weakly referenced, until repaired
+_READERS_LOCK = threading.RLock()
 
 
 def _serialize_graph_updates(fn):
 
     @wraps(fn)
     def run(*args, **kwargs):
-        with _REFRESH_LOCK, _GRAPH_LOCK:
+        with _GRAPH_LOCK:
             return fn(*args, **kwargs)
 
     return run
@@ -84,50 +76,49 @@ def _serialize_graph_updates(fn):
 class _GraphReads:
     """One capture's dependencies, independent of the lifetime of its graph object."""
 
-    def __init__(self, root, owners, has_cache):
-        self.root = id(root)
+    def __init__(self, graph, owners, has_cache):
         self.owners = owners
         self.streams = set() if has_cache else None
         self.lock = threading.Lock()
         self.valid = True
-        _GRAPH_READERS.add(self)
+        # Shutdown may drop a graph while replays are still queued.
+        self._finalizer = weakref.finalize(graph, self.retire)
+        self._finalizer.atexit = False
+        with _READERS_LOCK:
+            _GRAPH_READERS.add(self)
 
     def retire(self):
-        with _GRAPH_LOCK:
-            if self not in _GRAPH_READERS:
-                return
-            # Close the submission gate before draining the streams. Replays
-            # of unrelated graphs take their own lock and can keep running.
-            with self.lock:
-                self.valid = False
+        # A refresh callback can wait on the worker dropping the last graph
+        # reference. The finalizer must never need the global update lock.
+        with self.lock:
+            self.valid = False
+            # Collection can also happen inside synchronize(). Keep the
+            # reader registered for a retry until every stream is drained.
+            self._finalizer.detach()
             for stream in self.streams or ():
                 stream.synchronize()
-            _GRAPH_READERS.remove(self)
+            self.streams = None
+        with _READERS_LOCK:
+            _GRAPH_READERS.discard(self)
 
 
 def _retire(owner, *, backend=False):
-    retain = getattr(owner, "_retain_graph_weights", None) if backend else None
-    with _GRAPH_LOCK:
-        for reads in tuple(_GRAPH_READERS):
-            if id(owner) not in reads.owners and not (backend and None in reads.owners):
-                continue
-            request = _TP_ROLLOUTS.get(reads.root)
-            if request is None or not callable(retain):
-                reads.retire()
-            else:
-                # A graph keeps the first snapshot through its last replay.
-                handles = request.retained.setdefault(reads, {})
-                if id(owner) not in handles:
-                    handles[id(owner)] = retain()
+    # Capture and refresh share _GRAPH_LOCK. Finalizers can only remove readers.
+    if not _GRAPH_READERS:
+        return
+    # Do not hold the registry lock while waiting on a replay or a stream.
+    with _READERS_LOCK:
+        readers = tuple(_GRAPH_READERS)
+    for reads in readers:
+        if id(owner) in reads.owners or (backend and None in reads.owners):
+            reads.retire()
 
 
 class _SegkiGraph:
 
-    def __init__(self, graph, root, owners, has_cache):
+    def __init__(self, graph, owners, has_cache):
         self.graph = graph
-        self.reads = _GraphReads(root, owners, has_cache)
-        # Shutdown may drop the graph while earlier replays are still queued.
-        weakref.finalize(self, self.reads.retire).atexit = False
+        self.reads = _GraphReads(self, owners, has_cache)
 
 
 def segki_graph_valid(graph):
@@ -145,131 +136,41 @@ def segki_replay(graph, accelerator):
         accelerator.replay_graph(graph.graph)
 
 
-class _CacheAccess:
-    """Identify shared storage by the actual bindings, including unhashable backends."""
-
-    def __init__(self, layers):
-        self.owners = set()
-        self.mutable = set()
-        for layer in layers:
-            state = vars(layer)
-            callbacks = state.get("_ki_refresh_fns", ())
-            if callbacks or "_ki_binding" in state:
-                self.owners.add(id(layer))
-            if not callbacks:
-                continue
-            self.mutable.add(id(layer))
-            bindings = state.get("_ki_backend_attrs", {})
-            if any(fn not in bindings.values() for fn in callbacks):
-                self.owners.add(None)  # independent callback with unknown dependencies
-            for attr in bindings:
-                op = getattr(layer, attr)
-                if _has_backend_cache(op):
-                    self.owners.add(id(op))
-                    if not callable(getattr(op, "_retain_graph_weights", None)):
-                        self.mutable.add(id(op))
-                        self.mutable.add(None)  # conflicts with unknown readers
-
-    def conflicts(self, writer):
-        return None in writer.owners or not self.owners.isdisjoint(writer.mutable)
-
-
-class _TPRollout:
-    """Share snapshots until the last reader of this graph root exits."""
-
-    def __init__(self, layers):
-        self.access = _CacheAccess(layers)
-        self.readers = self.protected = 0
-        self.retained = {}
-
-
-def _record_event(stream):
-    try:
-        event = get_accelerator().Event()
-        event.record()
-        return event
-    except RuntimeError:
-        # A failed recording must neither strand a reader nor lose the
-        # writer's dependency. Keep the stream itself as a fallback fence.
-        from deepspeed.utils import logger
-        logger.warning_once("Could not record a segKI event. Waiting on the affected stream at refresh.")
-        return stream
-
-
-@contextmanager
-def segki_tp_rollout(module, *, layers=None, interruptible=False):
-    """Register before checking availability, without holding a lock over collectives."""
-    key = id(module)
-    with _GRAPH_LOCK:
-        request = _TP_ROLLOUTS.get(key)
-        if request is None:
-            request = _TP_ROLLOUTS[key] = _TPRollout(module.modules() if layers is None else layers)
-        request.readers += 1
-        request.protected += not interruptible
-    try:
-        yield
-    finally:
-        ready = []
-        with _GRAPH_LOCK:
-            stream = get_accelerator().current_stream()
-            if stream is not None:
-                # A returned eager forward can still have reads in flight.
-                owners = request.access.owners
-                if stream in _READS and not _READS[stream][1].query():
-                    owners = owners | _READS[stream][0]
-                _READS[stream] = owners, _record_event(stream)
-            request.readers -= 1
-            request.protected -= not interruptible
-            if not request.readers:
-                del _TP_ROLLOUTS[key]
-                for reads in request.retained:
-                    reads.retire()
-                for update in _UPDATES.values():
-                    if request in update.waiting:
-                        update.waiting.remove(request)
-                        if not update.waiting:
-                            ready.append(update)
-        for update in ready:
-            try:
-                update.run()
-            except Exception:
-                # Report the failure to the writer's next request, not to an
-                # unrelated reader finishing a successful collective.
-                from deepspeed.utils import logger
-                logger.exception("Deferred segKI refresh failed. Retry sync_weights().")
-
-
-def segki_refresh_pending(module):
-    if not (_UPDATES or _FAILED or _FAILED_OPAQUE):
-        return False
-    with _GRAPH_LOCK:
-        active = _TP_ROLLOUTS.get(id(module))
-        owners = (active.access if active else _CacheAccess(module.modules())).owners
-        return (not owners.isdisjoint(_FAILED) or not owners.isdisjoint(_FAILED_OPAQUE)
-                or any(not owners.isdisjoint(u.reserved) for u in _UPDATES.values()))
-
-
 @contextmanager
 def segki_capture(module, accelerator):
     """Publish a capture under the same lock used to invalidate its dependencies."""
     with _GRAPH_LOCK:
-        access = _CacheAccess(module.modules())
+        owners = set()
+        has_cache = False
+        for child in module.modules():
+            state = child.__dict__
+            if "_ki_refresh_fns" in state or "_ki_binding" in state:
+                owners.add(id(child))
+                has_cache = has_cache or "_ki_refresh_fns" in state
+                bindings = state.get("_ki_backend_attrs", {})
+                # Independent callbacks may return other handles, even when
+                # the same module also has explicitly bound backends.
+                if any(fn not in bindings.values() for fn in state.get("_ki_refresh_fns", ())):
+                    owners.add(None)
+                for attr in bindings:
+                    op = getattr(child, attr)
+                    if _has_backend_cache(op):
+                        owners.add(id(op))
         # Some accelerators expose the graph API before the runtime can
         # provide a graph. Check the real allocation, not a throwaway probe.
         graph = accelerator.create_graph()
         if graph is None:
             raise ValueError("graph capture is not supported on the current accelerator")
-        tracked = _SegkiGraph(graph, module, access.owners, bool(access.mutable)) if access.owners else graph
+        tracked = _SegkiGraph(graph, owners, has_cache) if owners else graph
         with accelerator.capture_to_graph(graph):
             yield tracked
 
 
-def _refresh_backend(op, backends) -> None:
+def _refresh_backend(op) -> None:
     global _BACKEND_GENERATION
     if _has_backend_cache(op):
         _retire(op, backend=True)
         _BACKEND_GENERATION += 1
-        backends[id(op)] = op
         op.refresh_weights()
 
 
@@ -289,8 +190,7 @@ def _bind_backend(module, attr, op, refreshed, refresh_fn, *, python_cache=False
         # A peer sharing the weights can refill either cache while detached.
         for handle in (getattr(module, attr), op):
             if _has_backend_cache(handle) and id(handle) not in refreshed:
-                with _refill_cache({id(module), id(handle)}) as backends:
-                    _refresh_backend(handle, backends)
+                _refresh_backend(handle)
                 refreshed[id(handle)] = handle
     setattr(module, attr, op)
     module._ki_backend_attrs = {**bindings, attr: refresh_fn}
@@ -1075,6 +975,7 @@ def segki_graph_bindings(model: torch.nn.Module):
     return tuple(modes), tuple(bindings), has_cache
 
 
+@_serialize_graph_updates
 def segki_refresh(model: torch.nn.Module) -> None:
     """Drop or recompute every derived-weight cache after an in-place weight write.
 
@@ -1092,123 +993,21 @@ def segki_refresh(model: torch.nn.Module) -> None:
     Distinct backend handles refresh their own caches via refresh_weights().
     Rollouts register replay streams so in-flight reads finish before cache retirement.
     """
-    _refresh_at_boundary(model)
-
-
-@contextmanager
-def _refill_cache(owners, writes=(), layers=()):
-    """Publish all affected caches together, including failures on stream completion."""
-    # A backend can itself be a registered layer. Only a retired backend
-    # belongs here; registering a layer does not drain its shared readers.
-    backends = {}
-    complete = False
-    try:
-        reads = []
-        with _GRAPH_LOCK:
-            for stream, (deps, fence) in tuple(_READS.items()):
-                if fence.query():
-                    del _READS[stream]
-                elif not deps.isdisjoint(owners):
-                    reads.append(fence)
-        for fence in reads:
-            fence.synchronize()
-        for stream, fence in writes:
-            if fence is stream:
-                stream.synchronize()
-            else:
-                fence.wait()
-        try:
-            yield backends
-        finally:
-            stream = get_accelerator().current_stream()
-            if stream is not None:
-                stream.synchronize()
-        complete = True
-    finally:
-        with _GRAPH_LOCK:
-            for obj in itertools.chain(layers, backends.values()):
-                key = id(obj)
-                if complete:
-                    _FAILED.pop(key, None)
-                    _FAILED_OPAQUE.pop(key, None)
-                else:
-                    try:
-                        _FAILED[key] = obj
-                    except TypeError:
-                        _FAILED_OPAQUE[key] = obj
-
-
-class _Refresh:
-    """A single reservation shared by all readers blocking this writer."""
-
-    def __init__(self, model):
-        self.model = model
-        self.layers = [m for m in model.modules() if "_ki_refresh_fns" in vars(m)]
-        access = _CacheAccess(self.layers)
-        self.owners = access.owners
-        self.reserved = access.mutable - {None}
-        self.releases = set()
-        self.writes = {}
-        self.waiting = set()
-        for root, request in _TP_ROLLOUTS.items():
-            if root == id(model) or request.access.conflicts(access):
-                self.waiting.add(request)
-                if not request.protected:
-                    for reads in tuple(_GRAPH_READERS):
-                        if reads.root == root:
-                            reads.retire()
-
-    def run(self):
-        with _REFRESH_LOCK:
-            try:
-                with _refill_cache(self.owners, self.writes.items(), self.layers) as backends:
-                    _refresh(self.model, self.layers, backends)
-            finally:
-                with _GRAPH_LOCK:
-                    del _UPDATES[id(self.model)]
-                    for release in self.releases:
-                        release()
-
-
-def _refresh_at_boundary(model, release=None):
-    with _REFRESH_LOCK:
-        with _GRAPH_LOCK:
-            update = _UPDATES.get(id(model))
-            queued = update is not None
-            if not queued:
-                update = _UPDATES[id(model)] = _Refresh(model)
-            if release is not None:
-                update.releases.add(release)
-            if queued or update.waiting:
-                # The latest event on each stream includes all earlier writes.
-                stream = get_accelerator().current_stream()
-                if stream is not None:
-                    update.writes[stream] = _record_event(stream)
-                return
-        update.run()
-
-
-def _refresh(model, layers, backends):
     # Decode graphs that captured the dropped tensors key on this to recapture.
     model._ki_refresh_generation = getattr(model, "_ki_refresh_generation", 0) + 1
-    requested = {}
-    for module in layers:
+    backend_ops = {}
+    for module in model.modules():
+        if "_ki_refresh_fns" not in module.__dict__:
+            continue
         _retire(module)
-        # A module callback can refill a shared buffer before it returns
-        # its handles. Close those readers before invoking the callback.
-        for attr in module.__dict__.get("_ki_backend_attrs", ()):
-            op = getattr(module, attr)
-            if _has_backend_cache(op) and id(op) not in backends:
-                _retire(op, backend=True)
-                backends[id(op)] = op
         for refresh in module._ki_refresh_fns:
             handles = refresh(module)
             if handles is not None:
                 for op in handles:
                     # Distinct handles can compare equal or be unhashable.
-                    requested[id(op)] = op
-    for op in requested.values():
-        _refresh_backend(op, backends)
+                    backend_ops[id(op)] = op
+    for op in backend_ops.values():
+        _refresh_backend(op)
 
 
 def _load_native_op():

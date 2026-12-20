@@ -14,33 +14,6 @@ Forward Propagation
 -------------------
 .. autofunction:: deepspeed.InferenceEngine.forward
 
-HybridEngine Rollout Weight Updates
------------------------------------
-
-When training and rollout share weights, finish generation on all participating
-ranks before changing the weights. Order writes after outstanding reads on
-other streams and make the completed update visible to every reader before
-starting the next rollout. Call ``sync_weights(step)`` after the update to
-invalidate derived caches. It cannot protect reads that overlapped the write.
-
-Two models can share a backend. The native GLU backend keeps old tensors
-alive for an active tensor-parallel graph while the other model refreshes.
-If a refresh cannot run safely, it is deferred until the active request
-finishes. A deferred failure is logged and blocks generation on the
-updated model until a successful refresh. A partial refill blocks all
-users of the affected cache. Do not switch backends or write to weights
-used by an active request.
-
-``HybridEngineRollout.generate()`` raises
-``deepspeed.runtime.rollout.RolloutInvalidatedError``, a subclass of
-``RuntimeError``, if the required refresh is pending or an active graph
-or its KV state becomes invalid. No partial batch is returned. Wait for
-the active request to finish. If the update failed, correct the failure
-and call ``sync_weights()`` again. Resubmit the original prompts with
-fresh KV state after the refresh succeeds. The engine does not retry
-automatically. Coordinate updates and retries across the participating
-ranks. A local exception cannot cancel a peer's collectives.
-
 HybridEngine Rollout Profiling
 ------------------------------
 
@@ -120,10 +93,24 @@ same total length. In-place weight updates, such as an optimizer step, are
 replayed without recapturing. The graph and cache stay allocated between
 rollouts until the shape changes or ``rollout.shutdown()`` releases them. Because
 captured replays also select the tokens, changing the sampling settings, the
-repetition penalty or the EOS ids captures the graph again. When segment kernels
-are installed on the model, by this rollout's ``use_segki=True`` or by another
-rollout over the same model, ``sync_weights()`` and ``refresh_weights()`` also
-release them, because the injected kernels cache tensors derived from the weights.
+repetition penalty or the EOS ids captures the graph again. If segment kernels cache
+derived weights, refreshing those caches releases affected graphs. Stateless
+kernels and composite fallbacks alone do not require recapture.
+
+Updating weights between batches
+--------------------------------
+
+Use one rollout engine. Finish the current batch before modifying weights.
+On all participating ranks, make the writes visible to ``sync_weights(step)``
+and complete the refresh before starting the next ``generate()``. Order work
+on private streams accordingly. If refresh fails, fix the cause and repeat
+the sync before generating.
+
+If a binding or cache changes during graph decoding, ``generate()`` can raise
+``deepspeed.runtime.rollout.RolloutInvalidatedError``, a subclass of
+``RuntimeError``. No partial batch is returned. After a successful update,
+retry the original prompts with fresh KV state. This is a safeguard for
+invalidated graphs, not a way to overlap weight writes with generation.
 
 Shared Prompt Prefill
 ---------------------
@@ -162,10 +149,9 @@ Scope and semantics
   on the first ``generate()`` call for a decode shape and is excluded from
   decode-rate measurements.
 - **Graph reuse**: later calls with the same decode shape replay the captured
-  graph. ``sync_weights()`` / ``refresh_weights()`` drop the derived weight
-  caches and release the graph, so the next call recaptures with the trained
-  weights. Updating weights without calling either of them is not supported
-  while segment kernels are installed on the model.
+  graph. After updating weights, call ``sync_weights()`` or ``refresh_weights()``
+  as described above. Only models with derived weight caches require graph
+  recapture for an in-place weight update.
 - **Packed (varlen) sequences**: the GDN conv/scan wrappers forward the
   packed-sequence boundary markers (``seq_idx`` / ``cu_seqlens``) exactly as
   the native forward does; packed *training* (gradients through the packed

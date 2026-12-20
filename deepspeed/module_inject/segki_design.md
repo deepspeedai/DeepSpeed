@@ -117,38 +117,16 @@ rebinding a kernel cannot leave an old handle in a separate registry.
 `refresh_weights()` once per distinct backend object, even if several
 callbacks return the same handle. The backend owns its cache internals.
 
-`segki_injected(model)` checks for these registrations across all rollouts
-sharing the model. Static and continuous decode graphs track the modules
-and cached backends they read. Refresh stops new launches of affected
-graphs and drains their replay streams before releasing derived tensors.
-Changing batch width does not make a retired graph's KV cache reusable.
+`segki_injected(model)` checks the live model for refresh obligations.
+Static and continuous decode graphs track the modules and cached backends
+they read. Refresh retires affected graphs and drains their replay streams
+before a callback changes module-local tensors or a backend updates its
+own cache. This also applies to in-place refills. Leave shared backend
+writes to `refresh_weights()` so that all handles are known before mutation.
 
-A tensor-parallel rollout cannot drop a collective on just one rank.
-When another model refreshes a shared backend, the backend can implement
-`_retain_graph_weights()` to return an object that keeps the old allocations
-alive and immutable through replay. Concurrent requests over the same
-model root keep these references until the last reader exits. A submodule
-can be a dependency without owning the graph. The native GLU backend retains
-references to the cached tensors. No device data is copied. Do not implement this hook
-for a cache that overwrites those allocations in place.
-
-Register each mutable cache with its owning layers before use. Refresh
-reserves these layers and handles before the first write. It waits for
-outstanding reads on the affected streams. A conflicting active rollout
-defers the refill until its last reader exits. A failed in-place refill
-blocks all users of the same handle until a successful refill, even if
-the initiating wrapper has gone away. An unrelated model can still run.
-
-Graph generation carries the availability check in the existing capture
-agreement. Eager forwards check before prefill. A single group needs one
-reduction. If groups overlap, each rank advertises its direct peers until
-all connected ranks have voted. Independent groups do not participate.
-
-Keep live parameters stable for a request. A notification after an
-external write cannot protect a reader that already saw the write.
-Callbacks using private streams must join the calling stream before
-returning. A backend that mutates shared storage must bind the handle
-before the callback runs, not just return it after writing.
+Use one rollout engine and update between completed batches. Order any
+private write streams before the next use. Changing batch width does
+not make a retired graph's KV cache reusable.
 
 A stateless kernel can reuse its graph after an in-place update at fixed
 addresses. Changing a binding or a lazy view flag requires recapture.
@@ -173,15 +151,6 @@ addresses. Changing a binding or a lazy view flag requires recapture.
    syncs (no realloc/rehash) and single-writer discipline (sync writes, the
    kernel only reads). Backends that do not implement it keep the
    refresh-and-recompute path; implementing it removes the recompute.
-
-Address stability alone does not make a concurrent refill safe. A direct
-writer must exclude new readers and drain outstanding reads **before** its
-first write. A module callback can write its own cache and caches on its
-declared bindings only. An undeclared handle must wait for backend dispatch
-to fill its cache. Publish the completed update to all reader streams before
-resuming generation. Use the boundary between rollouts on all participating
-ranks so that KV state never spans two weight versions. A post-write
-`segki_refresh()` cannot enforce this ordering retroactively.
 
 With tier 2, "nothing derived → nothing cached → nothing to refresh" holds
 for sync-driven updates: affine targets are written in place, and the

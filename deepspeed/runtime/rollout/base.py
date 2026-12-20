@@ -99,9 +99,9 @@ class RolloutEngine(ABC):
     def generate(self, request: RolloutRequest, sampling: SamplingConfig) -> RolloutBatch:
         """Return a rollout batch with prompt and response tokens in one tensor.
 
-        HybridEngineRollout can raise ``RolloutInvalidatedError`` while a
-        cache refresh is pending or if a graph becomes invalid during
-        generation. No partial batch is returned.
+        If a decode graph is invalidated during generation, HybridEngineRollout
+        raises ``deepspeed.runtime.rollout.RolloutInvalidatedError``. Retry the
+        request from its prompts after the update completes.
         """
 
     @abstractmethod
