@@ -48,15 +48,26 @@ CONFIG = {
     "zero_optimization": {
         "stage": 3,
         "stage3_param_persistence_threshold": 0
+    },
+    # The learning rate changes at every step, so a rank that sat out and kept its scheduler or param groups would
+    # update with another one.
+    "scheduler": {
+        "type": "WarmupLR",
+        "params": {
+            "warmup_min_lr": 1e-4,
+            "warmup_max_lr": 1e-3,
+            "warmup_num_steps": 20,
+            "warmup_type": "linear"
+        }
     }
 }
 MOMENTS = ("exp_avg", "exp_avg_sq")
 
 
-def tiny_qwen3(spread_norms=True):
+def tiny_qwen3(spread_norms=True, vocab_size=101):
     """A two-layer Qwen3. ``spread_norms`` draws the norm weights from [0.5, 1.5] instead of leaving them at 1 (not
     under zero.Init, where the parameters are already partitioned when it would write them)."""
-    cfg = transformers.Qwen3Config(vocab_size=101,
+    cfg = transformers.Qwen3Config(vocab_size=vocab_size,
                                    hidden_size=64,
                                    intermediate_size=96,
                                    num_hidden_layers=2,
@@ -80,11 +91,15 @@ class ScaledQwen3(torch.nn.Module):
     """tiny_qwen3 with its logits scaled per token by ``logit_scale``, which starts at 1, for keeping in fp32: bf16
     logits times an fp32 parameter are fp32, as models use the parameters they keep in fp32 (attention sinks, for
     one). Qwen3's own weights cannot stay fp32 in bf16 training without autocast: a norm's fp32 output reaches a bf16
-    Linear."""
+    Linear.
+
+    The vocabulary has 128 entries, so ``logit_scale`` splits over four and over two ranks with no ragged end: on some
+    CPUs, Adam's update of a ragged partition's last elements differs from the same elements inside a larger partition
+    by one ulp, also in plain torch."""
 
     def __init__(self):
         super().__init__()
-        self.model = tiny_qwen3(spread_norms=False)
+        self.model = tiny_qwen3(spread_norms=False, vocab_size=128)
         self.logit_scale = torch.nn.Parameter(torch.ones(self.model.config.vocab_size))
 
     def forward(self, input_ids):
@@ -103,6 +118,12 @@ class ShiftedQwen3(torch.nn.Module):
     def forward(self, input_ids, shift=True):
         logits = self.model(input_ids=input_ids).logits
         return logits * self.scale_shift[0] + self.scale_shift[1] if shift else logits
+
+
+def scaler_state(engine):
+    """What a loss scaler carries from step to step (fp16's dynamic scaler; a static one has only its scale)."""
+    scaler = engine.optimizer.loss_scaler
+    return scaler.cur_scale, getattr(scaler, "cur_iter", None), getattr(scaler, "last_overflow_iter", None)
 
 
 def full_state(engine):
@@ -440,3 +461,93 @@ class TestZero3Repartition(DistributedTest):
         agree("after the grow")
         train(5, [0, 1, 2, 3])
         check_against_plain("back on four ranks", [0, 1, 2, 3])
+
+    def test_dynamic_loss_scale_follows_the_engine(self):
+        # fp16's dynamic loss scaler changes at optimizer steps: with a window of two clean steps its scale doubles
+        # while ranks 2 and 3 sit out. After the grow every rank must scale by the staying ranks' scale and count from
+        # their iteration, as the engine that stays on four ranks does; a rank that kept its own would scale its loss
+        # and unscale its partition by another factor than the ranks it reduces with.
+        if not get_accelerator().is_fp16_supported():
+            pytest.skip("fp16 is not supported")
+        device = torch.device(get_accelerator().current_device_name())
+        rank = dist.get_rank()
+        config = copy.deepcopy(CONFIG)
+        config["fp16"] = {
+            "enabled": True,
+            "loss_scale": 0,
+            "initial_scale_power": 8,
+            "loss_scale_window": 2,
+            "hysteresis": 1,
+            "min_loss_scale": 1
+        }
+        b4, b2, c_mpu = (TrainerMPU(ranks) for ranks in ([0, 1, 2, 3], [0, 1], [0, 1, 2, 3]))
+        engines = []
+        for mpu in (b4, c_mpu):
+            model = tiny_qwen3()
+            engines.append(
+                deepspeed.initialize(model=model, model_parameters=model.parameters(), config=config, mpu=mpu)[0])
+        engine, plain = engines
+
+        def train(step, ranks):
+            batch = torch.randint(1, 101, (4, 6), generator=torch.Generator().manual_seed(500 + step)).to(device)
+            for e, members in ((engine, ranks), (plain, [0, 1, 2, 3])):
+                if rank in members:
+                    for _ in range(4 // len(members)):
+                        e.backward(e(input_ids=batch).logits.float().mean())
+                        e.step()
+                dist.barrier()
+
+        def check_scalers(where):
+            expected = scaler_state(plain)
+            everyone = [None] * dist.get_world_size()
+            dist.all_gather_object(everyone, scaler_state(engine))
+            assert all(got == expected for got in everyone), f"{where}: {everyone}, expected {expected}"
+
+        to_two, to_four = Zero3Repartition(engine, b2), Zero3Repartition(engine, b4)
+        for step in range(3):
+            train(step, [0, 1, 2, 3])
+        to_two.execute()
+        for step in range(3, 5):
+            train(step, [0, 1])
+        assert scaler_state(plain)[0] > 2**8, "the scale never changed, so the test would not see a stale one"
+        to_four.execute()
+        check_scalers("after the grow")
+        train(5, [0, 1, 2, 3])
+        check_scalers("after a step back on four ranks")
+
+    @pytest.mark.parametrize("unsupported", ["bf16_master", "amsgrad_in_one_group"])
+    def test_unsupported_optimizer_state_is_refused_on_every_rank(self, unsupported):
+        # The move is one batch of fp32 tensors, and every sub-group is moved and rebuilt with the first one's state.
+        # Low-precision master weights and optimizer states, or optimizer state that differs between parameter groups,
+        # would be refused by the executor or left behind: every rank must raise before anything moves, and the engine
+        # must train on unchanged.
+        device = torch.device(get_accelerator().current_device_name())
+        b4, b2 = (TrainerMPU(ranks) for ranks in ([0, 1, 2, 3], [0, 1]))
+        config = copy.deepcopy(CONFIG)
+        model = tiny_qwen3()
+        if unsupported == "bf16_master":
+            if not get_accelerator().is_bf16_supported():
+                pytest.skip("bf16 is not supported")
+            config["bf16"] = {"enabled": True, "bf16_master_weights_and_grads": True, "bf16_optimizer_states": True}
+            engine = deepspeed.initialize(model=model, model_parameters=model.parameters(), config=config, mpu=b4)[0]
+            expected = "fp32 master weights and optimizer states"
+        else:
+            del config["optimizer"]
+            params = list(model.parameters())
+            optimizer = torch.optim.Adam([{"params": params[:-1]}, {"params": params[-1:], "amsgrad": True}], lr=1e-3)
+            engine = deepspeed.initialize(model=model, optimizer=optimizer, config=config, mpu=b4)[0]
+            expected = "same optimizer state in every parameter group"
+
+        def step(seed):
+            batch = torch.randint(1, 101, (4, 6), generator=torch.Generator().manual_seed(seed)).to(device)
+            engine.backward(engine(input_ids=batch).logits.float().mean())
+            engine.step()
+
+        step(600)
+        before = full_state(engine)
+        with pytest.raises(RuntimeError, match=expected):
+            Zero3Repartition(engine, b2).execute()
+        after = full_state(engine)
+        assert all(torch.equal(after[k], before[k]) for k in before), "the refused move changed the state"
+        assert engine.dp_world_size == 4
+        step(601)

@@ -86,19 +86,26 @@ def _params(engine) -> List[Tuple[str, torch.nn.Parameter]]:
     return [(name, param) for name, param in engine.module.named_parameters() if param.requires_grad]
 
 
-def _state_kinds(opt) -> Tuple[List[str], Dict[str, tuple]]:
-    """The optimizer's state keys of a partition's size, and its scalar states (e.g. the step) with how to rebuild
-    them."""
-    flat = opt.fp32_partitioned_groups_flat[0]
+def _flat_state(opt, flat) -> Tuple[List[str], Dict[str, tuple]]:
+    """The keys of ``flat``'s optimizer state of a partition's shape, and its scalar states (e.g. the step) with how
+    to rebuild them."""
     moments, scalars = [], {}
     for key, value in opt.optimizer.state.get(flat, {}).items():
-        if torch.is_tensor(value) and value.numel() == flat.numel():
+        if torch.is_tensor(value) and value.shape == flat.shape:
             moments.append(key)
-        elif torch.is_tensor(value):
+        elif torch.is_tensor(value) and value.numel() == 1:
             scalars[key] = ('tensor', value.item(), value.dtype, value.device.type)
+        elif torch.is_tensor(value):
+            raise NotImplementedError(f'Zero3Repartition cannot move the optimizer state {key!r} of shape '
+                                      f'{tuple(value.shape)}, which is neither a partition nor a scalar')
         else:
             scalars[key] = ('value', value)
     return sorted(moments), scalars
+
+
+def _state_kinds(opt) -> Tuple[List[str], Dict[str, tuple]]:
+    """:func:`_flat_state` of the first sub-group, which stands for every sub-group (checked in ``_check``)."""
+    return _flat_state(opt, opt.fp32_partitioned_groups_flat[0])
 
 
 def _release_training_state(engine) -> None:
@@ -108,7 +115,7 @@ def _release_training_state(engine) -> None:
     tensors = list(opt.fp16_partitioned_groups_flat) + list(opt.fp32_partitioned_groups_flat)
     for flat in opt.fp32_partitioned_groups_flat:
         tensors += [
-            v for v in opt.optimizer.state.get(flat, {}).values() if torch.is_tensor(v) and v.numel() == flat.numel()
+            v for v in opt.optimizer.state.get(flat, {}).values() if torch.is_tensor(v) and v.shape == flat.shape
         ]
     tensors.append(opt.grad_partitions_flat_buffer)
     tensors += list(getattr(opt, 'grad_partitions_flat_buffers', {}).values())
@@ -145,7 +152,7 @@ class Zero3Repartition:
     optimizer state (keyed by them), the hooks and the parameter coordinator (which hold them) stay valid. The fp32
     master partitions and the optimizer's moments move as one transfer batch; the low-precision partitions are then
     refreshed from the fp32 master, as after an optimizer step, and the scalar optimizer state, the param-group
-    settings, the engine's step counters and the LR scheduler are taken from the old layout. The global batch is
+    settings, the loss scaler, the engine's step counters and the LR scheduler are taken from the old layout. The global batch is
     kept: the gradient accumulation steps are recomputed for the new data-parallel size, so ``train_batch_size`` must
     divide over it.
 
@@ -163,9 +170,11 @@ class Zero3Repartition:
     Plans depend only on the two layouts (ranks and partition sizes), so an object keeps the plans it made: keep one
     object per target layout, and moving back to it from a layout it has moved from before reuses the plan.
 
-    Scope: ZeRO-3 with a device-resident optimizer, every ZeRO-3 parameter trained and partitioned over the engine's
-    data-parallel group, and only ranks that held the engine when it was built. Offloaded state, frozen parameters
-    (e.g. a LoRA base), hpZ, MiCS, Muon, sequence parallelism and quantized weights are not supported. The engine's
+    Scope: ZeRO-3 with a device-resident optimizer, fp32 master weights and optimizer states, the same optimizer state
+    in every parameter group, every ZeRO-3 parameter trained and partitioned over the engine's data-parallel group,
+    and only ranks that held the engine when it was built. Offloaded state, low-precision master weights or optimizer
+    states (``bf16_master_weights_and_grads``, ``bf16_optimizer_states``), frozen parameters (e.g. a LoRA base), hpZ,
+    MiCS, Muon, sequence parallelism and quantized weights are not supported. The engine's
     references to its data-parallel group (the parameters', the optimizer's, the parameter coordinator's, the
     engine's and ``groups.mpu``) are replaced by the new group, so this sets ZeRO-3 internals directly.
     """
@@ -207,6 +216,20 @@ class Zero3Repartition:
             raise NotImplementedError('Zero3Repartition needs every parameter partitioned over the engine\'s '
                                       'data-parallel group, e.g. '
                                       'zero.Init(data_parallel_group=mpu.get_data_parallel_group())')
+        # The move is one batch of fp32 tensors, and every sub-group is moved and rebuilt with the first one's state.
+        states = []
+        for flat in opt.fp32_partitioned_groups_flat:
+            moments, scalars = _flat_state(opt, flat)
+            dtypes = {flat.dtype} | {opt.optimizer.state[flat][k].dtype for k in moments}
+            if dtypes != {torch.float32}:
+                raise NotImplementedError(
+                    'Zero3Repartition moves fp32 master weights and optimizer states; this engine '
+                    f'keeps them in {sorted(map(str, dtypes))}')
+            states.append((moments, scalars))
+        if any(state != states[0] for state in states):
+            raise NotImplementedError('Zero3Repartition needs the same optimizer state in every parameter group '
+                                      '(e.g. not AMSGrad in some groups only); the groups hold '
+                                      f'{[sorted(moments + list(scalars)) for moments, scalars in states]}')
         if opt.micro_step_id != 0:
             raise RuntimeError('Zero3Repartition runs only between optimizer steps (micro-steps are pending)')
         train_batch = engine.train_batch_size()
@@ -236,6 +259,9 @@ class Zero3Repartition:
                 for k in _ENGINE_COUNTERS if hasattr(engine, k)
             },
             'scheduler': scheduler.state_dict() if scheduler is not None else None,
+            # Updated at every optimizer step, as fp16's dynamic loss scale is, so a rank that sat out has an old one.
+            'loss_scaler': opt.loss_scaler,
+            'loss_scale_override': (opt.custom_loss_scaler, opt.external_loss_scale),
         }
 
     def _plan(self, info) -> Tuple[Dict[str, TransferPlan], TransferEndpoints]:
@@ -490,4 +516,7 @@ class Zero3Repartition:
         engine.micro_steps = -(-engine.micro_steps // gas) * gas
         if info['scheduler'] is not None and engine.lr_scheduler is not None:
             engine.lr_scheduler.load_state_dict(info['scheduler'])
+        # As a checkpoint load does; every rank receives its own copy.
+        opt.loss_scaler = info['loss_scaler']
+        opt.custom_loss_scaler, opt.external_loss_scale = info['loss_scale_override']
         opt.invalidate_secondary_tensor()
