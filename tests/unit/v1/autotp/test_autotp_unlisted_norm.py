@@ -7,6 +7,9 @@ import pytest
 import torch
 from torch import nn
 
+import deepspeed
+from deepspeed.accelerator import get_accelerator
+
 from deepspeed.module_inject.auto_tp import AutoTP
 from deepspeed.module_inject.replace_module import _replace_module
 
@@ -88,3 +91,54 @@ def test_unlisted_norm_fallback_does_not_change_other_parameters(load_shard, kin
     name = 'prefix.model.norm.weight' if kind == 'name_suffix' else 'model.norm.weight'
     load_shard(model, {name: torch.full((1 if kind == 'wrong_shape' else 4, ), 7.)})
     assert model.norm.weight is original
+
+
+@torch.no_grad()
+def test_init_inference_loads_unlisted_norms_from_shards(tmp_path):
+    gemma = pytest.importorskip('transformers.models.gemma.modeling_gemma')
+
+    class Block(nn.Module):
+
+        def __init__(self):
+            super().__init__()
+            self.norm = gemma.GemmaRMSNorm(8)
+            self.proj = nn.Linear(8, 8, bias=False)
+
+        def forward(self, x):
+            return self.proj(self.norm(x))
+
+    class Model(nn.Module):
+
+        def __init__(self):
+            super().__init__()
+            self.model = nn.Module()
+            self.model.block = Block()
+            self.model.tail = gemma.GemmaRMSNorm(8)
+
+        def forward(self, x):
+            return self.model.block(x), self.model.tail(x)
+
+    reference = Model().eval()
+    reference.model.block.norm.weight.copy_(torch.linspace(-0.25, 0.25, 8))
+    reference.model.block.proj.weight.copy_(torch.eye(8))
+    reference.model.tail.weight.copy_(torch.linspace(-0.35, 0.35, 8))
+    state = reference.state_dict()
+    torch.save({key: value for key, value in state.items() if key.startswith('model.block.')}, tmp_path / 'block.pt')
+    torch.save({'model.tail.weight': state['model.tail.weight']}, tmp_path / 'tail.pt')
+
+    with torch.device('meta'):
+        model = Model().eval()
+    engine = deepspeed.init_inference(model,
+                                      dtype=torch.float32,
+                                      injection_policy={Block: ('proj', )},
+                                      checkpoint={
+                                          'type': 'BLOOM',
+                                          'version': 1.0,
+                                          'checkpoints': ['block.pt', 'tail.pt']
+                                      },
+                                      base_dir=str(tmp_path))
+
+    x = torch.linspace(-1.5, 2.5, 16).reshape(2, 8)
+    device = get_accelerator().current_device_name()
+    expected = tuple(output.to(device) for output in reference(x))
+    torch.testing.assert_close(engine(x.to(device)), expected)
