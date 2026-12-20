@@ -421,6 +421,35 @@ class TestDistInferenceAllReduce(DistributedTest):
         assert torch.all(x == result)
 
 
+@pytest.mark.skipif(get_accelerator().device_name() != 'cpu'
+                    or not deepspeed.ops.__compatible_ops__.get('deepspeed_shm_comm', False),
+                    reason='requires the native CPU SHM extension')
+@pytest.mark.parametrize("local_size", [2, 1], ids=["local-world", "non-local-world"])
+class TestNativeCPUInferenceAllReduce(DistributedTest):
+    world_size = 2
+    backend = 'gloo'
+    init_distributed = False
+    non_daemonic_procs = True
+
+    def _launch_procs(self, num_procs, init_method):
+        # The CPU device count reports sockets, not the number of Gloo ranks.
+        torch.multiprocessing.set_start_method('forkserver', force=True)
+        self._launch_non_daemonic_procs(num_procs, init_method)
+
+    def test(self, local_size):
+        # Both ranks run on one host; LOCAL_SIZE=1 describes a non-local world to SHM.
+        os.environ['LOCAL_SIZE'] = str(local_size)
+        dist.init_distributed(dist_backend=self.backend, auto_mpi_discovery=False, timeout=timedelta(seconds=30))
+        try:
+            assert dist.get_world_size() == 2
+            assert hasattr(torch.ops.deepspeed, 'inference_all_reduce_')
+            tensor = torch.full((128, ), dist.get_rank() + 1, dtype=torch.float32)
+            dist.inference_all_reduce(tensor)
+            torch.testing.assert_close(tensor, torch.full_like(tensor, 3))
+        finally:
+            dist.destroy_process_group()
+
+
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("forced_level", [0, 1, 2])
 @pytest.mark.parametrize("shm_initialized", [True, False], ids=["local-world", "non-local-world"])
