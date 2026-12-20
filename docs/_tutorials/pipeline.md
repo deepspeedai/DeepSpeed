@@ -147,7 +147,7 @@ models may need to modify their forward pass to pack and unpack arguments to
 `forward()`. Consider an abbreviated implementation of a stack of Transformer
 blocks:
 ```python
-class TransformerBlock(nn.Module)
+class TransformerBlock(nn.Module):
     ...
     def forward(self, hidden, mask):
         output = self.compute(hidden, mask)
@@ -163,7 +163,7 @@ Two modifications to `TransformerBlock` are required:
 
 These modifications can be accomplished with a short subclass:
 ```python
-class TransformerBlockPipe(TransformerBlock)
+class TransformerBlockPipe(TransformerBlock):
     def forward(self, inputs):
         hidden, mask = inputs
         output = super().forward(hidden, mask)
@@ -184,12 +184,12 @@ train_iter = iter(train_loader)
 loss = engine.train_batch(data_iter=train_iter)
 ```
 
-The above `train_batch()` example is equivalent to the following with
-traditional data parallel DeepSpeed:
+To perform the same optimizer update with traditional data parallel DeepSpeed,
+consume one micro-batch per gradient accumulation step:
 ```python
 train_iter = iter(train_loader)
-for micro_batch in engine.gradient_accumulation_steps():
-    batch = next(data_iter)
+for _ in range(engine.gradient_accumulation_steps()):
+    batch = next(train_iter)
     loss = engine(batch)
     engine.backward(loss)
     engine.step()
