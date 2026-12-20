@@ -528,6 +528,50 @@ class TestDefragment(DistributedTest):
             assert extra < tensor_bytes
 
 
+class TestDefragmentAllocationFailure(DistributedTest):
+    """defragment falls back to the host when the accelerator cannot allocate the buffer after all."""
+
+    world_size = 1
+
+    def _fail_first_allocation(self, monkeypatch, message):
+        # Some accelerators report the device's total memory less this process's own allocations, so
+        # available_memory() can promise room the device does not have. The buffer is the first tensor defragment
+        # allocates; fail that one allocation the way the allocator does, and let every later one through.
+        monkeypatch.setattr(get_accelerator(), "available_memory", lambda *args, **kwargs: 1 << 62)
+        allocate = torch.empty
+        failed = []
+
+        def empty(*args, **kwargs):
+            if not failed:
+                failed.append(args)
+                raise RuntimeError(message)
+            return allocate(*args, **kwargs)
+
+        monkeypatch.setattr(torch, "empty", empty)
+        return failed
+
+    def test_flattens_through_the_host_when_the_device_buffer_runs_out_of_memory(self, monkeypatch):
+        device = get_accelerator().current_device_name()
+        tensors = _uneven_tensors(device)
+        expected = torch.cat([tensor.clone() for tensor in tensors])
+        failed = self._fail_first_allocation(monkeypatch, "Tried to allocate 1.00 GiB: out of memory")
+
+        flat = defragment(tensors)
+
+        assert failed
+        assert flat.device == torch.device(device)
+        assert torch.equal(flat, expected)
+        flat.neg_()
+        assert torch.equal(torch.cat(tensors), -expected)
+
+    def test_raises_an_allocation_error_other_than_out_of_memory(self, monkeypatch):
+        tensors = _uneven_tensors(get_accelerator().current_device_name())
+        self._fail_first_allocation(monkeypatch, "device-side assert triggered")
+
+        with pytest.raises(RuntimeError, match="device-side assert"):
+            defragment(tensors)
+
+
 @pytest.mark.parametrize("dtype", ["fp32", "fp16", "bf16"], ids=["fp32", "fp16", "bf16"])
 @pytest.mark.parametrize("offload_optimizer", [False, True], ids=["no-offload", "optimizer-offload"])
 class TestStage3FlattenOnAccelerator(DistributedTest):

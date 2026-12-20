@@ -280,7 +280,16 @@ def defragment(tensors: List[torch.Tensor]) -> torch.Tensor:
     flatten_on_accelerator = accelerator.is_available() and accelerator.available_memory() >= flat_buffer_bytes
 
     if flatten_on_accelerator:
-        device_buffer = torch.empty(total_numel, dtype=dtype, device=orig_device)
+        try:
+            device_buffer = torch.empty(total_numel, dtype=dtype, device=orig_device)
+        except RuntimeError as error:
+            # Some accelerators report the device's total memory less this process's own allocations, so the check
+            # above can promise room the device does not have. Nothing has moved yet, so the host path still works.
+            if 'out of memory' not in str(error):
+                raise
+            flatten_on_accelerator = False
+
+    if flatten_on_accelerator:
         for tensor, offset, tensor_numel in tensor_infos:
             device_buffer.narrow(0, offset, tensor_numel).copy_(tensor)
             tensor.data = torch.empty(0, dtype=tensor.dtype, device=tensor.device)
