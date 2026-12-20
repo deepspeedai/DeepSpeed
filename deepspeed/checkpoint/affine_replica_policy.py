@@ -78,10 +78,10 @@ def least_time(model, *, min_split_bytes: Optional[int] = None) -> ReplicaPolicy
     process holds are assigned first, since that load cannot move. The others go largest first, each to
     the holder after which the resources it touches finish soonest; among equal finishes, to the one
     that leaves those resources least loaded, then to the sender assigned fewer bytes so far, whose copies
-    the model does not price, then to the lowest location. A holder on the target's own
-    process occupies no resource, so a local copy always wins, and the locations of one process count
-    as one sender. Only link bandwidth is estimated here, not rounds or copy launches;
-    ``affine_transfer_cost.cheapest_plans`` prices those on whole plans.
+    the model does not price, then to the one with fewer remote senders, then to the lowest location. A
+    holder on the target's own process occupies no resource and sends no message, so a local copy always
+    wins, and the locations of one process count as one sender. Only link bandwidth is estimated here,
+    not rounds or copy launches; ``affine_transfer_cost.cheapest_plans`` prices those on whole plans.
 
     With ``min_split_bytes``, a region of two or more rows may also be cut along axis 0 into ``m``
     near-equal parts, read from the ``m`` holders that would finish its whole read soonest, when that
@@ -119,7 +119,8 @@ def least_time(model, *, min_split_bytes: Optional[int] = None) -> ReplicaPolicy
             times.sort(reverse=True)
             finish = times[0] if times else 0.0
             busiest_sender = max((sent.get(process, 0) for process in senders), default=0)
-            return (finish, parts, tuple(times), busiest_sender)
+            # A route through no resource ties a remote read with a local copy, which sends no message.
+            return (finish, parts, tuple(times), busiest_sender, len(senders))
 
         def assign(added: Dict[Hashable, int], parts: Sequence[Tuple[int, int]], target_process: int) -> None:
             for resource, size in added.items():

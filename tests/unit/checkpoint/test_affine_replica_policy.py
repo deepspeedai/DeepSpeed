@@ -429,6 +429,27 @@ def test_least_time_reads_locally_when_the_target_process_holds_the_region():
     assert answers == [1]
 
 
+def test_least_time_reads_locally_when_the_route_to_the_target_is_free():
+    # With no intra-node resource, the model prices a read from location 0 on the target's node at nothing too.
+    # The local copy sends no message, so it must still win that tie, though location 0 is lower.
+    model = TransferCostModel(node_route({0: 0, 1: 0}, intra_node=()), NVSWITCH)
+    pairs = {'w': (replicated_map((8, 4), 1), replicated_map((8, 4), 2))}
+    answers, _ = _plan_with(least_time(model), pairs, {0: 0, 1: 1}, {0: 1})
+    assert answers == [1]
+
+
+def test_least_time_reads_locally_while_the_target_process_is_sending():
+    # Location 1, on the target's process, must send 'busy' to process 2, as only it holds that region. A copy on the
+    # target's own process uses no link, so 'w' is still read there; priced on location 1's busy send link, the copy
+    # would finish later than a read from location 0.
+    pairs = {
+        'busy': (contiguous_split_map((4, 256), [0, 4], 0), contiguous_split_map((4, 256), [0, 4], 0)),
+        'w': (contiguous_split_map((1, 256), [1, 0], 0), replicated_map((1, 256), 2)),
+    }
+    _, plans = _plan_with(least_time(_one_node(range(3))), pairs, {0: 0, 1: 1}, {0: 1, 1: 2})
+    assert _sent_bytes(plans['w']) == {1: 1024}
+
+
 def test_least_time_prefers_a_holder_on_the_targets_node():
     # Location 0 sits on the other node, behind a 25 GB/s network; location 1 shares the target's node.
     model = TransferCostModel(node_route({0: 0, 1: 0, 2: 1, 3: 1}), {**NETWORK, **NVSWITCH})
