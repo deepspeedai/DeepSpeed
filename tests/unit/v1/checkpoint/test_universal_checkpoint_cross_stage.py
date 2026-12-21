@@ -1306,6 +1306,25 @@ class TestUniversalCheckpointConversionIntoUsedFolder(DistributedTest):
     """Converting into a folder an earlier conversion used must not keep that conversion's optimizer history."""
     world_size = 1
 
+    def test_pipeline_buffers_from_literal_input_folder(self, tmpdir):
+        layer = torch.nn.BatchNorm1d(4)
+        layer.running_mean.fill_(3)
+        layers = [torch.nn.Linear(4, 4), layer, torch.nn.Linear(4, 4)]
+        model = PipelineModule(layers=layers, num_stages=1, loss_fn=torch.nn.MSELoss())
+        source, _, _, _ = deepspeed.initialize(config={
+            "train_batch_size": 1,
+            "zero_optimization": {
+                "stage": 1
+            }
+        },
+                                               model=model,
+                                               optimizer=torch.optim.Adam(model.parameters()))
+        tag = _save_and_convert(source, tmpdir, "pipeline[1]")
+        state = torch.load(os.path.join(tmpdir, tag, "mp_rank_00_model_states.pt"),
+                           map_location="cpu",
+                           weights_only=False)
+        assert torch.equal(state["module"]["1.running_mean"], torch.full((4, ), 3.0))
+
     def test_stale_states_are_removed(self, tmpdir):
         hidden_dim = 10
 

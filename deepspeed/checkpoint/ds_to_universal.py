@@ -23,7 +23,7 @@ import tqdm
 
 from deepspeed.checkpoint import DeepSpeedCheckpoint
 from deepspeed.checkpoint import aio_io
-from deepspeed.checkpoint.utils import copy_file, torch_load_mmap
+from deepspeed.checkpoint.utils import copy_file, glob_checkpoint_files, torch_load_mmap
 from deepspeed.runtime.constants import (CHECKPOINT, UNIVERSAL_SKIP_EXPERT_FP32, UNIVERSAL_SKIP_EXPERT_FP32_DEFAULT)
 from deepspeed.checkpoint import (
     DS_VERSION,
@@ -1161,7 +1161,7 @@ def _get_pipeline_layer_buffers(input_folder, mp_rank_files):
     without a model-parallel axis are keyed by None.
     """
     layer_files = []
-    for path in glob.glob(os.path.join(input_folder, 'layer_*-model_states.pt')):
+    for path in glob_checkpoint_files(input_folder, 'layer_*-model_states.pt'):
         match = re.fullmatch(r'layer_(\d+)(?:-model_(\d+))?-model_states\.pt', os.path.basename(path))
         if match:
             tp_index = int(match.group(2)) if match.group(2) is not None else None
@@ -1286,7 +1286,7 @@ def _raise_if_stage3_autoep_universal_conversion(model_files):
 
 
 def _get_checkpoint_files(checkpoint_dir, glob_pattern):
-    ckpt_files = sorted(glob.glob(os.path.join(checkpoint_dir, glob_pattern)), key=natural_keys)
+    ckpt_files = sorted(glob_checkpoint_files(checkpoint_dir, glob_pattern), key=natural_keys)
 
     if len(ckpt_files) == 0:
         raise FileNotFoundError(f"can't find {glob_pattern} files in directory '{checkpoint_dir}'")
@@ -1426,7 +1426,7 @@ def _clean_stale_universal_outputs(input_folder, output_folder):
     for directory in cleanup_dirs:
         shutil.rmtree(directory, ignore_errors=True)
     if output != source:
-        for stale_file in glob.glob(os.path.join(glob.escape(os.fspath(output_folder)), '*model_states.pt')):
+        for stale_file in glob_checkpoint_files(output_folder, '*model_states.pt'):
             if os.path.isfile(stale_file):
                 os.remove(stale_file)
 
@@ -1476,7 +1476,7 @@ def _convert(args):
                                                            get_autoep_zero12_fp32_fallback_param_names,
                                                            get_autoep_zero12_expert_param_info)
 
-        expert_files = glob.glob(os.path.join(args.input_folder, 'layer_*_expert_*_model_states.pt'))
+        expert_files = glob_checkpoint_files(args.input_folder, 'layer_*_expert_*_model_states.pt')
         autoep_expert_file_type = _classify_autoep_expert_file_consolidation(autoep_metadata, expert_files)
         autoep_expert_param_info = (get_autoep_zero12_expert_param_info(autoep_metadata)
                                     if autoep_expert_file_type == 'autoep' else {})
@@ -1674,7 +1674,7 @@ def _convert(args):
             shutil.rmtree(temp_dir, ignore_errors=True)
 
         # Copy *model_states files into output folder, filtering out expert files
-        for f in glob.glob(os.path.join(args.input_folder, '*model_states.pt')):
+        for f in glob_checkpoint_files(args.input_folder, '*model_states.pt'):
             if _is_expert_model_state_file(f):
                 continue
             if has_zero3_partitioned_autoep:
