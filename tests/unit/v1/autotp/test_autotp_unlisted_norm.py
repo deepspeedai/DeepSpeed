@@ -49,6 +49,8 @@ def test_load_unlisted_norm_from_checkpoint(load_shard, bias):
     with torch.device('meta'):
         model = nn.Module()
         model.norm = UnlistedNorm(bias).to(dtype=torch.float64)
+    if bias:
+        model.norm.bias.requires_grad_(False)
     x = torch.arange(8, dtype=torch.float64).reshape(2, 4)
     # Separate shards may contain independently stored parameters.
     load_shard(model, {'model.norm.weight': reference.weight.float()})
@@ -57,6 +59,7 @@ def test_load_unlisted_norm_from_checkpoint(load_shard, bias):
         assert model.norm.bias.is_meta
         load_shard(model, {'model.norm.bias': reference.bias.float()})
         assert not model.norm.bias.is_meta
+        assert not model.norm.bias.requires_grad
     assert model.norm.weight.requires_grad
     torch.testing.assert_close(model.norm(x), reference(x))
 
