@@ -366,8 +366,15 @@ class HIP_Accelerator(DeepSpeedAccelerator):
         return ['HIP_VISIBLE_DEVICES', 'CUDA_VISIBLE_DEVICES']
 
     def set_visible_devices_envs(self, current_env, local_accelerator_ids):
+        inherited_env = next((env for env in self.visible_devices_envs() if current_env.get(env)), None)
+        resolved_ids = local_accelerator_ids
+        if inherited_env is not None:
+            inherited_devices = [d.strip() for d in current_env[inherited_env].split(",") if d.strip()]
+            if inherited_devices and all(
+                    isinstance(i, int) and 0 <= i < len(inherited_devices) for i in local_accelerator_ids):
+                resolved_ids = [inherited_devices[i] for i in local_accelerator_ids]
         for env in self.visible_devices_envs():
-            current_env[env] = ",".join(map(str, local_accelerator_ids))
+            current_env[env] = ",".join(map(str, resolved_ids))
 
     def get_compile_backend(self):
         return self._compile_backend

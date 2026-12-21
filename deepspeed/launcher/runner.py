@@ -458,12 +458,16 @@ def main(args=None):
                 f"{detected_str} but ignoring it because one or several of --include/--exclude/--num_gpus/--num_nodes cl args were used. If you want to use CUDA_VISIBLE_DEVICES don't pass any of these arguments to deepspeed."
             )
         else:
-            parsed_devices = [
-                int(d) if d.isdigit() else d for d in (v.strip() for v in visible_devices.split(",")) if d
-            ]
-            if parsed_devices:
-                inherited_visible_devices = parsed_devices
-                print(f"{detected_str}: preserving visible devices for localhost")
+            if 'HIP_VISIBLE_DEVICES' in visible_devices_envs:
+                parsed_devices = _stable_remove_duplicates([
+                    int(d) if d.isdigit() else d for d in (v.strip() for v in visible_devices.split(",")) if d
+                ])
+                if parsed_devices:
+                    inherited_visible_devices = parsed_devices
+                    print(f"{detected_str}: preserving visible devices for localhost")
+            else:
+                args.include = f"localhost:{visible_devices}"
+                print(f"{detected_str}: setting --include={args.include}")
 
         # Clear every alias
         for env in visible_devices_envs:

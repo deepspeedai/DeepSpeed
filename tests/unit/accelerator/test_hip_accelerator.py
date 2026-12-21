@@ -141,6 +141,8 @@ def test_hip_override_rejected_on_non_rocm_torch(monkeypatch, fresh_accelerator_
 @pytest.mark.parametrize("visible_devices,device_count,expected_slots", [
     ("2,3", 2, [2, 3]),
     ("3,1", 2, [3, 1]),
+    ("0,0", 2, [0]),
+    (" 3 , 1 , 3 ", 2, [3, 1]),
     ("GPU-0123456789abcdef", 1, ["GPU-0123456789abcdef"]),
 ])
 def test_runner_preserves_hip_visible_devices_with_masked_device_count(monkeypatch, visible_devices, device_count,
@@ -177,3 +179,48 @@ def test_runner_preserves_hip_visible_devices_with_masked_device_count(monkeypat
     assert world_info == {"localhost": expected_slots}
     assert "HIP_VISIBLE_DEVICES" not in launched["env"]
     assert "CUDA_VISIBLE_DEVICES" not in launched["env"]
+
+
+@pytest.mark.parametrize("visible_devices,slots,expected_env", [
+    ("3", 1, "3"),
+    ("3,1", 2, "3,1"),
+    ("3", 2, "0,1"),
+    ("GPU-0123456789abcdef", 1, "GPU-0123456789abcdef"),
+])
+def test_runner_no_ssh_hostfile_preserves_hip_visible_devices(monkeypatch, tmp_path, visible_devices, slots,
+                                                              expected_env):
+    import base64
+    import json
+    from deepspeed.launcher import runner
+
+    hostfile = tmp_path / "hostfile"
+    hostfile.write_text(f"localhost slots={slots}\n")
+
+    accelerator = make_accelerator()
+    monkeypatch.setattr(runner, "get_accelerator", lambda: accelerator)
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", visible_devices)
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+
+    launched = {}
+
+    class FakePopen:
+
+        def __init__(self, cmd, env=None):
+            launched["cmd"] = cmd
+            launched["env"] = env
+            self.returncode = 0
+
+        def wait(self):
+            return 0
+
+    monkeypatch.setattr(runner.subprocess, "Popen", FakePopen)
+
+    runner.main(["--hostfile", str(hostfile), "--no_ssh", "--node_rank", "0", "--master_addr", "127.0.0.1", "train.py"])
+
+    world_info_arg = next(arg for arg in launched["cmd"] if arg.startswith("--world_info="))
+    world_info = json.loads(base64.urlsafe_b64decode(world_info_arg.split("=", 1)[1]).decode("utf-8"))
+    worker_env = dict(launched["env"])
+    accelerator.set_visible_devices_envs(worker_env, world_info["localhost"])
+    assert worker_env["HIP_VISIBLE_DEVICES"] == expected_env
+    assert worker_env["CUDA_VISIBLE_DEVICES"] == expected_env
+
