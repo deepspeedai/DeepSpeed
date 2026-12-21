@@ -229,7 +229,7 @@ class ParamAffineMap:
         return holders
 
     def validate(self):
-        """Check shard element counts, and destination bounds and overlap from piece metadata."""
+        """Check shard element counts, source bounds, and destination bounds and overlap from piece metadata."""
         for rank in self.pieces_by_rank:
             self._validate_rank(rank)
 
@@ -245,6 +245,11 @@ class ParamAffineMap:
                 if overlaps_itself(piece.shape, strides):
                     raise ValueError(f'Rank {rank} piece {piece} reaches one {side} address twice within itself, '
                                      'so one of its elements would silently overwrite another.')
+            if piece.numel:
+                low, high = address_range(piece.source_offset, piece.shape, piece.source_strides)
+                if low < 0 or high >= self.numel:
+                    raise ValueError(f'Rank {rank} piece {piece} reads parameter offsets [{low}, {high}], '
+                                     f'outside the parameter of {self.numel} elements.')
         self._validate_destinations(rank, pieces, self.shard_shapes[rank])
 
     def _validate_destinations(self, rank, pieces, shard_shape):
@@ -362,7 +367,7 @@ class ParamAffineMap:
         any_shard = next(iter(shards.values()))
         full_param = torch.empty(self.numel, dtype=any_shard.dtype, device=any_shard.device)
 
-        # validate() reads destinations from metadata and never looks at sources, so a map can
+        # validate() reads destinations from metadata and checks each piece's source on its own, so a map can
         # pass it while two ranks claim one block and nothing holds another. Recording who wrote
         # each element, one byte each, catches both for any strides; otherwise the result would
         # keep whatever torch.empty left behind.
