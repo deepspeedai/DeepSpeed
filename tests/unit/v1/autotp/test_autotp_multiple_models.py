@@ -298,6 +298,25 @@ class TestAutoTPEnginesWithDifferentLayouts(DistributedTest):
         with pytest.raises(RuntimeError, match="mesh.*9081"):
             build_engine(tp_size=2, mesh_param=(dist.get_world_size(), 1) if bring_own_mesh else None)
 
+    def test_tp_model_init_with_implicit_mesh_does_not_publish_tp_groups(self):
+        model = SimpleModel(hidden_dim=8)
+        deepspeed.tp_model_init(model, tp_size=1, dtype=torch.float32)
+        engine = build_engine(tp_size=1,
+                              model=model,
+                              extra_config={
+                                  "data_parallel_size": 2,
+                                  "sequence_parallel_size": 2
+                              })
+        assert engine.dp_world_size == 2
+        assert groups._TENSOR_MODEL_PARALLEL_GROUP is None
+
+    def test_mesh_after_plain_moe_preserves_expert_engines_data_parallel_group(self):
+        build_engine(tp_size=1, model=SimpleMoEModel(hidden_dim=8))
+        original = groups._get_data_parallel_group()
+        with pytest.raises(RuntimeError, match="MoE.*9081"):
+            build_engine(tp_size=1, mesh_param=(2, 2))
+        assert groups._get_data_parallel_group() is original
+
     def test_moe_engine_with_its_own_groups_raises(self):
         # Expert groups are still built from the process-wide groups, which describe the TP2 engine.
         build_engine(tp_size=2)

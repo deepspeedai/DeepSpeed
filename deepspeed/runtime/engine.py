@@ -639,12 +639,12 @@ class DeepSpeedEngine(Module):
             raise RuntimeError(
                 "An AutoTP engine cannot be built after an engine with a data/sequence parallel mesh in the same "
                 "process yet (see https://github.com/deepspeedai/DeepSpeed/issues/9081).")
-        if mesh_device is not None and groups.mpu is not None and groups.mesh_device is None:
-            # groups.mpu holds an earlier engine's layout, whose data parallel group the module getters would
-            # replace with this engine's mesh.
+        if mesh_device is not None and groups.mesh_device is None and (groups.mpu is not None
+                                                                       or self._expert_groups_before_init):
+            # Publishing the first mesh redirects the data parallel getters even for MoE engines without an mpu.
             raise RuntimeError(
-                "An engine with a data/sequence parallel mesh cannot be built after an AutoTP engine or an engine "
-                "with an explicit mpu in the same process yet (see https://github.com/deepspeedai/DeepSpeed/issues/9081)."
+                "An engine with a data/sequence parallel mesh cannot be built after an AutoTP, MoE, AutoEP, or "
+                "explicit mpu engine in the same process yet (see https://github.com/deepspeedai/DeepSpeed/issues/9081)."
             )
         if mesh_device is not None and groups.mesh_device is not None:
             if not _meshes_match(mesh_device, groups.mesh_device):
