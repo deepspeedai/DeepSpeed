@@ -140,19 +140,42 @@ def _tp_model_init_dtype_error(config_dict, dtype):
     return None
 
 
+def _tp_model_init_layout_error(config_dict, recorded_args, dist_module):
+    tp_size = recorded_args["tp_size"]
+    tp_section = config_dict.get("tensor_parallel") or {}
+    config_size = tp_section.get("autotp_size")
+    if config_size is not None and config_size != tp_size:
+        return f"Conflicting tensor_parallel.autotp_size in config ({config_size}) and tp_model_init ({tp_size})."
+
+    tp_config = tp_section.get("tp") or {}
+    if not isinstance(tp_config, dict):
+        return "tensor_parallel.tp must be a dict when provided."
+    config_size = tp_config.get("tp_size")
+    if config_size is not None and config_size != tp_size:
+        return f"Conflicting tensor_parallel.tp.tp_size in config ({config_size}) and tp_model_init ({tp_size})."
+
+    tp_group = recorded_args["tp_group"]
+    config_group = tp_config.get("tp_group")
+    if tp_group is not None and config_group is not None and config_group is not tp_group:
+        return "Conflicting tensor_parallel.tp.tp_group in config and tp_model_init."
+    group_size = tp_group_world_size(tp_group, dist_module)
+    if group_size is not None and group_size != tp_size:
+        return f"tp_model_init tp_size ({tp_size}) does not match tp_group size ({group_size})."
+    return None
+
+
 def merge_tp_model_init_into_config(config_dict: dict, mpu, mesh_param, dist_module, model=None, args=None):
     """Return the config with the tp_model_init settings of ``model`` merged into a copy, and the recorded
     ``tp_group``, which is kept out of the config because the config is printed and saved with checkpoints."""
     recorded_args, record_error = _find_tp_model_init_args(model, dist_module)
-    size_mismatch = False
+    layout_error = None
     dtype_error = None
     dtype_id = 0
     if recorded_args is not None:
         dtype = recorded_args["dtype"]
         dtype_error = _tp_model_init_dtype_error(config_dict, dtype)
         dtype_id = {torch.float16: 1, torch.bfloat16: 2, torch.float32: 3, torch.float64: 4}.get(dtype, 0)
-        tp_group_size = tp_group_world_size(recorded_args["tp_group"], dist_module)
-        size_mismatch = tp_group_size is not None and tp_group_size != recorded_args["tp_size"]
+        layout_error = _tp_model_init_layout_error(config_dict, recorded_args, dist_module)
     if mpu is None and dist_module is not None and hasattr(dist_module, "is_initialized") \
             and dist_module.is_initialized() and hasattr(dist_module, "all_reduce"):
         # Every rank takes part whether or not it found a record, so that a rank which did not cannot leave the
@@ -164,16 +187,16 @@ def merge_tp_model_init_into_config(config_dict: dict, mpu, mesh_param, dist_mod
                        (int(local_rank_env) if local_rank_env is not None else -1))
         if get_accelerator().is_available() and device_rank >= 0:
             get_accelerator().set_device(device_rank)
-        # Reducing each value and its negation gives both extrema. A local dtype error must
+        # Reducing each value and its negation gives both extrema. A local config error must
         # stop every rank before any peer starts creating groups.
         recorded_size = 0 if recorded_args is None else int(recorded_args["tp_size"])
         local_flags = [
-            recorded_args is not None, recorded_args is None, record_error is not None, size_mismatch, recorded_size,
-            -recorded_size, dtype_id, -dtype_id, dtype_error is not None
+            recorded_args is not None, recorded_args is None, record_error is not None, layout_error is not None,
+            recorded_size, -recorded_size, dtype_id, -dtype_id, dtype_error is not None
         ]
         flags = torch.tensor([int(flag) for flag in local_flags], device=get_accelerator().current_device_name())
         dist_module.all_reduce(flags, op=dist_module.ReduceOp.MAX)
-        (any_recorded, any_unrecorded, any_record_error, size_mismatch, largest_size, negated_smallest_size,
+        (any_recorded, any_unrecorded, any_record_error, any_layout_error, largest_size, negated_smallest_size,
          largest_dtype, negated_smallest_dtype, any_dtype_error) = flags.tolist()
         if any_recorded and any_unrecorded:
             raise ValueError("tp_model_init was applied to the model on some ranks but not on others.")
@@ -184,6 +207,10 @@ def merge_tp_model_init_into_config(config_dict: dict, mpu, mesh_param, dist_mod
             raise ValueError("tp_model_init was given different dtype values on different ranks.")
         if any_dtype_error:
             raise ValueError(dtype_error or "Conflicting dtype in config and tp_model_init on another rank.")
+        if any_layout_error:
+            raise ValueError(
+                layout_error
+                or "Conflicting tensor_parallel config or tp_group size in tp_model_init on another rank.")
         if any_record_error:
             raise ValueError(record_error or "The model's submodules were given conflicting tp_model_init "
                              "arguments on another rank.")
@@ -199,6 +226,8 @@ def merge_tp_model_init_into_config(config_dict: dict, mpu, mesh_param, dist_mod
 
     if tp_group is not None and mpu is not None:
         raise ValueError("tp_model_init provided tp_group; deepspeed.initialize must not receive mpu.")
+    if layout_error is not None:
+        raise ValueError(layout_error)
     from deepspeed.utils import groups
     if tp_group is None and mpu is None and mesh_param is None and tp_size <= 1 and groups.mpu is None \
             and groups.mesh_device is None and not groups._EXPERT_PARALLEL_GROUP:
@@ -208,44 +237,10 @@ def merge_tp_model_init_into_config(config_dict: dict, mpu, mesh_param, dist_mod
 
     # Merge into copies, so that the caller's dict, which may configure other models, keeps its settings.
     config_dict = dict(config_dict)
-    existing_tp = config_dict.get("tensor_parallel")
-    if existing_tp is not None:
-        tp_section = dict(existing_tp)
-        existing_tp_config = tp_section.get("tp")
-        if existing_tp_config is not None:
-            tp_section["tp"] = dict(existing_tp_config)
-        config_dict["tensor_parallel"] = tp_section
-    else:
-        tp_section = {}
-        config_dict["tensor_parallel"] = tp_section
-
-    config_autotp_size = tp_section.get("autotp_size")
-    if config_autotp_size is not None and config_autotp_size != tp_size:
-        raise ValueError(
-            f"Conflicting tensor_parallel.autotp_size in config ({config_autotp_size}) and tp_model_init ({tp_size}).")
-
-    if config_autotp_size is None:
-        tp_section["autotp_size"] = tp_size
-
-    tp_config = tp_section.get("tp") or {}
-    if not isinstance(tp_config, dict):
-        raise ValueError("tensor_parallel.tp must be a dict when provided.")
-
-    config_tp_size = tp_config.get("tp_size")
-    if config_tp_size is not None and config_tp_size != tp_size:
-        raise ValueError(
-            f"Conflicting tensor_parallel.tp.tp_size in config ({config_tp_size}) and tp_model_init ({tp_size}).")
-    if config_tp_size is None:
-        tp_config["tp_size"] = tp_size
-
-    if tp_group is not None:
-        config_tp_group = tp_config.get("tp_group")
-        if config_tp_group is not None and config_tp_group is not tp_group:
-            raise ValueError("Conflicting tensor_parallel.tp.tp_group in config and tp_model_init.")
-
-    if size_mismatch:
-        raise ValueError(f"tp_model_init tp_size ({tp_size}) does not match tp_group size ({tp_group_size}).")
-
+    tp_section = dict(config_dict.get("tensor_parallel") or {})
+    tp_config = dict(tp_section.get("tp") or {})
+    tp_section["autotp_size"] = tp_size
+    tp_config["tp_size"] = tp_size
     tp_section["tp"] = tp_config
-
+    config_dict["tensor_parallel"] = tp_section
     return config_dict, tp_group

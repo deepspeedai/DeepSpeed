@@ -1158,6 +1158,25 @@ class TestAutoTPEnginesWithDifferentLayouts(DistributedTest):
         with pytest.raises(ValueError, match="dtype"):
             deepspeed.initialize(model=model, config=config)
 
+    @pytest.mark.parametrize("field", ["autotp_size", "tp_size", "tp_group"])
+    def test_tp_model_init_config_conflict_raises_on_all_ranks(self, field):
+        model = SimpleModel(hidden_dim=8)
+        tp_group = dist.get_world_group() if field == "tp_group" else None
+        deepspeed.tp_model_init(model, tp_size=4, dtype=torch.float32, tp_group=tp_group)
+        other_group = dist.new_group(ranks=[0]) if field == "tp_group" else None
+        tp_config = {}
+        if dist.get_rank() == 0:
+            if field == "autotp_size":
+                tp_config["autotp_size"] = 2
+            else:
+                tp_config["tp"] = {field: other_group if field == "tp_group" else 2}
+        with pytest.raises(ValueError, match="tensor_parallel"):
+            deepspeed.initialize(model=model,
+                                 config={
+                                     "train_micro_batch_size_per_gpu": 1,
+                                     "tensor_parallel": tp_config
+                                 })
+
     def test_storage_maps_of_a_wrapped_model_use_its_engines_groups(self):
         # The wrapper hid the engine's own TP4 group, so the maps used the earlier engine's process-wide TP2 layout.
         from deepspeed.checkpoint.zero_affine import autotp_storage_affine_maps
