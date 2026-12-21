@@ -119,5 +119,5 @@ class TestFusedLambNumerics:
         optimizer.step(grads=grads)
 
         coeff = optimizer.get_lamb_coeffs()[0]
-        assert torch.isfinite(coeff), 'trust ratio overflowed; the L2-norm reduction doubled the sums'
+        assert math.isfinite(coeff), 'trust ratio overflowed; the L2-norm reduction doubled the sums'
         assert torch.isfinite(params[0]).all(), 'parameters were poisoned by an overflowed trust ratio'
