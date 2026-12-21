@@ -97,7 +97,7 @@ class WeightQuantConfig(BaseQuantConfig):
     post_init_quant: Dict = Field({},
                                   json_schema_extra={
                                       "deprecated": True,
-                                      "deprecated_msg": "It has no effect, use quantized_initialization instead"
+                                      "deprecated_msg": "It has no effect, please remove it"
                                   })
 
 
