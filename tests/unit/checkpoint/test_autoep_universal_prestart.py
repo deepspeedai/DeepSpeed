@@ -5,13 +5,14 @@
 
 import multiprocessing
 import os
+import threading
 import time
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 
 import pytest
 
-from deepspeed.checkpoint import autoep_universal, ds_to_universal
+from deepspeed.checkpoint import aio_io, autoep_universal, ds_to_universal
 
 INIT_SECONDS = 1.5
 
@@ -35,6 +36,30 @@ def _hold_until_terminated(marker_dir):
         time.sleep(60)
     finally:
         open(os.path.join(marker_dir, "unwound"), "w").close()
+
+
+class _NoDeepNVMe:
+    """Stands in for DeepNVMe's per-process buffers, which a phased worker without weights only flushes."""
+
+    def flush(self):
+        pass
+
+
+def _phase_worker_without_deepnvme(barrier, num_workers):
+    aio_io.zero12 = _NoDeepNVMe
+    autoep_universal._init_phase_worker(barrier, num_workers, 1, 0, 0)
+
+
+def _shut_down_or_fail(pool):
+    """Shut the pool down; fail instead of hanging if the executor keeps waiting for a worker it terminated."""
+    processes = list(pool._processes.values())
+    shutdown = threading.Thread(target=pool.shutdown, daemon=True)
+    shutdown.start()
+    shutdown.join(timeout=30)
+    if shutdown.is_alive():
+        for p in processes:
+            p.kill()  # free the executor's join
+        pytest.fail("the executor is still waiting for a worker it terminated")
 
 
 def _prestart(monkeypatch, num_workers, initializer, initargs=()):
@@ -117,8 +142,34 @@ class TestTerminatedWorkersUnwind:
 
         with pytest.raises(BrokenProcessPool):
             pool.submit(os._exit, 1).result(timeout=30)
-        t0 = time.monotonic()
-        pool.shutdown(wait=True)
+        _shut_down_or_fail(pool)
 
-        assert time.monotonic() - t0 < 30
         assert (tmp_path / "unwound").exists()
+
+    def test_a_worker_that_dies_at_the_barrier_does_not_keep_the_phased_pool_waiting(self, tmp_path):
+        """A worker that dies while it waits at the barrier never wakes up there, and aborting the barrier waits for
+        every worker asleep at it to wake up, so the workers the executor terminates must not abort it."""
+        ctx = multiprocessing.get_context("spawn")
+        barrier = ctx.Barrier(3)  # never fills up: the pool has two workers
+        pool = ProcessPoolExecutor(2,
+                                   mp_context=ctx,
+                                   initializer=_phase_worker_without_deepnvme,
+                                   initargs=(barrier, 2))
+        args = (str(tmp_path), str(tmp_path), {}, 1, False, None)
+        try:
+            futures = [pool.submit(autoep_universal._phased_worker, (i, {}, args)) for i in range(2)]
+            deadline = time.monotonic() + 120
+            while barrier.n_waiting < 2 and time.monotonic() < deadline:
+                time.sleep(0.1)
+            assert barrier.n_waiting == 2
+
+            list(pool._processes.values())[0].kill()  # a worker waiting at the barrier dies, e.g. for memory
+
+            for future in futures:
+                assert isinstance(future.exception(timeout=60), BrokenProcessPool)
+        except BaseException:
+            for p in list(pool._processes.values()):
+                p.kill()  # a worker left waiting at the barrier would keep the shutdown below waiting
+            raise
+        finally:
+            _shut_down_or_fail(pool)
