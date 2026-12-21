@@ -288,9 +288,10 @@ def _flash_packed_kernel(
         qk = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float16)
 
         if ADD_MASK:
-            mask_val = tl.load(mask_ptrs)
+            mask_val = tl.load(mask_ptrs, mask=(start_n + offs_n)[None, :] < N_CTX, other=0.0)
             mask_ptrs += BLOCK_N
-            qk = qk + mask_val.to(tl.float32)
+            # qk is in log2 space (q is prescaled by log2(e) for exp2), so the additive mask must be too
+            qk = qk + mask_val.to(tl.float32) * 1.44269504
 
         if IS_CAUSAL:
             qk = tl.where(P_SEQ + offs_m[:, None] >= (start_n + offs_n[None, :]), qk, float("-inf"))
@@ -332,6 +333,8 @@ def _triton_packed_flash(qkv, head_size, mask, sm_scale, causal=False, add_mask=
     num_stages = 4 if head_size <= 64 else 3
     num_warps = 4
     P_SEQ = 0
+    # a mask with a single batch row is shared by the whole batch
+    stride_mz = mask.stride(0) if add_mask and mask.shape[0] > 1 else 0
 
     _flash_packed_kernel[grid](qkv,
                                mask,
@@ -342,7 +345,7 @@ def _triton_packed_flash(qkv, head_size, mask, sm_scale, causal=False, add_mask=
                                qkv.stride(0),
                                qkv.stride(1),
                                qkv.stride(2),
-                               mask.stride(1) if add_mask else 0,
+                               stride_mz,
                                o.stride(0),
                                o.stride(1),
                                qkv.shape[0],

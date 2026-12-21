@@ -31,6 +31,7 @@ from deepspeed.module_inject.kernel_reference import gdn_gates as ref_gdn_gates
 from deepspeed.module_inject.kernel_reference import gated_norm as ref_gated_norm
 from deepspeed.module_inject.kernel_reference import grouped_linear as ref_grouped_linear
 from unit.common import DistributedTest
+from unit.util import set_fused_glu_builder
 
 DEV = get_accelerator().device_name()
 
@@ -718,7 +719,9 @@ class TestInjectionInvariants:
         assert op.calls == 1, "decode_attn must be invoked for cached decode through MoE decoder"
         torch.testing.assert_close(out_patched.logits.float(), out_native.logits.float(), atol=2e-2, rtol=2e-2)
 
-    def test_segki_refresh_updates_qk_norm_caches(self):
+    @pytest.mark.parametrize("attention_bias", [False, True])
+    @pytest.mark.parametrize("change", ["refresh", "q_proj", "k_proj", "v_proj"])
+    def test_segki_refresh_updates_qk_norm_caches(self, monkeypatch, attention_bias, change):
         """segki_refresh must refresh cached fp32 (1 + weight) Q/K RMSNorm scales
         after in-place weight updates so fused decode matches a fresh injection."""
         pytest.importorskip("transformers.models.qwen3_5.modeling_qwen3_5")
@@ -728,10 +731,11 @@ class TestInjectionInvariants:
             Qwen3_5TextRotaryEmbedding,
         )
         from deepspeed.module_inject.kernel_reference import decode_attn as ref_decode_attn
-        from deepspeed.module_inject.segment_ki import install_decode_attention, segki_refresh
+        from deepspeed.module_inject import segment_ki
 
         cfg = Qwen3_5TextConfig(
             hidden_size=128,
+            attention_bias=attention_bias,
             num_attention_heads=4,
             num_key_value_heads=2,
             head_dim=64,
@@ -745,10 +749,17 @@ class TestInjectionInvariants:
         cos_all, sin_all = rotary(torch.zeros(1, 16, 128), position_ids=pos_all)
         cos_table, sin_table = cos_all[0], sin_all[0]
 
+        monkeypatch.setattr(segment_ki, "_BACKEND_GENERATION", 0)
+
         class FusedQKDecodeOp:
+            grouped_linear = staticmethod(ref_grouped_linear)
 
             def __init__(self):
                 self.calls = 0
+                self.refreshes = 0
+
+            def refresh_weights(self):
+                self.refreshes += 1
 
             def decode_attn(self,
                             q,
@@ -797,13 +808,38 @@ class TestInjectionInvariants:
 
         write_pos = torch.tensor([2], dtype=torch.int32)
         op = FusedQKDecodeOp()
-        assert install_decode_attention(attn, write_pos, op, cos_table=cos_table, sin_table=sin_table) == 1
+        assert segment_ki.install_decode_attention(attn, write_pos, op, cos_table=cos_table, sin_table=sin_table) == 1
 
-        # In-place weight update (same storage, new values) followed by segki_refresh
+        k0 = torch.randn(1, 2, 16, 64, dtype=torch.bfloat16)
+        v0 = torch.randn(1, 2, 16, 64, dtype=torch.bfloat16)
+        x = torch.randn(1, 1, 128, dtype=torch.bfloat16)
+        pos_step = torch.full((3, 1, 1), 2, dtype=torch.long)
+        pe = rotary(x, position_ids=pos_step)
+
+        # Biased projections skip the concat, but still need the norm and backend refresh.
         with torch.no_grad():
-            attn.q_norm.weight.add_(5.0)
-            attn.k_norm.weight.add_(3.0)
-        segki_refresh(attn)
+            attn(x, position_embeddings=pe, cache=StaticCacheStub(write_pos, k0, v0))
+            if attention_bias:
+                assert attn._ki_qkv_op is None
+                assert not hasattr(attn, "_ki_attn_cat_w")
+            else:
+                assert attn._ki_attn_cat_w is not None
+            if change == "refresh":
+                attn.v_proj.weight.zero_()
+                attn.q_norm.weight.add_(5.0)
+                attn.k_norm.weight.add_(3.0)
+            else:
+                # A new capture can reinstall the same backend after a view change.
+                weight = getattr(attn, change).weight
+                weight.data = torch._neg_view(weight.detach())
+        if change == "refresh":
+            segment_ki.segki_refresh(attn)
+            assert not hasattr(attn, "_ki_attn_cat_w")
+            assert op.refreshes == segment_ki.segki_backend_generation() == 1
+        else:
+            assert segment_ki.install_decode_attention(attn, write_pos, op, cos_table=cos_table,
+                                                       sin_table=sin_table) == 1
+            assert op.refreshes == 0
 
         expected_q = (1.0 + attn.q_norm.weight.detach().float()).contiguous()
         expected_k = (1.0 + attn.k_norm.weight.detach().float()).contiguous()
@@ -816,13 +852,11 @@ class TestInjectionInvariants:
         fresh_attn = Qwen3_5Attention(cfg, layer_idx=0).bfloat16()
         fresh_attn.load_state_dict(attn.state_dict())
         fresh_op = FusedQKDecodeOp()
-        assert install_decode_attention(fresh_attn, write_pos, fresh_op, cos_table=cos_table, sin_table=sin_table) == 1
-
-        k0 = torch.randn(1, 2, 16, 64, dtype=torch.bfloat16)
-        v0 = torch.randn(1, 2, 16, 64, dtype=torch.bfloat16)
-        x = torch.randn(1, 1, 128, dtype=torch.bfloat16)
-        pos_step = torch.full((3, 1, 1), 2, dtype=torch.long)
-        pe = rotary(x, position_ids=pos_step)
+        assert segment_ki.install_decode_attention(fresh_attn,
+                                                   write_pos,
+                                                   fresh_op,
+                                                   cos_table=cos_table,
+                                                   sin_table=sin_table) == 1
 
         cache_refreshed = StaticCacheStub(write_pos, k0, v0)
         cache_fresh = StaticCacheStub(write_pos, k0, v0)
@@ -830,9 +864,10 @@ class TestInjectionInvariants:
             out_refreshed, _ = attn(x, position_embeddings=pe, cache=cache_refreshed)
             out_fresh, _ = fresh_attn(x, position_embeddings=pe, cache=cache_fresh)
 
-        assert op.calls == 1 and fresh_op.calls == 1
+        assert op.calls == 2 and fresh_op.calls == 1
         assert torch.equal(out_refreshed, out_fresh)
         assert torch.equal(cache_refreshed._layers[0].keys, cache_fresh._layers[0].keys)
+        assert torch.equal(cache_refreshed._layers[0].values, cache_fresh._layers[0].values)
 
     def test_segki_refresh_preserves_disabled_qk_norm_fusion(self):
         """segki_refresh must not enable fused Q/K norm caches that were left None."""
@@ -885,66 +920,256 @@ class TestInjectionInvariants:
 
 
 class TestSegkiRefreshDispatcher:
-    """segki_refresh is a pure dispatcher over the refresh_weights opbuilder
-    contract (segki_design.md §2.4): it collects every injected opbuilder
-    handle and calls refresh_weights() on each — once per distinct handle,
-    skipping handles that do not implement the method (stateless backend).
-    It must never name a backend-internal hook."""
+    """Registered callbacks report live handles, including handles shared across installers."""
 
-    @staticmethod
-    def _model_with_ops(*ops, op_attr="_ki_gdn_op"):
-        root = torch.nn.Sequential(*(torch.nn.Linear(2, 2) for _ in ops))
-        for module, op in zip(root, ops):
-            setattr(module, op_attr, op)
-        return root
-
-    @pytest.mark.parametrize("op_attr",
-                             ["_ki_dual_op", "_ki_gdn_op", "_ki_attn_op", "_ki_qkv_op", "_ki_norm_op", "_ki_gemm_op"])
-    def test_calls_refresh_weights_on_every_distinct_handle(self, op_attr):
-        from deepspeed.module_inject.segment_ki import segki_refresh
-
-        refreshed = []
-
-        class _Op:
-
-            def refresh_weights(self):
-                refreshed.append(self)
-
-        op_a, op_b = _Op(), _Op()
-        # two carriers share op_a (same handle injected on several modules),
-        # one carries op_b — op_a must be called exactly once
-        model = self._model_with_ops(op_a, op_a, op_b, op_attr=op_attr)
-        segki_refresh(model)
-        assert refreshed == [op_a, op_b]
-
-    def test_shared_handle_across_attributes_is_refreshed_once(self):
+    def test_refresh_once_per_handle_identity(self, monkeypatch):
         from types import SimpleNamespace
-        from deepspeed.module_inject.segment_ki import segki_refresh
+        from deepspeed.module_inject import segment_ki as ki
+
+        monkeypatch.setattr(ki, "_BACKEND_GENERATION", 0)
+        calls = []
+
+        def refresh():
+            calls.append(True)
+
+        # Distinct handles can compare equal and need not be hashable.
+        first, second = SimpleNamespace(refresh_weights=refresh), SimpleNamespace(refresh_weights=refresh)
+        model = torch.nn.Sequential(torch.nn.Linear(2, 2), torch.nn.Linear(2, 2))
+        ki._register_refresh(model[0], lambda module: (first, None, object()))
+        ki._register_refresh(model[0], lambda module: iter((first, second)))
+        ki._register_refresh(model[1], lambda module: (first, ))
+        for expected in (2, 4):
+            ki.segki_refresh(model)
+            assert len(calls) == ki.segki_backend_generation() == expected
+
+    @pytest.mark.parametrize("installer", ["glu", "lm_head", "fused_norm"])
+    def test_backend_only_reinstall(self, monkeypatch, installer):
+        from types import SimpleNamespace
+        from deepspeed.module_inject import segment_ki as ki
+
+        monkeypatch.setattr(ki, "_BACKEND_GENERATION", 0)
+        model = _MiniGLU() if installer == "glu" else torch.nn.Module()
+        if installer == "lm_head":
+            model.lm_head = torch.nn.Linear(4, 8, bias=False, dtype=torch.bfloat16)
+        elif installer == "fused_norm":
+            model.block_type = "full_attention"
+            model.input_layernorm = torch.nn.LayerNorm(4)
+            model.post_attention_layernorm = torch.nn.LayerNorm(4)
+
+        def install(op):
+            if installer == "glu":
+                set_fused_glu_builder(monkeypatch, op)
+                assert ki.apply_segment_ki(model)["fused_glu"]["segments_replaced"] == 1
+            elif installer == "lm_head":
+                assert ki.install_lm_head(model, op) == 1
+            else:
+                assert ki.install_fused_norm(model, op) == 1
+
+        calls = []
+        ops = dict(grouped_linear=ref_grouped_linear, fused_add_norm=ref_add_norm)
+        install(SimpleNamespace(**ops))
+        assert not ki.segki_injected(model)
+        install(SimpleNamespace(**ops, refresh_weights=lambda: calls.append("old")))
+        assert ki.segki_injected(model)
+        new = SimpleNamespace(**ops, refresh_weights=lambda: calls.append("new"))
+        install(new)
+        install(new)
+        # Each incoming cache may have been populated by another model.
+        assert calls == ["old", "old", "new"]
+        ki.segki_refresh(model)
+        assert calls == ["old", "old", "new", "new"]
+        install(SimpleNamespace(**ops))
+        assert not ki.segki_injected(model)
+        assert calls == ["old", "old", "new", "new", "new"]
+        ki.segki_refresh(model)
+        assert ki.segki_backend_generation() == len(calls) == 5
+
+    def test_shared_callback_tracks_the_last_stateful_binding(self, monkeypatch):
+        from types import SimpleNamespace
+        from deepspeed.module_inject import segment_ki as ki
+
+        monkeypatch.setattr(ki, "_BACKEND_GENERATION", 0)
+        module = torch.nn.Module()
+        op = SimpleNamespace()
+
+        def handles(owner):
+            return (owner.first, owner.second)
+
+        ki._bind_backend(module, "first", op, {}, handles)
+        assert not ki.segki_injected(module)
+        op.refresh_weights = lambda: None
+        ki._bind_backend(module, "first", op, {}, handles)
+        assert ki.segki_injected(module)
+        ki._bind_backend(module, "second", op, {}, handles)
+        ki._bind_backend(module, "first", None, {}, handles)
+        assert ki.segki_injected(module)
+        ki._bind_backend(module, "second", None, {}, handles)
+        assert not ki.segki_injected(module)
+
+    def test_switch_back_after_inplace_update_on_fallback(self, monkeypatch):
+        from types import SimpleNamespace
+        from deepspeed.module_inject import segment_ki as ki
+
+        monkeypatch.setattr(ki, "_BACKEND_GENERATION", 0)
+        model = torch.nn.ModuleList([_MiniGLU(), _MiniGLU()]).to(DEV)
+        cache = {}
+
+        def grouped_linear(x, weights, glu):
+            key = tuple(w.data_ptr() for w in weights)
+            if key not in cache:
+                cache[key] = [w.clone() for w in weights]
+            return ref_grouped_linear(x, cache[key], glu)
+
+        op = SimpleNamespace(grouped_linear=grouped_linear, refresh_weights=cache.clear)
+        set_fused_glu_builder(monkeypatch, op)
+        ki.apply_segment_ki(model)
+        callbacks = []
+        ki._register_refresh(model[0], lambda module: callbacks.append(module))
+        x = torch.randn(2, 32, dtype=torch.bfloat16, device=DEV)
+        with torch.no_grad():
+            before = [layer(x) for layer in model]
+            assert len(cache) == 2
+            set_fused_glu_builder(monkeypatch, None)
+            ki.apply_segment_ki(model)
+            assert ki.segki_backend_generation() == 1
+            assert not cache
+            for layer in model:
+                layer.up_proj.weight.neg_()
+            ki.segki_refresh(model)
+            assert callbacks == [model[0]]
+            assert ki.segki_backend_generation() == 1
+            expected = [layer(x) for layer in model]
+            set_fused_glu_builder(monkeypatch, op)
+            ki.apply_segment_ki(model)
+            for layer, old, fresh in zip(model, before, expected):
+                assert not torch.equal(old, fresh)
+                assert torch.equal(layer(x), fresh)
+
+    def test_registered_refresh_follows_the_live_module(self):
+        import gc
+        import weakref
+        from deepspeed.module_inject.segment_ki import _register_refresh, segki_refresh
 
         refreshed = []
-        op = SimpleNamespace(refresh_weights=lambda: refreshed.append(True))
-        model = self._model_with_ops(op, op, op_attr="_ki_attn_op")
-        model[0]._ki_qkv_op = op
-        model[1]._ki_norm_op = op
+
+        def refresh_projection(module):
+            refreshed.append(("projection", module))
+
+        def refresh_norm(module):
+            refreshed.append(("norm", module))
+
+        shared = torch.nn.Linear(2, 2)
+        model = torch.nn.ModuleList([shared, shared])
+
+        def install(module):
+            _register_refresh(module, refresh_projection)
+            _register_refresh(module, refresh_norm)
+
+        install(shared)
+        install(shared)
         segki_refresh(model)
-        assert refreshed == [True]
+        assert refreshed == [("projection", shared), ("norm", shared)]
 
-    def test_stateless_handle_is_skipped(self):
-        from deepspeed.module_inject.segment_ki import segki_refresh
-
-        class _StatelessOp:
-            pass
-
-        model = self._model_with_ops(_StatelessOp(), _StatelessOp())
-        segki_refresh(model)  # must not raise: no refresh_weights, nothing to refresh
-
-    def test_drops_python_side_caches(self):
-        from deepspeed.module_inject.segment_ki import segki_refresh
-
-        model = torch.nn.Sequential(torch.nn.Linear(2, 2))
-        model[0]._ki_tp_cat_w = torch.zeros(1)
+        replacement = torch.nn.Linear(2, 2)
+        install(replacement)
+        model[0] = model[1] = replacement
+        refreshed.clear()
+        old = weakref.ref(shared)
+        del shared
+        gc.collect()
+        assert old() is None
         segki_refresh(model)
-        assert not hasattr(model[0], "_ki_tp_cat_w")
+        assert refreshed == [("projection", replacement), ("norm", replacement)]
+
+
+def test_segki_refresh_rebuilds_gdn_gate_constants(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from deepspeed.module_inject import segment_ki as ki
+    hf = pytest.importorskip("transformers.models.qwen3_5.modeling_qwen3_5")
+
+    cfg = hf.Qwen3_5TextConfig(hidden_size=32,
+                               linear_num_key_heads=4,
+                               linear_num_value_heads=4,
+                               linear_key_head_dim=8,
+                               linear_value_head_dim=8,
+                               linear_conv_kernel_dim=4)
+    block = hf.Qwen3_5GatedDeltaNet(cfg, layer_idx=0).bfloat16().to(DEV).eval()
+    block.chunk_gated_delta_rule = hf.torch_chunk_gated_delta_rule
+    monkeypatch.setattr(ki, "_BACKEND_GENERATION", 0)
+    op = SimpleNamespace(grouped_linear=ref_grouped_linear, gdn_gates=ref_gdn_gates, refresh_weights=Mock())
+    set_fused_glu_builder(monkeypatch, op)
+    monkeypatch.setattr(hf, "causal_conv1d_fn", lambda x, weight, bias, **kwargs: x)
+    monkeypatch.setattr(hf, "causal_conv1d_update", lambda *args: None)
+    assert ki.apply_segment_ki(block)["fused_gdn"]["segments_replaced"] == 1
+
+    x = torch.randn(1, 3, 32, dtype=torch.bfloat16, device=DEV)
+    with torch.no_grad():
+        block.A_log.fill_(-4)
+        block.dt_bias.fill_(-2)
+        before = block(x)
+        block.A_log.fill_(2)
+        block.dt_bias.fill_(2)
+        ki.segki_refresh(block)
+        op.refresh_weights.assert_called_once_with()
+        actual = block(x)
+
+        fresh = hf.Qwen3_5GatedDeltaNet(cfg, layer_idx=0).bfloat16().to(DEV).eval()
+        fresh.chunk_gated_delta_rule = hf.torch_chunk_gated_delta_rule
+        fresh.load_state_dict(block.state_dict())
+        ki.apply_segment_ki(fresh)
+        expected = fresh(x)
+        assert not torch.equal(before, expected)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+class TestGdnWeightRefresh(DistributedTest):
+    world_size = 2
+
+    def test_refresh_rebuilds_local_convolution_and_projection(self):
+        from unittest.mock import patch
+        hf = pytest.importorskip("transformers.models.qwen3_5.modeling_qwen3_5")
+        from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
+        from deepspeed.module_inject.layers import LinearAllreduce
+        from deepspeed.module_inject.segment_ki import apply_segment_ki, segki_refresh
+
+        cfg = Qwen3_5TextConfig(hidden_size=32,
+                                linear_num_key_heads=4,
+                                linear_num_value_heads=4,
+                                linear_key_head_dim=8,
+                                linear_value_head_dim=8,
+                                linear_conv_kernel_dim=4)
+        torch.manual_seed(0)
+        device = get_accelerator().current_device_name()
+        block = hf.Qwen3_5GatedDeltaNet(cfg, layer_idx=0).to(device).eval()
+        block.chunk_gated_delta_rule = hf.torch_chunk_gated_delta_rule
+        block.out_proj = LinearAllreduce(block.out_proj, mp_group=dist.get_world_group())
+
+        def causal_conv(x, weight, bias, activation, seq_idx=None):
+            y = torch.nn.functional.conv1d(x, weight.unsqueeze(1), bias, padding=weight.size(1) - 1, groups=x.size(1))
+            return torch.nn.functional.silu(y[..., :x.size(2)])
+
+        # Exercise the real TP forward using a PyTorch implementation of the optional causal convolution.
+        with patch.object(hf, "causal_conv1d_fn", causal_conv), patch.object(hf,
+                                                                             "causal_conv1d_update") as decode_conv:
+            assert apply_segment_ki(block)["fused_gdn"]["segments_replaced"] == 1
+        x = torch.ones(1, 4, cfg.hidden_size, device=device)
+        with torch.no_grad():
+            block.conv1d.weight.fill_(1)
+            before = block(x)
+            assert torch.count_nonzero(before) > 0
+            block.conv1d.weight.zero_()
+            segki_refresh(block)
+            torch.testing.assert_close(block(x), torch.zeros_like(before), atol=0, rtol=0)
+
+            # Rebuild a nonzero projection cache before changing only the QKV weights.
+            block.conv1d.weight.fill_(1)
+            segki_refresh(block)
+            torch.testing.assert_close(block(x), before)
+            block.in_proj_qkv.weight.zero_()
+            segki_refresh(block)
+            torch.testing.assert_close(block(x), torch.zeros_like(before), atol=0, rtol=0)
+        decode_conv.assert_not_called()
 
 
 class TestLmHeadSplitsOverTheTensorParallelGroup(DistributedTest):
