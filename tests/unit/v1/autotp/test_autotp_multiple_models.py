@@ -503,6 +503,13 @@ class TestAutoTPEnginesWithDifferentLayouts(DistributedTest):
             build_engine(tp_size=1, extra_config={"sequence_parallel_size": 2})
         train_step(first)
 
+    @pytest.mark.parametrize("tp_size, share", [(1, True), (2, True), (2, False)])
+    def test_tp_groups_cannot_supply_sequence_parallelism(self, tp_size, share):
+        first = build_engine(tp_size=2)
+        owner = build_engine(tp_size=1) if tp_size == 1 else first
+        with pytest.raises(RuntimeError, match="sequence_parallel_size"):
+            build_engine(tp_size=tp_size, mpu=owner.mpu if share else None, extra_config={"sequence_parallel_size": 2})
+
     def test_engine_without_mpu_after_autotp_and_explicit_mpu(self):
         build_engine(tp_size=2)
         build_engine(tp_size=1, mpu=WorldMPU())

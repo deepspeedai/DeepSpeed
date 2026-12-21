@@ -1774,6 +1774,12 @@ class DeepSpeedEngine(Module):
 
     def _will_hold_other_groups(self, mesh_device, requested_tp_size, model):
         """Whether this engine will run on TP/DP groups other than the process-wide ones (#9081)."""
+        # TensorParallelGroups only describe TP and DP. Counting SP in the batch size would silently
+        # undercount samples, whether this engine creates the groups or borrows them.
+        if requested_tp_size > 1 or isinstance(self.mpu, groups.TensorParallelGroups):
+            if self._config._param_dict.get("sequence_parallel_size", 1) > 1:
+                raise RuntimeError("sequence_parallel_size > 1 requires sequence parallel groups, "
+                                   "which AutoTP and shared TensorParallelGroups do not provide.")
         if isinstance(self.mpu, groups.TensorParallelGroups):
             # Another engine's groups, passed as mpu to share them.
             if mesh_device is not None:
