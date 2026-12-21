@@ -246,7 +246,7 @@ def test_windows_are_written_in_whole_filesystem_blocks_per_thread(tmp_path, ext
     assert len(recorder.writes) > 2
     *full, (last_offset, last_length) = recorder.writes
     assert all(offset % unit == 0 and length % unit == 0 for offset, length in full), recorder.writes
-    assert last_offset % unit == 0 and last_length % aio.get_alignment() == 0, recorder.writes
+    assert last_offset % unit == 0 and last_length % unit == 0, recorder.writes
     assert (tmp_path / "ckpt.pt").read_bytes() == _reference(obj)
 
 

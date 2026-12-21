@@ -144,7 +144,6 @@ class FastFileWriter(BaseFileWriter):
     def _save_plan(self, plan, source=None):
         st = time.time()
         align, cap = self._window_bytes()
-        direct_align = self._dnvme_handle.get_alignment()
         if cap == 0:
             raise ValueError(
                 f'pinned buffer of {self._pinned_tensor.numel()} bytes is too small for alignment {align}')
@@ -193,8 +192,10 @@ class FastFileWriter(BaseFileWriter):
                 if pending:
                     pending = False
                     self._wait_for_write()
-                # Only the last window is short: its blocks are not worth a larger buffered tail.
-                body = (hi - lo) // direct_align * direct_align
+                # Only the last window is short. Its direct write is rounded down to the same unit as the full
+                # windows (a filesystem block per thread), or its shares would start off a block and be
+                # serialized too; the buffered tail is then less than one unit.
+                body = (hi - lo) // align * align
                 if hi - lo > body:
                     t1 = time.time()
                     self._pwrite_all(tail_fd, arrays[slot][body:hi - lo].tobytes(), lo + body)

@@ -27,9 +27,13 @@ zlib.
 
 // The DeepNVMe op is built without optimization (its I/O threads wait on the disk), but this code
 // is the computation of a save. The pragma alone leaves the loads and stores of fold() as calls at
-// -O0, half the speed, so they are always_inline.
+// -O0, half the speed, so they are always_inline. clang ignores the optimize pragma (and warns about
+// it), so under clang the kernel is only as fast as the translation unit's own flags: see
+// crc32_supported().
+#if !defined(__clang__)
 #pragma GCC push_options
 #pragma GCC optimize("O3")
+#endif
 
 #define DS_CRC32_TARGET __attribute__((target("pclmul,sse4.1")))
 #define DS_CRC32_INLINE __attribute__((always_inline)) inline
@@ -163,11 +167,20 @@ inline uint32_t crc32_tail(uint32_t crc, const uint8_t* p, size_t n)
     return crc;
 }
 
+#if !defined(__clang__)
 #pragma GCC pop_options
+#endif
 
 inline bool crc32_supported()
 {
+#if defined(__clang__) && !defined(__OPTIMIZE__)
+    // Built without optimization and without the pragma that recovers it (GCC only): the kernel
+    // would run at half the speed of zlib's crc32, so report it as unsupported and let the callers
+    // use zlib.
+    return false;
+#else
     return __builtin_cpu_supports("pclmul") && __builtin_cpu_supports("sse4.1");
+#endif
 }
 
 // zlib.crc32(data, crc) of `n` bytes at `p`, which are also copied to `dst` unless it is null. With
