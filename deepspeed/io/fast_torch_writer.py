@@ -97,10 +97,14 @@ class FastTorchWriter:
         file as it was."""
         windows = 2 if config.double_buffer else 1
         align = config.dnvme_handle.get_alignment()
-        window = config.pinned_tensor.numel() // windows // align * align
+        numel = config.pinned_tensor.numel()
+        window = numel // windows // align * align
         if window == 0:
-            raise ValueError(f"the page-locked buffer of {config.pinned_tensor.numel()} bytes cannot hold {windows} "
-                             f"window(s) of {align} bytes")
+            raise ValueError(f"the page-locked buffer of {numel} bytes cannot hold {windows} window(s) of {align} "
+                             "bytes")
+        if numel % (windows * align) != 0:  # FastFileWriter asserts this after it has truncated the file
+            raise ValueError(f"the page-locked buffer of {numel} bytes must be a multiple of {windows * align} bytes "
+                             f"({windows} window(s) of the handle's alignment of {align} bytes)")
         try:
             return Plan(obj, piece=_piece_bytes(window, self._num_threads))
         except ValueError as e:
@@ -122,8 +126,9 @@ class FastTorchWriter:
             TypeError: ``path`` is not a ``str`` or ``os.PathLike``.
             RuntimeError: the zip self-check fails for this torch (it needs 2.6 or later, with
                 ``torch.serialization.skip_data``), or a DeepNVMe write could not be submitted or did not complete.
-            ValueError: the page-locked buffer of ``config`` is on a device (a GDS buffer) or smaller than one window
-                of the handle's alignment, or the object's zip layout cannot be planned.
+            ValueError: the page-locked buffer of ``config`` is on a device (a GDS buffer), smaller than the windows
+                of the handle's alignment, or not a multiple of them (two windows, or one with
+                ``double_buffer=False``), or the object's zip layout cannot be planned.
             MemoryError: the buffer made from ``kwargs`` cannot be locked (``ulimit -l``, memory).
             OSError: the file cannot be created, written or synced, or its file system does not support O_DIRECT.
 

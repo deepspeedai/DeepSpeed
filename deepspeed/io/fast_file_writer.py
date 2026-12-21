@@ -75,23 +75,28 @@ class FastFileWriter(BaseFileWriter):
         super(FastFileWriter, self).__init__(file_path)
         # The writer owns the whole file: an earlier, longer file must not leave a tail after the new bytes.
         self._aio_fd = os.open(self._file_path, flags=os.O_DIRECT | os.O_CREAT | os.O_TRUNC | os.O_WRONLY)
-        self._dnvme_handle = config.dnvme_handle
-        self._file_offset = 0
-        io_buffer_type = Double_IO_Buffer if config.double_buffer else Single_IO_Buffer
-        self._io_buffer = io_buffer_type(config.pinned_tensor, self._dnvme_handle)
-        self._pinned_tensor = config.pinned_tensor
-        self._windows = 2 if config.double_buffer else 1
-        # The handle aligns to 512 bytes per thread, the logical block of an O_DIRECT write; a filesystem's blocks are
-        # bigger (4 KiB), and ``save`` aligns the shares of its writes to them.
-        block = min(max(os.fstat(self._aio_fd).st_blksize, DIRECT_BLOCK_BYTES), MAX_BLOCK_BYTES)
-        self._block_multiple = block // DIRECT_BLOCK_BYTES
-        self._num_threads = num_threads if num_threads is not None else _default_num_threads()
-        self._num_parallel_writers = config.num_parallel_writers
-        self._writer_rank = config.writer_rank
-        self._global_rank = config.global_rank
+        try:
+            self._dnvme_handle = config.dnvme_handle
+            self._file_offset = 0
+            io_buffer_type = Double_IO_Buffer if config.double_buffer else Single_IO_Buffer
+            self._io_buffer = io_buffer_type(config.pinned_tensor, self._dnvme_handle)
+            self._pinned_tensor = config.pinned_tensor
+            self._windows = 2 if config.double_buffer else 1
+            # The handle aligns to 512 bytes per thread, the logical block of an O_DIRECT write; a filesystem's blocks
+            # are bigger (4 KiB), and ``save`` aligns the shares of its writes to them.
+            block = min(max(os.fstat(self._aio_fd).st_blksize, DIRECT_BLOCK_BYTES), MAX_BLOCK_BYTES)
+            self._block_multiple = block // DIRECT_BLOCK_BYTES
+            self._num_threads = num_threads if num_threads is not None else _default_num_threads()
+            self._num_parallel_writers = config.num_parallel_writers
+            self._writer_rank = config.writer_rank
+            self._global_rank = config.global_rank
 
-        for k in FASTIO_STAT_KEYS:
-            self._stats[k] = 0
+            for k in FASTIO_STAT_KEYS:
+                self._stats[k] = 0
+        except BaseException:
+            self._construction_failed = True  # a writer that cannot be made must not leak its file
+            os.close(self._aio_fd)
+            raise
 
     def write(self, buffer):
         assert self._file_offset % self._dnvme_handle.get_alignment() == 0
@@ -267,6 +272,8 @@ class FastFileWriter(BaseFileWriter):
         self._incr_stats(FLUSH_COUNT_KEY)
 
     def __del__(self):
+        if getattr(self, '_construction_failed', False):
+            return  # the constructor closed the file, and there is nothing to drain
         self._fini()
         assert self._aio_fd == INVALID_FD
         assert self._io_buffer.get_offset() == 0, \

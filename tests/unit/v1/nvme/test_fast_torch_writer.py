@@ -102,7 +102,20 @@ def test_save_raises_before_touching_the_file_where_it_cannot_write_the_zip_form
                                      pinned_tensor=config.pinned_tensor[:config.dnvme_handle.get_alignment()])
     with pytest.raises(ValueError, match="cannot hold 2 window"):
         FastTorchWriter(config=too_small).save(_object(), path)
+    align = config.dnvme_handle.get_alignment()
+    ragged = FastFileWriterConfig(dnvme_handle=config.dnvme_handle, pinned_tensor=config.pinned_tensor[:3 * align])
+    with pytest.raises(ValueError, match="must be a multiple of"):  # not whole windows: FastFileWriter would assert
+        FastTorchWriter(config=ragged).save(_object(), path)
     assert path.read_bytes() == b"kept"
+    assert not _fds_on(path)
+
+
+def test_a_file_writer_that_cannot_be_made_does_not_leak_its_file(config, tmp_path):
+    align = config.dnvme_handle.get_alignment()
+    ragged = FastFileWriterConfig(dnvme_handle=config.dnvme_handle, pinned_tensor=config.pinned_tensor[:3 * align])
+    path = tmp_path / "ckpt.pt"
+    with pytest.raises(AssertionError):
+        fast_file_writer.FastFileWriter(file_path=str(path), config=ragged)
     assert not _fds_on(path)
 
 
