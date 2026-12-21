@@ -202,15 +202,17 @@ class _ExternalWeightModel(torch.nn.Module):
 
 class _CheckpointedFrozenWeightModel(torch.nn.Module):
 
-    def __init__(self, use_reentrant):
+    def __init__(self, use_reentrant, trailing_op):
         super().__init__()
         self.frozen = torch.nn.Linear(8, 4, bias=False)
         self.frozen.requires_grad_(False)
         self.projection = torch.nn.Linear(4, 2, bias=False)
         self.use_reentrant = use_reentrant
+        self.trailing_op = trailing_op
 
     def forward(self, value):
-        value = checkpoint(self.frozen, value, use_reentrant=self.use_reentrant)
+        function = (lambda v: self.frozen(v).tanh()) if self.trailing_op else self.frozen
+        value = checkpoint(function, value, use_reentrant=self.use_reentrant)
         return self.projection(value).square().mean()
 
 
@@ -267,14 +269,16 @@ class TestZenFlowExternalParameter(DistributedTest, BaseZenFlowTest):
     @pytest.mark.parametrize("param_persistence_threshold", [0, 32])
     @pytest.mark.parametrize("use_reentrant", [False, True])
     @pytest.mark.parametrize("requires_grad_input", [False, True])
+    @pytest.mark.parametrize("trailing_op", [True, False])
     def test_checkpointed_frozen_weight_preserves_layout(self, param_persistence_threshold, use_reentrant,
-                                                         requires_grad_input):
+                                                         requires_grad_input, trailing_op):
         """Frozen checkpoint retention must not suppress compute layout or leak it past backward cleanup."""
         if get_accelerator().device_name() == "cpu":
             pytest.skip("ZenFlow integration requires an accelerator")
 
         torch.manual_seed(42)
-        reference = _CheckpointedFrozenWeightModel(use_reentrant).to(get_accelerator().current_device_name())
+        reference = _CheckpointedFrozenWeightModel(use_reentrant,
+                                                   trailing_op).to(get_accelerator().current_device_name())
         model = copy.deepcopy(reference)
         reference_optimizer = torch.optim.AdamW(reference.parameters(), lr=1e-4, weight_decay=0)
         config = self.get_config_dict(3, False, "step", 10, 1, 10)
@@ -293,7 +297,8 @@ class TestZenFlowExternalParameter(DistributedTest, BaseZenFlowTest):
             value = (value + microstep / 100).requires_grad_(requires_grad_input)
             reference_value = value.detach().clone().requires_grad_(requires_grad_input)
             # The reference uses ordinary PyTorch layers, without checkpointing or ZeRO hooks.
-            expected_loss = reference.projection(reference.frozen(reference_value)).square().mean()
+            hidden = reference.frozen(reference_value)
+            expected_loss = reference.projection(hidden.tanh() if trailing_op else hidden).square().mean()
             loss = engine(value)
             torch.testing.assert_close(loss, expected_loss)
 
