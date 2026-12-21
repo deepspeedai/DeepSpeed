@@ -7,6 +7,7 @@ The four ZeRO-1/2 <-> ZeRO-3 directions, resuming a pre-first-step checkpoint, a
 resumed as ZeRO-3, and the mismatched or damaged checkpoints the loaders reject.
 """
 
+import copy
 import glob
 import os
 import re
@@ -655,6 +656,11 @@ class TestUniversalCheckpointPipelineToZeRO3(DistributedTest):
         target.destroy()
 
 
+def _local_adam_snapshot(engine):
+    # Capture each flat FP32 master and its Adam state before an expected load failure.
+    return copy.deepcopy([(param.detach(), state) for param, state in engine.optimizer.optimizer.state.items()])
+
+
 def _full_optimizer_states(engine):
     """Every parameter's whole fp32 master and Adam moments, gathered across the ZeRO partition."""
     states = {}
@@ -897,8 +903,13 @@ class TestUniversalCheckpointAcrossZeROStagesRejects(DistributedTest):
         universal_tag = _save_as_universal(source, tmpdir)
 
         target = self._build(target_stage, hidden_dim, one_group=False, load_universal=True)
+        _train(target, hidden_dim, 1)
+        before = _local_adam_snapshot(target)
+        assert before
         with pytest.raises(ValueError, match="optimizer parameter groups"):
             target.load_checkpoint(tmpdir, tag=universal_tag)
+        torch.testing.assert_close(_local_adam_snapshot(target), before, rtol=0, atol=0)
+        target.destroy()
 
     def test_incomplete_adam_moment_pair(self, tmpdir, source_stage, target_stage):
         """Without exp_avg_sq.pt, ZeRO-3 would restart the moments at step 1 and ZeRO-1/2 would fail its next step."""
@@ -1191,10 +1202,11 @@ class TestUniversalCheckpointMergedStepConflictRejects(DistributedTest):
             }
             if load_universal:
                 ds_config["checkpoint"] = {"load_universal": True}
-            model = SimpleModel(hidden_dim, nlayers=1)
+            model = SimpleModel(hidden_dim, nlayers=2)
+            params = [{"params": layer.parameters()} for layer in model.linears]
             engine, _, _, _ = deepspeed.initialize(config=ds_config,
                                                    model=model,
-                                                   optimizer=torch.optim.Adam(model.parameters(), lr=0.1))
+                                                   optimizer=torch.optim.Adam(params, lr=0.1))
             return engine
 
         # Small sub_group_size puts weight (100 elems) and bias (10 elems) in separate ZeRO-3 sub-groups.
@@ -1207,8 +1219,8 @@ class TestUniversalCheckpointMergedStepConflictRejects(DistributedTest):
             opt_path = os.path.join(tmpdir, universal_tag, "zero", "optimizer_state.pt")
             sd = torch.load(opt_path, map_location=torch.device('cpu'), weights_only=False)
             sub_group_params = sd[ZERO3_SUB_GROUP_PARAMS]
-            bias_sg = next(sg_id for sg_id, names in sub_group_params.items() if any(
-                name.endswith(".bias") for name in names))
+            # A conflict in the second layer must leave the first layer untouched.
+            bias_sg = next(sg_id for sg_id, names in sub_group_params.items() if "linears.1.bias" in names)
             sd[OPTIMIZER_STATE_DICT]["state"][bias_sg]["step"] = torch.tensor(float(steps_before_save - 1),
                                                                               dtype=torch.float32)
             torch.save(sd, opt_path)
@@ -1216,8 +1228,12 @@ class TestUniversalCheckpointMergedStepConflictRejects(DistributedTest):
 
         # Larger sub_group_size (ZeRO-3) or ZeRO-2 puts weight and bias behind one shared step counter.
         target = build(stage=target_stage, sub_group_size=10000, load_universal=True)
+        _train(target, hidden_dim, 1)
+        before = _local_adam_snapshot(target)
+        assert before
         with pytest.raises(ValueError, match="different saved steps"):
             target.load_checkpoint(tmpdir, tag=universal_tag)
+        torch.testing.assert_close(_local_adam_snapshot(target), before, rtol=0, atol=0)
         target.destroy()
 
 

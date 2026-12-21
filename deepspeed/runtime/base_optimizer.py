@@ -396,9 +396,8 @@ class ZeROOptimizer(DeepSpeedOptimizer):
                                                                resolve_universal_optimizer_step,
                                                                universal_groups_without_moments)
         target_group_param_names = [[self.param_names[lp] for lp in lp_group] for lp_group in lp_groups]
-        matched_param_groups, self.universal_param_group_order = match_universal_param_groups(
+        matched_param_groups, group_order = match_universal_param_groups(
             [set(names) for names in target_group_param_names], optim_sd['param_groups'], optim_sd, checkpoint_dir)
-        self.universal_saved_param_group_count = len(optim_sd['param_groups'])
         # Preload only in-memory ZeRO-3 steps here; ZeRO-1/2 sources store step.pt per parameter and
         # read owned steps during fragment loading below, so avoid scanning every step.pt on every rank.
         is_zero3_source = OPTIMIZER_STATE_DICT in optim_sd
@@ -409,6 +408,11 @@ class ZeROOptimizer(DeepSpeedOptimizer):
         groups_without_moments = universal_groups_without_moments(checkpoint_dir, target_group_param_names,
                                                                   global_steps)
 
+        # Check all in-memory ZeRO-3 steps before loading any group's fragments.
+        group_steps = [resolve_universal_optimizer_step(global_steps, names) for names in target_group_param_names]
+
+        self.universal_param_group_order = group_order
+        self.universal_saved_param_group_count = len(optim_sd['param_groups'])
         self._load_global_state(optim_sd)
 
         for i, (param_group, loaded_param_group) in enumerate(zip(self.optimizer.param_groups, matched_param_groups)):
@@ -449,11 +453,6 @@ class ZeROOptimizer(DeepSpeedOptimizer):
                                  "optimizer_state.pt and per-parameter step.pt files from a ZeRO-1/2 conversion; "
                                  "reconvert into a clean directory.")
 
-            # Validate ZeRO-3 source steps for the whole group on every rank so parameters with differing
-            # saved steps cannot silently collapse onto one flat group counter.
-            group_step = resolve_universal_optimizer_step(global_steps,
-                                                          target_group_param_names[i]) if global_steps else None
-
             if saved_steps:
                 step_to_restore = saved_steps[0]
             elif opt_keys:
@@ -462,7 +461,7 @@ class ZeROOptimizer(DeepSpeedOptimizer):
                 # with no fragment for the group has no local optimizer state at all, so it must not be
                 # seeded here: writing only a step would leave an incomplete state entry the optimizer
                 # cannot consume at the next step.
-                step_to_restore = group_step
+                step_to_restore = group_steps[i]
             else:
                 step_to_restore = None
 

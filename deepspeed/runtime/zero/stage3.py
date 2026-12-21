@@ -4146,22 +4146,43 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
             optim_state_path), f'{optim_state_path} containing optimizer global state is missing! Cannot proceed.'
 
         optim_sd = torch.load(optim_state_path, weights_only=False)
-        self._load_global_state_stage3(optim_sd)
 
-        # Generally the step of each optimizer file should be the same, we can obtain from any parameter.
         from deepspeed.checkpoint.universal_checkpoint import (load_universal_optimizer_step,
                                                                match_universal_param_groups,
                                                                resolve_universal_optimizer_step,
                                                                universal_groups_without_moments)
+
+        # A ZeRO-1/2 source has no OPTIMIZER_STATE_DICT, only the top-level PARAM_GROUPS. Both list the
+        # optimizer's own parameter groups in order; when ZERO3_SUB_GROUP_PARAMS is present, match by
+        # parameter membership so reordered groups keep their own hyperparameters.
+        saved_param_groups = optim_sd.get(PARAM_GROUPS) or optim_sd[OPTIMIZER_STATE_DICT][PARAM_GROUPS]
+        sub_group_param_names = []
+        target_group_param_names = [set() for _ in self.optimizer.param_groups]
+        for sub_group_id, fp16_group in enumerate(self.fp16_groups):
+            group_id = self.sub_group_to_group_id[sub_group_id]
+            names = []
+            for param in fp16_group:
+                if param not in self.param_names:
+                    raise ValueError("failed to find optimizer param in named params")
+                names.append(self.param_names[param])
+            sub_group_param_names.append(names)
+            target_group_param_names[group_id].update(names)
+        matched_param_groups, group_order = match_universal_param_groups(target_group_param_names, saved_param_groups,
+                                                                         optim_sd, checkpoint_dir)
+
         # The source advanced each optimizer group's step independently, so each target sub-group must be restored to
         # its own group's step, not one shared step broadcast to all. The mapping is keyed by parameter name
         # (a ZeRO-1/2 source writes step.pt per parameter; a ZeRO-3 source's converter re-keys its sub-group
         # steps by the names each sub-group holds).
         source_steps = load_universal_optimizer_step(optim_sd, checkpoint_dir, self.param_names.values())
-        sub_group_param_names = [[self.param_names[param] for param in fp16_group if param in self.param_names]
-                                 for fp16_group in self.fp16_groups]
         sub_groups_without_moments = universal_groups_without_moments(checkpoint_dir, sub_group_param_names,
                                                                       source_steps)
+        # A later sub-group can reject the checkpoint, so validate all counters before the first write.
+        sub_group_steps = [resolve_universal_optimizer_step(source_steps, names) for names in sub_group_param_names]
+
+        self._load_global_state_stage3(optim_sd)
+        self.universal_param_group_order = group_order
+        self.universal_saved_param_group_count = len(saved_param_groups)
         for key in ["fp32", "exp_avg", "exp_avg_sq"]:
             for sub_group_id, fp16_group in enumerate(self.fp16_groups):
                 fp32_param = self.fp32_partitioned_groups_flat[sub_group_id]
@@ -4171,16 +4192,13 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
                     # The source never stepped this group, so it starts without Adam state, as when fresh.
                     self.optimizer.state.pop(fp32_param, None)
                 elif key == "fp32":
-                    step = resolve_universal_optimizer_step(source_steps, sub_group_param_names[sub_group_id])
+                    step = sub_group_steps[sub_group_id]
                     if step is not None:
                         # Each sub-group's optimizer advances its step in place, so give it its own copy.
                         self.optimizer.state[fp32_param]['step'] = step.clone() if torch.is_tensor(step) else step
                 key_tensor = torch.zeros_like(fp32_param)
                 offset = 0
-                for param in fp16_group:
-                    if param not in self.param_names:
-                        raise ValueError(f"failed to find optimizer param in named params")
-                    param_name = self.param_names[param]
+                for param, param_name in zip(fp16_group, sub_group_param_names[sub_group_id]):
                     key_layer_state_partition = self.load_hp_checkpoint_state(os.path.join(checkpoint_dir, param_name),
                                                                               key,
                                                                               param=param)
@@ -4192,19 +4210,6 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
                     self.optimizer.state[fp32_param][key] = key_tensor
         self._move_state_to_backup_optimizer()
 
-        # A ZeRO-1/2 source has no OPTIMIZER_STATE_DICT, only the top-level PARAM_GROUPS. Both list the
-        # optimizer's own parameter groups in order; when ZERO3_SUB_GROUP_PARAMS is present, match by
-        # parameter membership so reordered groups keep their own hyperparameters.
-        saved_param_groups = optim_sd.get(PARAM_GROUPS) or optim_sd[OPTIMIZER_STATE_DICT][PARAM_GROUPS]
-        target_group_param_names = [set() for _ in self.optimizer.param_groups]
-        for sub_group_id, fp16_group in enumerate(self.fp16_groups):
-            group_id = self.sub_group_to_group_id[sub_group_id]
-            for param in fp16_group:
-                if param in self.param_names:
-                    target_group_param_names[group_id].add(self.param_names[param])
-        matched_param_groups, self.universal_param_group_order = match_universal_param_groups(
-            target_group_param_names, saved_param_groups, optim_sd, checkpoint_dir)
-        self.universal_saved_param_group_count = len(saved_param_groups)
         for param_group, saved_param_group in zip(self.optimizer.param_groups, matched_param_groups):
             for key, value in saved_param_group.items():
                 if key == 'params':
