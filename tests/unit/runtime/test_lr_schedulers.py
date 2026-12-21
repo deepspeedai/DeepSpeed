@@ -949,3 +949,85 @@ def test_other_schedules_keep_their_config_params():
         assert err is None
         assert expected in config["params"]
         assert lrs.get_lr_from_config(config)[0] == config["params"][expected]
+
+
+def test_warmup_cosine_lr_initializes_last_lr_on_resume():
+    param = torch.nn.Parameter(torch.zeros(2))
+    opt = torch.optim.SGD([param], lr=0.1)
+    sched = WarmupCosineLR(opt, total_num_steps=10, warmup_num_steps=4, last_batch_iteration=2)
+    assert sched.get_last_lr() == [0.1]
+
+
+def test_warmup_cosine_lr_load_state_dict_restores_lr():
+    p1 = torch.nn.Parameter(torch.zeros(2))
+    opt1 = torch.optim.SGD([p1], lr=0.1)
+    sched1 = WarmupCosineLR(opt1, total_num_steps=10, warmup_num_steps=4)
+    for _ in range(5):
+        sched1.step()
+    sd = sched1.state_dict()
+
+    p2 = torch.nn.Parameter(torch.zeros(2))
+    opt2 = torch.optim.SGD([p2], lr=0.1)
+    sched2 = WarmupCosineLR(opt2, total_num_steps=10, warmup_num_steps=4)
+    sched2.load_state_dict(sd)
+    assert sched2.get_last_lr() == sched1.get_last_lr()
+
+
+def test_warmup_cosine_lr_load_state_dict_preserves_optimizer_lr():
+    p1 = torch.nn.Parameter(torch.zeros(2))
+    opt1 = torch.optim.SGD([p1], lr=0.1)
+    sched1 = WarmupCosineLR(opt1, total_num_steps=10, warmup_num_steps=4)
+    for _ in range(5):
+        sched1.step()
+    sd = sched1.state_dict()
+
+    # Simulate optimizer state already restored with a custom/updated LR before scheduler load_state_dict
+    p2 = torch.nn.Parameter(torch.zeros(2))
+    opt2 = torch.optim.SGD([p2], lr=0.1)
+    sched2 = WarmupCosineLR(opt2, total_num_steps=10, warmup_num_steps=4)
+    opt2.param_groups[0]['lr'] = 0.042
+    sched2.load_state_dict(sd)
+    assert opt2.param_groups[0]['lr'] == 0.042
+    assert sched2.get_last_lr() == sched1.get_last_lr()
+
+
+def test_warmup_cosine_lr_load_state_dict_resets_unstarted_lr():
+    p = torch.nn.Parameter(torch.zeros(2))
+    opt = torch.optim.SGD([p], lr=0.1)
+    sched = WarmupCosineLR(opt, total_num_steps=10, warmup_num_steps=4)
+    unstarted_sd = sched.state_dict()
+
+    for _ in range(2):
+        sched.step()
+    assert sched.get_last_lr() != [0.0]
+
+    sched.load_state_dict(unstarted_sd)
+    assert sched.get_last_lr() == [0.0]
+
+
+def test_warmup_cosine_lr_optimizer_and_scheduler_checkpoint_roundtrip():
+    p1 = torch.nn.Parameter(torch.zeros(2))
+    opt1 = torch.optim.SGD([p1], lr=0.1)
+    sched1 = WarmupCosineLR(opt1, total_num_steps=10, warmup_num_steps=4)
+    for _ in range(5):
+        sched1.step()
+    opt_sd = opt1.state_dict()
+    sched_sd = sched1.state_dict()
+    restored_expected_lr = list(sched1.get_last_lr())
+
+    # Advance uninterrupted reference one more step
+    sched1.step()
+    next_expected_lr = list(sched1.get_last_lr())
+
+    # Restore optimizer first, then scheduler (matching DeepSpeed checkpoint load order)
+    p2 = torch.nn.Parameter(torch.zeros(2))
+    opt2 = torch.optim.SGD([p2], lr=0.1)
+    sched2 = WarmupCosineLR(opt2, total_num_steps=10, warmup_num_steps=4)
+    opt2.load_state_dict(opt_sd)
+    sched2.load_state_dict(sched_sd)
+    assert sched2.get_last_lr() == restored_expected_lr
+    assert [group['lr'] for group in opt2.param_groups] == restored_expected_lr
+
+    sched2.step()
+    assert sched2.get_last_lr() == next_expected_lr
+    assert [group['lr'] for group in opt2.param_groups] == next_expected_lr
