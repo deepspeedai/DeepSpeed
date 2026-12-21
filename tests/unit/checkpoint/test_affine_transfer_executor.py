@@ -1482,13 +1482,29 @@ class TestB2TransferCPU:
         # Whole regions per chunk: a budget of one row would make every column chunk packed too.
         budget = StagingBudget(1024)
         # One host maps every window, so nothing is staged.
-        one_host = schedule_transfers([rows, columns], endpoints, budget, 4, None, everywhere, (0, 0))
+        one_host = schedule_transfers([rows, columns],
+                                      endpoints,
+                                      budget,
+                                      4,
+                                      window_locations=everywhere,
+                                      window_hosts=(0, 0))
         assert all(not schedule.sends and not schedule.receives for schedule in one_host.values())
         # Between hosts a packed row is one put, while a column is strided and must be staged.
-        two_hosts = schedule_transfers([rows, columns], endpoints, budget, 4, None, everywhere, (0, 1), True)
+        two_hosts = schedule_transfers([rows, columns],
+                                       endpoints,
+                                       budget,
+                                       4,
+                                       window_locations=everywhere,
+                                       window_hosts=(0, 1),
+                                       window_puts=True)
         columns_only = schedule_transfers([columns], endpoints, budget, 4)
         # A window that does not put stages everything between hosts.
-        no_puts = schedule_transfers([rows, columns], endpoints, budget, 4, None, everywhere, (0, 1))
+        no_puts = schedule_transfers([rows, columns],
+                                     endpoints,
+                                     budget,
+                                     4,
+                                     window_locations=everywhere,
+                                     window_hosts=(0, 1))
         staged = schedule_transfers([rows, columns], endpoints, budget, 4)
         # Each column chunk lands as one packed block, so without a window it is received in place; in a
         # window it goes through the arena, since *CCL leaves send/recv undefined between registered memory
@@ -1508,7 +1524,25 @@ class TestB2TransferCPU:
             assert no_puts[process].sends == staged_only(staged[process].sends)
             assert no_puts[process].receives == staged_only(staged[process].receives)
         with pytest.raises(AffineTransferExecutionError, match='window_hosts'):
-            schedule_transfers([rows], endpoints, budget, 4, None, everywhere[:1], (0, ))
+            schedule_transfers([rows], endpoints, budget, 4, window_locations=everywhere[:1], window_hosts=(0, ))
+
+    def test_cross_host_round_stages_window_source_and_offloaded_target(self):
+        layout = contiguous_split_map((8, 4), [4, 4], 0)
+        plan = plan_transfer(layout, layout)
+        endpoints = TransferEndpoints({0: 0, 1: 1}, {0: 1, 1: 0})
+        # Only the source is in the window, so a put cannot reach the CPU target.
+        schedules = schedule_transfers([plan],
+                                       endpoints,
+                                       StagingBudget(1024),
+                                       4,
+                                       window_locations=[({0}, set())],
+                                       host_locations={1: {(0, False, 0)}},
+                                       window_hosts=(0, 1),
+                                       window_puts=True)
+        assert schedules[0].send_arena_elements == {1: 16}
+        assert schedules[1].receive_arena_elements == {0: 16}
+        assert schedules[1].sends[0][0].direct
+        assert schedules[0].receives[1][0].direct
 
     def test_auto_puts_only_from_a_process_that_sends_one_peer_enough(self):
         rows = contiguous_split_map((8, 4), [2] * 4, 0)
@@ -1523,7 +1557,13 @@ class TestB2TransferCPU:
 
         def staged_peers(plans, endpoints):
             locations = [({0, 1, 2, 3}, set(range(8)))] * len(plans)
-            schedule = schedule_transfers(plans, endpoints, budget, 4, None, locations, hosts, 'auto')
+            schedule = schedule_transfers(plans,
+                                          endpoints,
+                                          budget,
+                                          4,
+                                          window_locations=locations,
+                                          window_hosts=hosts,
+                                          window_puts='auto')
             return [sorted(schedule[process].sends) for process in range(4)]
 
         many = TransferWindow.AUTO_PUT_PARAMETERS
@@ -1539,8 +1579,20 @@ class TestB2TransferCPU:
         columns = plan_transfer(contiguous_split_map((8, 4), [1] * 4, 1), rows)
         plans = [mirror] * many + [columns]
         locations = [({0, 1, 2, 3}, set(range(8)))] * len(plans)
-        auto = schedule_transfers(plans, shifted, budget, 4, None, locations, hosts, 'auto')
-        staged = schedule_transfers(plans, shifted, budget, 4, None, locations, hosts, False)
+        auto = schedule_transfers(plans,
+                                  shifted,
+                                  budget,
+                                  4,
+                                  window_locations=locations,
+                                  window_hosts=hosts,
+                                  window_puts='auto')
+        staged = schedule_transfers(plans,
+                                    shifted,
+                                    budget,
+                                    4,
+                                    window_locations=locations,
+                                    window_hosts=hosts,
+                                    window_puts=False)
         assert auto == staged
         with pytest.raises(AffineTransferExecutionError, match="'auto'"):
             TransferWindow(1 << 20, puts='always')
@@ -1555,7 +1607,14 @@ class TestB2TransferCPU:
         everywhere = [({0, 1, 2, 3}, {0, 1, 2, 3})]
 
         def staged_peers(pack_bytes):
-            schedule = schedule_transfers([columns], endpoints, budget, 4, None, everywhere, hosts, True, pack_bytes)
+            schedule = schedule_transfers([columns],
+                                          endpoints,
+                                          budget,
+                                          4,
+                                          window_locations=everywhere,
+                                          window_hosts=hosts,
+                                          window_puts=True,
+                                          window_pack_bytes=pack_bytes)
             return [sorted(schedule[process].sends) for process in range(4)]
 
         # Each pair carries a 2x2 block of 16 bytes, which takes one 512-byte slot of each end's reserve.
@@ -1567,7 +1626,14 @@ class TestB2TransferCPU:
         # The schedule refuses a reserve that no window could have.
         for puts, pack_bytes in ((False, 512), ('auto', 512), (True, -1), ('always', 0)):
             with pytest.raises(AffineTransferExecutionError):
-                schedule_transfers([columns], endpoints, budget, 4, None, everywhere, hosts, puts, pack_bytes)
+                schedule_transfers([columns],
+                                   endpoints,
+                                   budget,
+                                   4,
+                                   window_locations=everywhere,
+                                   window_hosts=hosts,
+                                   window_puts=puts,
+                                   window_pack_bytes=pack_bytes)
 
     def test_shared_plan_uses_each_buffer_and_rechecks_each_call(self):
         map_ = replicated_map((3, 4), 1)
