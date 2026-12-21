@@ -825,6 +825,15 @@ def test_shard_that_disagrees_with_the_map_is_refused():
         affine_map.rebuild(shards)
 
 
+def test_strided_views_convert_like_the_tensors_they_show():
+    """A slice with a step and a column of a matrix start at storage offset 0, like a tensor that owns its storage."""
+    affine_map = replicated_map((3, ), tp_degree=1)
+    stepped = torch.arange(6.)[::2]
+    column = torch.arange(12.).reshape(3, 4)[:, 0]
+    assert torch.equal(affine_map.rebuild({0: stepped}), stepped)
+    assert torch.equal(affine_map.extract(column, 0), column)
+
+
 def test_zero_scale_is_refused():
     """Zero cannot be inverted, so the full tensor could never be recovered."""
     with pytest.raises(ValueError, match='not invertible'):

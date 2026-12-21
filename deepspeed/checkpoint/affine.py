@@ -521,9 +521,10 @@ def _flat_buffer(tensor):
     A tensor that is a view into a larger buffer starts partway into that storage, so
     applying a piece to it directly would read from the wrong place. Shards routinely
     arrive this way, since splitting a tensor produces views that share one buffer.
+    A view with a step of its own is copied for the same reason.
     """
     flat = tensor.reshape(-1)
-    if flat.storage_offset() != 0:
+    if flat.storage_offset() != 0 or not flat.is_contiguous():
         flat = flat.clone()
     return flat
 
