@@ -645,7 +645,9 @@ def get_grad_zeros(parameters, mpu=None):
 
 def _weight_norm_contribution(tensors, norm_type, device):
     # Keep FP32 accumulation without casting each gradient separately or copying the entire group.
-    if norm_type == 2 and len(tensors) > 1 and all(t.dtype in (torch.float16, torch.bfloat16) for t in tensors):
+    # Foreach can return norms on different devices, which cannot be stacked together.
+    if norm_type == 2 and len(tensors) > 1 and tensors[0].dtype in (torch.float16, torch.bfloat16) and all(
+            t.device == tensors[0].device and t.dtype == tensors[0].dtype for t in tensors):
         try:
             norms = torch._foreach_norm(tensors, dtype=torch.float32)
             return torch.stack(norms).square().sum().to(device)

@@ -65,8 +65,8 @@ def split_params_grads_into_shared_and_expert_params(
 
     for p in group:
         if p.grad is not None:
-            grad = p.grad.to(p.dtype)
-            # Detached/cast grad tensors drop parameter parallel markers that get_weight_norm relies on.
+            # Attach norm metadata to a separate view even when the dtype already matches.
+            grad = p.grad.detach().to(p.dtype)
             if getattr(p, PIPE_REPLICATED, False):
                 setattr(grad, PIPE_REPLICATED, True)
             if is_model_parallel_parameter(p):

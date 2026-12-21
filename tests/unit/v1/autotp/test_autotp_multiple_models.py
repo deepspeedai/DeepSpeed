@@ -1037,6 +1037,7 @@ class TestAutoTPEnginesWithDifferentLayouts(DistributedTest):
         weight.grad = torch.full_like(weight, float(tp_rank + 1))
 
         shared_grads, _ = split_params_grads_into_shared_and_expert_params([weight])
+        assert not hasattr(weight.grad, "tensor_model_parallel")
         norm = get_weight_norm(shared_grads, mpu=engine.mpu)
         # Rank 0 holds 32 elements of 1.0 (sum sq = 32), rank 1 holds 32 elements of 2.0 (sum sq = 128).
         expected = (weight.numel() * (1.0**2 + 2.0**2))**0.5

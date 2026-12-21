@@ -420,6 +420,12 @@ class TestGlobalNormIterable(DistributedTest):
 class TestWeightNormLayout(DistributedTest):
     world_size = 1
 
+    @pytest.mark.skipif(get_accelerator().device_name() == "cpu", reason="requires two device types")
+    def test_mixed_device_weight_norm(self):
+        host = torch.tensor([3.0], dtype=torch.float16, device="cpu")
+        local = torch.tensor([4.0], dtype=torch.float16, device=get_accelerator().current_device_name())
+        assert ds_utils.get_weight_norm([host, local]) == pytest.approx(5.0)
+
     def test_non_contiguous_tensors(self):
         # The FP16 optimizers pass gradients as they are, and a gradient need not be contiguous.
         grad = torch.arange(24, dtype=torch.float16, device=get_accelerator().current_device_name())
