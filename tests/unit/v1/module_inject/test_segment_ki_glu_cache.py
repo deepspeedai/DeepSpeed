@@ -7,10 +7,14 @@ import torch
 
 from deepspeed.accelerator import get_accelerator
 from deepspeed.module_inject.kernel_reference import grouped_linear as ref_grouped_linear
-from deepspeed.ops.module_inject import get_fused_glu_op
+from deepspeed.ops.module_inject import FusedGLUBuilder, get_fused_glu_op
 
 DEV = get_accelerator().device_name()
-pytestmark = pytest.mark.skipif(DEV != "cuda", reason="requires the native CUDA GLU backend")  #ignore-cuda
+# CUDA-compatible accelerators may expose a CUDA device without the native GLU op.
+pytestmark = pytest.mark.skipif(
+    DEV != "cuda" or FusedGLUBuilder is None or FusedGLUBuilder.__name__ == "NotImplementedBuilder",  #ignore-cuda
+    reason="requires the native CUDA GLU backend with FusedGLUBuilder",
+)
 
 
 def test_glu_concat_cache_hit():
