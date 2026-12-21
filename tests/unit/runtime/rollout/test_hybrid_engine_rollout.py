@@ -554,7 +554,8 @@ def test_capture_groups_accept_autotp_size_attribute_or_method(autotp_size, monk
     assert rollout._capture_groups() == [tp_group]
 
 
-def test_rollout_uses_the_engines_own_tp_groups_for_rng_and_capture(monkeypatch):
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_rollout_uses_the_engines_own_tp_groups_for_rng_and_capture(monkeypatch, wrapped):
     from deepspeed.runtime.rollout import hybrid_engine_rollout
     from deepspeed.utils import groups
 
@@ -595,14 +596,15 @@ def test_rollout_uses_the_engines_own_tp_groups_for_rng_and_capture(monkeypatch)
     sharded_module.ds_autotp_size = 4
     groups.set_module_handle(sharded_module, "_ds_autotp_group", own_tp)
     groups.set_module_handle(sharded_module, "_ds_autotp_dp_group", own_dp)
-    rollout.engine = SimpleNamespace(module=sharded_module)
+    rollout.engine = SimpleNamespace(module=torch.nn.Sequential(sharded_module) if wrapped else sharded_module)
     assert rollout._tensor_parallel_size() == 4
     assert rollout._capture_groups() == [own_tp]
     rollout._sync_rng_across_tp()
     assert broadcasts == [(2, own_tp)]
 
 
-def test_rollout_of_a_plain_data_parallel_model_ignores_another_engines_tp_groups(monkeypatch):
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_rollout_of_a_plain_data_parallel_model_ignores_another_engines_tp_groups(monkeypatch, wrapped):
     # A plain DP engine's model carries a TP1 marker; a later TP2 engine's process-wide groups are not its own.
     from deepspeed.utils import groups
     monkeypatch.setattr(dist, "is_initialized", lambda: True)
@@ -610,7 +612,7 @@ def test_rollout_of_a_plain_data_parallel_model_ignores_another_engines_tp_group
     plain_module = torch.nn.Linear(2, 2)
     plain_module._ds_autotp_tp_world_size = 1
     rollout = HybridEngineRollout.__new__(HybridEngineRollout)
-    rollout.engine = SimpleNamespace(module=plain_module)
+    rollout.engine = SimpleNamespace(module=torch.nn.Sequential(plain_module) if wrapped else plain_module)
     assert rollout._tensor_parallel_size() == 1
     assert rollout._capture_groups() == []
 

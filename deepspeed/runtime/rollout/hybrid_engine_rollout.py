@@ -381,9 +381,18 @@ class HybridEngineRollout(RolloutEngine):
                 return self._generate_continuous(request, sampling, sampling.continuous_batch_size)
             return self._generate_batched(request, sampling)
 
+    def _parallel_layout_candidates(self):
+        yield self.engine
+        model = getattr(self.engine, "module", None)
+        if isinstance(model, torch.nn.Module):
+            # modules() visits the root first. Only descend when a wrapper hides the engine's layout.
+            yield from model.modules()
+        elif model is not None:
+            yield model
+
     def _tensor_parallel_groups(self):
         from deepspeed.utils import groups
-        for candidate in (self.engine, getattr(self.engine, "module", None)):
+        for candidate in self._parallel_layout_candidates():
             mpu = getattr(candidate, "mpu", None)
             if isinstance(mpu, groups.TensorParallelGroups):
                 return mpu
@@ -395,7 +404,7 @@ class HybridEngineRollout(RolloutEngine):
         return groups
 
     def _configured_autotp_size(self):
-        for candidate in (self.engine, getattr(self.engine, "module", None)):
+        for candidate in self._parallel_layout_candidates():
             autotp_size = getattr(candidate, "autotp_size", None)
             if callable(autotp_size):
                 autotp_size = autotp_size()
