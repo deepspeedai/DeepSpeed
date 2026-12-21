@@ -573,3 +573,48 @@ class TestNoModel(DistributedTest):
 
         with pytest.raises(AssertionError):
             model, _, _, _ = deepspeed.initialize(model, config=base_config)
+
+
+@pytest.mark.parametrize(
+    "raw, expected",
+    [
+        (False, False),
+        (True, True),
+        ("false", False),
+        ("true", True),
+        ("False", False),
+        ("True", True),
+    ],
+)
+@pytest.mark.parametrize("field", ["single_submit", "overlap_events"])
+def test_aio_boolean_flags_are_parsed_as_bool(field, raw, expected):
+    config = DeepSpeedConfig({
+        "train_batch_size": 1,
+        "aio": {
+            field: raw
+        },
+    })
+    assert config.aio_config[field] is expected
+
+
+@pytest.mark.parametrize("raw", [False, "false", "False"])
+def test_aio_use_gds_false_does_not_enable_gds(raw):
+    config = DeepSpeedConfig({
+        "train_batch_size": 1,
+        "aio": {
+            "use_gds": raw
+        },
+    })
+    assert config.aio_config["use_gds"] is False
+
+
+@pytest.mark.parametrize("field", ["single_submit", "overlap_events", "use_gds"])
+@pytest.mark.parametrize("raw", ["yes", ""])
+def test_aio_boolean_flags_reject_invalid_strings(field, raw):
+    with pytest.raises(ValueError, match="must be a boolean"):
+        DeepSpeedConfig({
+            "train_batch_size": 1,
+            "aio": {
+                field: raw
+            },
+        })
