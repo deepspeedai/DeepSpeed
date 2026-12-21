@@ -11,6 +11,7 @@ Provides:
   - :func:`build_rollout` — factory that selects the engine from config
 """
 
+from deepspeed.module_inject.segment_ki import RolloutInvalidatedError
 from deepspeed.runtime.rollout.base import (
     RolloutBatch,
     RolloutConfig,
@@ -27,6 +28,7 @@ __all__ = [
     "RolloutBatch",
     "RolloutConfig",
     "RolloutEngine",
+    "RolloutInvalidatedError",
     "RolloutRequest",
     "ResponseTokenBatch",
     "SamplingConfig",
