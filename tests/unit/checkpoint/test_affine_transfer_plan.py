@@ -1106,6 +1106,17 @@ def test_a_surviving_row_shard_and_zero3_partitions_plan_as_one_source(rows, col
         assert {segment.source_rank for segment in plan.segments} & set(survivors)
 
 
+def test_a_union_of_column_shards_with_different_boundaries():
+    """All shards start on row zero, so the sweep must handle overlapping cuts along columns."""
+    rows, cols = 4, 10
+    layouts = [
+        contiguous_split_map((rows, cols), [3, 5, 2], 1),
+        _surviving(contiguous_split_map((rows, cols), [5, 2, 3], 1), [0, 1, 2], first_location=10),
+    ]
+    full = _full(rows, cols, seed=7)
+    _assert_union_holds_what_each_layout_holds(union_affine_maps(layouts), layouts, full)
+
+
 def test_a_union_of_three_layouts_does_not_depend_on_their_order():
     """Merging folds pairwise, so every order must give the same holders and an exact plan."""
     rows, cols = 12, 5
