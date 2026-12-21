@@ -27,8 +27,8 @@ zlib.
 
 // The DeepNVMe op is built without optimization (its I/O threads wait on the disk), but this code
 // is the computation of a save. The pragma alone leaves the loads and stores of fold() as calls at
-// -O0, half the speed, so they are always_inline. clang ignores the optimize pragma (and warns about
-// it), so under clang the kernel is only as fast as the translation unit's own flags: see
+// -O0, half the speed, so they are always_inline. clang ignores the optimize pragma (and warns
+// about it), so under clang the kernel is only as fast as the translation unit's own flags: see
 // crc32_supported().
 #if !defined(__clang__)
 #pragma GCC push_options
