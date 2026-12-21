@@ -1366,7 +1366,10 @@ class TestUniversalCheckpointConversionIntoUsedFolder(DistributedTest):
             engine.destroy()
             return os.path.join(tmpdir, tag)
 
-        output = os.path.join(tmpdir, "universal")
+        # A glob over the tag would pick the two-step ZeRO-3 metadata from the neighboring checkpoint.
+        save("run1", 3, 2)
+        tag = "run[1]"
+        output = os.path.join(tmpdir, tag)
         for input_folder in (save("zero1", 1, 2), save("zero3", 3, 1)):
             convert_to_universal(
                 SimpleNamespace(input_folder=input_folder,
@@ -1377,8 +1380,8 @@ class TestUniversalCheckpointConversionIntoUsedFolder(DistributedTest):
                                 strict=True,
                                 inject_missing_state=False))
 
-        assert not glob.glob(os.path.join(output, "mp_rank_*_model_states.pt"))
-        assert not glob.glob(os.path.join(output, "zero", "*", "step.pt"))
+        assert not glob.glob(os.path.join(glob.escape(output), "mp_rank_*_model_states.pt"))
+        assert not glob.glob(os.path.join(glob.escape(output), "zero", "*", "step.pt"))
 
         target_model = SimpleModel(hidden_dim, nlayers=1)
         target, _, _, _ = deepspeed.initialize(config={
@@ -1392,7 +1395,8 @@ class TestUniversalCheckpointConversionIntoUsedFolder(DistributedTest):
         },
                                                model=target_model,
                                                optimizer=torch.optim.Adam(target_model.parameters(), lr=0.1))
-        target.load_checkpoint(tmpdir, tag="universal")
+        loaded, _ = target.load_checkpoint(tmpdir, tag=tag)
+        assert os.path.dirname(loaded) == output
         assert target.global_steps == 1
         for state in target.optimizer.optimizer.state.values():
             assert int(state["step"]) == 1

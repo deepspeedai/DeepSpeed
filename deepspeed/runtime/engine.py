@@ -4669,7 +4669,12 @@ class DeepSpeedEngine(Module):
                                                 pp_placeholder="0" if self.load_universal_checkpoint() else None)
         import glob
 
-        ckpt_files = glob.glob(ckpt_file_pattern)
+        def matching_files(pattern):
+            # Only the generated filename contains wildcards. A tag like run[1] must never select run1.
+            directory, filename = os.path.split(pattern)
+            return glob.glob(os.path.join(glob.escape(directory), filename))
+
+        ckpt_files = matching_files(ckpt_file_pattern)
         if self.load_universal_checkpoint():
             # The source's ZeRO stage named these files, and it may differ from ours. A universal load reads
             # only metadata from them, so the other stage's naming serves as well, unless both exist together.
@@ -4678,7 +4683,7 @@ class DeepSpeedEngine(Module):
                                                 mp_placeholder="*",
                                                 pp_placeholder="0",
                                                 partition_weights=not self.zero_optimization_partition_weights())
-            other_files = glob.glob(other_pattern)
+            other_files = matching_files(other_pattern)
             if ckpt_files and other_files:
                 raise ValueError(
                     f"Universal checkpoint directory {os.path.join(checkpoints_path, str(tag))} contains "
