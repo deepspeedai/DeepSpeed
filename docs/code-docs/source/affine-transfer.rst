@@ -23,6 +23,12 @@ from target locations::
                      TransferEndpoints(source_bindings, target_bindings),
                      dtype, StagingBudget(bytes_per_peer=8 << 20))
 
+The planner sweeps the axis with the most distinct source origins.
+``plan.statistics.pair_checks`` counts source regions and target pieces paired
+because their intervals overlap on that axis. Each such pair counts against
+``PlanBudget.max_pair_checks`` even if the boxes are disjoint on another axis.
+For a flat ZeRO partition, every candidate gives a nonempty intersection.
+
 Use ``execute_transfers`` with uniquely keyed ``TransferRequest`` objects to pack
 multiple parameters into peer messages. Each process supplies only its own
 contiguous buffers; strided plan regions and buffer storage offsets are retained.
