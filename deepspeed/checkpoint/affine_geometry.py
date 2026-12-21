@@ -138,6 +138,12 @@ class LogicalBox:
     def upper(self) -> Tuple[int, ...]:
         return tuple(low + size for low, size in zip(self.origin, self.extent))
 
+    def interval(self, axis: Optional[int]) -> Tuple[int, int]:
+        """Half-open projection on the sweep axis. A scalar occupies one point."""
+        if axis is None:
+            return 0, 1
+        return self.origin[axis], self.origin[axis] + self.extent[axis]
+
     def intersection(self, other: 'LogicalBox') -> 'LogicalBox':
         low = tuple(max(a, b) for a, b in zip(self.origin, other.origin))
         high = tuple(min(a, b) for a, b in zip(self.upper(), other.upper()))
@@ -149,6 +155,12 @@ class LogicalBox:
 
     def __repr__(self) -> str:
         return f'Box({self.origin}+{self.extent})'
+
+
+def _sweep_axis(boxes: Sequence[LogicalBox]) -> Optional[int]:
+    """Choose the axis with the most distinct starts. Scalars have no sweep axis."""
+    axes = range(len(boxes[0].origin))
+    return max(axes, key=lambda a: len({box.origin[a] for box in boxes}), default=None)
 
 
 def boxes_disjoint(boxes: Sequence[LogicalBox], max_checks: Optional[int] = None) -> bool:
@@ -166,9 +178,9 @@ def boxes_disjoint(boxes: Sequence[LogicalBox], max_checks: Optional[int] = None
     boxes = [box for box in boxes if not box.is_empty]
     if len(boxes) < 2:
         return True
-    if not boxes[0].origin:
+    axis = _sweep_axis(boxes)
+    if axis is None:
         return False
-    axis = max(range(len(boxes[0].origin)), key=lambda a: len({box.origin[a] for box in boxes}))
     open_boxes: List[LogicalBox] = []
     checks = 0
     for box in sorted(boxes, key=lambda b: b.origin[axis]):
