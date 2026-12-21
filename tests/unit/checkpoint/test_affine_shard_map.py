@@ -837,6 +837,19 @@ def test_zero_scale_is_refused():
                     scale=0.0)
 
 
+@pytest.mark.parametrize('scale', [float('nan'), float('inf')])
+def test_scale_that_is_not_finite_is_refused(scale):
+    """Neither can be inverted: a shard scaled by infinity or NaN rebuilds NaN."""
+    with pytest.raises(ValueError, match='not invertible'):
+        AffinePiece(shape=(4, ),
+                    source_offset=0,
+                    source_strides=(1, ),
+                    dest_offset=0,
+                    dest_strides=(1, ),
+                    locations=[0],
+                    scale=scale)
+
+
 def _replicated_bias_map(world_size, scale):
     piece = AffinePiece(shape=(4, ),
                         source_offset=0,
