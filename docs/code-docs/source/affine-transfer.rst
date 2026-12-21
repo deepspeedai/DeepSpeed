@@ -32,7 +32,7 @@ Preflight refusal leaves targets untouched. Return guarantees target readiness;
 a transport failure after payload begins can leave partially written targets.
 The budget applies to each peer direction, not total device memory. Weights must
 remain frozen during transfer; optimizer migration and live AutoEP swaps are outside
-this API. Maintenance contact: ``@0z5a``.
+this API. Maintenance contact: ``@00z5a``.
 
 Repeated transfers
 ------------------
@@ -157,6 +157,32 @@ per-request ``replica_selector`` as a batch policy. Every rank must return the s
 cost inputs must come from data every rank shares, such as a link calibration gathered across
 ranks, never from a rank-local measurement.
 
+``least_time`` reads each region from the holder whose links a calibrated cost model (see
+`Choosing between plans`_) expects to finish soonest::
+
+    from deepspeed.checkpoint.affine_replica_policy import least_time
+    from deepspeed.checkpoint.affine_transfer_cost import TransferCostModel, node_route
+
+    model = TransferCostModel(node_route(node_of_process), capacity)
+    plans = plan_transfers(pairs,
+                           source_processes=source_processes,
+                           target_processes=target_processes,
+                           element_size=element_size,
+                           replica_policy=least_time(model))
+
+The model's route is where the topology enters: across nodes a message occupies the sender's
+``network_send`` and the receiver's ``network_receive``, so a holder on the target's node wins
+when the network is slower. Regions that only one process holds are counted first, since that load
+cannot move; the others are assigned largest first, each to the holder after which the resources it
+touches finish soonest, and a local copy always wins. Where the model sees no difference, the holder
+that has been assigned fewer bytes sends, since a sender's copies queue on it whatever links the model
+describes. ``least_time(model, min_split_bytes=...)``
+may also cut a region along axis 0 over several holders when that finishes sooner, as when each
+GPU pair has its own NVLink; no part is smaller than ``min_split_bytes``, which ``plan_transfers``
+should be given too, and a cut that would only queue on the receiver's link is never taken. It
+needs ``source_processes``, ``target_processes`` and ``element_size``. Maintenance contact:
+``@Achyuthan-S``.
+
 Several layouts as one source
 -----------------------------
 
@@ -199,6 +225,25 @@ zero-copy transport such as GPUDirect RDMA would instead take each round's
 removes the arena copy but needs a registration lifetime this API has no place
 for, so the wire contract (one packed message per peer per round) is expected to
 change when such a path lands.
+
+Host residency
+~~~~~~~~~~~~~~
+
+Buffers may live in host CPU memory -- a CPU-offloaded optimizer state, which
+``zero_optimizer_storage_shard`` returns as host views -- or on the accelerator,
+mixed per location and per process. A region in host memory is never put on the
+wire: with a transport on the device, it is staged through that peer-direction's
+arena exactly as a strided region is, and the copies that fill or empty the
+arena cross the host bus. The staging bounds are therefore exactly the ones
+above, with nothing added for residency: at most ``bytes_per_peer`` bytes per
+active peer per direction, on the transport device. The host crossing allocates
+no host memory and no device memory beyond the arena that direction already
+uses. The host copies run as ``copy_`` without ``non_blocking``, which orders
+them on the caller's stream and returns only once the host buffer may be reused,
+so no host buffer is read or written while a copy touches it. Alias checks
+compare pointer ranges within one device only, so a host buffer and a device
+buffer are never judged against each other's addresses. A transport on the host
+itself sends host regions in place, like any other.
 
 Inspecting a schedule
 ---------------------
@@ -379,6 +424,28 @@ The capacities and costs are calibrated for each machine, transport
 configuration and executor. Every rank must build the same model and the same
 candidates, so that every rank chooses the same plan. A plan's one-time
 preparation, and overlap between two stages, are not priced yet.
+
+``cheapest_plans`` builds the candidates from replica policies: it plans the
+move once with each policy and prices each result as one call::
+
+    from deepspeed.checkpoint.affine_replica_policy import least_time, local_first_least_loaded
+    from deepspeed.checkpoint.affine_transfer_cost import cheapest_plans
+
+    plans, choice = cheapest_plans(pairs, model,
+                                   {'default': local_first_least_loaded,
+                                    'least_time': least_time(model, min_split_bytes=1 << 20)},
+                                   source_processes=source_processes,
+                                   target_processes=target_processes,
+                                   element_size=2,
+                                   min_split_bytes=1 << 20)
+
+When the replicas agree, every candidate moves the same data, since
+``plan_transfers`` checks every answer, and the estimate counts the rounds and
+copy launches that
+``least_time`` does not see. ``element_size`` is one value because one call
+moves one dtype. ``order`` names the parameters in the order they are handed to
+``execute_transfers``, since that order packs their chunks into rounds; it
+defaults to sorted names. Maintenance contact: ``@Achyuthan-S``.
 
 Refreshing an inference copy
 ----------------------------
