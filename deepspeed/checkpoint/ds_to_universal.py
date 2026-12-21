@@ -209,6 +209,9 @@ def extract_zero_shards(dir, ds_checkpoint, indices_3D, pointers=False):
     for param_group_id, fp32_group in enumerate(fp32_groups):
         flat_state = dict(fp32=fp32_group)
         group_state = state_groups.get(param_group_id, {})
+        if group_state and not {"exp_avg", "exp_avg_sq"}.issubset(group_state):
+            raise ValueError(f"Cannot convert optimizer group {param_group_id} with state {list(group_state)}: "
+                             "expected both Adam moments or an empty state.")
         for state_key in ("exp_avg", "exp_avg_sq", "step"):
             if state_key in group_state:
                 flat_state[state_key] = group_state[state_key]

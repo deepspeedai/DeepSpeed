@@ -1435,6 +1435,16 @@ class TestUniversalCheckpointConversionIntoUsedFolder(DistributedTest):
         assert os.path.isfile(model_state_path)
         assert torch.load(model_state_path, map_location="cpu", weights_only=False)["global_steps"] == 1
 
+    def test_conversion_rejects_unsupported_momentum(self, tmpdir):
+        model = SimpleModel(10, nlayers=1)
+        config = {"train_batch_size": 1, "zero_optimization": {"stage": 2}, "zero_allow_untested_optimizer": True}
+        engine, _, _, _ = deepspeed.initialize(config=config,
+                                               model=model,
+                                               optimizer=torch.optim.SGD(model.parameters(), lr=0.1, momentum=0.9))
+        _train(engine, 10, 2)
+        with pytest.raises(ValueError, match="momentum_buffer"):
+            _save_and_convert(engine, tmpdir, "sgd")
+
     def test_mixed_stage_model_states_rejected(self, tmpdir):
         """A directory mixing ZeRO-1/2 and ZeRO-3 *model_states.pt files must be rejected."""
         hidden_dim = 10
