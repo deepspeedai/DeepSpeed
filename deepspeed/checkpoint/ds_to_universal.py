@@ -7,6 +7,7 @@
 
 from functools import partial
 from itertools import chain
+from pathlib import Path
 import argparse
 import glob
 import itertools
@@ -1411,9 +1412,17 @@ def _clean_stale_universal_outputs(input_folder, output_folder):
     model-states files differently and only write per-parameter ``step.pt`` under ZeRO-1/2) would otherwise
     leave stale files that a subsequent universal load can pick up ahead of the newly converted state.
     """
-    shutil.rmtree(os.path.join(output_folder, 'tmp'), ignore_errors=True)
-    shutil.rmtree(os.path.join(output_folder, 'zero'), ignore_errors=True)
-    if os.path.realpath(output_folder) != os.path.realpath(input_folder):
+    source = Path(input_folder).resolve()
+    output = Path(output_folder).resolve()
+    cleanup_dirs = (output / 'tmp', output / 'zero')
+    # Check both trees before deleting either. The input may itself be a tag inside one of them.
+    for directory in cleanup_dirs:
+        root = directory.resolve()
+        if root == source or root in source.parents:
+            raise ValueError(f'Input checkpoint {source} is inside conversion cleanup directory {directory}')
+    for directory in cleanup_dirs:
+        shutil.rmtree(directory, ignore_errors=True)
+    if output != source:
         for stale_file in glob.glob(os.path.join(glob.escape(os.fspath(output_folder)), '*model_states.pt')):
             if os.path.isfile(stale_file):
                 os.remove(stale_file)

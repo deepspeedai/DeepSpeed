@@ -1402,8 +1402,8 @@ class TestUniversalCheckpointConversionIntoUsedFolder(DistributedTest):
             assert int(state["step"]) == 1
         target.destroy()
 
-    def test_inplace_conversion_preserves_source_model_states(self, tmpdir):
-        """Converting with input_folder == output_folder does not delete source *model_states.pt files."""
+    @pytest.mark.parametrize("tag", ["inplace", "zero", "tmp/nested"])
+    def test_conversion_preserves_source_files(self, tmpdir, tag):
         hidden_dim = 10
         model = SimpleModel(hidden_dim, nlayers=1)
         source, _, _, _ = deepspeed.initialize(config={
@@ -1415,14 +1415,16 @@ class TestUniversalCheckpointConversionIntoUsedFolder(DistributedTest):
                                                model=model,
                                                optimizer=torch.optim.Adam(model.parameters(), lr=0.1))
         _train(source, hidden_dim, 1)
-        source.save_checkpoint(tmpdir, tag="inplace", client_state={UNIVERSAL_CHECKPOINT_INFO: {}})
+        source.save_checkpoint(tmpdir, tag=tag, client_state={UNIVERSAL_CHECKPOINT_INFO: {}})
         source.destroy()
 
-        cp_dir = os.path.join(tmpdir, "inplace")
-        with pytest.raises(shutil.SameFileError):
+        cp_dir = os.path.join(tmpdir, tag)
+        output = cp_dir if tag == "inplace" else str(tmpdir)
+        expected_error = shutil.SameFileError if tag == "inplace" else ValueError
+        with pytest.raises(expected_error):
             convert_to_universal(
                 SimpleNamespace(input_folder=cp_dir,
-                                output_folder=cp_dir,
+                                output_folder=output,
                                 num_extract_workers=1,
                                 num_merge_workers=1,
                                 keep_temp_folder=False,
