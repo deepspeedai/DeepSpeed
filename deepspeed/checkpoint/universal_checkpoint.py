@@ -436,8 +436,12 @@ def match_universal_param_groups(target_group_param_names, saved_param_groups, o
     remaining = iter(saved_idx for saved_idx in range(len(saved_param_groups)) if saved_idx not in used_saved)
     for target_idx, group in enumerate(matched):
         if group is None:
-            matched_indices[target_idx] = next(remaining)
-            matched[target_idx] = saved_param_groups[matched_indices[target_idx]]
+            saved_idx = next(remaining, None)
+            if saved_idx is None:
+                raise ValueError(f"No saved optimizer parameter group in {checkpoint_dir} remains for empty "
+                                 f"target optimizer parameter group {target_idx}.")
+            matched_indices[target_idx] = saved_idx
+            matched[target_idx] = saved_param_groups[saved_idx]
 
     return matched, matched_indices
 

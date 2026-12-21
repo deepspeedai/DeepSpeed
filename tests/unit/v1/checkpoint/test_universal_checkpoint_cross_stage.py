@@ -23,11 +23,11 @@ from deepspeed.checkpoint import UNIVERSAL_CHECKPOINT_INFO
 from deepspeed.checkpoint.affine import AFFINE_MAP_FORMAT_VERSION, contiguous_split_map, replicated_map
 from deepspeed.checkpoint.constants import (AFFINE_MAP, AFFINE_MAP_PARAMS, AFFINE_MAP_VERSION, OPTIMIZER_STATE_DICT,
                                             ORIGINAL_VOCAB_SIZE, PARAMETER_WITH_ROW_PARALLELISM_PATTERNS,
-                                            TP_REPLICATED_PARAMETER_PATTERNS, VOCABULARY_PARAMETER_PATTERNS,
-                                            ZERO3_SUB_GROUP_PARAMS)
+                                            PARAM_GROUP_PARAM_NAMES, TP_REPLICATED_PARAMETER_PATTERNS,
+                                            VOCABULARY_PARAMETER_PATTERNS, ZERO3_SUB_GROUP_PARAMS)
 from deepspeed.checkpoint.ds_to_universal import main as convert_to_universal
-from deepspeed.checkpoint.universal_checkpoint import (_shape_flat_universal_state, merge_scheduler_states,
-                                                       restore_universal_scheduler_order)
+from deepspeed.checkpoint.universal_checkpoint import (_shape_flat_universal_state, match_universal_param_groups,
+                                                       merge_scheduler_states, restore_universal_scheduler_order)
 from deepspeed.pipe import PipelineModule
 from deepspeed.runtime.pipe.topology import PipeModelDataParallelTopology
 from deepspeed.runtime.zero.utils import ZeRORuntimeException
@@ -1300,6 +1300,13 @@ class TestUniversalCheckpointUnsteppedSourceIntoTrainedZeRO12(DistributedTest):
         for state in target.optimizer.optimizer.state.values():
             assert int(state["step"]) == 1
         target.destroy()
+
+
+def test_empty_target_group_without_saved_group(tmp_path):
+    # Merging two pipeline stages consumes both saved groups, even though the group counts agree.
+    metadata = {PARAM_GROUP_PARAM_NAMES: [["a"], ["b"]]}
+    with pytest.raises(ValueError, match="group 1"):
+        match_universal_param_groups([{"a", "b"}, set()], [{"lr": 0.1}, {"lr": 0.1}], metadata, tmp_path)
 
 
 class TestUniversalCheckpointConversionIntoUsedFolder(DistributedTest):
