@@ -255,6 +255,17 @@ def extract_zero_shards(dir, ds_checkpoint, indices_3D, pointers=False):
     return pp_index, optim_sd[BASE_OPTIMIZER_STATE][PARAM_GROUPS], group_param_names
 
 
+def _zero3_flat_state(optim_sd, sub_group_id):
+    flat_state = {"fp32": optim_sd["fp32_flat_groups"][sub_group_id]}
+    # Adam creates moments lazily. Only a completely empty state can omit them for all sub-groups.
+    state = optim_sd[OPTIMIZER_STATE_DICT]["state"]
+    if state:
+        group = state[sub_group_id]
+        flat_state["exp_avg"] = group["exp_avg"]
+        flat_state["exp_avg_sq"] = group["exp_avg_sq"]
+    return flat_state
+
+
 def extract_zero_shards_stage3(optim_files_grid,
                                param_shapes_grid,
                                dp_degree,
@@ -277,11 +288,7 @@ def extract_zero_shards_stage3(optim_files_grid,
     param_shapes = param_shapes_grid[tp_index]
 
     for idx, sub_group_shape in enumerate(param_shapes):
-        flat_state = dict(
-            exp_avg=optim_sd['optimizer_state_dict']['state'][idx]["exp_avg"],
-            exp_avg_sq=optim_sd['optimizer_state_dict']['state'][idx]["exp_avg_sq"],
-            fp32=optim_sd['fp32_flat_groups'][idx],
-        )
+        flat_state = _zero3_flat_state(optim_sd, idx)
         partition_metadata = partition_groups[idx] if idx < len(partition_groups) else {}
         partition_count = partition_metadata.get('partition_count', dp_degree)
         partition_rank = partition_metadata.get('partition_rank', dp_index)
@@ -296,6 +303,8 @@ def extract_zero_shards_stage3(optim_files_grid,
                     dump_param_fragment(temp_dir, tp_index, dp_index, state_key, flat_state[state_key], name, offset,
                                         padding_free_numel)
             offset += partitioned_numel
+    if param_shapes:
+        return bool(optim_sd[OPTIMIZER_STATE_DICT]["state"])
 
 
 cnt = 0
@@ -663,6 +672,8 @@ def merge_zero3_slices(dp_degree, dir, slice_dir, name):
 
     for state in ("fp32", "exp_avg", "exp_avg_sq"):
         slices = _merge_zero_shards(slice_base_path, state, 1)
+        if not slices and state != "fp32":
+            continue
         final_path = os.path.join(param_base_path, f"{state}.pt")
         _save_checkpoint(final_path, slices[0])
 
@@ -711,7 +722,9 @@ def _extract_zero_shard_files_stage3(args,
                       dp_degree,
                       temp_dir,
                       exclude_param_names=exclude_param_names)
-    _do_parallel_work(do_work, work_items, args.num_extract_workers)
+    has_state = _do_parallel_work(do_work, work_items, args.num_extract_workers)
+    if True in has_state and False in has_state:
+        raise ValueError("ZeRO-3 optimizer state is empty on only some checkpoint ranks.")
 
 
 def _merge_tp_slice_files(args, uc_info, tp_degree, slice_shapes, temp_dir, exclude_param_names=None):
@@ -989,12 +1002,7 @@ def _consolidate_zero3_autoep_expert_states(output_dir, model_files, optim_files
         partition_groups = zero_optim_state.get('ds_zero_partition_groups') or []
 
         for sub_group_id, sub_group_shape in enumerate(param_shapes):
-            optimizer_sub_state = zero_optim_state['optimizer_state_dict']['state'][sub_group_id]
-            flat_state = {
-                'fp32': zero_optim_state['fp32_flat_groups'][sub_group_id],
-                'exp_avg': optimizer_sub_state.get('exp_avg'),
-                'exp_avg_sq': optimizer_sub_state.get('exp_avg_sq'),
-            }
+            flat_state = _zero3_flat_state(zero_optim_state, sub_group_id)
             # Expert sub-groups are partitioned over the expert-data-parallel group, not the dense one, so no
             # default can stand in for the recorded partition. Every partition-native AutoEP ZeRO-3 checkpoint
             # records it.
@@ -1060,7 +1068,7 @@ def _consolidate_zero3_autoep_expert_states(output_dir, model_files, optim_files
                 offset += partitioned_numel
         # Drop every reference into this rank's optimizer state, including the loop variables, before the
         # next file is read.
-        optim_state = zero_optim_state = optimizer_sub_state = flat_state = flat_tensor = None
+        optim_state = zero_optim_state = flat_state = flat_tensor = None
 
     grouped_by_param = {}
     for (param_name, state_key, ep_rank), fragments in expert_fragments.items():

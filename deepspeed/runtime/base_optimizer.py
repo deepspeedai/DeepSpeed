@@ -401,8 +401,8 @@ class ZeROOptimizer(DeepSpeedOptimizer):
         self.universal_saved_param_group_count = len(optim_sd['param_groups'])
         # Preload only in-memory ZeRO-3 steps here; ZeRO-1/2 sources store step.pt per parameter and
         # read owned steps during fragment loading below, so avoid scanning every step.pt on every rank.
-        is_zero3_source = bool(optim_sd.get(OPTIMIZER_STATE_DICT, {}).get('state'))
-        global_steps = load_universal_optimizer_step(optim_sd, checkpoint_dir, ()) if is_zero3_source else {}
+        is_zero3_source = OPTIMIZER_STATE_DICT in optim_sd
+        global_steps = load_universal_optimizer_step(optim_sd, checkpoint_dir, ()) if is_zero3_source else None
         if is_zero3_source and not optim_sd.get(DS_VERSION):
             raise ValueError(f"{optim_state_path} was converted from ZeRO-3 by a ds_to_universal that did not record "
                              f"{DS_VERSION}; convert the source checkpoint again to load it into ZeRO-1/2.")

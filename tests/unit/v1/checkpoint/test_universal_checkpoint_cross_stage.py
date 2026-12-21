@@ -1366,8 +1366,9 @@ class TestUniversalCheckpointConversionIntoUsedFolder(DistributedTest):
         for param_dir in param_dirs:
             assert sorted(os.listdir(param_dir)) == ["fp32.pt"], param_dir
 
-    def test_reused_folder_zero1_then_zero3_loads_into_zero2(self, tmpdir):
-        """Reusing an output folder from ZeRO-1 (step 2) for ZeRO-3 (step 1) must not leave stale ZeRO-1 files."""
+    @pytest.mark.parametrize("source_steps", [0, 1])
+    def test_reused_folder_zero1_then_zero3_loads_into_zero2(self, tmpdir, source_steps):
+        """Reusing an output folder from ZeRO-1 (step 2) for ZeRO-3 must not leave stale ZeRO-1 files."""
         hidden_dim = 10
 
         def save(tag, stage, steps):
@@ -1389,7 +1390,7 @@ class TestUniversalCheckpointConversionIntoUsedFolder(DistributedTest):
         save("run1", 3, 2)
         tag = "run[1]"
         output = os.path.join(tmpdir, tag)
-        for input_folder in (save("zero1", 1, 2), save("zero3", 3, 1)):
+        for input_folder in (save("zero1", 1, 2), save("zero[3]", 3, source_steps)):
             convert_to_universal(
                 SimpleNamespace(input_folder=input_folder,
                                 output_folder=output,
@@ -1416,9 +1417,11 @@ class TestUniversalCheckpointConversionIntoUsedFolder(DistributedTest):
                                                optimizer=torch.optim.Adam(target_model.parameters(), lr=0.1))
         loaded, _ = target.load_checkpoint(tmpdir, tag=tag)
         assert os.path.dirname(loaded) == output
-        assert target.global_steps == 1
+        assert target.global_steps == source_steps
+        _train(target, hidden_dim, 1)
+        assert target.optimizer.optimizer.state
         for state in target.optimizer.optimizer.state.values():
-            assert int(state["step"]) == 1
+            assert int(state["step"]) == source_steps + 1
         target.destroy()
 
     @pytest.mark.parametrize("tag", ["inplace", "zero", "tmp/nested"])
@@ -1498,7 +1501,8 @@ class TestUniversalCheckpointConversionIntoUsedFolder(DistributedTest):
         target.destroy()
 
     @pytest.mark.parametrize("target_stage", [2, 3])
-    def test_stale_step_file_in_zero3_checkpoint_rejected(self, tmpdir, target_stage):
+    @pytest.mark.parametrize("steps", [0, 1])
+    def test_stale_step_file_in_zero3_checkpoint_rejected(self, tmpdir, target_stage, steps):
         """A ZeRO-3 universal checkpoint carrying a leftover step.pt must be rejected."""
         hidden_dim = 10
         model = SimpleModel(hidden_dim, nlayers=1)
@@ -1510,7 +1514,7 @@ class TestUniversalCheckpointConversionIntoUsedFolder(DistributedTest):
         },
                                                model=model,
                                                optimizer=torch.optim.Adam(model.parameters(), lr=0.1))
-        _train(source, hidden_dim, 1)
+        _train(source, hidden_dim, steps)
         universal_tag = _save_as_universal(source, tmpdir)
 
         param_dirs = sorted(d for d in glob.glob(os.path.join(tmpdir, universal_tag, "zero", "*")) if os.path.isdir(d))

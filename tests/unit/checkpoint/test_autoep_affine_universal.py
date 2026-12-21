@@ -254,7 +254,8 @@ def test_zero3_affine_rebuild_allows_omitted_empty_rank():
 
 # A registered module name may contain "/"; the converter must still write every file it uses.
 @pytest.mark.parametrize("module_path", ["layer", "blocks/0/layer"])
-def test_zero3_partition_native_consolidation_uses_affine_placement(tmp_path, module_path):
+@pytest.mark.parametrize("has_moments", [False, True])
+def test_zero3_partition_native_consolidation_uses_affine_placement(tmp_path, module_path, has_moments):
     param_names = [f"{module_path}.experts.w{index}" for index in range(1, 4)]
     placement = make_autoep_placement_descriptor(4, [[2, 0, 3], [1]])
     full = torch.arange(8, dtype=torch.float32).view(4, 2)
@@ -308,7 +309,7 @@ def test_zero3_partition_native_consolidation_uses_affine_placement(tmp_path, mo
                                 'exp_avg_sq': flat.clone(),
                             }
                             for index in range(len(param_names))
-                        }
+                        } if has_moments else {}
                     },
                     'fp32_flat_groups': [flat.clone() for _ in param_names],
                 }
@@ -319,7 +320,9 @@ def test_zero3_partition_native_consolidation_uses_affine_placement(tmp_path, mo
     _consolidate_zero3_autoep_expert_states(str(output_dir), model_files, optim_files)
 
     for param_name in param_names:
-        for state_name in ('fp32', 'exp_avg', 'exp_avg_sq'):
+        expected = ('fp32', 'exp_avg', 'exp_avg_sq') if has_moments else ('fp32', )
+        assert {p.stem for p in (output_dir / "zero" / param_name).glob("*.pt")} == set(expected)
+        for state_name in expected:
             state = _load_consolidated(str(output_dir), param_name, state_name)
             assert torch.equal(state[PARAM], full)
 

@@ -265,8 +265,8 @@ def load_universal_optimizer_step(optim_sd, checkpoint_dir, param_names):
 
     Returns a mapping; an entry is absent (or None) for a group the source never stepped.
     """
-    state = optim_sd.get(OPTIMIZER_STATE_DICT, {}).get('state')
-    if state:
+    if OPTIMIZER_STATE_DICT in optim_sd:
+        state = optim_sd[OPTIMIZER_STATE_DICT]['state']
         steps = {}
         for sub_group_id, entry in state.items():
             step = entry.get('step')
@@ -351,7 +351,9 @@ def universal_groups_without_moments(checkpoint_dir, group_param_names, source_s
             saved.append(has_exp_avg)
         if saved and not any(saved):
             # A ZeRO-1/2 source keeps its steps in per-parameter step.pt files, read only for these groups.
-            steps = source_steps or load_universal_optimizer_step({}, checkpoint_dir, param_names)
+            steps = source_steps
+            if steps is None:
+                steps = load_universal_optimizer_step({}, checkpoint_dir, param_names)
             saved_step = resolve_universal_optimizer_step(steps, param_names)
             if saved_step is not None and int(saved_step) > 0:
                 raise ZeRORuntimeException(
