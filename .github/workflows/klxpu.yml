@@ -73,9 +73,11 @@ jobs:
           pip install -U transformers -i https://pypi.org/simple
           # No Triton on klxpu: drop it so ops fall back to eager and Triton tests self-skip.
           pip uninstall -y deepspeed triton || true
-          if pip show xdeepspeed-ext >/dev/null 2>&1; then
-            pip uninstall -y xdeepspeed-ext
-          fi
+          for pkg in xdeepspeed-ext xmegatron-ext xswift-ext; do
+            if pip show "$pkg" >/dev/null 2>&1; then
+              pip uninstall -y "$pkg"
+            fi
+          done
           pip install -e . --no-deps --no-build-isolation
           ds_report
 
