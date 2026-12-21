@@ -535,7 +535,10 @@ def _fused_gdn_forward(self, hidden_states, *args, **kwargs):
         # one wide GEMM per group lets the backend's cuBLAS tile better
         # than six skinny row-slice GEMMs. Still routed through
         # grouped_linear — the backend owns the kernel choice.
-        cw = getattr(self, "_ki_tp_cat_w", None)
+        # A rollout concatenation has no gradient path to the parameters. Training needs
+        # fresh slices on every forward, even when an optimizer updates weights in place.
+        cache_weights = not torch.is_grad_enabled()
+        cw = getattr(self, "_ki_tp_cat_w", None) if cache_weights else None
         if cw is None or cw[0] is not self.in_proj_qkv.weight:
             # z/b/a stay replicated as well; slice this rank's head range out
             # of the full [v-head | per-head scalar | per-head scalar] blocks
@@ -546,7 +549,8 @@ def _fused_gdn_forward(self, hidden_states, *args, **kwargs):
             a_w = self.in_proj_a.weight[r * num_v_heads:(r + 1) * num_v_heads]
             zba_w = torch.cat([z_w, b_w, a_w])
             cw = (self.in_proj_qkv.weight, torch.cat([q_w, k_w, v_w]), zba_w)
-            self._ki_tp_cat_w = cw
+            if cache_weights:
+                self._ki_tp_cat_w = cw
         fused = GDNInputProj.apply6(x2, cw[1], cw[1], cw[1], cw[2], cw[2], cw[2],
                                     gdn_kernel_op).view(batch_size, seq_len, -1)
     elif batch_size == 1 and seq_len == 1:
@@ -796,7 +800,8 @@ def _install_gdn_segment(seg: GDNSegment, kernel_op, retired) -> bool:
         nq = parent.key_dim // tp_sz
         nv = parent.value_dim // tp_sz
         w = parent.conv1d.weight.squeeze(1)
-        cached = getattr(parent, "_ki_conv_w_local", None)
+        cache_weights = not torch.is_grad_enabled()
+        cached = getattr(parent, "_ki_conv_w_local", None) if cache_weights else None
         if cached is not None and cached[2] == (rk, tp_sz):
             return cached[0], cached[1]
         key_dim = parent.key_dim
@@ -811,8 +816,10 @@ def _install_gdn_segment(seg: GDNSegment, kernel_op, retired) -> bool:
                 b[rk * nq:(rk + 1) * nq], b[key_dim + rk * nq:key_dim + (rk + 1) * nq],
                 b[2 * key_dim + rk * nv:2 * key_dim + (rk + 1) * nv]
             ])
-        parent._ki_conv_w_local = (wl.contiguous(), bl, (rk, tp_sz))
-        return wl.contiguous(), bl
+        wl = wl.contiguous()
+        if cache_weights:
+            parent._ki_conv_w_local = (wl, bl, (rk, tp_sz))
+        return wl, bl
 
     def conv_update_with_weights(mixed_qkv, conv_state):
         w, bias = _local_conv_wb()
