@@ -31,8 +31,8 @@ from dataclasses import dataclass
 from typing import Callable, Dict, FrozenSet, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 from .affine import AffinePiece, ParamAffineMap
-from .affine_geometry import (LogicalBox, boxes_disjoint, coordinate as _coordinate, product as _product,
-                              row_major_strides as _row_major_strides, subtract as _subtract)
+from .affine_geometry import (LogicalBox, box_candidates, boxes_disjoint, coordinate as _coordinate, product as
+                              _product, row_major_strides as _row_major_strides, subtract as _subtract)
 
 __all__ = [
     'AffineTransferError', 'InvalidMapError', 'InvalidReplicaPolicyError', 'UnsupportedLayoutError', 'PlanBudget',
@@ -773,42 +773,6 @@ def _resolve(request: ReplicaRequest, item: _Intersection, answer: object, min_s
     return tuple(parts)
 
 
-def _candidate_sources(sources: List[LogicalBox], targets: List[_Frame], limit: int) -> List[List[int]]:
-    """Sweep the most fragmented source axis. Other axes still need an exact intersection."""
-    candidates = [[] for _ in targets]
-    if not sources:
-        return candidates
-    axes = range(len(sources[0].origin))
-    axis = max(axes, key=lambda a: len({box.origin[a] for box in sources}), default=None)
-    events = []
-    for is_target, boxes in ((False, sources), (True, [frame.box for frame in targets])):
-        for index, box in enumerate(boxes):
-            if box.is_empty:
-                continue
-            # Scalars occupy a single point. Ends sort before starts for touching half-open intervals.
-            start, end = (0, 1) if axis is None else (box.origin[axis], box.origin[axis] + box.extent[axis])
-            events.append((start, True, is_target, index))
-            events.append((end, False, is_target, index))
-
-    active = (set(), set())
-    checks = 0
-    for _, opening, is_target, index in sorted(events):
-        if not opening:
-            active[is_target].remove(index)
-            continue
-        opposite = active[not is_target]
-        checks += len(opposite)
-        if checks > limit:
-            raise AffineTransferError(f'candidate pairs exceed max_pair_checks {limit}')
-        if is_target:
-            candidates[index].extend(opposite)
-        else:
-            for target in opposite:
-                candidates[target].append(index)
-        active[is_target].add(index)
-    return candidates
-
-
 def _prepare(target_map: ParamAffineMap, source_map: ParamAffineMap, budget: PlanBudget) -> _Prepared:
     """Validate both maps and cut the target into intersections with the source regions."""
     if tuple(source_map.logical_shape) != tuple(target_map.logical_shape):
@@ -826,7 +790,9 @@ def _prepare(target_map: ParamAffineMap, source_map: ParamAffineMap, budget: Pla
         raise InvalidMapError('target pieces do not cover the full logical parameter')
 
     targets.sort(key=lambda frame: (frame.rank, frame.box.origin, frame.box.extent))
-    candidates = _candidate_sources([box for box, _ in sources], targets, budget.max_pair_checks)
+    candidates = box_candidates([box for box, _ in sources], [frame.box for frame in targets], budget.max_pair_checks)
+    if candidates is None:
+        raise AffineTransferError(f'candidate pairs exceed max_pair_checks {budget.max_pair_checks}')
     intersections: List[_Intersection] = []
     for frame, indices in zip(targets, candidates):
         filled: List[LogicalBox] = []
