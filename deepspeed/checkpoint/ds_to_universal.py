@@ -355,7 +355,7 @@ def _merge_zero_shards(param_base_path, state, tp_degree, slice_shapes=None):
     empty_tp_indices = []
     for tp_index in range(tp_degree):
         prefix_path = os.path.join(param_base_path, str(tp_index), f"{state}")
-        paths = glob.glob(f"{prefix_path}.*")
+        paths = glob.glob(f"{glob.escape(prefix_path)}.*")
 
         if len(paths) == 0:
             # A rank holding none of an uneven parameter writes no fragment at all. Record the
@@ -364,7 +364,7 @@ def _merge_zero_shards(param_base_path, state, tp_degree, slice_shapes=None):
             empty_tp_indices.append((tp_index, len(slices)))
             continue
 
-        pattern = re.compile(f"{prefix_path}\\.([0-9]+)")
+        pattern = re.compile(f"{re.escape(prefix_path)}\\.([0-9]+)")
         dp_indices = set()
         for p in paths:
             m = pattern.match(p)
@@ -1414,7 +1414,7 @@ def _clean_stale_universal_outputs(input_folder, output_folder):
     shutil.rmtree(os.path.join(output_folder, 'tmp'), ignore_errors=True)
     shutil.rmtree(os.path.join(output_folder, 'zero'), ignore_errors=True)
     if os.path.realpath(output_folder) != os.path.realpath(input_folder):
-        for stale_file in glob.glob(os.path.join(output_folder, '*model_states.pt')):
+        for stale_file in glob.glob(os.path.join(glob.escape(os.fspath(output_folder)), '*model_states.pt')):
             if os.path.isfile(stale_file):
                 os.remove(stale_file)
 

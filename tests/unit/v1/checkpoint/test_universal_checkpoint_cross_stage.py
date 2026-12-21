@@ -1324,18 +1324,25 @@ class TestUniversalCheckpointConversionIntoUsedFolder(DistributedTest):
             engine.destroy()
             return os.path.join(tmpdir, tag)
 
-        output = os.path.join(tmpdir, "universal")
+        # A glob over the entire output path would match the input directory and delete the checkpoint.
+        trained = save("run1", 2)
+        source = tmpdir.join("run1", "mp_rank_00_model_states.pt")
+        original = source.read_binary()
+        output = tmpdir.mkdir("run[1]")
+        stale = output.ensure("zero_pp_rank_0_mp_rank_00_model_states.pt")
         # The earlier conversion keeps its temp folder, whose fragments must not be merged into the later one.
-        for input_folder, keep_temp_folder in ((save("trained", 2), True), (save("fresh", 0), False)):
+        for input_folder, keep_temp_folder in ((trained, True), (save("fresh", 0), False)):
             convert_to_universal(
                 SimpleNamespace(input_folder=input_folder,
-                                output_folder=output,
+                                output_folder=str(output),
                                 num_extract_workers=1,
                                 num_merge_workers=1,
                                 keep_temp_folder=keep_temp_folder,
                                 strict=True,
                                 inject_missing_state=False))
-        param_dirs = [d for d in glob.glob(os.path.join(output, "zero", "*")) if os.path.isdir(d)]
+            assert source.read_binary() == original
+            assert not stale.exists()
+        param_dirs = [d for d in output.join("zero").listdir() if d.isdir()]
         assert param_dirs
         for param_dir in param_dirs:
             assert sorted(os.listdir(param_dir)) == ["fp32.pt"], param_dir
