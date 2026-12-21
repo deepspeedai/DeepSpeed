@@ -38,7 +38,9 @@ if _TRITON_AVAILABLE:
             offsets = start + tl.arange(0, BLOCK)
             values = tl.load(row_ptr + offsets, mask=offsets < n_cols, other=float("-inf")).to(tl.float32)
             new_max = tl.maximum(running_max, tl.max(values, axis=0))
-            running_sum = running_sum * tl.exp(running_max - new_max) + tl.sum(tl.exp(values - new_max), axis=0)
+            # Fully masked leading tiles contribute zero until a finite logit establishes the maximum.
+            shift = tl.where(new_max == float("-inf"), 0.0, new_max)
+            running_sum = running_sum * tl.exp(running_max - shift) + tl.sum(tl.exp(values - shift), axis=0)
             running_max = new_max
         log_sum_exp = running_max + tl.log(running_sum)
         target = tl.load(target_ptr + row)

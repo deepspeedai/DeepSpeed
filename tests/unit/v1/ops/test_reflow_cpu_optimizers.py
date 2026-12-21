@@ -121,11 +121,15 @@ def test_reflow_builder_rejects_missing_fma(builder, monkeypatch):
 
 
 @pytest.mark.parametrize("builder", [ReflowCPUAdamBuilder, ReflowCPULionBuilder])
-def test_reflow_builder_rejects_unvalidated_accelerator(builder, monkeypatch):
+def test_reflow_builder_ignores_the_accelerator_name(builder, monkeypatch):
+    # The requirement is the host ISA (these are OpenMP host kernels), so an accelerator the kernels
+    # have not been exercised on cannot decide it -- but a host without the ISA still cannot run them.
     from types import SimpleNamespace
     import accelerator
 
     monkeypatch.setattr(accelerator, "get_accelerator", lambda: SimpleNamespace(_name="npu"))
+    assert builder().is_compatible()
+    monkeypatch.setattr(builder, "simd_width", lambda self: "-D__SCALAR__")
     assert not builder().is_compatible()
 
 
