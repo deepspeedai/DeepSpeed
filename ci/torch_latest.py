@@ -609,9 +609,7 @@ def _build_sandbox_image(modal_module: Any, preset: dict[str, str], inputs: Cont
     image = image.run_commands(
         f"python -m pip install -r {requirements_url}/requirements.txt "
         f"-r {requirements_url}/requirements-dev.txt -r {requirements_url}/requirements-deepcompile.txt")
-    return image.pip_install(preset["torch_package"],
-                             preset["torchvision_package"],
-                             index_url=preset["index_url"])
+    return image.pip_install(preset["torch_package"], preset["torchvision_package"], index_url=preset["index_url"])
 
 
 def build_sandbox_kwargs(image: Any, *, timeout_seconds: int = SANDBOX_TIMEOUT_SECONDS) -> dict[str, Any]:
