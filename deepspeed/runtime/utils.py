@@ -643,20 +643,6 @@ def get_grad_zeros(parameters, mpu=None):
     return total_zeros
 
 
-def _weight_norm_contribution(tensors, norm_type, device):
-    # Keep FP32 accumulation without casting each gradient separately or copying the entire group.
-    # Foreach can return norms on different devices, which cannot be stacked together.
-    if norm_type == 2 and len(tensors) > 1 and tensors[0].dtype in (torch.float16, torch.bfloat16) and all(
-            t.device == tensors[0].device and t.dtype == tensors[0].dtype for t in tensors):
-        try:
-            norms = torch._foreach_norm(tensors, dtype=torch.float32)
-            return torch.stack(norms).square().sum().to(device)
-        except (TypeError, NotImplementedError):
-            # Older torch versions lack the dtype argument, and some backends lack foreach.
-            pass
-    return _get_local_norm_contribution(tensors, norm_type, device)
-
-
 def get_weight_norm(parameters, norm_type=2, mpu=None):
     """Get norm of an iterable of parameters.
 
@@ -686,7 +672,7 @@ def get_weight_norm(parameters, norm_type=2, mpu=None):
             dist.all_reduce(total_norm_cuda, op=dist.ReduceOp.MAX, group=mpu.get_model_parallel_group())
         total_norm = total_norm_cuda[0].item()
     else:
-        norm_tensors = []
+        total_norm = 0.
         tensor_mp_rank = bwc_tensor_model_parallel_rank(mpu=mpu)
         for p in parameters:
             # Pipeline parallelism may replicate parameters. Avoid multi-counting.
@@ -698,18 +684,11 @@ def get_weight_norm(parameters, norm_type=2, mpu=None):
             if (tensor_mp_rank > 0) and not is_model_parallel_parameter(p):
                 continue
 
-            # GPTBigCode's fused QKV gradient has replicated K/V rows that every TP rank
-            # holds a copy of. Count them only on rank 0 so the cross-rank sum does not
-            # multiply them by the TP size.
-            kv_start = getattr(p, '_ds_replicated_kv_start', None)
-            if kv_start is not None and tensor_mp_rank > 0:
-                p = p.narrow(0, 0, kv_start)
+            param_norm = p.data.float().norm(norm_type)
+            total_norm += param_norm**norm_type
 
-            norm_tensors.append(p.detach())
-
-        # Sum across all model parallel GPUs, including ranks with no unique tensors.
-        device = get_accelerator().current_device_name()
-        total_norm_cuda = _weight_norm_contribution(norm_tensors, norm_type, device).reshape(1)
+        # Sum across all model parallel GPUs.
+        total_norm_cuda = get_accelerator().FloatTensor([float(total_norm)])
         if mpu is not None:
             dist.all_reduce(total_norm_cuda, op=dist.ReduceOp.SUM, group=mpu.get_model_parallel_group())
         total_norm = total_norm_cuda[0].item()**(1. / norm_type)

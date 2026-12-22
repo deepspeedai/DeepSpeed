@@ -60,26 +60,12 @@ def split_params_grads_into_shared_and_expert_params(
     expert_grads: List[torch.Tensor] = []
     shared_grads: List[torch.Tensor] = []
 
-    from deepspeed.runtime.constants import PIPE_REPLICATED
-    from deepspeed.runtime.utils import is_model_parallel_parameter
-
     for p in group:
         if p.grad is not None:
-            # Attach norm metadata to a separate view even when the dtype already matches.
-            grad = p.grad.detach().to(p.dtype)
-            if getattr(p, PIPE_REPLICATED, False):
-                setattr(grad, PIPE_REPLICATED, True)
-            if is_model_parallel_parameter(p):
-                grad.tensor_model_parallel = True
-            # GPTBigCode's fused QKV has replicated K/V rows; carry the offset so the
-            # norm counts them once instead of once per TP rank.
-            kv_start = getattr(p, '_ds_replicated_kv_start', None)
-            if kv_start is not None:
-                grad._ds_replicated_kv_start = kv_start
             if is_moe_param(p):
-                expert_grads.append(grad)
+                expert_grads.append(p.grad.to(p.dtype))
             else:
-                shared_grads.append(grad)
+                shared_grads.append(p.grad.to(p.dtype))
     return shared_grads, expert_grads
 
 

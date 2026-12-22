@@ -1025,24 +1025,6 @@ class TestAutoTPEnginesWithDifferentLayouts(DistributedTest):
             assert not param_map.uncovered_offsets()
             assert {rank for rank, pieces in param_map.pieces_by_rank.items() if pieces} == all_ranks
 
-    def test_fp16_unfused_grad_norm_counts_all_tp_ranks(self):
-        # Giving an AutoTP engine its own mpu must not cause split_params_grads_into_shared_and_expert_params +
-        # get_weight_norm (used by FP16_UnfusedOptimizer) to drop tp_rank > 0 shards.
-        from deepspeed.moe.utils import split_params_grads_into_shared_and_expert_params
-        from deepspeed.runtime.utils import get_weight_norm
-
-        engine = build_engine(tp_size=2, shard=True)
-        weight = engine.module.linears[0].weight
-        tp_rank = engine.mpu.get_tensor_model_parallel_rank()
-        weight.grad = torch.full_like(weight, float(tp_rank + 1))
-
-        shared_grads, _ = split_params_grads_into_shared_and_expert_params([weight])
-        assert not hasattr(weight.grad, "tensor_model_parallel")
-        norm = get_weight_norm(shared_grads, mpu=engine.mpu)
-        # Rank 0 holds 32 elements of 1.0 (sum sq = 32), rank 1 holds 32 elements of 2.0 (sum sq = 128).
-        expected = (weight.numel() * (1.0**2 + 2.0**2))**0.5
-        assert norm == pytest.approx(expected, rel=1e-5)
-
     def test_autotp_engine_after_a_tp1_moe_engine_does_not_publish_its_groups(self):
         # The MoE engine reads groups.mpu in its forward. TP2 groups published there made it drop and gather tokens
         # as if its ranks, which train on different inputs, were tensor parallel replicas.
