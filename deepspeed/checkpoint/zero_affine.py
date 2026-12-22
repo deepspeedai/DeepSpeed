@@ -159,6 +159,48 @@ def zero_param_storage_shard(param):
     return param.data.view(-1)
 
 
+def _check_zero3_gathered_copy(param):
+    from deepspeed.runtime.zero.partition_parameters import ZeroParamStatus
+
+    if not hasattr(param, 'ds_id'):
+        raise ValueError('The parameter is not a ZeRO-3 parameter; outside ZeRO-3 every rank of its replica group '
+                         'already holds it whole, as zero_param_storage_affine_map describes.')
+    _check_zero3_param_storage(param)
+    # ZeRO-3 gathers its persistent parameters again after every step, so only their gathered copy is current
+    # after a step; another gathered parameter may still hold the values from before it.
+    if not getattr(param, 'ds_persist', False):
+        raise ValueError(f'ZeRO-3 parameter {param.ds_id} is not persistent, so its gathered copy is not kept '
+                         'current; read its partitions instead.')
+    if param.ds_status != ZeroParamStatus.AVAILABLE:
+        raise RuntimeError(f'ZeRO-3 parameter {param.ds_id} is not gathered, for example after '
+                           'engine.empty_partition_cache(), so it has no gathered copy to read.')
+
+
+def zero3_gathered_copy_affine_map(param):
+    """Describe the gathered copy that ZeRO-3 keeps of a persistent ``param`` on every rank of its partition group.
+
+    The copy holds the same values as the partitions, and ZeRO-3 gathers it again after every step, so a transfer
+    can read it instead: a target on any rank of the group then copies from its own process. Read it only, with
+    ``zero3_gathered_copy_shard``: the forward reads this copy, while the partitions remain the parameter, so a
+    write to the copy would be lost at the next gather. Like ``zero_param_storage_affine_map``, the map describes
+    the flattened parameter, with each holder's global rank as its location.
+    """
+    _check_zero3_gathered_copy(param)
+    return zero_storage_affine_map(param.ds_numel, _global_ranks(param.ds_process_group))
+
+
+def zero3_gathered_copy_shard(param):
+    """This rank's gathered copy of a persistent ZeRO-3 ``param``, as ``zero3_gathered_copy_affine_map`` lays it out:
+    a flat view of the whole parameter, to read from.
+
+    ZeRO-3 gathers the copy into new memory at every step, so take a fresh shard after each step. A prepared
+    transfer run with the fresh shards refuses the moved copy; one run with a shard taken before the step would
+    read the values from before it.
+    """
+    _check_zero3_gathered_copy(param)
+    return param.data.view(-1)
+
+
 def zero_optimizer_storage_affine_maps(params):
     """Describe where ZeRO keeps the fp32 master copy and optimizer states of each of ``params``.
 
