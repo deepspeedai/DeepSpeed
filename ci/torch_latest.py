@@ -32,7 +32,6 @@ from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Any, Mapping, Sequence
 
-PYTORCH_CUDA_130_INDEX_URL = "https://download.pytorch.org/whl/cu130"
 PYTORCH_CUDA_128_INDEX_URL = "https://download.pytorch.org/whl/cu128"
 PYTORCH_CUDA_130_INDEX_URL = "https://download.pytorch.org/whl/cu130"
 DEFAULT_MODAL_TORCH_PRESET = "2.10.0-cuda12.8"
@@ -69,14 +68,6 @@ MODAL_TORCH_PRESETS = {
         "torch_test_version": "2.10",
         "cuda_test_version": "12.8",
         "index_url": PYTORCH_CUDA_128_INDEX_URL,
-    },
-    "2.10.0-cuda13.0": {
-        "image": "pytorch/pytorch:2.10.0-cuda13.0-cudnn9-devel",
-        "torch_package": "torch==2.10.0",
-        "torchvision_package": "torchvision==0.25.0",
-        "torch_test_version": "2.10",
-        "cuda_test_version": "13.0",
-        "index_url": PYTORCH_CUDA_130_INDEX_URL,
     },
     "2.10.0-cuda13.0": {
         "image": "pytorch/pytorch:2.10.0-cuda13.0-cudnn9-devel",
