@@ -362,6 +362,7 @@ def test_zero3_restore_refuses_the_moments_of_a_scaled_parameter(tmp_path, monke
     # parameter is refused in ZeRO-3 as in ZeRO-1/2.
     affine_map = replicated_map((4, ), tp_degree=2, scale=0.5)
     param = _make_param((4, ), {'conversion': {'affine_map': affine_map.to_dict()}})
+    param.ds_numel = param.numel()
     optimizer = SimpleNamespace(_get_param_partition_group=lambda _: None)
     monkeypatch.setattr(stage3.dist, "get_rank", lambda group=None: 0)
     monkeypatch.setattr(stage3.dist, "get_world_size", lambda group=None: 1)
