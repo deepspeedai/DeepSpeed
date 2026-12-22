@@ -283,7 +283,7 @@ def autotp_storage_affine_maps(model, optimizer_states=False, tp_group=None):
     parameter without them maps to ``None``. A parameter AutoTP did not partition is replicated
     over the tensor-parallel group, unless it kept the partition over the whole world that
     ``zero.Init`` gave it, which describes it on its own. The experts of an AutoEP layer are
-    described by its ``expert_storage_affine_maps``; their optimizer states are not supported.
+    described by its ``expert_storage_affine_maps``, or ``expert_optimizer_storage_affine_maps``.
 
     Collective: the tensor-parallel ranks exchange their shards' storage maps in one all-gather
     over ``tp_group`` (the AutoTP group by default), and every rank must call this with the same
@@ -306,20 +306,24 @@ def autotp_storage_affine_maps(model, optimizer_states=False, tp_group=None):
     # whole parameter. The AutoEP layer knows its placement and describes their storage instead.
     from deepspeed.module_inject.auto_ep_layer import AutoEPMoELayer
     autoep_layers = [module for module in model.modules() if isinstance(module, AutoEPMoELayer)]
-    if optimizer_states and autoep_layers:
-        raise NotImplementedError('AutoEP expert optimizer states have no affine storage map.')
-
     # Each EP rank holds different experts, so one rank may refuse its expert storage (for example
     # a quantized partition) while its tensor-parallel peers accept theirs. The refusal travels with
     # the all-gather so that every peer raises instead of waiting in it.
     local_error = None
     expert_maps = {}
-    try:
-        for module in autoep_layers:
-            for weight_name, storage_map in module.expert_storage_affine_maps().items():
-                expert_maps[id(getattr(module.experts, weight_name))] = storage_map
-    except (NotImplementedError, ValueError, RuntimeError) as error:
-        local_error = error
+    for module in autoep_layers:
+        try:
+            if optimizer_states:
+                layer_maps = module.expert_optimizer_storage_affine_maps()
+            else:
+                layer_maps = module.expert_storage_affine_maps()
+        except (NotImplementedError, ValueError, RuntimeError) as error:
+            # The optimizer maps are collective over groups that peers of this rank share with others, so every
+            # rank goes through every layer.
+            local_error = local_error or error
+            continue
+        for weight_name, storage_map in layer_maps.items():
+            expert_maps[id(getattr(module.experts, weight_name))] = storage_map
 
     named_params = []
     for name, param in model.named_parameters():

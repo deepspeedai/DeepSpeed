@@ -690,8 +690,6 @@ class TestAutoEPExpertStorageMaps(DistributedTest):
         if autotp_size > 1:
             # A model-wide AutoTP description must describe the experts as their AutoEP layer does.
             autotp_maps = autotp_storage_affine_maps(engine.module)
-            with pytest.raises(NotImplementedError, match="AutoEP expert optimizer states"):
-                autotp_storage_affine_maps(engine.module, optimizer_states=True)
             if zero_stage == 3:
                 # Only rank 0 refuses its expert storage; its tensor-parallel peers must raise too
                 # instead of waiting for it in the collective, and other groups are unaffected.
@@ -763,6 +761,78 @@ class TestAutoEPExpertStorageMaps(DistributedTest):
                     for ep_rank, experts in enumerate(target_experts):
                         torch.testing.assert_close(targets[ep_rank], full[experts].reshape(-1), rtol=0, atol=0)
                         assert torch.isnan(target_buffers[ep_rank][0]) and torch.isnan(target_buffers[ep_rank][-1])
+        engine.destroy()
+
+    @pytest.mark.parametrize("zero_stage, autotp_size", [(1, 1), (2, 1), (3, 1), (2, 2), (3, 2)])
+    def test_optimizer_maps_match_the_state_zero_holds(self, zero_stage, autotp_size):
+        from deepspeed.checkpoint.zero_affine import autotp_storage_affine_maps, zero_optimizer_storage_shard
+        from deepspeed.utils import safe_get_full_fp32_param, safe_get_full_optimizer_state
+
+        seed_everything(8900 + zero_stage)
+        config = make_autoep_integration_config(zero_stage=zero_stage, ep_size=2)
+        config["optimizer"]["params"]["torch_adam"] = True
+        if autotp_size > 1:
+            config["tensor_parallel"] = {
+                "autotp_size": autotp_size,
+                "partition_config": {
+                    "use_default_specs": False,
+                    "layer_specs": [{
+                        "patterns": [".*\\.weight$"],
+                        "partition_type": "skip",
+                    }],
+                },
+            }
+        # Three layers, so that the two EDP ranks' ranges meet inside a weight.
+        engine, _, _, _ = deepspeed.initialize(model=MockMoETransformer(num_layers=3), config=config)
+        # The moments exist, and differ between experts, only after steps.
+        run_training_steps(engine, num_steps=2)
+        if zero_stage < 3:
+            # ZeRO-1/2 links the optimizer states of the first parameter group only (#8911), and the experts have a
+            # group of their own.
+            engine.optimizer._relink_hp_params_optimizer_state()
+        rank = dist.get_rank()
+        model_maps = autotp_storage_affine_maps(engine.module, optimizer_states=True) if autotp_size > 1 else None
+
+        for module_name, module in _autoep_modules(engine):
+            maps = module.expert_optimizer_storage_affine_maps()
+            for name in EXPERT_WEIGHT_NAMES:
+                param = getattr(module.experts, name)
+                affine_map = maps[name]
+                affine_map.validate_coverage()
+                if model_maps is not None:
+                    # A model-wide AutoTP description must describe the experts as their AutoEP layer does.
+                    assert model_maps[f"{module_name}.experts.{name}"].to_dict() == affine_map.to_dict()
+                for state in (None, "exp_avg", "exp_avg_sq"):
+                    # DeepSpeed's own gather gives this EP rank's packed experts whole, without the maps.
+                    if state is None:
+                        packed = safe_get_full_fp32_param(param)
+                    else:
+                        packed = safe_get_full_optimizer_state(param, state)
+                    records = [None] * dist.get_world_size()
+                    dist.all_gather_object(records, (module.ep_rank, packed.detach().cpu()))
+                    packed_by_ep_rank = dict(records)
+                    full = torch.cat([packed_by_ep_rank[ep_rank] for ep_rank in sorted(packed_by_ep_rank)])
+                    assert affine_map.logical_shape == tuple(full.shape)
+                    assert full.abs().sum() > 0
+                    held = zero_optimizer_storage_shard(param, state).detach().cpu()
+                    assert torch.equal(affine_map.extract(full, rank).view(-1), held.view(-1)), (name, state)
+        engine.destroy()
+
+    def test_every_ep_rank_raises_when_one_refuses_its_optimizer_storage(self):
+        # The maps are exchanged over the EP group, so a rank that raised on its own would leave its peers waiting.
+        config = make_autoep_integration_config(zero_stage=3, ep_size=2)
+        config["optimizer"]["params"]["torch_adam"] = True
+        engine, _, _, _ = deepspeed.initialize(model=MockMoETransformer(), config=config)
+        _, module = _autoep_modules(engine)[0]
+        if dist.get_rank() == 0:
+            # Stand in for optimizer states swapped out to NVMe, which have no address to map.
+            engine.optimizer.swap_optimizer = True
+        if 0 in dist.get_all_ranks_from_group(module.ep_group):
+            with pytest.raises((NotImplementedError, RuntimeError), match="NVMe-swapped"):
+                module.expert_optimizer_storage_affine_maps()
+        else:
+            module.expert_optimizer_storage_affine_maps()
+        engine.optimizer.swap_optimizer = False
         engine.destroy()
 
     @pytest.mark.parametrize("encoding", ["quantized", "nvme"])

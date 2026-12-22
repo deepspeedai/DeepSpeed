@@ -28,7 +28,7 @@ from deepspeed.checkpoint.autoep_affine import (autoep_experts_for_rank, autoep_
                                                 autoep_placements_equal, autoep_storage_affine_map,
                                                 legacy_uniform_autoep_placement_descriptor,
                                                 plan_autoep_placement_transfer)
-from deepspeed.checkpoint.affine import ParamAffineMap
+from deepspeed.checkpoint.affine import ParamAffineMap, nest_affine_maps
 from deepspeed.checkpoint.affine_transfer import PlanBudget, TransferPlan
 from deepspeed.checkpoint.constants import (AFFINE_MAP, AUTOEP_EXPERT_PLACEMENT, AUTOEP_PARAM_EP_RANK,
                                             AUTOEP_PARAM_LOCAL_EXPERTS, AUTOEP_PARAM_LOGICAL_SHAPE, DS_AUTOEP_UC_META)
@@ -897,8 +897,8 @@ class AutoEPMoELayer(nn.Module):
         Map ranks are global ranks and the logical shape is the parameter's own shape. Each shard is
         a rank's flat storage: the packed ``[local_experts, ...]`` tensor under ZeRO-0/1/2, where all
         expert-data-parallel replicas are listed as holders, or the rank's ZeRO-3 partition
-        ``ds_tensor`` without its trailing padding. Optimizer state is not described. Quantized and
-        NVMe-offloaded ZeRO-3 storage is not supported.
+        ``ds_tensor`` without its trailing padding. Quantized and NVMe-offloaded ZeRO-3 storage is not
+        supported. :meth:`expert_optimizer_storage_affine_maps` describes the optimizer's storage.
         """
         if self.folding_group_handles is not None and self.folding_group_handles.spec.etp_size > 1:
             raise NotImplementedError("Expert storage maps do not describe expert tensor-parallel shards yet.")
@@ -945,6 +945,53 @@ class AutoEPMoELayer(nn.Module):
                                        f"elements, but even partitioning gives {expected}.")
             storage_maps[name] = autoep_storage_affine_map(placement, logical_shape, holders_by_ep_rank,
                                                            partition_numel_by_ep_rank)
+        return storage_maps
+
+    def expert_optimizer_storage_affine_maps(self) -> dict[str, ParamAffineMap | None]:
+        """Return the affine map of the fp32 master copy and optimizer states of ``w1``, ``w2`` and ``w3``.
+
+        The master copy and every optimizer state of a weight share its map, and a weight without them,
+        such as a frozen one, maps to ``None``. Map ranks are global ranks, the logical shape is the
+        parameter's own shape, and each shard is the one ``zero_optimizer_storage_shard`` returns: the
+        range of the packed ``[local_experts, ...]`` tensor that ZeRO gave the rank.
+
+        Collective: under ZeRO-1/2 the expert-data-parallel ranks exchange their ranges, and the
+        expert-parallel ranks then exchange the maps of their packed tensors, so every rank must call this
+        for the same layers in the same order. NVMe-offloaded optimizer states are not supported.
+        """
+        if self.folding_group_handles is not None and self.folding_group_handles.spec.etp_size > 1:
+            raise NotImplementedError("Expert storage maps do not describe expert tensor-parallel shards yet.")
+        from deepspeed.checkpoint.zero_affine import zero_optimizer_storage_affine_maps
+
+        names = ("w1", "w2", "w3")
+        # Each EP rank holds different experts, so one may refuse its storage while the others accept theirs. The
+        # refusal travels with the exchange, so that every EP rank raises instead of waiting in it.
+        error = None
+        try:
+            local_maps = zero_optimizer_storage_affine_maps([getattr(self.experts, name) for name in names])
+            layouts = self.expert_affine_maps()
+            local = [None if local_map is None else local_map.to_dict() for local_map in local_maps]
+        except (NotImplementedError, ValueError) as refused:
+            error = refused
+            local = f"{type(refused).__name__}: {refused}"
+        gathered = [None] * dist.get_world_size(group=self.ep_group)
+        dist.all_gather_object(gathered, local, group=self.ep_group)
+        if error is not None:
+            raise error
+        for ep_rank, rank_maps in enumerate(gathered):
+            if isinstance(rank_maps, str):
+                raise RuntimeError(f"EP rank {ep_rank} cannot describe its expert optimizer storage: {rank_maps}")
+
+        storage_maps = {}
+        for position, name in enumerate(names):
+            by_ep_rank = [rank_maps[position] for rank_maps in gathered]
+            if all(storage is None for storage in by_ep_rank):
+                storage_maps[name] = None
+                continue
+            if any(storage is None for storage in by_ep_rank):
+                raise ValueError(f"Expert parameter {name} has optimizer storage on some EP ranks but not on others.")
+            packed_storage = {ep_rank: ParamAffineMap.from_dict(storage) for ep_rank, storage in enumerate(by_ep_rank)}
+            storage_maps[name] = nest_affine_maps(layouts[name], packed_storage)
         return storage_maps
 
     def plan_expert_transfer(self,
