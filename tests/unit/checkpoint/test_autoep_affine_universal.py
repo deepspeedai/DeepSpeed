@@ -257,6 +257,33 @@ def test_expert_file_fallback_never_replaces_fp32_masters_with_lower_precision_w
         assert not (tmp_path / "fallback" / "layer.experts.w1" / "fp32.pt").exists()
 
 
+def test_expert_file_fallback_preserves_order_with_mixed_serialization(tmp_path):
+    checkpoint_dir = tmp_path / "checkpoint"
+    checkpoint_dir.mkdir()
+    for expert_id, zipped in enumerate((True, False)):
+        path = checkpoint_dir / f"layer_0_expert_{expert_id}_mp_rank_00_model_states.pt"
+        state = {
+            f"layer.experts.{name}.{expert_id}": torch.full((2, 3), 10 * expert_id + weight_id, dtype=torch.float32)
+            for weight_id, name in enumerate(("w1", "w2", "w3"))
+        }
+        torch.save(state, path, _use_new_zipfile_serialization=zipped)
+
+    fallback_dir = tmp_path / "fallback"
+    consolidate_autoep_expert_files(str(checkpoint_dir),
+                                    str(tmp_path / "output"), [{
+                                        "moe_layer_id": 0,
+                                        "num_experts": 2,
+                                        "expert_key_prefix": "layer.experts"
+                                    }],
+                                    fp32_fallback_param_names={"layer.experts.w2"},
+                                    fp32_fallback_dir=str(fallback_dir))
+
+    expected = torch.stack([torch.full((2, 3), value, dtype=torch.float32) for value in (1, 11)])
+    state = torch.load(fallback_dir / "layer.experts.w2" / "fp32.pt", map_location="cpu", weights_only=False)
+    torch.testing.assert_close(state[PARAM], expected, rtol=0, atol=0)
+    assert sorted(p.name for p in fallback_dir.iterdir()) == ["layer.experts.w2"]
+
+
 def test_expert_file_consolidation_without_fallback_ignores_the_precision_of_expert_files(tmp_path):
     # Weights whose fp32 masters are complete are not stacked, so their bf16 files are only key-checked.
     checkpoint_dir = tmp_path / "checkpoint"
