@@ -26,11 +26,15 @@ from deepspeed.runtime.reflow.reflow_stage3 import ReflowOptimizer_Stage3
 
 class _FakeEvent:
 
-    def __init__(self):
+    def __init__(self, pending=True):
+        self.pending = pending
         self.recorded_on = []
 
     def record(self, stream=None):
         self.recorded_on.append(stream)
+
+    def query(self):
+        return not self.pending
 
 
 class _FakeStream:
@@ -174,22 +178,53 @@ def test_add_grad_copies_on_the_producing_stream(monkeypatch):
     assert producer.waited_events == []
 
 
-def test_every_producer_waits_before_overwriting_a_reused_bucket(monkeypatch):
+def test_completed_reuse_copies_on_the_producer_stream(monkeypatch, record_stream_calls):
+    accelerator = _FakeAccelerator()
+    optimizer = _build_optimizer(monkeypatch, accelerator)
+    reduce = _make_reduce_callable(optimizer)
+    p0 = _FakeStream("p0")
+    _add_grad(optimizer, accelerator, p0, _FakeParam(4))
+    reduce()
+    bucket = optimizer.ipg_buckets[torch.float32]
+    bucket.reuse_event.pending = False
+
+    _add_grad(optimizer, accelerator, p0, _FakeParam(4))
+
+    # The previous reduction has completed by the time the next fill starts (the epilogue syncs the
+    # reduce stream): no wait, and the copy goes back to the producing stream.
+    assert p0.waited_events == []
+    assert record_stream_calls == [p0, p0]
+    assert bucket.reuse_event is None
+
+
+def test_pending_reuse_copies_on_the_reduce_stream_without_blocking_producers(monkeypatch,
+                                                                                 record_stream_calls):
     accelerator = _FakeAccelerator()
     optimizer = _build_optimizer(monkeypatch, accelerator)
     reduce = _make_reduce_callable(optimizer)
     p0, p1 = _FakeStream("p0"), _FakeStream("p1")
     _add_grad(optimizer, accelerator, p0, _FakeParam(4))
     reduce()
+    bucket = optimizer.ipg_buckets[torch.float32]
+    reuse_event = bucket.reuse_event
 
-    # #9133: every producer stream has to wait, not only the first writer of the fill.
+    # The reduction is still reading the buffer when the next fill starts. The copies are issued on
+    # the reduce stream (ordered after the reduction there), so the producing streams -- the compute
+    # streams -- do not wait.
     _add_grad(optimizer, accelerator, p0, _FakeParam(4))
     _add_grad(optimizer, accelerator, p1, _FakeParam(4))
-    # A second gradient on a stream that already waited adds no second wait.
     _add_grad(optimizer, accelerator, p0, _FakeParam(4))
 
-    assert len(p0.waited_events) == 1
-    assert len(p1.waited_events) == 1
+    assert p0.waited_events == []
+    assert p1.waited_events == []
+    assert record_stream_calls[-3:] == [accelerator.reduce_stream] * 3
+    # One wait per copied gradient, and the compute streams were only awaited by the reduce stream.
+    assert accelerator.reduce_stream.waited_events == [reuse_event] * 3
+    # [p0] is the reduction waiting for the first fill's producer; the rest are the three copies.
+    assert accelerator.reduce_stream.waited_streams == [p0, p0, p1, p0]
+    # Copies issued on the reduce stream are ordered with the reduction there; the reduction must
+    # not wait on the producing streams a second time.
+    assert bucket.copy_streams == set()
 
 
 def test_reduce_waits_for_every_producer_stream(monkeypatch):
@@ -309,6 +344,93 @@ def test_cleared_bucket_forgets_the_pending_reduction(monkeypatch):
     assert producer.waited_events == []
 
 
+def test_clearing_stale_bucket_orders_the_next_fill_after_pending_copies(monkeypatch, record_stream_calls):
+    accelerator = _FakeAccelerator()
+    optimizer = _build_optimizer(monkeypatch, accelerator)
+    p0 = _FakeStream("p0")
+    _add_grad(optimizer, accelerator, p0, _FakeParam(4))
+    bucket = optimizer.ipg_buckets[torch.float32]
+
+    # The fill was never reduced and its copies may still be in flight.
+    optimizer._clear_stale_ipg_buckets()
+
+    assert bucket.params == [] and bucket.elements == 0
+    fence = bucket.reuse_event
+    assert fence is not None and fence.recorded_on == [accelerator.reduce_stream]
+    assert accelerator.reduce_stream.waited_streams == [p0]
+
+    # The first fill of the next step waits for the fence (on the reduce stream, not on the compute
+    # stream), so it cannot overwrite the buffer while those copies are still running.
+    _add_grad(optimizer, accelerator, _FakeStream("p1"), _FakeParam(4))
+    assert record_stream_calls[-1] is accelerator.reduce_stream
+    assert accelerator.reduce_stream.waited_events == [fence]
+
+
+def test_clearing_stale_bucket_keeps_a_pending_reduction_ordered(monkeypatch):
+    accelerator = _FakeAccelerator()
+    optimizer = _build_optimizer(monkeypatch, accelerator)
+    reduce = _make_reduce_callable(optimizer)
+    _add_grad(optimizer, accelerator, _FakeStream("p0"), _FakeParam(4))
+    reduce()
+    bucket = optimizer.ipg_buckets[torch.float32]
+    pending_read = bucket.reuse_event
+
+    optimizer._clear_stale_ipg_buckets()
+
+    fence = bucket.reuse_event
+    assert fence is not None and fence is not pending_read
+    assert accelerator.reduce_stream.waited_events == [pending_read]
+    assert fence.recorded_on == [accelerator.reduce_stream]
+
+
+def test_clearing_stale_bucket_drops_a_completed_reduction(monkeypatch):
+    accelerator = _FakeAccelerator()
+    optimizer = _build_optimizer(monkeypatch, accelerator)
+    reduce = _make_reduce_callable(optimizer)
+    _add_grad(optimizer, accelerator, _FakeStream("p0"), _FakeParam(4))
+    reduce()
+    bucket = optimizer.ipg_buckets[torch.float32]
+    bucket.reuse_event.pending = False
+
+    optimizer._clear_stale_ipg_buckets()
+
+    assert bucket.reuse_event is None
+    assert accelerator.reduce_stream.waited_events == []
+
+
+def test_allocation_event_orders_the_first_fill(monkeypatch, record_stream_calls):
+    accelerator = _FakeAccelerator()
+    optimizer = _build_optimizer(monkeypatch, accelerator)
+    bucket = optimizer.ipg_buckets[torch.float32]
+
+    optimizer._record_ipg_buffer_allocation(bucket)
+    allocated = bucket.reuse_event
+    assert allocated is not None and allocated.recorded_on == [accelerator.current]
+
+    producer = _FakeStream("p0")
+    _add_grad(optimizer, accelerator, producer, _FakeParam(4))
+
+    # A pending allocation read orders the first fill after the allocating stream, via the reduce
+    # stream so the producing stream keeps running.
+    assert record_stream_calls == [accelerator.reduce_stream]
+    assert accelerator.reduce_stream.waited_events == [allocated]
+
+
+def test_completed_allocation_event_lets_the_first_fill_copy_on_the_producer_stream(monkeypatch,
+                                                                                     record_stream_calls):
+    accelerator = _FakeAccelerator()
+    optimizer = _build_optimizer(monkeypatch, accelerator)
+    bucket = optimizer.ipg_buckets[torch.float32]
+    optimizer._record_ipg_buffer_allocation(bucket)
+    bucket.reuse_event.pending = False
+    producer = _FakeStream("p0")
+
+    _add_grad(optimizer, accelerator, producer, _FakeParam(4))
+
+    assert record_stream_calls == [producer]
+    assert bucket.reuse_event is None
+
+
 def test_grad_is_recorded_on_the_copy_stream(monkeypatch, record_stream_calls):
     accelerator = _FakeAccelerator()
     optimizer = _build_optimizer(monkeypatch, accelerator)
@@ -349,7 +471,7 @@ def test_no_copy_path_does_not_record_stream(monkeypatch, record_stream_calls):
     assert param.grad.data_ptr() != optimizer.ipg_buckets[torch.float32].buffer.data_ptr()
 
 
-def test_reflow_read_event_waits_for_every_producer_stream(monkeypatch):
+def test_reflow_pending_read_orders_fill_on_the_reduce_stream(monkeypatch, record_stream_calls):
     accelerator = _FakeAccelerator()
     optimizer = _build_reflow_optimizer(monkeypatch, accelerator)
     event = _FakeEvent()
@@ -360,14 +482,18 @@ def test_reflow_read_event_waits_for_every_producer_stream(monkeypatch):
     _add_grad(optimizer, accelerator, p0, _FakeParam(4))
     _add_grad(optimizer, accelerator, p1, _FakeParam(4))
 
-    # The pending copy_grad_stream read belongs to the previous fill; every producer stream of
-    # this fill has to wait once, and the event stays live for the remaining producers.
-    assert p0.waited_events == [event]
-    assert p1.waited_events == [event]
+    # Reflow's pending copy_grad_stream read belongs to the previous fill; the copies of this fill
+    # are issued on the reduce stream, waiting for that read there, and stay ordered for every
+    # producer stream of the fill. The producing streams do not wait.
+    assert p0.waited_events == []
+    assert p1.waited_events == []
+    assert record_stream_calls == [accelerator.reduce_stream] * 3
+    assert accelerator.reduce_stream.waited_events == [event] * 3
+    assert accelerator.reduce_stream.waited_streams == [p0, p0, p1]
     assert optimizer._ipg_read_events[torch.float32] is event
 
 
-def test_reflow_new_read_event_resets_waited_streams(monkeypatch):
+def test_reflow_new_read_event_supersedes_the_waited_one(monkeypatch, record_stream_calls):
     accelerator = _FakeAccelerator()
     optimizer = _build_reflow_optimizer(monkeypatch, accelerator)
     first, second = _FakeEvent(), _FakeEvent()
@@ -378,5 +504,20 @@ def test_reflow_new_read_event_resets_waited_streams(monkeypatch):
     optimizer._set_ipg_read_event(torch.float32, second)
     _add_grad(optimizer, accelerator, producer, _FakeParam(4))
 
-    # A new pending read supersedes the old one, so a stream that already waited waits again.
-    assert producer.waited_events == [first, second]
+    # A new pending read supersedes the old one, so the next fill waits for the new event.
+    assert accelerator.reduce_stream.waited_events == [first, second]
+    assert record_stream_calls == [accelerator.reduce_stream] * 2
+    assert producer.waited_events == []
+
+
+def test_reflow_completed_read_lets_the_fill_copy_on_the_producer_stream(monkeypatch, record_stream_calls):
+    accelerator = _FakeAccelerator()
+    optimizer = _build_reflow_optimizer(monkeypatch, accelerator)
+    event = _FakeEvent(pending=False)
+    optimizer._ipg_read_events[torch.float32] = event
+    producer = _FakeStream("p0")
+
+    _add_grad(optimizer, accelerator, producer, _FakeParam(4))
+
+    assert record_stream_calls == [producer]
+    assert accelerator.reduce_stream.waited_events == []

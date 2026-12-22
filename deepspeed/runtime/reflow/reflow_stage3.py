@@ -668,23 +668,16 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
             stream.wait_event(event)
             waited.add(stream)
 
-    def _add_grad_to_ipg_bucket(self, param):
-        # Only a write into this bucket can overwrite a still-pending copy. Oversized gradients bypass it.
-        if self._ipg_read_events:
-            dtype = self.get_param_comm_dtype(param)
-            event = self._ipg_read_events.get(dtype)
-            if event is not None:
-                bucket = self.ipg_buckets[dtype]
-                if bucket.elements + param.grad.numel() <= self._ipg_bucket_capacity(bucket):
-                    # Reflow's _ipg_read_events waits for the copy-stream read of the IPG buffer
-                    # into the pending grad buffer; the base reuse_event waits for the reduce-stream
-                    # read of the same buffer. A different reader each, so both stay.
-                    # The base writer now fills the bucket on the gradient's producing stream, so
-                    # every producing stream of the next fill has to wait for the pending read,
-                    # not only the first writer. Keep the event until a new read replaces it and
-                    # track which streams have already waited.
-                    self._wait_for_ipg_read(dtype, get_accelerator().current_stream())
-        super()._add_grad_to_ipg_bucket(param)
+    def _ipg_pending_read_events(self, comm_dtype):
+        # Reflow's _ipg_read_events waits for the copy-stream read of the IPG buffer into the pending
+        # grad buffer; the base reuse_event waits for the reduce-stream read of the same buffer. A
+        # different reader each, so both stay. The base writer orders a pending read by issuing the
+        # copy on the reduce stream; it asks this hook whether such a read is pending.
+        events = super()._ipg_pending_read_events(comm_dtype)
+        event = self._ipg_read_events.get(comm_dtype)
+        if event is not None and not event.query():
+            events = events + (event, )
+        return events
 
     @staticmethod
     def _unused_ipg_buffer(bucket, dtype):
