@@ -1044,6 +1044,16 @@ class TestDeepEPFoldedMatchesCollective(DistributedTest):
 
         _assert_folded_results_close(deepep, collective, rtol=5e-2, atol=5e-2)
 
+    def test_row_weighting_in_activation_matches_the_folded_collective_path(self):
+        # Catches a folded DeepEP route whose experts weight rows inside the activation with another peer's share of
+        # the routing weights (#8748's row_weighting_impl="activation" reaches this route since it merged).
+        skip_unless_h100_tests_enabled("DeepEP parity needs H100s and a DeepEP build")
+
+        collective = _run_one_step("comm", 2, seed=2468, tp_size=2)
+        deepep = _run_one_step("deepep", 2, seed=2468, tp_size=2, row_weighting_impl="activation")
+
+        _assert_folded_results_close(deepep, collective, rtol=5e-2, atol=5e-2)
+
 
 class _FakeDeepEPExchange:
     """A stand-in for ``DeepEPExchange`` built from the collective primitives, so the DeepEP route runs on CPU.
