@@ -25,6 +25,12 @@ def _bits(t):
     return t.contiguous().view(torch.int32)
 
 
+def _skip_without_remainder_kernel():
+    # FusedAdam ops built for other accelerators, such as DeepSpeed's CPU one, have no remainder kernel.
+    if not hasattr(FusedAdamBuilder().load(), "multi_tensor_adam_param_remainder"):
+        pytest.skip("this accelerator's FusedAdam op has no bf16.store_param_remainders kernel")
+
+
 def _is_tie(master):
     # The lower 16 bits are exactly half a bf16 step: the only values whose rounding differs from round-to-even.
     return (_bits(master) & 0xFFFF) == 0x8000
@@ -70,6 +76,7 @@ class TestFusedAdamParamRemainders(DistributedTest):
         # Catches a remainder update whose Adam math, rounding or tail handling differs from FusedAdam's fp32 path:
         # the masters and both moments must stay equal bit for bit over several steps (in L2 mode, within a few fp32
         # rounding steps; see below).
+        _skip_without_remainder_kernel()
         device = get_accelerator().current_device_name()
         torch.manual_seed(0)
         numel = (1 << 17) + 13
@@ -172,6 +179,7 @@ class TestZeroParamRemainders(DistributedTest):
     def _skip_without_bf16(self):
         if not bf16_required_version_check():
             pytest.skip("bf16 needs torch >= 1.10, NCCL >= 2.10.3, CUDA >= 11.0 and hardware support")
+        _skip_without_remainder_kernel()
 
     def test_first_step_matches_fp32_master(self, zero_stage, grad_accum_dtype):
         # Catches a remainder step that updates the master differently from an fp32 copy, and bf16 weights that are
@@ -298,4 +306,13 @@ class TestParamRemaindersRejected(DistributedTest):
             deepspeed.initialize(config=config, model=model, model_parameters=model.parameters(), optimizer=optimizer)
         except ValueError as raised:
             error = raised
-        assert error is not None and "store_param_remainders" in str(error), error
+        # Each change is refused for its own reason; without the remainder kernel (DeepSpeed's CPU FusedAdam op) the
+        # message must still name that reason.
+        reason = {
+            "zero_stage_3": "ZeRO stage 3",
+            "optimizer_offload": "optimizer offload",
+            "bf16_master_weights_and_grads": "bf16_master_weights_and_grads",
+            "zero_stage_1_fp32_grad_accum": "BF16 optimizer",
+            "client_torch_adamw": "needs DeepSpeed's FusedAdam",
+        }[change]
+        assert error is not None and "store_param_remainders" in str(error) and reason in str(error), error

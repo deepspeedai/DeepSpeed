@@ -3147,6 +3147,9 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
         unsupported = []
         if not isinstance(self.optimizer, FusedAdam):
             unsupported.append(f"optimizer {type(self.optimizer).__name__} (needs DeepSpeed's FusedAdam)")
+        elif self.optimizer.multi_tensor_adam_param_remainder is None:
+            unsupported.append(f"the FusedAdam op of accelerator {get_accelerator().device_name()} (it has no "
+                               "remainder kernel)")
         if self.cpu_offload:
             unsupported.append("optimizer offload")
         if self.zenflow:

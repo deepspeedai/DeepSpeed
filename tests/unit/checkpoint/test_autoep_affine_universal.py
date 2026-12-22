@@ -459,6 +459,8 @@ def test_zero12_restore_loads_target_packed_order(tmp_path):
         optim_fragment={},
         lp_fragment_address=SimpleNamespace(start=0, numel=expected.numel()),
         get_hp_fragment=lambda: destination,
+        get_hp_fragment_address=lambda: SimpleNamespace(start=0, numel=expected.numel()),
+        set_hp_fragment=lambda value: destination.copy_(value),
     )
 
     load_hp_checkpoint_state(param, str(checkpoint_dir), tp_rank=0, tp_world_size=1, ep_rank=1, ep_size=2)
@@ -493,6 +495,8 @@ def test_zero12_restore_applies_autoep_before_independent_autotp(tmp_path):
         optim_fragment={},
         lp_fragment_address=SimpleNamespace(start=0, numel=4),
         get_hp_fragment=lambda: destination,
+        get_hp_fragment_address=lambda: SimpleNamespace(start=0, numel=4),
+        set_hp_fragment=lambda value: destination.copy_(value),
     )
 
     load_hp_checkpoint_state(param, str(checkpoint_dir), tp_rank=1, tp_world_size=2, ep_rank=0, ep_size=2)
