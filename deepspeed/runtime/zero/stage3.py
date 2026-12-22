@@ -1887,8 +1887,7 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
             # a read is pending, issue the copy on the reduce stream (as before): the reduce stream is
             # already ordered after its own reduction, and the wait stays off the producing -- compute
             # -- stream, which would otherwise stall the rest of the backward there.
-            pending_reads = () if accelerator.resolves_data_dependency() else self._ipg_pending_read_events(
-                comm_dtype)
+            pending_reads = () if accelerator.resolves_data_dependency() else self._ipg_pending_read_events(comm_dtype)
             copy_stream = producer_stream
             if pending_reads:
                 copy_stream = self.reduce_and_partition_stream

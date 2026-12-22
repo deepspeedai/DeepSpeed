@@ -88,8 +88,9 @@ def _config():
 
 def _batches(device):
     generator = torch.Generator().manual_seed(99)
-    return [(torch.randn(2, _HIDDEN_DIM, generator=generator).to(device),
-             torch.randn(2, _HIDDEN_DIM, generator=generator).to(device)) for _ in range(_GAS)]
+    return [(torch.randn(2, _HIDDEN_DIM,
+                         generator=generator).to(device), torch.randn(2, _HIDDEN_DIM, generator=generator).to(device))
+            for _ in range(_GAS)]
 
 
 class TestZero3IpgBucketTwoProducerStreams(DistributedTest):

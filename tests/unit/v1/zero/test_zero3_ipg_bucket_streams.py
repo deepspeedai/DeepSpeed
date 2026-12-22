@@ -197,8 +197,7 @@ def test_completed_reuse_copies_on_the_producer_stream(monkeypatch, record_strea
     assert bucket.reuse_event is None
 
 
-def test_pending_reuse_copies_on_the_reduce_stream_without_blocking_producers(monkeypatch,
-                                                                                 record_stream_calls):
+def test_pending_reuse_copies_on_the_reduce_stream_without_blocking_producers(monkeypatch, record_stream_calls):
     accelerator = _FakeAccelerator()
     optimizer = _build_optimizer(monkeypatch, accelerator)
     reduce = _make_reduce_callable(optimizer)
@@ -416,8 +415,7 @@ def test_allocation_event_orders_the_first_fill(monkeypatch, record_stream_calls
     assert accelerator.reduce_stream.waited_events == [allocated]
 
 
-def test_completed_allocation_event_lets_the_first_fill_copy_on_the_producer_stream(monkeypatch,
-                                                                                     record_stream_calls):
+def test_completed_allocation_event_lets_the_first_fill_copy_on_the_producer_stream(monkeypatch, record_stream_calls):
     accelerator = _FakeAccelerator()
     optimizer = _build_optimizer(monkeypatch, accelerator)
     bucket = optimizer.ipg_buckets[torch.float32]
