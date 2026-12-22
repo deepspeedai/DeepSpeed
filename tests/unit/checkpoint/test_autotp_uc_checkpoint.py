@@ -53,6 +53,12 @@ class _DummyHPMapping:
     def get_hp_fragment(self):
         return self._param.view(-1)
 
+    def get_hp_fragment_address(self):
+        return self.lp_fragment_address
+
+    def set_hp_fragment(self, value):
+        self.get_hp_fragment().data.copy_(value.data)
+
     def get_optim_state_keys(self):
         return []
 
