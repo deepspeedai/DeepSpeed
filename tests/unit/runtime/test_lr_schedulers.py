@@ -1005,12 +1005,13 @@ def test_other_schedules_keep_their_config_params():
 
 @pytest.mark.parametrize("scheduler_cls", [LRRangeTest, OneCycle, WarmupLR, WarmupDecayLR])
 @pytest.mark.parametrize("lr_shape", [(), (1, )])
-def test_tensor_lr_bound_is_not_changed_by_optimizer_updates(scheduler_cls, lr_shape):
+@pytest.mark.parametrize("tensor_optimizer_lr", [True, False])
+def test_tensor_lr_bound_is_not_changed_by_optimizer_updates(scheduler_cls, lr_shape, tensor_optimizer_lr):
     # A caller can use the optimizer's LR tensor as a schedule boundary. Updating
     # the live LR must not move that boundary on subsequent steps.
     parameter = torch.nn.Parameter(torch.ones(1, dtype=torch.float64))
     lr = torch.full(lr_shape, 0.1, dtype=torch.float64)
-    optimizer = torch.optim.SGD([parameter], lr=lr)
+    optimizer = torch.optim.SGD([parameter], lr=lr if tensor_optimizer_lr else 0.1)
     if scheduler_cls == LRRangeTest:
         kwargs = dict(lr_range_test_min_lr=lr, lr_range_test_step_size=2)
         expected = [0.15, 0.2, 0.25, 0.3]
@@ -1027,8 +1028,9 @@ def test_tensor_lr_bound_is_not_changed_by_optimizer_updates(scheduler_cls, lr_s
     expected_parameter = parameter.detach().clone()
     for step, expected_lr in enumerate(expected):
         scheduler.step(step)
-        assert optimizer.param_groups[0]["lr"] is lr
-        assert lr.item() == pytest.approx(expected_lr)
+        live_lr = optimizer.param_groups[0]["lr"]
+        assert (live_lr is lr) == tensor_optimizer_lr
+        assert live_lr.item() == pytest.approx(expected_lr)
         optimizer.zero_grad()
         parameter.sum().backward()
         optimizer.step()
@@ -1060,6 +1062,15 @@ def test_get_last_lr_returns_tensor_snapshot(scheduler_cls, kwargs):
     parameter.sum().backward()
     optimizer.step()
     torch.testing.assert_close(parameter, torch.ones(1) - current)
+
+
+def test_warmup_cosine_lr_resume_returns_tensor_snapshot():
+    optimizer = torch.optim.SGD([torch.nn.Parameter(torch.ones(1))], lr=torch.tensor(0.1))
+    scheduler = WarmupCosineLR(optimizer, total_num_steps=4, warmup_num_steps=2, last_batch_iteration=0)
+    captured = scheduler.get_last_lr()
+    scheduler.step(2)
+    scheduler.step(3)
+    torch.testing.assert_close(captured[0], torch.tensor(0.1))
 
 
 def test_warmup_cosine_lr_initializes_last_lr_on_resume():

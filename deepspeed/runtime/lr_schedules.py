@@ -279,7 +279,7 @@ def update_lr(param_groups, lrs):
             lr = lr.squeeze() if is_tensor(lr) else lr
             param_group['lr'].fill_(lr)
         else:
-            param_group['lr'] = lr
+            param_group['lr'] = lr.clone() if is_tensor(lr) else lr
     return [group['lr'].clone() if is_tensor(group['lr']) else group['lr'] for group in param_groups]
 
 
@@ -906,7 +906,7 @@ class WarmupCosineLR(object):
         if last_batch_iteration == -1:
             self._last_lr = update_lr(self.optimizer.param_groups, self.get_lr())
         else:
-            self._last_lr = [group['lr'] for group in self.optimizer.param_groups]
+            self._last_lr = [lr.clone() if is_tensor(lr) else lr for lr in self.org_lrs]
 
     def get_lr_ratio(self):
         if self.last_batch_iteration < 0:
