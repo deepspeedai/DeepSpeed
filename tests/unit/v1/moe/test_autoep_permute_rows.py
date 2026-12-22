@@ -58,6 +58,28 @@ def test_host_indexer_works_when_an_accelerator_backend_is_active(counts, expert
         expected[offset:offset + len(rows)] = torch.tensor(rows, dtype=torch.int32)
     assert torch.equal(actual, expected)
 
+@pytest.mark.skipif(get_accelerator().device_name() != "cuda" or not ep_kernels._TRITON_AVAILABLE,
+                    reason="the strided-count regression needs CUDA and Triton")
+def test_fill_indices_wrapper_accepts_strided_count_tensors():
+    # _fill_indices_kernel reads counts/starts/write_offsets at flat offsets, so
+    # column slices must be made contiguous first. The second column holds
+    # different values: reading the underlying storage flat gives wrong indices.
+    counts = torch.tensor([[2, 3], [1, 3], [1, 3], [0, 3]], dtype=torch.int32).to(_device())[:, 0]
+    starts = torch.tensor([[0, 5], [2, 5], [3, 5], [4, 5]], dtype=torch.int32).to(_device())[:, 0]
+    write_offsets = torch.tensor([[0, 4], [8, 4]], dtype=torch.int32).to(_device())[:, 0]
+    assert not counts.is_contiguous()
+    assert not starts.is_contiguous()
+    assert not write_offsets.is_contiguous()
+
+    actual = ep_kernels.fill_indices_wrapper(counts, starts, write_offsets, 2, 2, 16)
+
+    expected = torch.full((16, ), -1, dtype=torch.int32)
+    expected[0:3] = torch.tensor([0, 1, 3], dtype=torch.int32)
+    expected[8] = 2
+    assert torch.equal(actual.cpu(), expected)
+    reference = ep_kernels.fill_indices_cpu(counts.cpu(), starts.cpu(), write_offsets.cpu(), 2, 2, 16)
+    assert torch.equal(actual.cpu(), reference)
+
 
 @pytest.mark.skipif(get_accelerator().device_name() != "npu", reason="requires NPU kernels")
 @pytest.mark.parametrize("strided", [False, True])
