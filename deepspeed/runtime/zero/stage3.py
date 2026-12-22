@@ -3406,14 +3406,7 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
             with get_accelerator().stream(self.reduce_and_partition_stream):
                 # One buffer per gradient dtype: parameters kept in fp32 have their own.
                 for grad_buffer in self.grad_partitions_flat_buffers.values():
-                    if hasattr(self.inf_or_nan_tracker, "logical_or_"):
-                        self.inf_or_nan_tracker.logical_or_(torch.isinf(grad_buffer).any())
-                        self.inf_or_nan_tracker.logical_or_(torch.isnan(grad_buffer).any())
-                    else:
-                        # logical_or_ not available in older versions of pytorch
-                        self.inf_or_nan_tracker += torch.isinf(grad_buffer).any()
-                        self.inf_or_nan_tracker += torch.isnan(grad_buffer).any()
-                        self.inf_or_nan_tracker = self.inf_or_nan_tracker > 0
+                    self.inf_or_nan_tracker.logical_or_(has_inf_or_nan(grad_buffer))
 
                 overflow_gpu = self.inf_or_nan_tracker.clone().to(get_accelerator().current_device_name()).to(
                     torch.uint8)

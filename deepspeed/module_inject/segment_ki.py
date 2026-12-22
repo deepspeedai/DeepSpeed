@@ -1109,9 +1109,10 @@ def _decode_attn_forward(self,
     # to `_ki_orig_attn_forward` work across Transformers versions without
     # triggering duplicate `cache` arguments.
     past_key_values = kwargs.pop("cache", past_key_values)
-    if (hidden_states.shape[1] > 1 or hidden_states.dtype is not torch.bfloat16 or not hidden_states.is_contiguous()
-            or past_key_values is None or getattr(self, "_ki_attn_op", None) is None
-            or getattr(self, "_ki_prompt_padded", False)
+    # The decode kernel writes into an output buffer without an autograd backward.
+    if (torch.is_grad_enabled() or hidden_states.shape[1] > 1 or hidden_states.dtype is not torch.bfloat16
+            or not hidden_states.is_contiguous() or past_key_values is None
+            or getattr(self, "_ki_attn_op", None) is None or getattr(self, "_ki_prompt_padded", False)
             or getattr(past_key_values, "_write_position", None) is not self._ki_write_pos):
         # Prefill, a non-graph cache (e.g. DynamicCache
         # inside module.generate), or a padded prompt: the original forward
@@ -1260,7 +1261,8 @@ def install_lm_head(model: torch.nn.Module, kernel_op) -> int:
 
     def _lm_forward(self, hidden_states):
         b = hidden_states.shape[0]
-        if hidden_states.dim() == 3 and hidden_states.shape[1] == 1:
+        # Even the small-batch TP path gathers into fresh buffers and loses the gradient.
+        if not torch.is_grad_enabled() and hidden_states.dim() == 3 and hidden_states.shape[1] == 1:
             # Vocab-parallel decode: each rank GEMMs its contiguous half of
             # the (replicated) weight — half the weight traffic — and the
             # rank-ordered all-gather reassembles full logits for argmax
@@ -1270,14 +1272,14 @@ def install_lm_head(model: torch.nn.Module, kernel_op) -> int:
             if tp > 1 and self.weight.shape[0] % tp == 0:
                 half = self.weight.shape[0] // tp
                 w_loc = self.weight[tp_rank * half:(tp_rank + 1) * half]
-                if not torch.is_grad_enabled() and 16 <= b <= 32 and x2.is_contiguous():
+                if 16 <= b <= 32 and x2.is_contiguous():
                     loc = self._ki_gemm_op.grouped_linear(x2, [w_loc], False)[0]
                 else:
                     loc = torch.nn.functional.linear(x2, w_loc)
                 parts = [torch.empty_like(loc) for _ in range(tp)]
                 dist.all_gather(parts, loc.contiguous(), group=tp_group)
                 return torch.cat(parts, dim=-1).view(b, 1, -1)
-            if (not torch.is_grad_enabled() and 16 <= b <= 32 and hidden_states.is_contiguous()):
+            if 16 <= b <= 32 and hidden_states.is_contiguous():
                 out = self._ki_gemm_op.grouped_linear(x2, [self.weight], False)[0]
                 return out.view(b, 1, -1)
         return torch.nn.functional.linear(hidden_states, self.weight, self.bias)

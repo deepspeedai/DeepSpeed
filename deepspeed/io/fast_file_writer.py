@@ -28,6 +28,10 @@ def _zip_plan_works():
     return _selfcheck
 
 
+DIRECT_BLOCK_BYTES = 512  # the unit of the handle's alignment
+MAX_BLOCK_BYTES = 64 << 10  # a larger preferred I/O size (a striped or network filesystem) is not worth the alignment
+
+
 def _round_up(n, unit):
     return -(-n // unit) * unit
 
@@ -68,6 +72,10 @@ class FastFileWriter(BaseFileWriter):
         self._io_buffer = io_buffer_type(config.pinned_tensor, self._dnvme_handle)
         self._pinned_tensor = config.pinned_tensor
         self._windows = 2 if config.double_buffer else 1
+        # The handle aligns to 512 bytes per thread, the logical block of an O_DIRECT write; a filesystem's blocks are
+        # bigger (4 KiB), and ``save`` aligns the shares of its writes to them.
+        block = min(max(os.fstat(self._aio_fd).st_blksize, DIRECT_BLOCK_BYTES), MAX_BLOCK_BYTES)
+        self._block_multiple = block // DIRECT_BLOCK_BYTES
         self._num_threads = num_threads if num_threads is not None else min(8, os.cpu_count() or 1)
         self._num_parallel_writers = config.num_parallel_writers
         self._writer_rank = config.writer_rank
@@ -117,9 +125,16 @@ class FastFileWriter(BaseFileWriter):
 
     def _window_bytes(self):
         """``(alignment, window)``: with ``double_buffer`` the pinned buffer is two windows, one filled while the other
-        is written; without it the whole buffer is one window, filled and then written."""
+        is written; without it the whole buffer is one window, filled and then written.
+
+        DeepNVMe splits a write into one equal share per thread, and a share that does not start on a filesystem block
+        is a read-modify-write that XFS serializes (5 GiB/s against 30). The handle's own alignment only makes the
+        shares multiples of 512 bytes, so windows are multiples of one block per thread."""
         align = self._dnvme_handle.get_alignment()
-        return align, self._pinned_tensor.numel() // self._windows // align * align
+        per_window = self._pinned_tensor.numel() // self._windows
+        if per_window >= align * self._block_multiple:
+            align *= self._block_multiple
+        return align, per_window // align * align
 
     def _piece_bytes(self):
         """Pieces small enough that the threads share a window out, whatever the buffer size."""
@@ -177,6 +192,9 @@ class FastFileWriter(BaseFileWriter):
                 if pending:
                     pending = False
                     self._wait_for_write()
+                # Only the last window is short. Its direct write is rounded down to the same unit as the full
+                # windows (a filesystem block per thread), or its shares would start off a block and be
+                # serialized too; the buffered tail is then less than one unit.
                 body = (hi - lo) // align * align
                 if hi - lo > body:
                     t1 = time.time()
