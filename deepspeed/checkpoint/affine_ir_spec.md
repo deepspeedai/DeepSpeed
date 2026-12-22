@@ -97,11 +97,13 @@ divided — off by 16× — and silently change the trajectory after a resume.
 **Optimizer states are refused for now.** The moment powers above are correct — verified
 end to end on real training in #8385 — but they are not sufficient. Adam's update also
 depends on `lr` and `eps`, and those live in the coordinate the optimizer was training in:
-resuming a rescaled parameter needs `lr / s` and `eps * s`. Keeping the source values
-resumes on a different trajectory, with an error that grows every step and nothing to
-signal it. Since that transform is a property of the optimizer rather than of the
-parameter's geometry, it is outside this IR, and `rebuild` refuses a scaled optimizer
-state until the checkpoint contract covers it. A scaled *parameter* converts normally.
+resuming a rescaled parameter needs `lr / s` and `eps * s`, and with weight decay the
+coupled decay (Adam's `weight_decay`) times `s²` or the decoupled decay (AdamW's) times
+`s`. Keeping the source values resumes on a different trajectory, with an error that grows
+every step and nothing to signal it. Since that transform is a property of the optimizer
+rather than of the parameter's geometry, it is outside this IR, and `rebuild` refuses a
+scaled optimizer state until the checkpoint contract covers it. A scaled *parameter*
+converts normally.
 
 **Homogeneity.** A piece must cover elements that are all held by the same set of ranks and
 all carry the same scale. This is what makes `locations` exact rather than advisory, and it
@@ -172,10 +174,11 @@ and well defined as a relation.
 
 **P4 — Composability.** `M_t ∘ M_s⁻¹` is again a set of affine pieces, so a transfer plan
 can be computed without materialising `F`. This is not assumed: §8.2 measures it against
-the real partition functions for every in-tree layout. It holds, but only for a composer
-that folds pieces in N dimensions and groups them by source rank — §8.2 states both as
-normative, because a composer missing either produces a correct map whose size grows with
-model size.
+the real partition functions for every in-tree layout. How many pieces it takes depends on
+the composer. One that intersects pieces as boxes, as the transfer planner does, gets at
+most one intersection per pair of a target piece and a source region. One that starts from
+element runs has to fold them in N dimensions and group them by source rank (§8.2): missing
+either, it produces a correct map whose size grows with model size.
 
 The phase-2 transfer planner validates logical intersections before choosing concrete
 source holders. Its output is a list of resolved shard-to-shard copies, not another
@@ -367,10 +370,10 @@ exact-match patterns `collect_autotp_universal_checkpoint_info` already emits �
       "^transformer.h.0.attn.c_attn.weight$": {
         "logical_shape": [48, 8],
         "ranks": {
-          0: {"shard_shape": [16, 8],
+          0: {"shard_shape": [24, 8],
               "pieces": [
                 {"shape": [8, 8],  "source": [0,   [8, 1]], "dest": [0,  [8, 1]], "locations": [0]},
-                {"shape": [8, 8],  "source": [256, [8, 1]], "dest": [64, [8, 1]], "locations": [0,1,2,3]}
+                {"shape": [16, 8], "source": [256, [8, 1]], "dest": [64, [8, 1]], "locations": [0,1,2,3]}
               ]},
           ...
         }
@@ -555,8 +558,9 @@ expressible with affine pieces at bounded count (§5), and composition `M_t ∘ 
 two TP degrees stays affine for all of them, verified against the real partition functions
 with `F` never materialised. No escape hatch to explicit index lists is needed.
 
-Two rules are **normative for any composer**, because getting either wrong yields a piece
-count that grows with model size — which looks like evidence the language is insufficient:
+Two rules are **normative for a composer that starts from element runs**, because getting
+either wrong yields a piece count that grows with model size — which looks like evidence the
+language is insufficient:
 
 - **Compress in N dimensions.** A column split emits one run per row with identical strides
   and constant start deltas; that is an outer dimension, and the stack is one piece. In 1-D
@@ -568,6 +572,13 @@ count that grows with model size — which looks like evidence the language is i
 
 Grouping is only legal because a piece carries its own destination offset (§2.1), so pieces
 may be reordered freely.
+
+A composer that keeps the pieces as boxes needs neither rule. The transfer planner accepts
+only pieces that are axis-aligned boxes, and intersects each target piece with each distinct
+source region. Two boxes meet in one box, so there are at most
+`target pieces × source regions` intersections, however many elements they hold, and both
+counts are bounded for the in-tree layouts (§5). The maps it reads were already folded by
+their writer (§6.3).
 
 Map-piece counts here and resolved-copy segment counts are different metrics. For the
 BigCode TP2→TP4 transfer fixture with 48×8 logical elements, the default lowest-holder

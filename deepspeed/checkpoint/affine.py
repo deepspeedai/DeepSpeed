@@ -415,8 +415,8 @@ class ParamAffineMap:
 
         The moments themselves convert correctly under their powers, but Adam's update also
         depends on ``lr`` and ``eps``, and those live in the coordinate the optimizer was
-        training in. Restoring a rescaled parameter without rescaling them
-        (``lr / scale``, ``eps * scale``) resumes on a different trajectory, with an error
+        training in, as does any weight decay. Restoring a rescaled parameter without rescaling
+        them (``lr / scale``, ``eps * scale``) resumes on a different trajectory, with an error
         that grows step by step and no failure to show for it. Describing that transform is
         outside this module, which knows about parameter geometry and not about optimizers,
         so refuse until the checkpoint contract covers it.
@@ -434,6 +434,9 @@ class ParamAffineMap:
         """Produce one rank's shard from the full parameter. The inverse of ``rebuild``."""
         self._validate_rank(rank)
         self._reject_scaled_optimizer_state(scale_power)
+        if full_param.numel() != self.numel:
+            raise ValueError(f'The map describes a parameter of {self.numel} elements, but the tensor has '
+                             f'{full_param.numel()}. Applying the pieces would silently read the wrong elements.')
         flat_param = _flat_buffer(full_param)
         shard_shape = self.shard_shapes[rank]
         shard = torch.empty(_product(shard_shape), dtype=full_param.dtype, device=full_param.device)
@@ -601,6 +604,10 @@ def sub_param_map(shape, sub_dim_sizes, shard_widths, partition_dim):
     shape = tuple(shape)
     source_strides = _row_major_strides(shape)
     tp_degree = len(shard_widths[0])
+    for sub_size, widths in zip(sub_dim_sizes, shard_widths):
+        if len(widths) != tp_degree or sum(widths) != sub_size:
+            raise ValueError(f'Shard widths {widths} do not account for a sub-parameter of {sub_size} '
+                             f'elements across {tp_degree} ranks.')
 
     shard_shapes = {}
     for rank in range(tp_degree):

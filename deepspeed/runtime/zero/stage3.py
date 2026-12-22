@@ -4284,8 +4284,12 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
             from deepspeed.checkpoint.universal_checkpoint import _get_param_uc_restore_meta, _resolve_autotp_partition
             if _get_param_uc_restore_meta(param):
                 tp_group = groups.get_tensor_model_parallel_group()
-                tp_shard = _resolve_autotp_partition(param, ckpt_dict, loaded_checkpoint_state,
-                                                     dist.get_rank(tp_group), dist.get_world_size(tp_group))
+                tp_shard = _resolve_autotp_partition(param,
+                                                     ckpt_dict,
+                                                     loaded_checkpoint_state,
+                                                     dist.get_rank(tp_group),
+                                                     dist.get_world_size(tp_group),
+                                                     state_key=key)
                 if tp_shard is not None:
                     loaded_checkpoint_state = tp_shard
 
