@@ -2117,7 +2117,8 @@ class DeepSpeedEngine(Module):
                 scheduler = getattr(torch.optim.lr_scheduler, scheduler_name)
 
             scheduler_params = self.scheduler_params()
-            instantiated_scheduler = scheduler(optimizer, **scheduler_params)
+            # torch schedulers accept only a torch.optim.Optimizer, not a DeepSpeed optimizer wrapper.
+            instantiated_scheduler = scheduler(lr_schedules.get_torch_optimizer(optimizer), **scheduler_params)
             return instantiated_scheduler
         else:
             return None

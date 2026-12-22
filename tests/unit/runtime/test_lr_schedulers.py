@@ -11,6 +11,7 @@ import deepspeed
 import pytest
 from unit.common import DistributedTest
 from unit.simple_model import SimpleModel, random_dataloader
+from deepspeed.accelerator import get_accelerator
 from deepspeed.runtime.lr_schedules import LR_RANGE_TEST, LR_RANGE_TEST_MIN_LR, LR_RANGE_TEST_STEP_RATE, LR_RANGE_TEST_STEP_SIZE, LR_RANGE_TEST_STAIRCASE
 from deepspeed.runtime.lr_schedules import WARMUP_LR, WARMUP_MIN_LR, WARMUP_MAX_LR, WARMUP_NUM_STEPS, WARMUP_TYPE, WARMUP_LOG_RATE, WARMUP_LINEAR_RATE
 from deepspeed.runtime.lr_schedules import ONE_CYCLE, CYCLE_MIN_LR, CYCLE_MAX_LR, CYCLE_FIRST_STEP_SIZE, DECAY_LR_RATE, DECAY_STEP_SIZE
@@ -258,6 +259,57 @@ class TestSchedulerOptimizerParity(DistributedTest):
             model.backward(loss)
             model.step()
             assert lr_scheduler.get_lr() == model.get_lr()
+
+
+@pytest.mark.parametrize("zero_stage", [2, 3])
+class TestTorchSchedulerFromConfig(DistributedTest):
+    """A torch.optim.lr_scheduler class named in the config schedules the learning rate of the optimizer the engine
+    steps, as it does on a plain torch optimizer. With bf16 or ZeRO, that optimizer is a DeepSpeed wrapper."""
+    world_size = 1
+
+    def test(self, zero_stage):
+        config_dict = {
+            "train_batch_size": 2,
+            "optimizer": {
+                "type": "Adam",
+                "params": {
+                    "lr": 0.1
+                },
+            },
+            "scheduler": {
+                "type": "StepLR",
+                "params": {
+                    "step_size": 2,
+                    "gamma": 0.5
+                }
+            },
+            "zero_optimization": {
+                "stage": zero_stage
+            },
+        }
+        dtype = torch.float
+        if get_accelerator().is_bf16_supported():
+            config_dict["bf16"] = {"enabled": True}
+            dtype = torch.bfloat16
+        hidden_dim = 10
+
+        model = SimpleModel(hidden_dim, empty_grad=False)
+        model, _, _, _ = deepspeed.initialize(config=config_dict, model=model, model_parameters=model.parameters())
+        reference_optimizer = torch.optim.SGD([torch.nn.Parameter(torch.zeros(1))], lr=0.1)
+        reference = torch.optim.lr_scheduler.StepLR(reference_optimizer, step_size=2, gamma=0.5)
+        data_loader = random_dataloader(model=model,
+                                        total_samples=10,
+                                        hidden_dim=hidden_dim,
+                                        device=model.device,
+                                        dtype=dtype)
+        for batch in data_loader:
+            loss = model(batch[0], batch[1])
+            model.backward(loss)
+            model.step()
+            reference_optimizer.step()
+            reference.step()
+            expected_lr = reference.get_last_lr()[0]
+            assert model.get_lr() == [expected_lr] * len(model.get_lr())
 
 
 @pytest.mark.parametrize("min_lr, step_rate, step_size, staircase",
