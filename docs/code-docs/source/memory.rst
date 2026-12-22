@@ -339,12 +339,14 @@ Whether to pin and how to pin are orthogonal:
 * **How:** ``DS_PIN_MEMORY_BACKEND=torch|native`` (environment only; not a
   ``ds_config`` field). Every call site that pins through
   ``get_accelerator().pin_memory()`` honors this env var, including ZeRO
-  CPU-offload buffers and eager activation checkpoint offload. Keep the default
-  ``torch`` backend for activation offload: ``native`` is ``mlock`` without
-  ``cudaHostRegister``, so its host buffers are not registered for accelerator
-  DMA and the offload's async copies can still block. DeepCompile activation
-  offload pins with ATen ``pinned_memory`` and does **not** use
-  ``DS_PIN_MEMORY_BACKEND``.
+  CPU-offload buffers and eager activation checkpoint offload. On accelerators
+  where ``native`` has no device-registration hook, or with
+  ``DS_PIN_MEMORY_REGISTER_DEVICE=0``, its host buffers are not registered for
+  accelerator DMA and the offload's async copies can still block; keep the
+  default ``torch`` backend there. On Ascend NPUs, ``native`` uses
+  ``aclrtMallocHost`` and registers with ``ACL_HOST_REG_MAPPED`` by default
+  (see below). DeepCompile activation offload pins with ATen ``pinned_memory``
+  and does **not** use ``DS_PIN_MEMORY_BACKEND``.
 
 Backend Selection
 =================
@@ -359,11 +361,14 @@ The pinning **backend** (Torch vs DeepSpeed native) is selected only with the
 no ``ds_config`` field for the backend.
 
 The ``torch`` backend page-locks host memory for **accelerator DMA**
-(``cudaHostRegister`` / device-specific pin). The ``native`` backend
-page-locks via ``posix_memalign`` + ``mlock`` for AIO/GDS (DeepNVMe can
-skip bounce buffers) and does **not** register the allocation with CUDA/XPU,
-so async GPU copies to native-pinned tensors can still block. Both are
-counted by ``track_pinned_memory`` when pages are actually locked. Differences:
+(device-specific allocator/pin). On CPU/CUDA/XPU, the ``native`` backend
+page-locks via ``posix_memalign`` + ``mlock`` for AIO/GDS (DeepNVMe can skip
+bounce buffers) and registers the host range with the accelerator runtime by
+default (see below). On Ascend NPUs, ``native`` (also ``aclrt`` or
+``aclrt_mapped``) uses the NPU accelerator's ``aclrtMallocHost`` backend
+instead of the DeepNVMe allocator and registers with ``ACL_HOST_REG_MAPPED``
+by default. Both backends are counted by ``track_pinned_memory`` when pages
+are actually locked. Differences:
 
 .. list-table:: Differences between ``torch`` and ``native`` pin backends
    :header-rows: 1
@@ -374,26 +379,27 @@ counted by ``track_pinned_memory`` when pages are actually locked. Differences:
      - ``native``
    * - Allocator
      - ``torch.Tensor.pin_memory()`` (device-specific accelerator hook)
-     - DeepNVMe page-locked allocator (``posix_memalign`` + ``mlock``) via pin_memory;
-       registered with the CUDA runtime by default for asynchronous DMA
+     - DeepNVMe page-locked allocator (``posix_memalign`` + ``mlock``) via pin_memory,
+       registered with the accelerator runtime by default for asynchronous DMA;
+       Ascend NPU uses ``aclrtMallocHost`` and ``ACL_HOST_REG_MAPPED``
    * - Selection
      - ``DS_PIN_MEMORY_BACKEND`` unset or ``torch``
      - ``DS_PIN_MEMORY_BACKEND=native``
    * - Build dependency
      - None beyond the active accelerator / PyTorch
-     - DeepSpeed **pin_memory** op must build and load; fails early if unavailable (no silent fallback)
+     - On CPU/CUDA/XPU, the DeepSpeed **pin_memory** op must build and load, failing early if unavailable (no silent fallback); Ascend NPU does not require this op and uses ``aclrtMallocHost`` directly
    * - ``pin_memory`` extras
      - Honors ``make_copy`` and ``match_shape`` (both default ``True``)
      - Honors ``make_copy`` and ``match_shape`` (both default ``True``)
    * - ``pin_empty`` / ``pin_empty_like``
      - Host scratch allocation (cpu ``device``, required ``dtype``); no pageable template
-     - Same helper; native ``mlock`` via ``pin_empty``
+     - Same helper; allocates through the native backend's host allocator
    * - Pin recognition (``is_pinned``)
      - Torch pinned status (``tensor.is_pinned()``)
-     - ``.ds_pinned`` and process-wide pointer ranges (slices/views included)
+     - ``.ds_pinned`` and manager pointer ranges (slices/views included)
    * - ``unpin_memory``
      - No-op (returns ``None``)
-     - Frees the mlocked allocation immediately (returns ``True`` on success)
+     - Frees the native host allocation immediately (``mlock`` or ``aclrtMallocHost``; returns ``True`` on success)
    * - Lifetime / free
      - Freed when the tensor is garbage-collected (PyTorch)
      - ``weakref`` finalizer frees on GC; prefer explicit ``unpin_memory`` for long-lived buffers (e.g. ZeRO ``destroy()``)
@@ -411,40 +417,64 @@ Example:
 Native device registration
 ==========================
 
-Native allocations are device-independent ``mlock`` buffers. DeepSpeed
-additionally registers them with the device through the accelerator's
-host-memory registration hook, so PyTorch can use them for asynchronous
-H2D/D2H DMA. Accelerators declare the alignment required for registered host
-memory via ``pin_memory_alignment``; native buffers are rounded down and
-size-padded to it before registration. Device registration is enabled by
-default and can be disabled for comparison or debugging:
+Native allocations are device-independent host buffers (``mlock`` on
+CPU/CUDA/XPU, ``aclrtMallocHost`` on Ascend NPU). DeepSpeed additionally
+registers them with the device through the accelerator's host-memory
+registration hook, so PyTorch can use them for asynchronous H2D/D2H DMA.
+Accelerators declare the alignment required for registered host memory via
+``pin_memory_alignment``; native buffers are rounded down and size-padded to
+it before registration. Device registration is enabled by default and can be
+disabled for comparison or debugging:
 
 .. code-block:: bash
 
     export DS_PIN_MEMORY_BACKEND=native
-    export DS_PIN_MEMORY_REGISTER_DEVICE=0  # mlock only; default is 1
+    export DS_PIN_MEMORY_REGISTER_DEVICE=0  # skip device registration; default is 1
 
 ``DS_PIN_MEMORY_REGISTER_DEVICE`` accepts ``1``/``0``, ``true``/``false``,
 ``yes``/``no``, and ``on``/``off``. Accelerators without a registration hook
-continue to use the device-independent ``mlock`` buffer. If registration fails,
-DeepSpeed logs a warning and retains the valid ``mlock`` allocation for CPU and
+continue to use the device-independent host buffer. If registration fails,
+DeepSpeed logs a warning and retains the valid native allocation for CPU and
 AIO use.
+
+On Ascend NPUs, ``DS_PIN_MEMORY_BACKEND=native`` (also ``aclrt`` or
+``aclrt_mapped``) allocates host-pinned memory with ``aclrtMallocHost`` and
+registers the aligned range with ``ACL_HOST_REG_MAPPED`` through the NPU
+accelerator; unpin/GC unregisters and calls ``aclrtFreeHost``. The NPU
+accelerator owns this backend, so the generic pin-memory dispatcher needs
+no platform-specific code. No DeepSpeed **pin_memory** op is built or loaded
+on this path. With ``DS_PIN_MEMORY_REGISTER_DEVICE=0``, the allocation still
+comes from ``aclrtMallocHost`` and is freed with ``aclrtFreeHost``, but no
+``ACL_HOST_REG_MAPPED`` registration is created, so unpin/GC does not call
+``npuHostUnregister``; the allocation remains usable as pinned host memory
+but loses the mapped DMA path and copies can be slower. If
+``torch.npu.npurt()`` is unavailable or registration fails, DeepSpeed logs a
+warning and similarly keeps the unregistered ``aclrtMallocHost`` allocation.
 
 Requirements for native
 =======================
 
-* The DeepSpeed **pin_memory** op must build and load successfully. If
-  ``pin_memory`` cannot be constructed, selecting ``native`` fails early rather
-  than silently falling back to ``torch``.
+* **Generic native path (CPU, CUDA, XPU):** The DeepSpeed **pin_memory** op
+  must build and load successfully. If ``pin_memory`` cannot be constructed,
+  selecting ``native`` fails early rather than silently falling back to
+  ``torch``.
+* **Ascend NPU:** The DeepSpeed **pin_memory** op is **not** required and is
+  not built or loaded. ``libascendcl.so`` must provide
+  ``aclrtMallocHost``/``aclrtFreeHost``; for the default device registration,
+  ``torch.npu.npurt()`` must expose
+  ``npuHostRegister``/``npuHostUnregister``. If ``npurt`` or registration is
+  unavailable, the warning path above keeps the unregistered
+  ``aclrtMallocHost`` allocation rather than failing.
 * The process must be allowed to lock the requested host memory (see
-  ``ulimit -l`` / ``memlock`` limits). Large ZeRO CPU-offload footprints can
-  otherwise hit the memlock ceiling.
+  ``ulimit -l`` / ``memlock`` limits and the platform runtime's pinned-memory
+  limits). Large ZeRO CPU-offload footprints can otherwise hit the limit.
 
 Lifetime and unpinning (native)
 ================================
 
-Native-pinned allocations are tracked by a process-wide manager. Lifetime
-matches ``torch.pin_memory`` as closely as possible:
+Generic native-pinned allocations are tracked by a process-wide manager; on
+Ascend NPUs the accelerator owns the manager. Lifetime matches
+``torch.pin_memory`` as closely as possible:
 
 * Dropping the returned tensor frees the locked pages via a ``weakref``
   finalizer (no explicit unpin required for short-lived buffers).

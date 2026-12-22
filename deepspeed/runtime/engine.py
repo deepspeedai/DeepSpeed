@@ -96,7 +96,7 @@ from deepspeed.checkpoint.autoep_zero3_metadata import (
 )
 from deepspeed.checkpoint.affine import AFFINE_MAP_FORMAT_VERSION
 from deepspeed.checkpoint.autoep_affine import autoep_experts_for_rank
-from deepspeed.checkpoint.utils import clone_tensors_for_torch_save
+from deepspeed.checkpoint.utils import clone_tensors_for_torch_save, copy_state_except, detach_tensors
 from deepspeed.checkpoint.ds_to_universal import dp_index_to_str
 from deepspeed.runtime.sparse_tensor import SparseTensor
 
@@ -629,6 +629,11 @@ class DeepSpeedEngine(Module):
         self._configure_with_arguments(args, mpu)
         self.pipeline_parallelism = isinstance(model, PipelineModule)
         self._do_sanity_check()
+        from .quantization.quantizer import create_training_quantizer
+
+        training_quantizer = create_training_quantizer(self._config.quantization_config)
+        if training_quantizer is not None:
+            training_quantizer.validate_environment(self, model)
         if self.log_level() is not None:
             set_log_level_from_string(self.log_level())
         eager_model_parameters = _model_parameters_need_remap(model_parameters)
@@ -653,7 +658,8 @@ class DeepSpeedEngine(Module):
             self._replicated_kv_reducers = [
                 p._ds_replicated_kv_reducer for p in model.parameters() if hasattr(p, "_ds_replicated_kv_reducer")
             ]
-        self._configure_quantization(model)
+        if training_quantizer is not None and not training_quantizer.convert_after_device_placement:
+            training_quantizer.convert(self, model)
         see_memory_usage("DeepSpeed Engine: After args sanity test", force=self.memory_breakdown())
         self._set_distributed_vars(args)
 
@@ -671,6 +677,12 @@ class DeepSpeedEngine(Module):
 
         # Configure distributed model
         self._configure_distributed_model(model)
+        if training_quantizer is not None and training_quantizer.convert_after_device_placement:
+            quantization_sources = training_quantizer.convert(self, self.module)
+            _remap_client_optimizer_after_module_replacement(self.client_optimizer, model, quantization_sources)
+            if eager_model_parameters:
+                _remap_model_parameters_after_module_replacement(model_parameters, model, quantization_sources)
+            del quantization_sources
 
         # These hooks should be disabled later if DeepCompile is not active.
         self.module_forward_pre_hook = self._create_module_forward_pre_hook()
@@ -987,19 +999,6 @@ class DeepSpeedEngine(Module):
             from deepspeed import set_optimizer_flags
             set_optimizer_flags(self._config, model)
         return replacement_sources
-
-    def _configure_quantization(self, model):
-        recipe = self._config.quantization_config.subchannel
-        if not recipe.enabled:
-            return
-        # Runs after AutoEP has created the grouped experts and before ZeRO wraps the parameters.
-        if self.pipeline_parallelism:
-            raise ValueError("quantization.subchannel does not support PipelineModule yet.")
-        if self.autotp_size() > 1:
-            raise ValueError("quantization.subchannel does not support AutoTP yet: the tensor-parallel layers "
-                             "replace nn.Linear and would run unquantized.")
-        from deepspeed.runtime.quantization.subchannel import convert_to_subchannel_quantization
-        convert_to_subchannel_quantization(model, recipe)
 
     def _autoep_zero3_param_converter(self, model):
         if not self.zero_optimization_partition_weights():
@@ -1495,16 +1494,17 @@ class DeepSpeedEngine(Module):
         if self.training_dataloader is not None and self.curriculum_learning_enabled():
             self.training_dataloader.data_sampler.set_custom_curriculum_learning_schedule(schedule_func_dict)
 
-    def get_global_grad_norm(self) -> Optional[float]:
+    def get_global_grad_norm(self) -> Optional[Union[float, torch.Tensor]]:
         """Return the 2-norm of all gradients. If there is model parallelism,
         the norm will be global.
         The computed norm will be cached and reused until the next step() pass.
-        Returns ``None`` when ZeRO Stage 1/2 gradient-norm computation is disabled.
+        Returns ``None`` before the first step, when ZeRO Stage 1/2 gradient-norm computation is disabled,
+        or for fp32 training without ZeRO when gradient clipping is disabled, since no norm is computed there.
         .. note::
             In the presence of model parallelism, this is a collective call
             and acts as a barrier among ``mpu.get_model_parallel_group()``.
         Returns:
-            Optional[float]: norm, or ``None`` when disabled
+            Optional[Union[float, torch.Tensor]]: norm, or ``None`` when unavailable
         """
         return self._global_grad_norm
 
@@ -1817,6 +1817,10 @@ class DeepSpeedEngine(Module):
 
     def bfloat16_enabled(self):
         return self._config.bfloat16_config.enabled
+
+    def quantized_format_enabled(self, format_name):
+        """Whether an enabled training quantizer uses this format family."""
+        return self._config.quantization_config.is_format_enabled(format_name)
 
     def fp16_master_weights_and_gradients(self):
         return self._config.float16_config.fp16_master_weights_and_grads
@@ -2820,7 +2824,9 @@ class DeepSpeedEngine(Module):
                                    dp_process_group=self.seq_data_parallel_group,
                                    timers=timers,
                                    grad_acc_dtype=self.get_data_types()[1],
-                                   has_moe_layers=self.has_moe_layers)
+                                   has_moe_layers=self.has_moe_layers,
+                                   torch_autocast_enabled=self.torch_autocast_enabled(),
+                                   communication_data_type=self.communication_data_type)
 
         return optimizer
 
@@ -2896,6 +2902,8 @@ class DeepSpeedEngine(Module):
                 bf16_optimizer_states=self.bf16_optimizer_states(),
                 gradient_accumulation_dtype=gradient_accumulation_dtype,
                 communication_data_type=self.communication_data_type,
+                torch_autocast_enabled=self.torch_autocast_enabled(),
+                torch_autocast_dtype=self.torch_autocast_dtype(),
                 elastic_checkpoint=self.zero_elastic_checkpoint(),
                 check_grad_overflow=check_grad_overflow,
                 compute_grad_norm=self.zero_compute_grad_norm(),
@@ -2981,6 +2989,8 @@ class DeepSpeedEngine(Module):
                     gradient_accumulation_dtype=gradient_accumulation_dtype,
                     model_dtype=model_dtype,
                     communication_data_type=self.communication_data_type,
+                    torch_autocast_enabled=self.torch_autocast_enabled(),
+                    torch_autocast_dtype=self.torch_autocast_dtype(),
                     fp16_master_weights_and_gradients=self.fp16_master_weights_and_gradients(),
                     bf16_master_weights_and_gradients=self.bf16_master_weights_and_gradients(),
                     bf16_optimizer_states=self.bf16_optimizer_states(),
@@ -3763,7 +3773,7 @@ class DeepSpeedEngine(Module):
             param.grad = None
 
     def clip_fp32_gradients(self):
-        clip_grad_norm_(parameters=self.module.parameters(), max_norm=self.gradient_clipping(), mpu=self.mpu)
+        return clip_grad_norm_(parameters=self.module.parameters(), max_norm=self.gradient_clipping(), mpu=self.mpu)
 
     def _take_model_step(self, lr_kwargs):
         if self.gradient_clipping() > 0.0:
@@ -3771,7 +3781,8 @@ class DeepSpeedEngine(Module):
                 # Unscale for gradient clipping
                 self.torch_autocast_z0_gradscaler.unscale_(self.optimizer)
             if not (self.fp16_enabled() or self.bfloat16_enabled() or self.zero_optimization()):
-                self.clip_fp32_gradients()
+                # fp32 ZeRO-0 has no DeepSpeed optimizer wrapper to record the norm, so keep the one clipping computed
+                self._global_grad_norm = self.clip_fp32_gradients()
         if self.torch_autocast_z0_gradscaler:
             self.torch_autocast_z0_gradscaler.step(self.optimizer)
             self.torch_autocast_z0_gradscaler.update()
@@ -4576,12 +4587,17 @@ class DeepSpeedEngine(Module):
 
         if checkpoint.get(FROZEN_PARAM_FRAGMENTS, None) is not None:
             saved_frozen_params = checkpoint[FROZEN_PARAM_FRAGMENTS]
+            restored_experts = DeepSpeedEngine._autoep_expert_parameter_names(None, self.module)
             for param in self.module.parameters():
                 if is_optimized_parameter(param):
                     continue
                 if param not in self.param_names:
                     raise ValueError(f"failed to find frozen {param} in named params")
                 name = self.param_names[param]
+                if not hasattr(param, 'ds_id') and name in restored_experts and name in module_state_dict:
+                    # AutoEP already loaded this rank's expert files above. The
+                    # shared checkpoint's frozen fragments belong to EP rank 0.
+                    continue
                 self._restore_frozen_param_fragment(param, saved_frozen_params[name].data)
 
     def _get_zero_ckpt_prefix(self, dp_rank, bf16_mode):
@@ -4601,13 +4617,15 @@ class DeepSpeedEngine(Module):
         bf16_mode = self.bfloat16_enabled()
         return self._get_rank_zero_ckpt_name(checkpoints_path, tag, self.checkpoint_mp_rank, pp_rank, bf16_mode)
 
-    def _get_ckpt_name(self, checkpoints_path, tag, mp_placeholder=None, pp_placeholder=None):
+    def _get_ckpt_name(self, checkpoints_path, tag, mp_placeholder=None, pp_placeholder=None, partition_weights=None):
         if mp_placeholder is not None:
             mp_rank_str = mp_placeholder
         else:
             mp_rank_str = f"{self.checkpoint_mp_rank:02d}"
 
-        if self.zero_optimization_partition_weights():
+        if partition_weights is None:
+            partition_weights = self.zero_optimization_partition_weights()
+        if partition_weights:
             if pp_placeholder is not None:
                 pp_rank = pp_placeholder
             else:
@@ -4656,7 +4674,28 @@ class DeepSpeedEngine(Module):
                                                 pp_placeholder="0" if self.load_universal_checkpoint() else None)
         import glob
 
-        ckpt_files = glob.glob(ckpt_file_pattern)
+        def matching_files(pattern):
+            # Only the generated filename contains wildcards. A tag like run[1] must never select run1.
+            directory, filename = os.path.split(pattern)
+            return glob.glob(os.path.join(glob.escape(directory), filename))
+
+        ckpt_files = matching_files(ckpt_file_pattern)
+        if self.load_universal_checkpoint():
+            # The source's ZeRO stage named these files, and it may differ from ours. A universal load reads
+            # only metadata from them, so the other stage's naming serves as well, unless both exist together.
+            other_pattern = self._get_ckpt_name(checkpoints_path,
+                                                tag,
+                                                mp_placeholder="*",
+                                                pp_placeholder="0",
+                                                partition_weights=not self.zero_optimization_partition_weights())
+            other_files = matching_files(other_pattern)
+            if ckpt_files and other_files:
+                raise ValueError(
+                    f"Universal checkpoint directory {os.path.join(checkpoints_path, str(tag))} contains "
+                    "both ZeRO-1/2 (mp_rank_*_model_states.pt) and ZeRO-3 (zero_pp_rank_*_model_states.pt) "
+                    "model state files; reconvert into a clean directory.")
+            if not ckpt_files:
+                ckpt_files = other_files
         ckpt_files.sort()
         return ckpt_files
 
@@ -4738,6 +4777,14 @@ class DeepSpeedEngine(Module):
 
         if load_zero_checkpoint and not self.zero_nvme_offload_optimizer():
             self._load_zero_checkpoint(load_dir, tag, load_optimizer_states=load_zero_optimizer_states)
+            group_order = getattr(self.optimizer, 'universal_param_group_order', None)
+            if universal and load_lr_scheduler_states and load_zero_optimizer_states and self.lr_scheduler is not None \
+                    and group_order is not None:
+                # The load matched the optimizer's groups to the saved ones by parameter name, possibly in another
+                # order; the scheduler's per-group entries, restored above by position, must follow them.
+                from deepspeed.checkpoint.universal_checkpoint import restore_universal_scheduler_order
+                restore_universal_scheduler_order(self.lr_scheduler, group_order,
+                                                  self.optimizer.universal_saved_param_group_count)
 
         if load_zero_checkpoint and self.zero_nvme_offload_optimizer():
             from shutil import copytree, disk_usage
@@ -4887,7 +4934,12 @@ class DeepSpeedEngine(Module):
         from deepspeed.runtime.state_dict_factory import SDLoaderFactory
 
         ckpt_list = self._get_all_ckpt_names(load_dir, tag)
-        sd_loader = SDLoaderFactory.get_sd_loader(ckpt_list, checkpoint_engine=self.checkpoint_engine)
+        checkpoint_engine = self.checkpoint_engine
+        if self.load_universal_checkpoint() and type(checkpoint_engine) is TorchCheckpointEngine:
+            # Universal restore takes the weights from zero/ and reads only metadata from the model-states file,
+            # which every rank would otherwise unpickle in full, twice.
+            checkpoint_engine = TorchCheckpointEngine(mmap=True)
+        sd_loader = SDLoaderFactory.get_sd_loader(ckpt_list, checkpoint_engine=checkpoint_engine)
 
         is_pipe_parallel = isinstance(self.module, PipelineModule)
 
@@ -4984,6 +5036,10 @@ class DeepSpeedEngine(Module):
                                         allowed_missing_keys=allowed_missing_keys)
         else:
             self._load_universal_checkpoint_buffers(checkpoint)
+            # The model-states file may be memory-mapped. Tensors outside the module weights outlive this load, in
+            # the lr scheduler or in the returned client state, and must not depend on the file, which a later save
+            # to the same tag truncates.
+            checkpoint = copy_state_except(checkpoint, 'module')
 
         self.loaded_checkpoint_dp_world_size = checkpoint['dp_world_size']
 
@@ -5942,7 +5998,9 @@ class DeepSpeedEngine(Module):
                 zero_partition_count=dist.get_world_size(group=self.optimizer.dp_process_group),
                 param_families=self._autoep_zero_optimizer_param_families(),
             )
-        self.checkpoint_engine.save(zero_sd, zero_checkpoint_name)
+        # The fp32 master partitions require grad so that the base optimizer steps them; save them without it, from the
+        # device they are on, as every checkpoint engine saved them before.
+        self.checkpoint_engine.save(detach_tensors(zero_sd), zero_checkpoint_name)
 
         if self.global_rank == 0:
             self._copy_recovery_script(save_path)

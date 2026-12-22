@@ -56,6 +56,8 @@ docs/code-docs/build
 ## Testing data
 # Saved checkpoints for testing
 tests/unit/saved_checkpoint/
+# cuFile config the GDS handle writes to the working directory
+local_cufile.json
 
 # HIP files created during AMD compilation
 *_hip.cpp
