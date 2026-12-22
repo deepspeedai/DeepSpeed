@@ -278,6 +278,57 @@ DeepSpeed can automatically detect the following external parameter scenarios:
 .. autofunction:: deepspeed.zero.unregister_external_parameter
 
 
+Custom Module Output Types
+==========================
+
+ZeRO-3 uses the tensors in module outputs to coordinate parameter collection
+and backward hooks. For a module that returns a custom object, register its
+type as a PyTorch pytree node on every rank before initializing DeepSpeed.
+The flatten function exposes the tensors used by autograd, and the unflatten
+function rebuilds the output from the transformed tensors and its metadata.
+
+For example, with the optional MinkowskiEngine library installed, register its
+``SparseTensor`` type as follows. The feature tensor is a pytree child,
+while the coordinate map key, coordinate manager and quantization mode provide
+the context to reconstruct the sparse tensor.
+
+.. code-block:: python
+
+    import collections.abc
+
+    # MinkowskiEngine 0.5.4 imports Sequence from collections.
+    if not hasattr(collections, "Sequence"):
+        collections.Sequence = collections.abc.Sequence
+
+    import MinkowskiEngine as ME
+
+    try:
+        from torch.utils._pytree import register_pytree_node
+    except ImportError:
+        from torch.utils._pytree import _register_pytree_node as register_pytree_node
+
+
+    def flatten_sparse(value):
+        return [value.F], (value.coordinate_map_key, value.coordinate_manager, value.quantization_mode)
+
+
+    def unflatten_sparse(values, context):
+        key, manager, mode = context
+        return ME.SparseTensor(
+            values[0],
+            coordinate_map_key=key,
+            coordinate_manager=manager,
+            quantization_mode=mode,
+        )
+
+
+    register_pytree_node(ME.SparseTensor, flatten_sparse, unflatten_sparse)
+
+Modules such as ``ME.MinkowskiLinear`` can then return registered sparse
+tensors when trained with ZeRO-3. MinkowskiEngine is only needed for this
+example, not for other ZeRO-3 workloads.
+
+
 .. `Module.apply <https://pytorch.org/docs/stable/generated/torch.nn.Module.html?highlight=module+apply#torch.nn.Module.apply>`_
 
 Overriding Module.apply

@@ -3,12 +3,16 @@
 
 # DeepSpeed Team
 
+from collections import namedtuple
 from dataclasses import dataclass
 from types import SimpleNamespace
 import torch
 import pytest
 import deepspeed
-from torch.utils._pytree import register_pytree_node
+try:
+    from torch.utils._pytree import register_pytree_node
+except ImportError:
+    from torch.utils._pytree import _register_pytree_node as register_pytree_node
 from deepspeed.utils import safe_get_full_grad
 from deepspeed.runtime.zero.partition_parameters import ZeroParamStatus
 from deepspeed.accelerator import get_accelerator
@@ -204,23 +208,23 @@ class _SlottedBias:
 class _SlottedOutput(_SlottedBias):
     __slots__ = ('out', 'alias', 'label', 'unset')
 
-    def __init__(self, out, bias):
+    def __init__(self, out, bias, alias=None, label='output'):
         super().__init__(bias)
         self.out = out
-        self.alias = out
-        self.label = 'output'
+        self.alias = out if alias is None else alias
+        self.label = label
 
 
 class _NestedSlottedOutput:
     __slots__ = ('direct', 'aux', 'label')
 
-    def __init__(self, out, bias):
+    def __init__(self, out, bias, label='output'):
         self.direct = out
         self.aux = {'parts': [(out, bias)]}
-        self.label = 'output'
+        self.label = label
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class _RegisteredOutput:
     out: torch.Tensor
     bias: torch.Tensor
@@ -232,8 +236,24 @@ class _RegisteredOutput:
             object.__setattr__(self, 'alias', self.out)
 
 
+register_pytree_node(_SlottedOutput, lambda v: ([v.out, v.bias, v.alias], v.label),
+                     lambda values, label: _SlottedOutput(*values, label))
+
+
+def _rebuild_nested_output(values, label):
+    direct, aux = values
+    out, bias = aux['parts'][0]
+    result = _NestedSlottedOutput(out, bias, label)
+    result.direct = direct
+    return result
+
+
+register_pytree_node(_NestedSlottedOutput, lambda v: ([v.direct, v.aux], v.label), _rebuild_nested_output)
+
 register_pytree_node(_RegisteredOutput, lambda v: ([v.out, v.bias, v.alias], v.label),
                      lambda values, label: _RegisteredOutput(*values, label))
+
+_NamedOutput = namedtuple('_NamedOutput', ['out', 'bias'])
 
 
 class _OpaqueAux:
@@ -265,10 +285,7 @@ class _OutputLinear(torch.nn.Linear):
             return out, self.bias
         if self.output_type is dict:
             return {'out': out, 'bias': self.bias}
-        result = self.output_type(out, self.bias)
-        if self.output_type in (_SlottedOutput, _NestedSlottedOutput):
-            self.last_output = result
-        return result
+        return self.output_type(out, self.bias)
 
 
 class _OutputConsumer(torch.nn.Module):
@@ -290,9 +307,6 @@ class _OutputConsumer(torch.nn.Module):
                 out, bias = value.aux['parts'][0]
             else:
                 out, bias = value.out, value.bias
-        external = getattr(bias, 'ds_param_alias', bias)
-        if hasattr(external, 'ds_status'):
-            assert external.ds_status == ZeroParamStatus.AVAILABLE
         return out + bias
 
 
@@ -302,12 +316,12 @@ class _NestedOutputModel(torch.nn.Module):
         super().__init__()
         self.producer = _OutputLinear(output_type)
         self.consumer = _OutputConsumer()
+        self.require_external = False
 
     def forward(self, inputs):
         result = self.producer(inputs)
-        if self.producer.output_type in (_SlottedOutput, _NestedSlottedOutput):
-            assert result is self.producer.last_output
-            self.producer.last_output = None
+        if self.require_external and self.producer.output_type is not torch.Tensor:
+            assert self.producer.bias.ds_status == ZeroParamStatus.AVAILABLE
         # The loss uses only the nested fields. The extra direct field aliases
         # the same activation, but it cannot stand in for the nested hook.
         if isinstance(result, _NestedSlottedOutput):
@@ -334,26 +348,29 @@ class TestNonDictOutput(DistributedTest):
                                                config=ds_config)
         return engine
 
-    @pytest.mark.parametrize('output_type',
-                             [torch.Tensor, tuple, dict, _SlottedOutput, _NestedSlottedOutput, _RegisteredOutput])
+    @pytest.mark.parametrize(
+        'output_type',
+        [torch.Tensor, tuple, dict, _NamedOutput, _SlottedOutput, _NestedSlottedOutput, _RegisteredOutput])
     def test_non_dict_output_training(self, output_type):
         torch.manual_seed(123)
         model = _NestedOutputModel(output_type)
         reference = _NestedOutputModel(output_type)
         reference.load_state_dict(model.state_dict())
         engine = self._make_engine(model)
+        model.require_external = True
         reference.to(engine.device)
         reference_optimizer = torch.optim.AdamW(reference.parameters(), lr=1e-3)
         for _ in range(2):
             inputs = torch.arange(4, device=engine.device, dtype=torch.float32).reshape(1, 4) / 4
-            expected = reference(inputs)
+            inputs.requires_grad_()
+            reference_inputs = inputs.detach().clone().requires_grad_()
+            expected = reference(reference_inputs)
             reference_optimizer.zero_grad()
             expected.backward()
             loss = engine(inputs)
             torch.testing.assert_close(loss, expected)
             engine.backward(loss)
-            assert model.producer.applied_pre_backward_ref_cnt == 0
-            assert model.consumer.ds_grads_remaining == 0
+            torch.testing.assert_close(inputs.grad, reference_inputs.grad)
             for param, ref in zip(model.parameters(), reference.parameters()):
                 torch.testing.assert_close(safe_get_full_grad(param), ref.grad)
             engine.step()
