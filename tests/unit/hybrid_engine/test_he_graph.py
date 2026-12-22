@@ -185,6 +185,276 @@ def test_changing_generation_length_invalidates_graphs():
     assert cache.captured_positions == 0, "new length must discard stale graphs"
 
 
+class _StubSplitQKVContainer:
+
+    def __new__(cls, qw, kw, vw, qb=None, kb=None, vb=None):
+        from deepspeed.module_inject.containers.features.split_qkv import HybridSplitQKVContainer
+
+        class _Impl(HybridSplitQKVContainer):
+
+            def set_lora_params(self):
+                pass
+
+            def get_lora_matched_pair(self):
+                return []
+
+            def set_q_k_v(self):
+                pass
+
+        inst = _Impl.__new__(_Impl)
+        inst.qw, inst.kw, inst.vw = qw, kw, vw
+        inst.qb, inst.kb, inst.vb = qb, kb, vb
+        inst.qkvw = torch.nn.Parameter(torch.cat([qw.data, kw.data, vw.data], dim=0).clone())
+        inst.qkvb = torch.nn.Parameter(torch.cat([qb.data, kb.data, vb.data],
+                                                 dim=0).clone()) if qb is not None else None
+        inst.qw.data = inst.qkvw[:qw.shape[0]]
+        inst.kw.data = inst.qkvw[qw.shape[0]:2 * qw.shape[0]]
+        inst.vw.data = inst.qkvw[2 * qw.shape[0]:]
+        if inst.qkvb is not None:
+            inst.qb.data = inst.qkvb[:qw.shape[0]]
+            inst.kb.data = inst.qkvb[qw.shape[0]:2 * qw.shape[0]]
+            inst.vb.data = inst.qkvb[2 * qw.shape[0]:]
+        return inst
+
+
+class _StubGatedMLPContainer:
+
+    def __new__(cls, up_w, gate_w, up_b=None, gate_b=None):
+        from deepspeed.module_inject.containers.features.gated_mlp import HybridGatedMLPContainer
+
+        class _Impl(HybridGatedMLPContainer):
+
+            def set_lora_params(self):
+                pass
+
+            def get_lora_matched_pair(self):
+                return []
+
+            def set_mlp_gate(self):
+                pass
+
+        inst = _Impl.__new__(_Impl)
+        inst.inter_up_w, inst.inter_gate_w = up_w, gate_w
+        inst.inter_up_b, inst.inter_gate_b = up_b, gate_b
+        inst._h4h_w = torch.nn.Parameter(torch.cat([up_w.data, gate_w.data], dim=0).clone())
+        inst._h4h_b = torch.nn.Parameter(torch.cat([up_b.data, gate_b.data],
+                                                   dim=0).clone()) if up_b is not None else None
+        inst.inter_up_w.data = inst._h4h_w[:up_w.shape[0]]
+        inst.inter_gate_w.data = inst._h4h_w[up_w.shape[0]:]
+        if inst._h4h_b is not None:
+            inst.inter_up_b.data = inst._h4h_b[:up_b.shape[0]]
+            inst.inter_gate_b.data = inst._h4h_b[up_b.shape[0]:]
+        return inst
+
+
+class _FakeZeroOptimizer:
+    """Stands in for DeepSpeedZeroOptimizer's offload/reload storage contract."""
+
+    def __init__(self, params, on_offload=None, reload_delta=0.0):
+        self.params = params
+        self.offloaded_states = set()
+        self._on_offload = on_offload
+        self._reload_delta = reload_delta
+
+    def offload_states(self, include=None, device=None, pin_memory=True, non_blocking=False):
+        from deepspeed.runtime.zero.offload_config import OffloadStateTypeEnum
+        if self._on_offload is not None:
+            self._on_offload()
+        targets = list(OffloadStateTypeEnum) if include is None else list(include)
+        for target in targets:
+            self.offloaded_states.add(target)
+
+    def reload_states(self, non_blocking=False):
+        from deepspeed.runtime.zero.offload_config import OffloadStateTypeEnum
+        if OffloadStateTypeEnum.lp_params in self.offloaded_states:
+            # Emulate bit16_groups_flat reallocation + _update_model_bit16_weights():
+            # each parameter is rebound to fresh storage detached from fused views.
+            for param in self.params:
+                param.data = param.data.clone() + self._reload_delta
+        self.offloaded_states.clear()
+
+
+def _populate_graph_cache(cache):
+    cache.begin_sequence(8)
+    cache._graphs[0] = object()
+    cache._static_kwargs[0] = {}
+    cache._static_outputs[0] = object()
+
+
+def _make_hybrid_engine_for_offload(optimizer, containers, z3_enabled=False, with_graph_cache=True):
+    from types import SimpleNamespace
+    from deepspeed.runtime.hybrid_engine import DeepSpeedHybridEngine
+
+    engine = DeepSpeedHybridEngine.__new__(DeepSpeedHybridEngine)
+    engine.optimizer = optimizer
+    engine._inference_containers = containers
+    engine.Z3_enabled = z3_enabled
+    engine._config = SimpleNamespace(
+        zero_config=SimpleNamespace(offload_optimizer=None, offload_param=None, stage=3 if z3_enabled else 1))
+    if with_graph_cache:
+        engine._decode_graphs = DecodeGraphCache(_CountingForward(), max_positions=64)
+        _populate_graph_cache(engine._decode_graphs)
+    else:
+        engine._decode_graphs = None
+    return engine
+
+
+@pytest.mark.parametrize("use_default_include", [True, False])
+def test_hybrid_engine_offload_reload_invalidates_graphs_and_resyncs_containers(use_default_include):
+    from deepspeed.runtime.zero.offload_config import OffloadStateTypeEnum
+
+    h = 4
+    qw, kw, vw = (torch.nn.Parameter(torch.full((h, h), float(i))) for i in (1, 2, 3))
+    qb, kb, vb = (torch.nn.Parameter(torch.full((h, ), float(i))) for i in (4, 5, 6))
+    up_w, gate_w = (torch.nn.Parameter(torch.full((h, h), float(i))) for i in (7, 8))
+    up_b, gate_b = (torch.nn.Parameter(torch.full((h, ), float(i))) for i in (9, 10))
+    qkv_container = _StubSplitQKVContainer(qw, kw, vw, qb, kb, vb)
+    mlp_container = _StubGatedMLPContainer(up_w, gate_w, up_b, gate_b)
+    params = [qw, kw, vw, qb, kb, vb, up_w, gate_w, up_b, gate_b]
+
+    seen_during_offload = []
+    engine_ref = []
+    optimizer = _FakeZeroOptimizer(
+        params,
+        on_offload=lambda: seen_during_offload.append(engine_ref[0]._decode_graphs.captured_positions),
+        reload_delta=1.0,
+    )
+    engine = _make_hybrid_engine_for_offload(optimizer, [qkv_container, mlp_container])
+    engine_ref.append(engine)
+
+    include = None if use_default_include else [OffloadStateTypeEnum.lp_params]
+    engine.offload_states(include=include)
+    # Invalidation must happen before optimizer.offload_states() runs so the graph pool can be freed.
+    assert seen_during_offload == [0]
+    assert engine._decode_graphs.captured_positions == 0
+
+    # Also catch graphs left behind when optimizer.offload_states() bypassed engine.offload_states().
+    _populate_graph_cache(engine._decode_graphs)
+    engine.reload_states()
+    assert engine._decode_graphs.captured_positions == 0
+
+    assert torch.equal(qkv_container.qkvw[:h], torch.full((h, h), 2.0))
+    assert torch.equal(qkv_container.qkvb[:h], torch.full((h, ), 5.0))
+    assert torch.equal(mlp_container._h4h_w[:h], torch.full((h, h), 8.0))
+    assert torch.equal(mlp_container._h4h_b[:h], torch.full((h, ), 10.0))
+
+    with torch.no_grad():
+        qw.add_(0.25)
+        qb.add_(0.25)
+        up_w.add_(0.25)
+        up_b.add_(0.25)
+        assert torch.equal(qkv_container.qkvw[:h], qw)
+        assert torch.equal(qkv_container.qkvb[:h], qb)
+        assert torch.equal(mlp_container._h4h_w[:h], up_w)
+        assert torch.equal(mlp_container._h4h_b[:h], up_b)
+
+
+def test_hybrid_engine_sequential_partial_offload_then_reload_invalidates_and_resyncs():
+    from deepspeed.runtime.zero.offload_config import OffloadStateTypeEnum
+
+    h = 4
+    qw, kw, vw = (torch.nn.Parameter(torch.full((h, h), float(i))) for i in (1, 2, 3))
+    qkv_container = _StubSplitQKVContainer(qw, kw, vw)
+    optimizer = _FakeZeroOptimizer([qw, kw, vw], reload_delta=0.5)
+    engine = _make_hybrid_engine_for_offload(optimizer, [qkv_container])
+
+    engine.offload_states(include=[OffloadStateTypeEnum.lp_params])
+    assert engine._decode_graphs.captured_positions == 0
+    engine.offload_states(include=[OffloadStateTypeEnum.optim_states])
+    _populate_graph_cache(engine._decode_graphs)
+    engine.reload_states()
+
+    assert engine._decode_graphs.captured_positions == 0
+    assert torch.equal(qkv_container.qkvw[:h], torch.full((h, h), 1.5))
+
+
+def test_hybrid_engine_non_lp_offload_reload_preserves_graphs():
+    from deepspeed.runtime.zero.offload_config import OffloadStateTypeEnum
+
+    reset_calls = []
+
+    class _CountingContainer:
+
+        def reset_params(self):
+            reset_calls.append(True)
+
+    optimizer = _FakeZeroOptimizer([])
+    engine = _make_hybrid_engine_for_offload(optimizer, [_CountingContainer()])
+
+    engine.offload_states(include=[OffloadStateTypeEnum.optim_states])
+    assert engine._decode_graphs.captured_positions == 1
+
+    engine.reload_states()
+    assert engine._decode_graphs.captured_positions == 1
+    assert reset_calls == []
+
+
+@pytest.mark.parametrize("bad_device_name,expects_error", [("none", False), ("nvme", True)])
+def test_hybrid_engine_invalid_offload_device_preserves_graphs(bad_device_name, expects_error):
+    from deepspeed.runtime.zero.offload_config import OffloadDeviceEnum, OffloadStateTypeEnum
+
+    optimizer = _FakeZeroOptimizer([])
+    engine = _make_hybrid_engine_for_offload(optimizer, [])
+    device = OffloadDeviceEnum(bad_device_name)
+
+    if expects_error:
+        with pytest.raises(ValueError, match="NVMe"):
+            engine.offload_states(include=[OffloadStateTypeEnum.lp_params], device=device)
+    else:
+        engine.offload_states(include=[OffloadStateTypeEnum.lp_params], device=device)
+
+    assert engine._decode_graphs.captured_positions == 1
+
+
+def test_hybrid_engine_reload_skips_reset_params_under_zero3():
+    from deepspeed.runtime.zero.offload_config import OffloadStateTypeEnum
+
+    reset_calls = []
+
+    class _CountingContainer:
+
+        def reset_params(self):
+            reset_calls.append(True)
+
+    optimizer = _FakeZeroOptimizer([])
+    engine = _make_hybrid_engine_for_offload(optimizer, [_CountingContainer()],
+                                             z3_enabled=True,
+                                             with_graph_cache=False)
+
+    engine.offload_states(include=[OffloadStateTypeEnum.lp_params])
+    engine.reload_states()
+    assert reset_calls == []
+
+
+def test_hybrid_engine_reload_resyncs_containers_without_graph_capture():
+    from deepspeed.runtime.zero.offload_config import OffloadStateTypeEnum
+
+    h = 4
+    qw, kw, vw = (torch.nn.Parameter(torch.full((h, h), float(i))) for i in (1, 2, 3))
+    qkv_container = _StubSplitQKVContainer(qw, kw, vw)
+    optimizer = _FakeZeroOptimizer([qw, kw, vw], reload_delta=2.0)
+    engine = _make_hybrid_engine_for_offload(optimizer, [qkv_container], with_graph_cache=False)
+
+    engine.offload_states(include=[OffloadStateTypeEnum.lp_params])
+    engine.reload_states()
+    assert torch.equal(qkv_container.qkvw[:h], torch.full((h, h), 3.0))
+
+
+def test_hybrid_engine_offload_reload_rejects_zero_offload_without_invalidating():
+    from deepspeed.runtime.zero.parameter_offload import DeepSpeedZeRoOffload
+
+    optimizer = DeepSpeedZeRoOffload.__new__(DeepSpeedZeRoOffload)
+    engine = _make_hybrid_engine_for_offload(optimizer, [])
+
+    with pytest.raises(AssertionError, match="without an optimizer"):
+        engine.offload_states()
+    assert engine._decode_graphs.captured_positions == 1
+
+    with pytest.raises(AssertionError, match="without an optimizer"):
+        engine.reload_states()
+    assert engine._decode_graphs.captured_positions == 1
+
+
 # ---------------------------------------------------------------------------
 # End-to-end equivalence: needs a GPU and the inference kernels
 # ---------------------------------------------------------------------------

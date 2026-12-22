@@ -4,6 +4,7 @@
 # DeepSpeed Team
 
 import inspect
+from typing import Container
 import torch
 from deepspeed.inference.config import DeepSpeedInferenceConfig
 from deepspeed.module_inject.replace_policy import replace_policies
@@ -11,6 +12,8 @@ from deepspeed.module_inject.containers.opt import HFOPTLayerPolicy
 from deepspeed.module_inject.utils import policy_to_ds_container
 from .engine import DeepSpeedEngine
 from .utils import TLinear, get_inactive_params
+from .zero.offload_config import OffloadDeviceEnum, OffloadStateTypeEnum
+from .zero.parameter_offload import DeepSpeedZeRoOffload
 from deepspeed.runtime.zero import GatheredParameters
 import time
 import gc
@@ -519,3 +522,35 @@ class DeepSpeedHybridEngine(DeepSpeedEngine):
         if self._training_start_time is not None:
             self._training_latency += (time.time() - self._training_start_time)
             self._training_start_time = time.time()
+
+    def offload_states(self,
+                       include: Container[OffloadStateTypeEnum] = None,
+                       device: OffloadDeviceEnum = OffloadDeviceEnum.cpu,
+                       pin_memory: bool = True,
+                       non_blocking: bool = False) -> None:
+        refined_include = self._refine_include_states(include)
+        # Drop captured graphs before offloading lp_params so their pool can be
+        # reclaimed by empty_cache() inside optimizer.offload_states() and no
+        # graph can replay against freed parameter storage.
+        if (self._decode_graphs is not None and device == OffloadDeviceEnum.cpu
+                and OffloadStateTypeEnum.lp_params in refined_include
+                and not isinstance(self.optimizer, DeepSpeedZeRoOffload)):
+            param_offload_config = self.zero_offload_param()
+            if param_offload_config is None or param_offload_config.device == OffloadDeviceEnum.none:
+                self._decode_graphs.invalidate()
+        super().offload_states(include=refined_include,
+                               device=device,
+                               pin_memory=pin_memory,
+                               non_blocking=non_blocking)
+
+    def reload_states(self, non_blocking: bool = False) -> None:
+        lp_params_offloaded = OffloadStateTypeEnum.lp_params in getattr(self.optimizer, "offloaded_states", ())
+        super().reload_states(non_blocking=non_blocking)
+        if lp_params_offloaded:
+            if self._decode_graphs is not None:
+                self._decode_graphs.invalidate()
+            # Re-sync fused container views (e.g. qkvw / _h4h_w), matching step(),
+            # because reload_states() rebinds parameter .data onto new storage.
+            if len(self._inference_containers) > 0 and not self.Z3_enabled:
+                for inference_container in self._inference_containers:
+                    inference_container.reset_params()
