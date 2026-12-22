@@ -18,8 +18,8 @@ import deepspeed
 from deepspeed.checkpoint import aio_io
 from deepspeed.checkpoint.constants import (AUTOEP_LAYERS_KEY, BASE_OPTIMIZER_STATE, CHECKPOINT_PARALLEL_DIMS,
                                             CHECKPOINT_PP_DEGREE, CHECKPOINT_TP_DEGREE, GROUP_PADDINGS,
-                                            OPTIMIZER_STATE_DICT, PARAM, PARAM_SHAPES, PARAM_SLICE_MAPPINGS,
-                                            PARTITION_COUNT, SINGLE_PARTITION_OF_FP32_GROUPS,
+                                            OPTIMIZER_STATE_DICT, PARAM, PARAM_GROUP_PARAM_NAMES, PARAM_SHAPES,
+                                            PARAM_SLICE_MAPPINGS, PARTITION_COUNT, SINGLE_PARTITION_OF_FP32_GROUPS,
                                             UNIVERSAL_CHECKPOINT_INFO, UNIVERSAL_CHECKPOINT_VERSION_KEY,
                                             UNIVERSAL_CHECKPOINT_VERSION_VALUE, ZERO_STAGE)
 from deepspeed.checkpoint.autoep_universal import (_load_zero12_fragment, consolidate_autoep_zero12_expert_states,
@@ -354,6 +354,28 @@ def _assert_rebuilds_every_state(contents, expert_shapes=None):
 @needs_aio
 def test_deepnvme_conversion_of_an_autoep_checkpoint_rebuilds_every_state(deepnvme_conversion):
     _assert_rebuilds_every_state(deepnvme_conversion)
+
+
+def test_autoep_conversion_preserves_groups_before_the_first_dense_step(tmp_path):
+    # Only the expert group has taken a step. Enumerating Adam states would drop one of the two groups.
+    source, target = tmp_path / "source", tmp_path / "target"
+    _write_autoep_zero2_checkpoint(source)
+    for shard in source.glob("*_optim_states.pt"):
+        checkpoint = torch.load(shard, weights_only=False)
+        del checkpoint[OPTIMIZER_STATE_DICT][BASE_OPTIMIZER_STATE]["state"][0]
+        torch.save(checkpoint, shard)
+
+    _convert(str(source), str(target))
+    contents = _contents(target)
+    dense, experts = _source_tensors()
+    assert contents["zero/optimizer_state.pt"][PARAM_GROUP_PARAM_NAMES] == [["dense.weight"],
+                                                                            [f"layer.experts.{w}" for w in WEIGHTS]]
+    assert contents["zero/dense.weight/fp32.pt"][PARAM][2] == dense["fp32"].numpy().tobytes()
+    for state in ("exp_avg", "exp_avg_sq", "step"):
+        assert f"zero/dense.weight/{state}.pt" not in contents
+    for w in WEIGHTS:
+        for state in STATES:
+            assert contents[f"zero/layer.experts.{w}/{state}.pt"][PARAM][2] == experts[(w, state)].numpy().tobytes()
 
 
 @needs_aio
