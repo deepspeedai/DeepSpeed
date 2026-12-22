@@ -7,15 +7,17 @@ Copyright NVIDIA/apex
 This file is adapted from FP16_Optimizer in NVIDIA/apex
 """
 
-from deepspeed.moe.utils import split_params_grads_into_shared_and_expert_params
+from deepspeed.moe.utils import is_moe_param, split_params_grads_into_shared_and_expert_params
 import torch
 from torch._utils import _flatten_dense_tensors
 
 from deepspeed.runtime.base_optimizer import DeepSpeedOptimizer
-from deepspeed.runtime.utils import (CheckOverflow, get_global_norm, get_weight_norm, is_invalid_grad_norm,
-                                     is_optimized_parameter)
+from deepspeed.runtime.utils import (CheckOverflow, get_global_norm, get_global_norm_of_tensors, get_weight_norm,
+                                     is_invalid_grad_norm, is_model_parallel_parameter, is_optimized_parameter)
+from deepspeed.runtime.constants import PIPE_REPLICATED
 from deepspeed.runtime.fp16.loss_scaler import LossScaleConfig, LossScaleProfile
 from deepspeed.utils import logger
+from deepspeed.utils.bwc import bwc_tensor_model_parallel_rank
 from deepspeed.utils.torch import required_torch_version
 from deepspeed.checkpoint.constants import OPTIMIZER_STATE_DICT
 from deepspeed.accelerator import get_accelerator
@@ -132,6 +134,26 @@ class FP16_UnfusedOptimizer(DeepSpeedOptimizer):
                 param.grad = None
         return self.overflow
 
+    def _shared_grads_norm(self, group):
+        """The norm of the non-expert gradients of ``group`` over the model-parallel group.
+
+        Every rank adds its model-parallel shards, and only tensor-parallel rank 0 adds the parameters each rank holds
+        whole. That choice is made on the parameters, because their gradients do not carry the model-parallel
+        attribute: handed the gradients, ``get_weight_norm`` counts tensor-parallel rank 0's alone.
+        """
+        tensor_mp_rank = bwc_tensor_model_parallel_rank(mpu=self.mpu)
+        grads = []
+        for param in group:
+            if param.grad is None or is_moe_param(param):
+                continue
+            if hasattr(param, PIPE_REPLICATED) and param.ds_pipe_replicated:
+                continue
+            if tensor_mp_rank > 0 and not is_model_parallel_parameter(param):
+                continue
+            grads.append(param.grad)
+        # Every rank joins the reduction, also with nothing to add, since the others wait in it.
+        return get_global_norm_of_tensors(grads, mpu=self.mpu).item()
+
     def step_fused_lamb(self, closure=None):
         """
         Not supporting closure.
@@ -147,11 +169,8 @@ class FP16_UnfusedOptimizer(DeepSpeedOptimizer):
             ]
             grads_groups.append(grads)
             grads_groups_flat.append(_flatten_dense_tensors(grads))
-            grads_for_norm, expert_grads_for_norm = split_params_grads_into_shared_and_expert_params(group)
-            norm_group_value = 0.0
-            if len(grads_for_norm) > 0:
-                norm_group_value = get_weight_norm(_flatten_dense_tensors(grads_for_norm), mpu=self.mpu)
-            norm_groups.append(norm_group_value)
+            _, expert_grads_for_norm = split_params_grads_into_shared_and_expert_params(group)
+            norm_groups.append(self._shared_grads_norm(group))
             expert_norm_group_value = 0.0
             if len(expert_grads_for_norm) > 0:
                 expert_norm_group_value = get_weight_norm(_flatten_dense_tensors(expert_grads_for_norm), mpu=self.mpu)
@@ -208,11 +227,7 @@ class FP16_UnfusedOptimizer(DeepSpeedOptimizer):
 
         norm_groups = []
         for i, group in enumerate(self.fp16_groups):
-            grads_for_norm, _ = split_params_grads_into_shared_and_expert_params(group)
-            norm_group_value = 0.0
-            if len(grads_for_norm) > 0:
-                norm_group_value = get_weight_norm(grads_for_norm, mpu=self.mpu)
-            norm_groups.append(norm_group_value)
+            norm_groups.append(self._shared_grads_norm(group))
 
             # copying gradients to fp32 to work with fp32 parameters
             for fp32_param, fp16_param in zip(self.fp32_groups[i], self.fp16_groups[i]):

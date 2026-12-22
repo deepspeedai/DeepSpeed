@@ -23,17 +23,20 @@ from deepspeed.utils.torch import register_grad_hook, required_torch_version
 from deepspeed.utils.pin_memory_tracker import pinned_memory_summary
 from deepspeed.runtime.fp16.loss_scaler import CreateLossScaler
 from deepspeed.module_inject.auto_ep_folding import apply_folding_correction_to_grad_buffer
-from deepspeed.runtime.torch_autocast import get_autocast_dtype, get_all_comm_dtypes, is_autocast_initialized, sort_dtypes
+from deepspeed.runtime.torch_autocast import get_all_comm_dtypes, sort_dtypes
 from deepspeed.runtime.comm.coalesced_collectives import reduce_scatter_coalesced, all_to_all_quant_reduce
 from deepspeed.runtime.utils import (combine_grad_norm_groups, count_used_parameters_in_backward, has_inf_or_nan, inf,
                                      is_invalid_grad_norm, is_model_parallel_parameter, is_optimized_parameter,
                                      mask_nan_or_inf_with_val_inplace)
 from deepspeed.runtime.zero.partition_parameters import *
+from deepspeed.runtime.zero.weight_quantizer import get_weight_quantizer
 from deepspeed.runtime.zero.config import ZeroStageEnum
 from deepspeed.runtime.zero.offload_config import OffloadDeviceEnum, OffloadStateTypeEnum
 from deepspeed.runtime.zero.parameter_offload import DeepSpeedZeRoOffload
 import deepspeed.runtime.zenflow.engine_stage3 as zf_engine_stage3
-from deepspeed.runtime.zero.utils import ZeRORuntimeException, get_mapping_to_flat_buffer, defragment, get_norm_dtype
+from deepspeed.runtime.zero.utils import (ZeRORuntimeException, get_mapping_to_flat_buffer, defragment, get_norm_dtype,
+                                          is_quantized_partition, should_quantize_nontrainable_partition,
+                                          QUANT_SCALE_ATTR)
 from deepspeed.runtime.zero.offload_states import (offload_adam_states, reload_adam_states,
                                                    unpin_offloaded_optimizer_states)
 from deepspeed.ops.adam import DeepSpeedCPUAdam
@@ -45,9 +48,11 @@ from deepspeed.checkpoint.constants import (
     EP_IS_EXPERT_PARAM,
     EP_NUM_EXPERTS,
     OPTIMIZER_STATE_DICT,
+    PARAM_GROUPS,
     FP32_FLAT_GROUPS,
     PARAM,
     PARTITION_COUNT,
+    VOCAB_TENSOR,
     ZERO_STAGE,
     LOSS_SCALER,
 )
@@ -209,11 +214,19 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
         enable_sanity_checks=False,
         cpuadam_cores_perc=0.8,
         save_muon_momentum_buffer_in_memory=False,
+        torch_autocast_enabled=False,
+        torch_autocast_dtype=None,
     ):
         see_memory_usage("Stage 3 initialize beginning", force=False)
 
         print_rank_0(f"initialized {__class__.__name__} with args: {locals()}", force=False)
         super().__init__()
+
+        # Per-engine torch_autocast settings: engines sharing a process may differ, so the
+        # optimizer must not rely on process-wide state to decide about loss scaling and
+        # gradient communication dtypes.
+        self.torch_autocast_enabled = torch_autocast_enabled
+        self.torch_autocast_dtype = torch_autocast_dtype
 
         if dist.get_rank() == 0:
             logger.info(f"Reduce bucket size {reduce_bucket_size}")
@@ -499,9 +512,9 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
         self.is_param_in_current_partition = {}
 
         self.torch_autocast_gradscaler = None
-        if is_autocast_initialized():
+        if self.torch_autocast_enabled:
             comm_dtypes = get_all_comm_dtypes([p for params in self.fp16_groups for p in params])
-            if get_autocast_dtype() == torch.float16:
+            if self.torch_autocast_dtype == torch.float16:
                 self.torch_autocast_gradscaler = torch.amp.GradScaler(device=get_accelerator().device_name())
         else:
             comm_dtypes = {self.communication_data_type}
@@ -2108,7 +2121,7 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
 
         dist.all_reduce(buffer_to_reduce, group=process_group)
 
-        if self.postscale_gradients and self.gradient_predivide_factor != averaging_world_sz:
+        if self.postscale_gradients and self.gradient_predivide_factor != 1.0:
             buffer_to_reduce = buffer_to_reduce.mul(self.gradient_predivide_factor)
 
         # Parameters kept in fp32 accumulate in fp32; they share a bucket with the others only when the
@@ -2161,12 +2174,12 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
         else:
             grad_partitions_for_rank = reduce_scatter_coalesced(full_grads_for_rank, process_group)
 
-        if self.postscale_gradients and self.gradient_predivide_factor != 1.0 and self.gradient_predivide_factor != dist.get_world_size(
-                process_group):
+        if self.postscale_gradients and self.gradient_predivide_factor != 1.0:
             grad_partitions_for_rank = [g.mul(self.gradient_predivide_factor) for g in grad_partitions_for_rank]
 
         partition_world_size = dist.get_world_size(group=process_group)
-        averaging_world_size = self._gradient_averaging_world_size(params_to_reduce, partition_world_size)
+        averaging_world_size = self._gradient_averaging_world_size(params_to_reduce, partition_world_size) / float(
+            self.sequence_parallel_size)
         if averaging_world_size != partition_world_size:
             scale = partition_world_size / float(averaging_world_size)
             grad_partitions_for_rank = [g.mul(scale) for g in grad_partitions_for_rank]
@@ -2422,14 +2435,16 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
                 "Warning: quantize_nontrainable_params() called with zero_quantized_nontrainable_weights disabled, return without doing anything",
                 force=True)
             return
-        quantizer_module = CUDAQuantizer()
+        quantizer_module = get_weight_quantizer()
 
         def quantize_dstensor(tensor):
-            assert tensor.dtype == torch.float16, f"quantize_dstensor() expects tensor.dtype == torch.float16, got {tensor.dtype}"
+            assert tensor.dtype == torch.float16, (
+                f"zero_quantized_nontrainable_weights requires fp16 partitions, got {tensor.dtype}")
             partition_size = tensor.ds_numel
             ds_status = tensor.status
             final_location = tensor.final_location
-            tensor, tensor.ds_quant_scale = quantizer_module.quantize(tensor)
+            tensor, scale = quantizer_module.quantize(tensor)
+            setattr(tensor, QUANT_SCALE_ATTR, scale)
             tensor.ds_numel = partition_size
             tensor.status = ds_status
             tensor.final_location = final_location
@@ -2440,12 +2455,14 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
             if hasattr(param, "ds_tensor") and (param.ds_tensor.numel() <= 2048 or param.ds_numel <= 500000):
                 # skip small parameters
                 continue
-            if hasattr(param,
-                       "ds_tensor") and not param.requires_grad and not hasattr(param.ds_tensor, "ds_quant_scale"):
-                param.ds_tensor = quantize_dstensor(param.ds_tensor)
-            if hasattr(param, "ds_secondary_tensor") and not param.requires_grad and not hasattr(
-                    param.ds_secondary_tensor, "ds_quant_scale") and param.ds_secondary_tensor is not None:
-                param.ds_secondary_tensor = quantize_dstensor(param.ds_secondary_tensor)
+            ds_tensor = getattr(param, "ds_tensor", None)
+            if not is_quantized_partition(ds_tensor) and should_quantize_nontrainable_partition(
+                    param, ds_tensor, True):
+                param.ds_tensor = quantize_dstensor(ds_tensor)
+            secondary_tensor = getattr(param, "ds_secondary_tensor", None)
+            if not is_quantized_partition(secondary_tensor) and should_quantize_nontrainable_partition(
+                    param, secondary_tensor, True):
+                param.ds_secondary_tensor = quantize_dstensor(secondary_tensor)
         get_accelerator().synchronize()
 
     def flatten_and_print(self, message, tensors, start=0, n=5):
@@ -3391,14 +3408,7 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
             with get_accelerator().stream(self.reduce_and_partition_stream):
                 # One buffer per gradient dtype: parameters kept in fp32 have their own.
                 for grad_buffer in self.grad_partitions_flat_buffers.values():
-                    if hasattr(self.inf_or_nan_tracker, "logical_or_"):
-                        self.inf_or_nan_tracker.logical_or_(torch.isinf(grad_buffer).any())
-                        self.inf_or_nan_tracker.logical_or_(torch.isnan(grad_buffer).any())
-                    else:
-                        # logical_or_ not available in older versions of pytorch
-                        self.inf_or_nan_tracker += torch.isinf(grad_buffer).any()
-                        self.inf_or_nan_tracker += torch.isnan(grad_buffer).any()
-                        self.inf_or_nan_tracker = self.inf_or_nan_tracker > 0
+                    self.inf_or_nan_tracker.logical_or_(has_inf_or_nan(grad_buffer))
 
                 overflow_gpu = self.inf_or_nan_tracker.clone().to(get_accelerator().current_device_name()).to(
                     torch.uint8)
@@ -4129,19 +4139,59 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
             optim_state_path), f'{optim_state_path} containing optimizer global state is missing! Cannot proceed.'
 
         optim_sd = torch.load(optim_state_path, weights_only=False)
-        self._load_global_state_stage3(optim_sd)
 
-        # Generally the step of each optimizer file should be the same, we can obtain from any parameter.
-        state_step = optim_sd[OPTIMIZER_STATE_DICT]['state'][0]['step']
+        from deepspeed.checkpoint.universal_checkpoint import (load_universal_optimizer_step,
+                                                               match_universal_param_groups,
+                                                               resolve_universal_optimizer_step,
+                                                               universal_groups_without_moments)
+
+        # A ZeRO-1/2 source has no OPTIMIZER_STATE_DICT, only the top-level PARAM_GROUPS. Both list the
+        # optimizer's own parameter groups in order; when ZERO3_SUB_GROUP_PARAMS is present, match by
+        # parameter membership so reordered groups keep their own hyperparameters.
+        saved_param_groups = optim_sd.get(PARAM_GROUPS) or optim_sd[OPTIMIZER_STATE_DICT][PARAM_GROUPS]
+        sub_group_param_names = []
+        target_group_param_names = [set() for _ in self.optimizer.param_groups]
+        for sub_group_id, fp16_group in enumerate(self.fp16_groups):
+            group_id = self.sub_group_to_group_id[sub_group_id]
+            names = []
+            for param in fp16_group:
+                if param not in self.param_names:
+                    raise ValueError("failed to find optimizer param in named params")
+                names.append(self.param_names[param])
+            sub_group_param_names.append(names)
+            target_group_param_names[group_id].update(names)
+        matched_param_groups, group_order = match_universal_param_groups(target_group_param_names, saved_param_groups,
+                                                                         optim_sd, checkpoint_dir)
+
+        # The source advanced each optimizer group's step independently, so each target sub-group must be restored to
+        # its own group's step, not one shared step broadcast to all. The mapping is keyed by parameter name
+        # (a ZeRO-1/2 source writes step.pt per parameter; a ZeRO-3 source's converter re-keys its sub-group
+        # steps by the names each sub-group holds).
+        source_steps = load_universal_optimizer_step(optim_sd, checkpoint_dir, self.param_names.values())
+        sub_groups_without_moments = universal_groups_without_moments(checkpoint_dir, sub_group_param_names,
+                                                                      source_steps)
+        # A later sub-group can reject the checkpoint, so validate all counters before the first write.
+        sub_group_steps = [resolve_universal_optimizer_step(source_steps, names) for names in sub_group_param_names]
+
+        self._load_global_state_stage3(optim_sd)
+        self.universal_param_group_order = group_order
+        self.universal_saved_param_group_count = len(saved_param_groups)
         for key in ["fp32", "exp_avg", "exp_avg_sq"]:
             for sub_group_id, fp16_group in enumerate(self.fp16_groups):
                 fp32_param = self.fp32_partitioned_groups_flat[sub_group_id]
+                if sub_group_id in sub_groups_without_moments:
+                    if key != "fp32":
+                        continue
+                    # The source never stepped this group, so it starts without Adam state, as when fresh.
+                    self.optimizer.state.pop(fp32_param, None)
+                elif key == "fp32":
+                    step = sub_group_steps[sub_group_id]
+                    if step is not None:
+                        # Each sub-group's optimizer advances its step in place, so give it its own copy.
+                        self.optimizer.state[fp32_param]['step'] = step.clone() if torch.is_tensor(step) else step
                 key_tensor = torch.zeros_like(fp32_param)
                 offset = 0
-                for param in fp16_group:
-                    if param not in self.param_names:
-                        raise ValueError(f"failed to find optimizer param in named params")
-                    param_name = self.param_names[param]
+                for param, param_name in zip(fp16_group, sub_group_param_names[sub_group_id]):
                     key_layer_state_partition = self.load_hp_checkpoint_state(os.path.join(checkpoint_dir, param_name),
                                                                               key,
                                                                               param=param)
@@ -4149,14 +4199,12 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
                     offset += key_layer_state_partition.numel()
                 if key == "fp32":
                     self.fp32_partitioned_groups_flat[sub_group_id].data.copy_(key_tensor)
-                    self.optimizer.state[fp32_param]['step'] = state_step
                 else:
                     self.optimizer.state[fp32_param][key] = key_tensor
         self._move_state_to_backup_optimizer()
 
-        for param_group in self.optimizer.param_groups:
-            # Generally, the hyperparameters of each parameter should be the same, we can obtain from any parameter.
-            for key, value in optim_sd[OPTIMIZER_STATE_DICT]["param_groups"][0].items():
+        for param_group, saved_param_group in zip(self.optimizer.param_groups, matched_param_groups):
+            for key, value in saved_param_group.items():
                 if key == 'params':
                     param_group['params'] = []
                 else:
@@ -4164,8 +4212,13 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
 
         # The restored group settings decide where step belongs, so place it after them.
         for sub_group_id, fp32_param in enumerate(self.fp32_partitioned_groups_flat):
+            # A sub-group without a stored step was already popped from the state, and indexing would
+            # re-create the empty entry it replaced, so look the state up instead.
+            state = self.optimizer.state.get(fp32_param)
+            if state is None:
+                continue
             param_group = self.optimizer.param_groups[self.sub_group_to_group_id[sub_group_id]]
-            place_restored_optimizer_step(self.optimizer.state[fp32_param], fp32_param, param_group)
+            place_restored_optimizer_step(state, fp32_param, param_group)
 
         if self.swap_optimizer:
             # Purge the swapped optimizer state, it was initialized to the freshly created model and not the checkpoint
@@ -4258,6 +4311,15 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
                 loaded_checkpoint_state = self._slice_autoep_universal_expert_param(ckpt_dict, param)
             else:
                 loaded_checkpoint_state = ckpt_dict[PARAM]
+                if ckpt_dict.get(VOCAB_TENSOR, False) and param is not None and len(param.ds_shape) > 0:
+                    from deepspeed.checkpoint.universal_checkpoint import _get_param_uc_restore_meta
+                    rows = param.ds_shape[0]
+                    if not _get_param_uc_restore_meta(param) and loaded_checkpoint_state.shape[0] < rows:
+                        # ds_to_universal strips the vocabulary padding; pad to this run's vocabulary, as the
+                        # ZeRO-1/2 loader does.
+                        padding = rows - loaded_checkpoint_state.shape[0]
+                        loaded_checkpoint_state = torch.nn.functional.pad(
+                            loaded_checkpoint_state, (0, 0) * (loaded_checkpoint_state.dim() - 1) + (0, padding))
         loaded_checkpoint_state = loaded_checkpoint_state.view(-1)
 
         # AutoTP + ZeRO-3: the universal tensor is the FULL weight, but each tensor-parallel
@@ -4273,6 +4335,9 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
                                                      dist.get_rank(tp_group), dist.get_world_size(tp_group))
                 if tp_shard is not None:
                     loaded_checkpoint_state = tp_shard
+            if loaded_checkpoint_state.numel() != param.ds_numel:
+                raise ZeRORuntimeException(f"{ckpt_path} holds {loaded_checkpoint_state.numel()} elements, but the "
+                                           f"parameter loading it has {param.ds_numel}.")
 
         # Partition the loaded data according to the local rank
         world_size = dist.get_world_size(group=partition_group)

@@ -17,9 +17,49 @@ from deepspeed.ops.lion import DeepSpeedCPULion, FusedLion
 from deepspeed.utils.nvtx import instrument_w_nvtx
 from deepspeed.accelerator import get_accelerator
 from deepspeed.runtime.utils import get_only_unique_item
+from deepspeed.runtime.zero.offload_config import OffloadDeviceEnum
 
 # ensure we only warn once, otherwise every iteration will trigger a warning
 warned = False
+
+QUANT_SCALE_ATTR = "ds_quant_scale"
+
+
+def is_quantized_partition(tensor):
+    """Whether a ZeRO partition's storage holds quantized codes."""
+    return tensor is not None and hasattr(tensor, QUANT_SCALE_ATTR)
+
+
+def active_partition(param, use_secondary_tensor=None):
+    """The partition tensor a fetch reads; defaults to the secondary tensor when present."""
+    if use_secondary_tensor is None:
+        use_secondary_tensor = getattr(param, "ds_secondary_tensor", None) is not None
+    return param.ds_secondary_tensor if use_secondary_tensor else param.ds_tensor
+
+
+def is_quantized_param(param, use_secondary_tensor=None):
+    return is_quantized_partition(active_partition(param, use_secondary_tensor))
+
+
+def should_quantize_nontrainable_partition(param, tensor, enabled):
+    """Whether frozen storage can be quantized in place.
+
+    CPU- and NVMe-offloaded partitions stay unquantized: the quantizer runs on
+    the accelerator, so rebinding their storage would move it back to the
+    accelerator and defeat the offload. An NVMe partition also points into the
+    swapper buffer, where the bytes on disk would remain unquantized. The
+    partition length must also fit the quantizer's int8 grouping.
+    """
+    if not enabled or param.requires_grad or tensor is None:
+        return False
+    if getattr(tensor, "final_location", None) == OffloadDeviceEnum.nvme:
+        return False
+    if tensor.device.type != get_accelerator().device_name():
+        logger.warning_once("zero_quantized_nontrainable_weights: frozen partitions stored on "
+                            f"{tensor.device.type} stay unquantized")
+        return False
+    numel = tensor.numel()
+    return numel >= 8 and numel % 8 == 0
 
 
 def _initialize_parameter_parallel_groups(parameter_parallel_size=None):
@@ -227,23 +267,45 @@ def defragment(tensors: List[torch.Tensor]) -> torch.Tensor:
     assert len(set(t.dtype for t in tensors)) == 1
     assert len(set(t.device for t in tensors)) == 1
 
-    cpu_buffer = torch.empty(sum(p.numel() for p in tensors),
-                             dtype=get_only_unique_item(t.dtype for t in tensors),
-                             device="cpu")
+    dtype = get_only_unique_item(t.dtype for t in tensors)
+    total_numel = sum(p.numel() for p in tensors)
     tensor_infos: List[Tuple[torch.Tensor, int, int]] = get_mapping_to_flat_buffer(tensors)
     orig_device = get_only_unique_item(t.device for t in tensors)
 
-    offset = 0
-    for tensor, offset, tensor_numel in tensor_infos:
-        # move the tensor from device memory to host memory
-        cpu_buffer.narrow(0, offset, tensor_numel).copy_(tensor)
-        tensor.data = torch.empty(0, dtype=tensor.dtype, device=tensor.device)
+    # Flatten on the device when it can hold the buffer next to the tensors, as ZeRO-1/2 do. The host path below
+    # never holds both, but copies every byte to the host and back.
+    accelerator = get_accelerator()
+    accelerator.empty_cache()
+    flat_buffer_bytes = total_numel * tensors[0].element_size()
+    flatten_on_accelerator = accelerator.is_available() and accelerator.available_memory() >= flat_buffer_bytes
 
-    gc.collect()
-    get_accelerator().empty_cache()
+    if flatten_on_accelerator:
+        try:
+            device_buffer = torch.empty(total_numel, dtype=dtype, device=orig_device)
+        except RuntimeError as error:
+            # Some accelerators report the device's total memory less this process's own allocations, so the check
+            # above can promise room the device does not have. Nothing has moved yet, so the host path still works.
+            if 'out of memory' not in str(error):
+                raise
+            flatten_on_accelerator = False
 
-    # copy tensors (now flattened and contiguous) back to GPU
-    device_buffer = cpu_buffer.to(orig_device)
+    if flatten_on_accelerator:
+        for tensor, offset, tensor_numel in tensor_infos:
+            device_buffer.narrow(0, offset, tensor_numel).copy_(tensor)
+            tensor.data = torch.empty(0, dtype=tensor.dtype, device=tensor.device)
+        accelerator.empty_cache()
+    else:
+        cpu_buffer = torch.empty(total_numel, dtype=dtype, device="cpu")
+        for tensor, offset, tensor_numel in tensor_infos:
+            # move the tensor from device memory to host memory
+            cpu_buffer.narrow(0, offset, tensor_numel).copy_(tensor)
+            tensor.data = torch.empty(0, dtype=tensor.dtype, device=tensor.device)
+
+        gc.collect()
+        accelerator.empty_cache()
+
+        # copy tensors (now flattened and contiguous) back to GPU
+        device_buffer = cpu_buffer.to(orig_device)
 
     # restore device tensors
     for tensor, offset, tensor_numel in tensor_infos:
