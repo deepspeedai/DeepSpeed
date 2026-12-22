@@ -32,6 +32,9 @@ from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Any, Mapping, Sequence
 
+PYTORCH_CUDA_130_INDEX_URL = "https://download.pytorch.org/whl/cu130"
+PYTORCH_CUDA_128_INDEX_URL = "https://download.pytorch.org/whl/cu128"
+PYTORCH_CUDA_130_INDEX_URL = "https://download.pytorch.org/whl/cu130"
 DEFAULT_MODAL_TORCH_PRESET = "2.10.0-cuda12.8"
 DEFAULT_MODAL_TRANSFORMERS_SOURCE = "git"
 MODAL_TORCH_PRESETS = {
@@ -41,6 +44,7 @@ MODAL_TORCH_PRESETS = {
         "torchvision_package": "torchvision==0.22.1",
         "torch_test_version": "2.7",
         "cuda_test_version": "12.8",
+        "index_url": PYTORCH_CUDA_128_INDEX_URL,
     },
     "2.8.0-cuda12.8": {
         "image": "pytorch/pytorch:2.8.0-cuda12.8-cudnn9-devel",
@@ -48,6 +52,7 @@ MODAL_TORCH_PRESETS = {
         "torchvision_package": "torchvision==0.23.0",
         "torch_test_version": "2.8",
         "cuda_test_version": "12.8",
+        "index_url": PYTORCH_CUDA_128_INDEX_URL,
     },
     "2.9.1-cuda12.8": {
         "image": "pytorch/pytorch:2.9.1-cuda12.8-cudnn9-devel",
@@ -55,6 +60,7 @@ MODAL_TORCH_PRESETS = {
         "torchvision_package": "torchvision==0.24.1",
         "torch_test_version": "2.9",
         "cuda_test_version": "12.8",
+        "index_url": PYTORCH_CUDA_128_INDEX_URL,
     },
     "2.10.0-cuda12.8": {
         "image": "pytorch/pytorch:2.10.0-cuda12.8-cudnn9-devel",
@@ -62,6 +68,23 @@ MODAL_TORCH_PRESETS = {
         "torchvision_package": "torchvision==0.25.0",
         "torch_test_version": "2.10",
         "cuda_test_version": "12.8",
+        "index_url": PYTORCH_CUDA_128_INDEX_URL,
+    },
+    "2.10.0-cuda13.0": {
+        "image": "pytorch/pytorch:2.10.0-cuda13.0-cudnn9-devel",
+        "torch_package": "torch==2.10.0",
+        "torchvision_package": "torchvision==0.25.0",
+        "torch_test_version": "2.10",
+        "cuda_test_version": "13.0",
+        "index_url": PYTORCH_CUDA_130_INDEX_URL,
+    },
+    "2.10.0-cuda13.0": {
+        "image": "pytorch/pytorch:2.10.0-cuda13.0-cudnn9-devel",
+        "torch_package": "torch==2.10.0",
+        "torchvision_package": "torchvision==0.25.0",
+        "torch_test_version": "2.10",
+        "cuda_test_version": "13.0",
+        "index_url": PYTORCH_CUDA_130_INDEX_URL,
     },
     "2.11.0-cuda12.8": {
         "image": "pytorch/pytorch:2.11.0-cuda12.8-cudnn9-devel",
@@ -69,9 +92,9 @@ MODAL_TORCH_PRESETS = {
         "torchvision_package": "torchvision==0.26.0",
         "torch_test_version": "2.11",
         "cuda_test_version": "12.8",
+        "index_url": PYTORCH_CUDA_128_INDEX_URL,
     },
 }
-PYTORCH_CUDA_128_INDEX_URL = "https://download.pytorch.org/whl/cu128"
 APP_NAME = "deepspeedai-torch-latest-ci"
 SANDBOX_TIMEOUT_SECONDS = 7200
 SANDBOX_ACQUIRE_TIMEOUT_SECONDS = 600
@@ -597,7 +620,7 @@ def _build_sandbox_image(modal_module: Any, preset: dict[str, str], inputs: Cont
         f"-r {requirements_url}/requirements-dev.txt -r {requirements_url}/requirements-deepcompile.txt")
     return image.pip_install(preset["torch_package"],
                              preset["torchvision_package"],
-                             index_url=PYTORCH_CUDA_128_INDEX_URL)
+                             index_url=preset["index_url"])
 
 
 def build_sandbox_kwargs(image: Any, *, timeout_seconds: int = SANDBOX_TIMEOUT_SECONDS) -> dict[str, Any]:
@@ -683,7 +706,7 @@ def build_remote_commands(inputs: ControllerInputs) -> tuple[RemoteCommand, ...]
                 preset["torch_package"],
                 preset["torchvision_package"],
                 "--index-url",
-                PYTORCH_CUDA_128_INDEX_URL,
+                preset["index_url"],
             ),
             REMOTE_REPOSITORY,
         ),
