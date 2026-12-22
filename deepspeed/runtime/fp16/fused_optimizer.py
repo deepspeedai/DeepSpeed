@@ -8,7 +8,8 @@ This file is adapted from FP16_Optimizer in NVIDIA/apex
 """
 
 import torch
-from torch._utils import _flatten_dense_tensors, _unflatten_dense_tensors
+from torch._utils import _unflatten_dense_tensors
+from deepspeed.runtime.utils import flatten_dense_tensors as _flatten_dense_tensors, set_tensor_data
 from deepspeed.runtime.base_optimizer import DeepSpeedOptimizer
 from deepspeed.runtime.utils import (CheckOverflow, get_flattened_grad_norm, get_global_norm, get_norm_with_moe_layers,
                                      get_weight_norm, is_invalid_grad_norm, is_model_parallel_parameter,
@@ -95,7 +96,7 @@ class FP16_Optimizer(DeepSpeedOptimizer):
             # set model fp16 weight to slices of flattened buffer
             updated_params = _unflatten_dense_tensors(self.fp16_groups_flat[i], self.fp16_groups[i])
             for p, q in zip(self.fp16_groups[i], updated_params):
-                p.data = q.data
+                set_tensor_data(p, q)
             # init master weight, flattened
             self.fp32_groups_flat.append(self.fp16_groups_flat[i].clone().float().detach())
             # modify optimizer of have flat master weight
@@ -199,7 +200,7 @@ class FP16_Optimizer(DeepSpeedOptimizer):
         for i in range(len(norm_groups)):
             updated_params = _unflatten_dense_tensors(self.fp16_groups_flat[i], self.fp16_groups[i])
             for p, q in zip(self.fp16_groups[i], updated_params):
-                p.data = q.data
+                set_tensor_data(p, q)
         return self.overflow
 
     def set_lr(self, lr):

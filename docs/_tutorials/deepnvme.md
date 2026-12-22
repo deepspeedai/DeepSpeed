@@ -284,6 +284,15 @@ options:
   --verbose             Print debugging information.
 ```
 
+#### Tuning checkpoint writes
+`FastFileWriter.save` writes a checkpoint in the `torch.save` zip format, so every tensor record needs a CRC-32 checksum, and the tensor bytes pass through a page-locked buffer on the way to the drive. Besides the handle settings above, a save is shaped by three things:
+
+* **Checksum.** DeepNVMe computes the CRC-32 together with the copy into the page-locked buffer, with the PCLMULQDQ instruction on x86-64 CPUs that have it (`pclmul` and `sse4.1`). This takes about a third of the CPU time of `zlib.crc32`, which the writer falls back to on other CPUs or with a DeepNVMe build that predates it. The bytes written are the same either way. `AsyncIOBuilder().load().has_fast_crc32()` tells whether the fast path is available.
+* **Threads.** The pieces of the next window are copied and checksummed by `num_threads` threads of `FastFileWriter` (default: the smaller of 8 and the number of CPUs) while the previous window is written, so a save runs at the slower of the two. Eight threads were enough to keep up with eight striped NVMe drives writing about 30 GiB/s. The handle's `intra_op_parallelism` must keep up as well: in our checkpoint micro-benchmarks, raising it from 1 to 4 and the page-locked buffer from 64 MiB to 256 MiB raised the write throughput of 16 GiB of host tensors from about 19 to about 28 GiB/s.
+* **Alignment.** DeepNVMe gives each of its threads an equal share of a write. On XFS, a share that does not start on a filesystem block is a read-modify-write that the file system serializes, which cut the write speed from about 30 to 5 GiB/s in our tests. The writer therefore rounds its windows (half of the page-locked buffer with double buffering) down to a multiple of one filesystem block (at most 64 KiB) per thread, so a buffer whose size is a power of two, such as 256 MiB, loses nothing.
+
+The throughput of the drives themselves can differ a lot between machines of the same type and over time, so compare settings in one run, with a tool such as `fio` as a reference.
+
 ### DeepNVMe APIs
 For convenience, we provide listing and brief descriptions of the DeepNVMe APIs.
 

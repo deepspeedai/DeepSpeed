@@ -296,6 +296,15 @@ class CUDA_Accelerator(DeepSpeedAccelerator):
             return False
         return major < 9
 
+    def get_training_quantization_config(self, format_name):
+        if format_name != "fp8":
+            return None
+        if torch.version.hip is not None or torch.cuda.get_device_capability() < (9, 0):
+            raise RuntimeError("TorchAO FP8 training requires an NVIDIA GPU with compute capability 9.0 or newer")
+        from torchao.prototype.moe_training.config import Float8TrainingOpConfig
+
+        return Float8TrainingOpConfig
+
     def supported_subchannel_quantization_formats(self):
         # The Triton kernels need FP8 tensor cores (sm89+) for FP8 and integer tensor cores (sm80+) for INT8.
         from deepspeed.ops.triton_ops import is_triton_available
@@ -381,13 +390,10 @@ class CUDA_Accelerator(DeepSpeedAccelerator):
         torch.cuda.check_error(result)
 
     def op_builder_dir(self):
-        try:
-            # is op_builder from deepspeed or a 3p version? this should only succeed if it's deepspeed
-            # if successful this also means we're doing a local install and not JIT compile path
-            from op_builder import __deepspeed__  # noqa: F401 # type: ignore
-            return "op_builder"
-        except ImportError:
+        # Use deepspeed.ops.op_builder at runtime to avoid split caches; setup.py uses top-level op_builder.
+        if __name__.startswith("deepspeed."):
             return "deepspeed.ops.op_builder"
+        return "op_builder"
 
     # dict that holds class name <--> class type mapping i.e.
     # 'FusedAdamBuilder': <class 'op_builder.fused_adam.FusedAdamBuilder'>
