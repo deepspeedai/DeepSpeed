@@ -110,7 +110,8 @@ class _ReadBatch:
 
     ``add`` raises for a range that is not within the file, so every error but a failed read raises before anything is
     read. A batch is read once: ``add`` and ``read`` raise after ``read``, even if it failed. The storages must be left
-    alone until ``read`` returns. ``read`` raises for every failed DeepNVMe read, after waiting for the reads and copies
+    alone until ``read`` returns, and the file must not be replaced or modified until then: it is opened by name for
+    every read. ``read`` raises for every failed DeepNVMe read, after waiting for the reads and copies
     already queued."""
 
     def __init__(self, reader, path):
@@ -153,7 +154,10 @@ class FastFileReader:
     never shrink; ``batch`` reads through ``window_bytes`` of page-locked memory (pinned by the accelerator runtime),
     allocated by the first read and never grown: two windows of half of it with ``double_buffer`` (reads overlap
     copies), one window otherwise (reads and copies take turns). Windows are rounded down to ``4096 * par`` bytes.
-    Host storages of ``direct_min_bytes`` or more are read without the windows (see ``_ReadBatch``)."""
+    Host storages of ``direct_min_bytes`` or more are read without the windows (see ``_ReadBatch``).
+
+    Reads are O_DIRECT into private memory, as with DeepNVMe's page-locked buffers, so the process must not ``fork()``
+    while a read is in flight (``open(2)``, NOTES)."""
 
     def __init__(self,
                  par=4,
@@ -202,8 +206,8 @@ class FastFileReader:
     def _ensure_lbuf(self):
         """One allocation for the windows of a batch, each page-aligned so that DeepNVMe reads into it directly. Pinned by the
         accelerator (torch or DeepSpeed native pinning), so that copies to a device are asynchronous, when the
-        accelerator pins host memory (the CPU accelerator's ``pin_empty`` is ordinary memory); locked by DeepNVMe
-        otherwise."""
+        accelerator pins host memory; locked by DeepNVMe when it does not. With the CPU accelerator every copy is
+        host to host, so the windows are an anonymous mapping, which locks no memory (``ulimit -l``)."""
         if self.lbuf is not None:
             return
         nbytes, base = self.lwin * self.lcount, None
@@ -214,6 +218,12 @@ class FastFileReader:
                 if pinned.data_ptr() % BLOCK:  # pinned allocations need not be page-aligned
                     pinned = accelerator.pin_empty(nbytes + BLOCK, dtype=torch.uint8)
                 base = pinned.narrow(0, -pinned.data_ptr() % BLOCK, nbytes)
+        else:
+            mapping = mmap.mmap(-1,
+                                nbytes,
+                                flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS,
+                                prot=mmap.PROT_READ | mmap.PROT_WRITE)
+            base = torch.frombuffer(mapping, dtype=torch.uint8)
         if base is None:
             base = self.llocked = self._alloc(nbytes)
         self.lbuf = [base.narrow(0, k * self.lwin, self.lwin) for k in range(self.lcount)]
@@ -377,10 +387,10 @@ class FastFileReader:
 
         def drain(h):
             if queued[h]:
+                submitted, queued[h] = queued[h], 0  # wait() completes them all, also when it raises
                 t = time.monotonic()
-                _wait(self.dhandles[h], queued[h])
+                _wait(self.dhandles[h], submitted)
                 self.stat["read"] += time.monotonic() - t
-                queued[h] = 0
 
         def submit(buf, a):
             h = batch % 2
@@ -436,6 +446,9 @@ class FastFileReader:
             a = 0
             while a < nbytes:
                 pos = off + a
+                if cur and pos < start:  # an overlapping range: _submit would merge it with reads past the window
+                    windows.append(cur)
+                    cur, used = [], 0
                 join = cur and pos <= end + _GAP
                 before = used + _round_up(end - start, unit) if cur and not join else used
                 first = start if join else pos // BLOCK * BLOCK
@@ -463,6 +476,8 @@ class FastFileReader:
         self._ensure_lbuf()
         bufs, nps, count = self.lbuf, self.lnp, self.lcount
 
+        used_streams = {}  # every stream a device copy was queued on
+
         def copy(w, place, slot):
             """Host copies complete here, one at a time: each is already spread over torch's intra-op threads, and
             concurrent copies were slower on an H200 node. Returns events for the asynchronous device copies."""
@@ -472,8 +487,9 @@ class FastFileReader:
                 if dst.device.type == "cpu":
                     dst[a:a + n].copy_(src)
                 else:
+                    s = get_accelerator().current_stream(dst.device.index)
+                    streams[dst.device] = used_streams[dst.device] = s
                     dst[a:a + n].copy_(src, non_blocking=True)
-                    streams[dst.device] = get_accelerator().current_stream(dst.device.index)
             return [s.record_event() for s in streams.values()]
 
         def release(events):
@@ -521,6 +537,11 @@ class FastFileReader:
             for p in pending:  # copies already queued read the buffers and write the destinations
                 try:
                     release(p)
+                except Exception:
+                    pass
+            for s in used_streams.values():  # including those of a window that raised before its events were recorded
+                try:
+                    s.synchronize()
                 except Exception:
                     pass
             raise

@@ -6,7 +6,6 @@
 
 import os
 import sys
-import zipfile
 
 import torch
 from deepspeed.utils.torch import required_torch_version
@@ -36,12 +35,15 @@ def _check_loadable(path):
     path = os.fsdecode(path)
     if not required_torch_version(min_version=2.9):
         raise RuntimeError(f"FastTorchReader.load needs torch 2.9 or later, not {torch.__version__}")
-    try:
-        with zipfile.ZipFile(path) as z:
-            names = [n for n in z.namelist() if n.endswith("/byteorder") and n.count("/") == 1]
-            order = z.read(names[0]).decode() if names else None
-    except zipfile.BadZipFile as e:
-        raise ValueError(f"{path} is not in the zipfile format (the legacy torch.save format is not supported)") from e
+    if torch.sparse.check_sparse_tensor_invariants.is_enabled():
+        raise NotImplementedError("FastTorchReader.load cannot check sparse tensor invariants: torch checks them "
+                                  "before the tensor bytes are read")
+    # torch's zip reader, as in torch.load: zipfile rejects a checkpoint saved without CRCs
+    with open(path, "rb") as f:
+        if not torch.serialization._is_zipfile(f):
+            raise ValueError(f"{path} is not in the zipfile format (the legacy torch.save format is not supported)")
+        zf = torch._C.PyTorchFileReader(f)
+        order = zf.get_record("byteorder").decode() if zf.has_record("byteorder") else None
     if order is None:  # the byte order torch assumes for a checkpoint without a byteorder record
         default = torch.serialization.get_default_load_endianness()
         if default != torch.serialization.LoadEndianness.NATIVE:
@@ -69,8 +71,9 @@ class FastTorchReader:
               ``4096 * par`` bytes.
             - ``block_size`` (int, default 1 MiB): the size of each I/O request.
             - ``queue_depth`` (int, default 128): the requests in flight per handle.
-            - ``window_bytes`` (int, default 512 MiB): the page-locked memory that the reads of storages not read
-              directly (those on an accelerator, and small host ones) go through. It is allocated by the first
+            - ``window_bytes`` (int, default 512 MiB): the page-locked memory (ordinary memory with the CPU
+              accelerator) that the reads of storages not read directly (those on an accelerator, and small host ones)
+              go through. It is allocated by the first
               ``load`` and never grown, and rounded down to whole windows of a multiple of ``4096 * par`` bytes. It
               must hold two such windows of at least ``2 * 4096 * par`` bytes (one with ``double_buffer=False``), or
               the constructor raises ``ValueError``.
@@ -116,7 +119,9 @@ class FastTorchReader:
             RuntimeError: torch is older than 2.9, or a storage is not a mapping of the file, or a DeepNVMe read
                 failed.
             ValueError: ``path`` is a legacy-format (not zipfile) checkpoint.
-            NotImplementedError: the checkpoint's byte order is not this machine's.
+            NotImplementedError: the checkpoint's byte order is not this machine's, or sparse tensor invariant
+                checking is on (``torch.sparse.check_sparse_tensor_invariants``): torch would check sparse tensors
+                before their bytes are read.
             OSError: the file system of ``path`` does not support O_DIRECT.
 
             All of these except a failed read are raised before anything is read, and there is no fallback to
@@ -130,7 +135,8 @@ class FastTorchReader:
         same size on the destination device and records where in the file the data is. After ``torch.load`` returns,
         the bytes are read (see ``FastFileReader.batch``) and every copy to a destination has completed. Tensor data
         is therefore not valid while unpickling: with ``weights_only=False``, a ``__setstate__`` that reads tensor
-        values sees uninitialized memory."""
+        values sees uninitialized memory. As with ``torch.load(path, mmap=True)``, which also opens the file by name
+        more than once, the file must not be replaced or modified while it loads."""
         device = _load_device(map_location)
         path = _check_loadable(path)
         kwargs = dict(pickle_load_args, weights_only=weights_only)

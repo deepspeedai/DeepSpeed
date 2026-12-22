@@ -9,6 +9,7 @@ import io
 import os
 import pathlib
 import pickle
+import resource
 import sys
 import zipfile
 
@@ -20,6 +21,10 @@ from deepspeed.accelerator import get_accelerator
 from deepspeed.io import FastFileReader, FastTorchReader
 from deepspeed.io import fast_file_reader, fast_torch_reader
 from deepspeed.ops.op_builder import AsyncIOBuilder
+from deepspeed.utils.torch import required_torch_version
+
+_HAVE_LOAD = required_torch_version(min_version=2.9)
+needs_load = pytest.mark.skipif(not _HAVE_LOAD, reason="FastTorchReader.load needs torch 2.9")
 
 
 def _require_aio():
@@ -38,6 +43,8 @@ class _Reader:
         object.__setattr__(self, "torch", FastTorchReader(reader=self.file))
 
     def load(self, *args, **kwargs):
+        if not _HAVE_LOAD:
+            pytest.skip("FastTorchReader.load needs torch 2.9")
         return self.torch.load(*args, **kwargs)
 
     def __getattr__(self, name):
@@ -269,6 +276,15 @@ def test_ranges_close_together_and_far_apart_fit_tiny_windows(make_reader, tmp_p
     assert len(sizes) > 1 and max(sizes) <= reader.lwin
 
 
+def test_overlapping_ranges_fit_tiny_windows(make_reader, tmp_path, monkeypatch):
+    """``load`` never asks for overlapping ranges, but ``batch`` takes ranges of any file."""
+    reader = make_reader(2 * 4 * 16384)
+    sizes = _buffer_sizes(reader, monkeypatch)
+    path, data = _raw(tmp_path, 1 << 20)
+    _fill(reader, path, data, [(0, 200_000), (1000, 100), (150_000, 70_000)])
+    assert max(sizes) <= reader.lwin
+
+
 @pytest.mark.parametrize("nbytes", [70_001, 4096 * 4 - 3, 5])
 def test_an_unaligned_range_that_ends_at_the_end_of_the_file(make_reader, tmp_path, nbytes):
     reader = make_reader(2 * 4 * 16384)
@@ -369,6 +385,32 @@ def test_a_failed_direct_read_raises_and_the_reader_still_works(make_reader, tmp
     _same(torch.load(path), reader.load(path))
 
 
+def test_a_direct_read_that_fails_on_completion_raises_and_the_reader_still_works(make_reader, tmp_path):
+    reader = make_reader(direct_min_bytes=1)
+    path = _save(tmp_path, _object())
+    _same(torch.load(path), reader.load(path))
+
+    class FailingWait:
+        """Completes the reads, then raises: what a handle's ``wait`` does when a read failed."""
+
+        def __init__(self, handle):
+            self.handle = handle
+
+        def async_pread(self, *args):
+            return self.handle.async_pread(*args)
+
+        def wait(self):
+            self.handle.wait()
+            raise RuntimeError("injected failed read")
+
+    real = reader.dhandles
+    reader.dhandles = [FailingWait(h) for h in real]
+    with pytest.raises(RuntimeError, match="injected failed read"):
+        reader.load(path)
+    reader.dhandles = real
+    _same(torch.load(path), reader.load(path))
+
+
 def test_a_direct_read_of_a_large_tensor_in_many_batches(make_reader, tmp_path, monkeypatch):
     monkeypatch.setattr(fast_file_reader, "_DIRECT_BATCH_OPS", 2)
     reader = make_reader(direct_min_bytes=1)
@@ -394,9 +436,13 @@ def _thp_eligible(address):
 
 def test_large_host_tensors_are_loaded_into_huge_page_memory(make_reader, tmp_path):
     """First-touch faults of 4 KiB pages limit host loads, so the destinations must be eligible for huge pages."""
-    with open("/sys/kernel/mm/transparent_hugepage/enabled") as f:
-        if "[never]" in f.read():
-            pytest.skip("transparent huge pages are disabled")
+    try:
+        with open("/sys/kernel/mm/transparent_hugepage/enabled") as f:
+            enabled = f.read()
+    except FileNotFoundError:
+        pytest.skip("the kernel has no transparent huge pages")
+    if "[never]" in enabled:
+        pytest.skip("transparent huge pages are disabled")
     reader = make_reader()
     path = _save(tmp_path, {"x": torch.randn(16 << 20)})
     x = reader.load(path)["x"]
@@ -436,6 +482,51 @@ def test_a_state_dict_is_loaded_with_weights_only(reader, tmp_path):
     model = torch.nn.Sequential(torch.nn.Linear(32, 32), torch.nn.LayerNorm(32))
     path = _save(tmp_path, model.state_dict(), "sd.pt")
     _same(model.state_dict(), reader.load(path, map_location="cpu"))
+
+
+def test_a_checkpoint_saved_without_crcs_loads(reader, tmp_path):
+    previous = torch.serialization.get_crc32_options()
+    torch.serialization.set_crc32_options(False)
+    try:
+        path = _save(tmp_path, _object())
+    finally:
+        torch.serialization.set_crc32_options(previous)
+    _same(torch.load(path), reader.load(path))
+    assert reader.stat["bytes"] > 0
+
+
+def _sparse():
+    dense = torch.randn(64, 64) * (torch.rand(64, 64) > 0.9)
+    return {"sparse": dense.to_sparse(), "csr": dense.to_sparse_csr(), "dense": dense}
+
+
+@pytest.mark.parametrize("direct_min_bytes", [1, fast_file_reader.DIRECT_MIN_BYTES])
+def test_sparse_tensors_load(make_reader, tmp_path, direct_min_bytes):
+    reader = make_reader(direct_min_bytes=direct_min_bytes)
+    obj = _sparse()
+    got = reader.load(_save(tmp_path, obj))
+    for k, v in obj.items():
+        assert got[k].layout == v.layout and torch.equal(got[k].to_dense(), v.to_dense())
+
+
+def test_sparse_invariant_checking_raises(reader, tmp_path):
+    """torch would check the sparse tensors before their bytes are read."""
+    path = _save(tmp_path, _sparse())
+    with torch.sparse.check_sparse_tensor_invariants():
+        _raises_early(reader, "sparse", NotImplementedError, path)
+
+
+@pytest.mark.skipif(get_accelerator().device_name() != "cpu", reason="an accelerator pins the windows")
+def test_the_cpu_accelerator_locks_no_memory(make_reader, tmp_path):
+    reader = make_reader(fast_file_reader.WINDOW_BYTES)
+    path = _save(tmp_path, _object())
+    soft, hard = resource.getrlimit(resource.RLIMIT_MEMLOCK)
+    resource.setrlimit(resource.RLIMIT_MEMLOCK, (0, hard))
+    try:
+        _same(torch.load(path), reader.load(path))
+    finally:
+        resource.setrlimit(resource.RLIMIT_MEMLOCK, (soft, hard))
+    assert reader.llocked is None and reader.stat["bytes"] > 0
 
 
 def test_meta_tensors_are_not_read(reader, tmp_path):
@@ -516,7 +607,9 @@ def test_a_file_system_without_o_direct_raises(reader, tmp_path, monkeypatch):
 def test_torch_older_than_2_9_raises(reader, tmp_path, monkeypatch):
     path = _save(tmp_path, _object())
     monkeypatch.setattr(fast_torch_reader, "required_torch_version", lambda **kwargs: False)
-    _raises_early(reader, "torch 2.9", RuntimeError, path)
+    with pytest.raises(RuntimeError, match="torch 2.9"):
+        reader.torch.load(path)  # not reader.load, which skips on older torch
+    assert reader.stat["bytes"] == 0
 
 
 def test_a_storage_that_is_not_a_mapping_of_the_file_raises(reader, tmp_path, monkeypatch):
@@ -656,6 +749,7 @@ def _api_object(tmp_path):
     return path, obj
 
 
+@needs_load
 def test_a_path_object_loads(tmp_path):
     """``load`` takes an ``os.PathLike`` as ``torch.load`` does, and DeepNVMe gets its name."""
     _require_aio()
@@ -664,6 +758,7 @@ def test_a_path_object_loads(tmp_path):
         _same(torch.load(path), reader.load(path))
 
 
+@needs_load
 def test_an_owned_reader_is_closed_and_a_shared_one_is_not(tmp_path, monkeypatch):
     _require_aio()
     path, obj = _api_object(tmp_path)
