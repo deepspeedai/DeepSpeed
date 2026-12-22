@@ -32,7 +32,8 @@ cpu_op_desc_t::cpu_op_desc_t(
     // such I/O, or the data would be read into a temporary copy.
     const auto is_locked_cpu_buffer =
         _buffer.is_cpu() && (_buffer.is_pinned() || _pinned_tensor_mgr->is_managed(_buffer));
-    _use_bounce_buffer = !(_buffer.is_cpu() && _buffer.is_contiguous() &&
+    _use_bounce_buffer = !(_buffer.is_cpu() && _buffer.is_contiguous() && !_buffer.is_conj() &&
+                           !_buffer.is_neg() &&
                            reinterpret_cast<uintptr_t>(_buffer.data_ptr()) %
                                    get_io_memory_alignment(fd, is_locked_cpu_buffer) ==
                                0);
