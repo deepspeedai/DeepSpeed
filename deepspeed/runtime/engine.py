@@ -3156,7 +3156,7 @@ class DeepSpeedEngine(Module):
         if self.module.training and self.random_ltd_enabled():
             self.random_ltd_scheduler.update_seq(self.global_steps)
 
-        if self.training_dataloader is None:
+        if self.training_dataloader is None and self.module.training:
             self.tput_timer.start()
 
         self._start_timers(self.engine_timers.forward_timers)

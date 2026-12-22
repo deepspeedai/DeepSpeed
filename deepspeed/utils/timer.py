@@ -223,6 +223,7 @@ class ThroughputTimer:
         self.epoch_count = 0
         self.micro_step_count = 0
         self.global_step_count = 0
+        self._last_timed_step = start_step
         self.total_elapsed_time = 0
         self.step_elapsed_time = 0
         self.steps_per_output = steps_per_output
@@ -257,9 +258,9 @@ class ThroughputTimer:
             return
         self._init_timer()
         self.started = True
-        if self.global_step_count >= self.start_step:
-            if self.config.synchronized:
-                self._synchronize()
+        # Without periodic reports, keep host timings for callers of avg_samples_per_sec().
+        # Otherwise the first micro-batch after warm-up or a report starts the whole window.
+        if self.global_step_count >= self.start_step and (self.steps_per_output is None or self.start_time == 0):
             self.start_time = time.time()
 
     def _is_report_boundary(self):
@@ -276,7 +277,10 @@ class ThroughputTimer:
             self.global_step_count += 1
 
         if self.start_time > 0:
-            if self.config.synchronized:
+            boundary = global_step and self._is_report_boundary()
+            if self.steps_per_output is not None and not boundary:
+                return
+            if boundary and report_speed and self.config.synchronized:
                 self._synchronize()
             self.end_time = time.time()
             duration = self.end_time - self.start_time
@@ -284,7 +288,12 @@ class ThroughputTimer:
             self.step_elapsed_time += duration
 
             if global_step:
-                if report_speed and self._is_report_boundary():
+                # The first window can be shorter than steps_per_output because of warm-up.
+                window_steps = self.global_step_count - self._last_timed_step
+                self._last_timed_step = self.global_step_count
+                if boundary:
+                    self.start_time = 0
+                if report_speed and boundary:
                     self.logging(
                         "epoch={}/micro_step={}/global_step={}, RunningAvgSamplesPerSec={}, CurrSamplesPerSec={}, "
                         "MemAllocated={}GB, MaxMemAllocated={}GB".format(
@@ -292,7 +301,7 @@ class ThroughputTimer:
                             self.micro_step_count,
                             self.global_step_count,
                             self.avg_samples_per_sec(),
-                            self.batch_size / (self.step_elapsed_time + TIME_EPSILON),
+                            self.batch_size * window_steps / (self.step_elapsed_time + TIME_EPSILON),
                             round(get_accelerator().memory_allocated() / 1024**3, 2),
                             round(get_accelerator().max_memory_allocated() / 1024**3, 2),
                         ))
@@ -310,8 +319,8 @@ class ThroughputTimer:
                 self.step_elapsed_time = 0
 
     def avg_samples_per_sec(self):
-        if self.global_step_count > 0:
-            total_step_offset = self.global_step_count - self.start_step
+        if self._last_timed_step > self.start_step:
+            total_step_offset = self._last_timed_step - self.start_step
             avg_time_per_step = self.total_elapsed_time / total_step_offset
             # training samples per second
             return self.batch_size / avg_time_per_step

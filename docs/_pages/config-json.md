@@ -1447,7 +1447,9 @@ Per-GEMM settings:
 
 | Description                                                                                                                                                                                                                             | Default |
 | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- |
-| Print progress report every N training steps. The report includes the number of training steps, number of skipped optimizer updates (likely due to overflows in mixed-precision training), current learning rate, and current momentum. | `10`    |
+| Print a progress report every N optimizer steps, including the step count, skipped updates, learning rate, and momentum. When unset, DeepSpeed does not print periodic reports. | `None` |
+
+The throughput timer is enabled by default. Without `steps_per_print`, it tracks host time without synchronizing the device. When reporting, `CurrSamplesPerSec` covers the whole reporting window and `RunningAvgSamplesPerSec` covers all completed windows. Both exclude the first two optimizer steps. The reporting rank waits for device work once per report, not on each micro-batch. Set `timers.throughput.synchronized` to `false` for host-only timing or `timers.throughput.enabled` to `false` to disable the timer.
 
 <i>**wall_clock_breakdown**</i>: [boolean]
 

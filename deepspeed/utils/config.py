@@ -39,8 +39,6 @@ class DeepSpeedThroughputTimerConfig(DeepSpeedConfigModel):
     """ Turn on/off throughput timers """
 
     synchronized: bool = True
-    """ Whether to synchronize a device when measuring the time.
-        Synchronizing a device is required to produce the most accurate timer measurements.
-        However, this comes at the expense of performance degradation. The CPU timer provides
-        sufficient accuracy in many cases.
+    """ Wait for device work to complete when reporting throughput. Without
+        periodic reports (``steps_per_print`` unset), the timer uses host time only.
       """
