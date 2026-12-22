@@ -34,8 +34,9 @@ for every micro-batch; the caller makes the one ``engine.step`` call, as with
 
 Supported: Hugging Face causal LMs whose decoder layers' ``mlp`` are AutoEP layers on ``comm_backend="deepep"`` (DeepEP
 v2) with ``autoep_size > 1``, ZeRO stages 0-2. Not supported, and rejected at construction: ZeRO-3, shared experts,
-the router auxiliary loss, AutoEP+AutoTP folding, tied embeddings, attention dropout, and the layer options
-``overlap_weight_grad`` and ``skip_recompute_combine`` (this schedule replaces both).
+the router auxiliary loss, AutoEP+AutoTP folding, tied embeddings, attention dropout, the layer options
+``overlap_weight_grad`` and ``skip_recompute_combine`` (this schedule replaces both), and ``deferred_dw_flush_period > 1``
+and ``row_weighting_impl="activation"`` (this schedule runs the experts without them).
 """
 
 from __future__ import annotations
@@ -195,6 +196,11 @@ class MicroBatchOverlap:
                 # Both act inside the layer's own forward, which this schedule does not call.
                 raise ValueError("MicroBatchOverlap replaces overlap_weight_grad and skip_recompute_combine; leave "
                                  "both unset in the expert_parallel config.")
+            if moe.dw_staging is not None or moe.row_weighting_impl == "activation":
+                # Both change how the layer's own route runs the experts; _run_experts below runs them without either.
+                raise ValueError('MicroBatchOverlap does not yet support deferred_dw_flush_period > 1 or '
+                                 'row_weighting_impl="activation"; leave deferred_dw_flush_period unset and use '
+                                 'row_weighting_impl "eager" or "fused".')
         if os.environ.get("EP_AVOID_RECORD_STREAM") != "1":
             # DeepEP reads this on every asynchronous call. Unset, it marks every tensor of an in-flight transfer as in
             # use by both streams, so the allocator cannot reuse those blocks until each stream's later work has run;

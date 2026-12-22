@@ -1084,9 +1084,12 @@ class TestMicroBatchOverlap(DistributedTest):
             else:
                 assert actual.norm() == 0, f"{name} has a gradient only with the micro-batch overlap"
 
-    def test_rejects_options_it_would_bypass(self):
+    @pytest.mark.parametrize("option, value", [("overlap_weight_grad", True), ("deferred_dw_flush_period", 2),
+                                               ("row_weighting_impl", "activation")])
+    def test_rejects_options_it_would_bypass(self, option, value):
         """overlap_weight_grad and skip_recompute_combine act inside the layer's own forward, which the schedule does
-        not call; accepting them would silently drop what they promise."""
+        not call, and deferred_dw_flush_period and row_weighting_impl="activation" change how that forward runs the
+        experts; accepting them would silently drop what they promise."""
         skip_unless_h100_tests_enabled("needs H100s and a DeepEP build")
         transformers = pytest.importorskip("transformers")
         from deepspeed.module_inject.auto_ep_microbatch_overlap import MicroBatchOverlap
@@ -1127,7 +1130,7 @@ class TestMicroBatchOverlap(DistributedTest):
                 "gate_up_impl": "fused",
                 "use_grouped_mm": True,
                 "disable_triton_grouped_mm": True,
-                "overlap_weight_grad": True,
+                option: value,
             },
         }
         engine, _, _, _ = deepspeed.initialize(model=model, model_parameters=model.parameters(), config=config)
@@ -1139,4 +1142,4 @@ class TestMicroBatchOverlap(DistributedTest):
             error = str(raised)
         finally:
             destroy_exchanges(engine.module)
-        assert error is not None and "overlap_weight_grad" in error, error
+        assert error is not None and option in error, error

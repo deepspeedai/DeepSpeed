@@ -745,9 +745,11 @@ ignored, for: models that are not Hugging Face causal LMs with
 ``model.model.layers``; layers whose ``mlp`` is not an AutoEP layer on
 ``comm_backend="deepep"`` with ``autoep_size > 1``; ZeRO stage 3; shared
 experts, router logits (the auxiliary loss) and AutoEP+AutoTP folding; tied
-embeddings; attention dropout; and the layer options ``overlap_weight_grad`` and
+embeddings; attention dropout; the layer options ``overlap_weight_grad`` and
 ``skip_recompute_combine``, which act inside the layer's own forward that this
-schedule does not call.
+schedule does not call; and ``deferred_dw_flush_period > 1`` and
+``row_weighting_impl="activation"``, which change how that forward runs the
+experts.
 
 **Python cyclic GC (experimental):**
 
