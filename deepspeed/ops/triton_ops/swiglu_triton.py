@@ -466,7 +466,7 @@ def swiglu_backward(grad_out: torch.Tensor, gate: torch.Tensor, up: torch.Tensor
 
 def swiglu_packed_backward(grad_out: torch.Tensor, gate_up: torch.Tensor) -> torch.Tensor:
     """The gradient of :func:`swiglu_packed` with respect to ``gate_up``, as its own backward computes it."""
-    if not _TRITON_AVAILABLE:
+    if not (_TRITON_AVAILABLE and gate_up.device.type == "cuda"):
         with torch.enable_grad():
             gate_up = gate_up.detach().requires_grad_(True)
             gate, up = gate_up.chunk(2, dim=-1)
@@ -485,12 +485,12 @@ def swiglu_packed(gate_up: torch.Tensor) -> torch.Tensor:
 
     The Triton path supports first-order gradients only and raises for ``create_graph=True``.
     Forward and backward use the input device's current stream and restore the caller's current device.
-    Falls back to the eager PyTorch expression when Triton is unavailable.
+    Uses eager PyTorch for non-CUDA inputs or when Triton is unavailable.
     """
     if gate_up.dim() == 0 or gate_up.shape[-1] % 2:
         raise ValueError(f"swiglu_packed expects an even last dimension, got shape {tuple(gate_up.shape)}")
 
-    if not _TRITON_AVAILABLE:
+    if not (_TRITON_AVAILABLE and gate_up.device.type == "cuda"):
         gate, up = gate_up.chunk(2, dim=-1)
         return _swiglu_eager(gate, up)
 
@@ -724,11 +724,11 @@ def swiglu_clamped_packed(gate_up: torch.Tensor,
     of one gate+up GEMM, read in place as :func:`swiglu_packed` does.
 
     The Triton path supports first-order gradients only and raises for ``create_graph=True``. Falls back to the
-    eager expression on the two halves when Triton is unavailable or the tensor is on the CPU.
+    eager expression on the two halves for non-CUDA inputs or when Triton is unavailable.
     """
     if gate_up.dim() == 0 or gate_up.shape[-1] % 2:
         raise ValueError(f"swiglu_clamped_packed expects an even last dimension, got shape {tuple(gate_up.shape)}")
-    if not _TRITON_AVAILABLE or gate_up.device.type == "cpu":
+    if not (_TRITON_AVAILABLE and gate_up.device.type == "cuda"):
         gate, up = gate_up.chunk(2, dim=-1)
         return _swiglu_clamped_eager(gate, up, alpha, limit, oai)
     return _SwiGLUClampedPackedFn.apply(gate_up, alpha, limit, oai)
