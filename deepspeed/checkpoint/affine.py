@@ -18,6 +18,7 @@ both directions.
 See ``deepspeed/checkpoint/affine_ir_spec.md`` for the full specification.
 """
 
+import math
 from bisect import bisect_left
 
 import torch
@@ -83,6 +84,8 @@ class AffinePiece:
         self.scale = float(scale)
         if self.scale == 0.0:
             raise ValueError('A zero scale is not invertible, so the full tensor could not be rebuilt.')
+        if not math.isfinite(self.scale):
+            raise ValueError(f'A scale of {self.scale} is not invertible, so the full tensor could not be rebuilt.')
 
     @property
     def numel(self):
