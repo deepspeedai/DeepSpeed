@@ -5,9 +5,11 @@
 
 import os
 import gc
+from types import MemberDescriptorType
 from typing import List, Tuple
 
 import torch
+from torch.utils._pytree import tree_flatten, tree_unflatten
 from deepspeed import comm as dist
 from deepspeed.utils import logger
 from deepspeed.ops.adam import DeepSpeedCPUAdam, ZenFlowCPUAdam
@@ -202,6 +204,59 @@ def is_zero_param(parameter):
     return hasattr(parameter, 'ds_id')
 
 
+def get_non_dict_tensor_container(value):
+    """Return leaves and a rebuilding function for an explicitly supported non-dict object.
+
+    PyTorch pytree registration can describe opaque or immutable containers without
+    inspecting their properties. For ordinary mutable slotted objects, inspect initialized slots through pytree
+    flattening, including inherited slots, and keep the object itself. Opaque leaves
+    require explicit registration instead of partially discovering a container.
+    """
+    if hasattr(value, '__dict__'):
+        return None
+
+    leaves, spec = tree_flatten(value)
+    if not spec.is_leaf():
+        return leaves, lambda touched: tree_unflatten(touched, spec)
+
+    if not hasattr(type(value), '__slots__') or type(value).__setattr__ is not object.__setattr__:
+        return None
+
+    metadata_types = (str, bytes, bool, int, float, complex, type(None), torch.device, torch.dtype, torch.layout,
+                      torch.memory_format)
+    slots = []
+    all_leaves = []
+    for cls in type(value).__mro__:
+        for descriptor in vars(cls).values():
+            if not isinstance(descriptor, MemberDescriptorType):
+                continue
+            try:
+                field = descriptor.__get__(value, type(value))
+            except AttributeError:
+                # A declared slot may not have been assigned.
+                continue
+            leaves, spec = tree_flatten(field)
+            # A pytree leaf not known to be a tensor or scalar could hide tensors.
+            # In that case require explicit registration for the whole object.
+            if any(not torch.is_tensor(leaf) and type(leaf) not in metadata_types for leaf in leaves):
+                return None
+            if any(torch.is_tensor(leaf) for leaf in leaves):
+                slots.append((descriptor, spec, len(leaves)))
+                all_leaves.extend(leaves)
+
+    if not all_leaves:
+        return None
+
+    def rebuild(touched):
+        offset = 0
+        for descriptor, spec, size in slots:
+            descriptor.__set__(value, tree_unflatten(touched[offset:offset + size], spec))
+            offset += size
+        return value
+
+    return all_leaves, rebuild
+
+
 def apply_to_tensors_only(function, value, warning_msg_fn=None):
     """
     Apply `function` to every Tensor in `value`.
@@ -241,6 +296,19 @@ def apply_to_tensors_only(function, value, warning_msg_fn=None):
         return touched_output
     else:
         if not is_builtin_type(value):
+            container = get_non_dict_tensor_container(value)
+            if container is not None:
+                leaves, rebuild = container
+                touched_tensors = {}
+                touched_leaves = []
+                for leaf in leaves:
+                    if torch.is_tensor(leaf):
+                        # Repeated fields referring to one tensor must keep that alias.
+                        if id(leaf) not in touched_tensors:
+                            touched_tensors[id(leaf)] = apply_to_tensors_only(function, leaf)
+                        leaf = touched_tensors[id(leaf)]
+                    touched_leaves.append(leaf)
+                return rebuild(touched_leaves)
             global warned
             if warning_msg_fn and not warned and dist.get_rank() == 0:
                 logger.warning(warning_msg_fn(value))
