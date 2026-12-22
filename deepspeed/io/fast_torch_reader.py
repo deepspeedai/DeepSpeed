@@ -26,9 +26,14 @@ def _load_device(map_location):
 
 
 def _check_loadable(path):
-    """Raises if ``FastTorchReader.load`` cannot read the checkpoint ``path`` (a missing file raises as in ``open``)."""
+    """Raises if ``FastTorchReader.load`` cannot read the checkpoint ``path`` (a missing file raises as in ``open``), and
+    returns ``path`` as a ``str``.
+
+    A ``PathLike`` whose ``__fspath__`` returns ``bytes`` is decoded: ``zipfile`` and ``torch.load`` take bare ``bytes``
+    for a file object, not a file name."""
     if not isinstance(path, (str, os.PathLike)):
         raise TypeError(f"FastTorchReader.load needs a file name, not {type(path).__name__}")
+    path = os.fsdecode(path)
     if not required_torch_version(min_version=2.9):
         raise RuntimeError(f"FastTorchReader.load needs torch 2.9 or later, not {torch.__version__}")
     try:
@@ -43,6 +48,7 @@ def _check_loadable(path):
             order = "big" if default == torch.serialization.LoadEndianness.BIG else "little"
     if order is not None and order != sys.byteorder:  # torch byteswaps the mapped bytes, not the file
         raise NotImplementedError(f"{path} has {order}-endian tensors, but this machine is {sys.byteorder}-endian")
+    return path
 
 
 class FastTorchReader:
@@ -126,8 +132,7 @@ class FastTorchReader:
         is therefore not valid while unpickling: with ``weights_only=False``, a ``__setstate__`` that reads tensor
         values sees uninitialized memory."""
         device = _load_device(map_location)
-        _check_loadable(path)
-        path = os.fspath(path)
+        path = _check_loadable(path)
         kwargs = dict(pickle_load_args, weights_only=weights_only)
         if pickle_module is not None:
             kwargs["pickle_module"] = pickle_module

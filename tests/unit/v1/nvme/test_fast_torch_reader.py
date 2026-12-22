@@ -7,6 +7,7 @@
 import errno
 import io
 import os
+import pathlib
 import pickle
 import sys
 import zipfile
@@ -154,6 +155,23 @@ def test_load_equals_torch_load_and_reads_with_deepnvme(make_reader, tmp_path, w
     assert got["i64"].untyped_storage().data_ptr() != got["base"].untyped_storage().data_ptr()
     # the bytes went through DeepNVMe
     assert reader.stat["bytes"] == _nbytes(got) > 0
+
+
+class _BytesPath:
+    """An ``os.PathLike`` whose ``__fspath__`` returns ``bytes``, which ``torch.load`` takes as a file name."""
+
+    def __init__(self, path):
+        self._path = os.fsencode(path)
+
+    def __fspath__(self):
+        return self._path
+
+
+def test_path_like_names_load_as_their_file(reader, tmp_path):
+    path = _save(tmp_path, _object())
+    expected = torch.load(path)
+    for name in (pathlib.Path(path), _BytesPath(path)):
+        _same(expected, reader.load(name))
 
 
 def _buffer_sizes(reader, monkeypatch):
