@@ -800,6 +800,18 @@ def test_stage3_autotp_universal_conversion_uneven_tp(tmp_path):
         torch.testing.assert_close(ckpt[PARAM], (full_weight * scale).reshape(5, 4))
 
 
+def test_stage3_conversion_rejects_partially_empty_optimizer_state(tmp_path):
+    checkpoint = tmp_path / "checkpoint"
+    _write_stage3_checkpoint(checkpoint, {"fc.weight": [torch.arange(8, dtype=torch.float32)]}, 2, {})
+    shard = checkpoint / "zero_pp_rank_1_mp_rank_00_optim_states.pt"
+    saved = torch.load(shard, weights_only=False)
+    saved[OPTIMIZER_STATE_DICT][OPTIMIZER_STATE_DICT]["state"] = {}
+    torch.save(saved, shard)
+
+    with pytest.raises(ValueError, match="optimizer state"):
+        _convert_to_universal(str(checkpoint), str(tmp_path / "universal"))
+
+
 def test_stage3_no_tp_universal_conversion_unchanged(tmp_path):
     # Regression guard: plain ZeRO-3 (tp_degree == 1) must keep using the DP-only path,
     # producing a plain {PARAM: tensor} entry with no TP merge metadata.

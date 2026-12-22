@@ -165,6 +165,29 @@ class Loading():
         ]
         return module.__class__ in load_layers or module._get_name() in load_layer_names
 
+    def load_unlisted_affine_leaf(module, state_dict, prefix):
+        # Load plain 1-D affine parameters without changing the existing whitelist
+        # or the caller's handling of a shard that does not contain this module.
+        weight = module._parameters.get('weight')
+        if (weight is None or torch.nn.parameter.is_lazy(weight) or weight.ndim != 1
+                or next(module.children(), None) is not None):
+            return
+        if any(name not in ('weight', 'bias') and param is not None for name, param in module._parameters.items()):
+            return
+        bias = getattr(module, 'bias', None)
+        if bias is not None and (module._parameters.get('bias') is not bias or torch.nn.parameter.is_lazy(bias)
+                                 or bias.shape != weight.shape):
+            return
+
+        # Use exact keys: weight and bias need not be stored in the same shard.
+        for name, param in (('weight', weight), ('bias', bias)):
+            if param is None or not param.is_meta:
+                continue
+            value = state_dict.get(prefix + name)
+            if isinstance(value, torch.Tensor) and value.shape == param.shape:
+                value = value.detach().to(device='cpu', dtype=param.dtype, copy=True)
+                setattr(module, name, nn.Parameter(value, requires_grad=param.requires_grad))
+
     def load_buffer(module, state_dict, prefix):
         for name in module._buffers.keys():
             if module._buffers[name].data.is_meta:
@@ -1198,6 +1221,8 @@ class AutoTP():
                     Loading.load(child, self.state_dict, checking_key, self.mp_group)
                 else:
                     continue
+            elif self.state_dict is not None:
+                Loading.load_unlisted_affine_leaf(child, self.state_dict, checking_key)
             if len(child._buffers) != 0 and self.state_dict is not None:
                 Loading.load_buffer(child, self.state_dict, checking_key)
 

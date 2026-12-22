@@ -1683,16 +1683,17 @@ class DeepSpeedEngine(Module):
         if self.training_dataloader is not None and self.curriculum_learning_enabled():
             self.training_dataloader.data_sampler.set_custom_curriculum_learning_schedule(schedule_func_dict)
 
-    def get_global_grad_norm(self) -> Optional[float]:
+    def get_global_grad_norm(self) -> Optional[Union[float, torch.Tensor]]:
         """Return the 2-norm of all gradients. If there is model parallelism,
         the norm will be global.
         The computed norm will be cached and reused until the next step() pass.
-        Returns ``None`` when ZeRO Stage 1/2 gradient-norm computation is disabled.
+        Returns ``None`` before the first step, when ZeRO Stage 1/2 gradient-norm computation is disabled,
+        or for fp32 training without ZeRO when gradient clipping is disabled, since no norm is computed there.
         .. note::
             In the presence of model parallelism, this is a collective call
             and acts as a barrier among ``mpu.get_model_parallel_group()``.
         Returns:
-            Optional[float]: norm, or ``None`` when disabled
+            Optional[Union[float, torch.Tensor]]: norm, or ``None`` when unavailable
         """
         return self._global_grad_norm
 
@@ -4103,10 +4104,10 @@ class DeepSpeedEngine(Module):
             param.grad = None
 
     def clip_fp32_gradients(self):
-        clip_grad_norm_(parameters=self.module.parameters(),
-                        max_norm=self.gradient_clipping(),
-                        mpu=self.mpu,
-                        data_parallel_group=self.data_parallel_group)
+        return clip_grad_norm_(parameters=self.module.parameters(),
+                               max_norm=self.gradient_clipping(),
+                               mpu=self.mpu,
+                               data_parallel_group=self.data_parallel_group)
 
     def _take_model_step(self, lr_kwargs):
         if self.gradient_clipping() > 0.0:
@@ -4114,7 +4115,8 @@ class DeepSpeedEngine(Module):
                 # Unscale for gradient clipping
                 self.torch_autocast_z0_gradscaler.unscale_(self.optimizer)
             if not (self.fp16_enabled() or self.bfloat16_enabled() or self.zero_optimization()):
-                self.clip_fp32_gradients()
+                # fp32 ZeRO-0 has no DeepSpeed optimizer wrapper to record the norm, so keep the one clipping computed
+                self._global_grad_norm = self.clip_fp32_gradients()
         if self.torch_autocast_z0_gradscaler:
             self.torch_autocast_z0_gradscaler.step(self.optimizer)
             self.torch_autocast_z0_gradscaler.update()
@@ -4949,13 +4951,15 @@ class DeepSpeedEngine(Module):
         bf16_mode = self.bfloat16_enabled()
         return self._get_rank_zero_ckpt_name(checkpoints_path, tag, self.checkpoint_mp_rank, pp_rank, bf16_mode)
 
-    def _get_ckpt_name(self, checkpoints_path, tag, mp_placeholder=None, pp_placeholder=None):
+    def _get_ckpt_name(self, checkpoints_path, tag, mp_placeholder=None, pp_placeholder=None, partition_weights=None):
         if mp_placeholder is not None:
             mp_rank_str = mp_placeholder
         else:
             mp_rank_str = f"{self.checkpoint_mp_rank:02d}"
 
-        if self.zero_optimization_partition_weights():
+        if partition_weights is None:
+            partition_weights = self.zero_optimization_partition_weights()
+        if partition_weights:
             if pp_placeholder is not None:
                 pp_rank = pp_placeholder
             else:
@@ -5004,7 +5008,28 @@ class DeepSpeedEngine(Module):
                                                 pp_placeholder="0" if self.load_universal_checkpoint() else None)
         import glob
 
-        ckpt_files = glob.glob(ckpt_file_pattern)
+        def matching_files(pattern):
+            # Only the generated filename contains wildcards. A tag like run[1] must never select run1.
+            directory, filename = os.path.split(pattern)
+            return glob.glob(os.path.join(glob.escape(directory), filename))
+
+        ckpt_files = matching_files(ckpt_file_pattern)
+        if self.load_universal_checkpoint():
+            # The source's ZeRO stage named these files, and it may differ from ours. A universal load reads
+            # only metadata from them, so the other stage's naming serves as well, unless both exist together.
+            other_pattern = self._get_ckpt_name(checkpoints_path,
+                                                tag,
+                                                mp_placeholder="*",
+                                                pp_placeholder="0",
+                                                partition_weights=not self.zero_optimization_partition_weights())
+            other_files = matching_files(other_pattern)
+            if ckpt_files and other_files:
+                raise ValueError(
+                    f"Universal checkpoint directory {os.path.join(checkpoints_path, str(tag))} contains "
+                    "both ZeRO-1/2 (mp_rank_*_model_states.pt) and ZeRO-3 (zero_pp_rank_*_model_states.pt) "
+                    "model state files; reconvert into a clean directory.")
+            if not ckpt_files:
+                ckpt_files = other_files
         ckpt_files.sort()
         return ckpt_files
 
@@ -5086,6 +5111,14 @@ class DeepSpeedEngine(Module):
 
         if load_zero_checkpoint and not self.zero_nvme_offload_optimizer():
             self._load_zero_checkpoint(load_dir, tag, load_optimizer_states=load_zero_optimizer_states)
+            group_order = getattr(self.optimizer, 'universal_param_group_order', None)
+            if universal and load_lr_scheduler_states and load_zero_optimizer_states and self.lr_scheduler is not None \
+                    and group_order is not None:
+                # The load matched the optimizer's groups to the saved ones by parameter name, possibly in another
+                # order; the scheduler's per-group entries, restored above by position, must follow them.
+                from deepspeed.checkpoint.universal_checkpoint import restore_universal_scheduler_order
+                restore_universal_scheduler_order(self.lr_scheduler, group_order,
+                                                  self.optimizer.universal_saved_param_group_count)
 
         if load_zero_checkpoint and self.zero_nvme_offload_optimizer():
             from shutil import copytree, disk_usage

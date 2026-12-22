@@ -2799,12 +2799,14 @@ class TestSave(DistributedTest):
 
 @pytest.mark.parametrize("zero_stage", [0, 1, 2])
 @pytest.mark.parametrize("tp_size", [2, 4])
+# torch.optim.Adam puts fp16 and bf16 at ZeRO stage 0 on FP16_UnfusedOptimizer rather than FP16_Optimizer.
+@pytest.mark.parametrize("torch_adam", [False, True])
 class TestTpGradNorm(DistributedTest):
 
     world_size = 4
     reuse_dist_env = False
 
-    def test(self, tp_size: int, zero_stage: int):
+    def test(self, tp_size: int, zero_stage: int, torch_adam: bool):
         skip_on_device()
         hidden_dim = 64
         config_dict = {
@@ -2813,7 +2815,8 @@ class TestTpGradNorm(DistributedTest):
             "optimizer": {
                 "type": "Adam",
                 "params": {
-                    "lr": 1e-6
+                    "lr": 1e-6,
+                    "torch_adam": torch_adam
                 }
             },
             "tensor_parallel": {
@@ -2826,7 +2829,7 @@ class TestTpGradNorm(DistributedTest):
         if preferred_dtype() is torch.float16:
             config_dict["fp16"] = {"enabled": True}
         elif preferred_dtype() is torch.bfloat16:
-            if zero_stage == 0:
+            if zero_stage == 0 and not torch_adam:
                 pytest.skip(
                     "This test has an overflow data and needs to implement an overflow skip mechanism in BF16_optimizer"
                 )
