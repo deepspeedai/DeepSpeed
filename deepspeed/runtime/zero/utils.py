@@ -112,6 +112,40 @@ def get_norm_dtype():
     return torch.float
 
 
+def per_tensor_norm(tensors, norm_type):
+    """p-norm of each tensor, in the dtype the gradient norm accumulates in.
+
+    ``tensors`` must already be on the compute device. The p = 2 case is one
+    ``torch._foreach_norm`` call instead of one launch per tensor; values match the
+    per-tensor loop up to the reduction order (fp64-ULP differences).
+
+    The loop is kept for: p != 2 (only p = 2 is used by the ZeRO-3 gradient-norm path);
+    fewer than two tensors (nothing to batch, and an empty list is rejected by the
+    kernel); a zero-element tensor anywhere in the list (before torch 2.6 it made the
+    CUDA kernel return wrong norms for the others, pytorch/pytorch#140066); and torch
+    < 2.4, which has no ``dtype`` argument.
+    """
+    norm_dtype = get_norm_dtype()
+    if norm_type == 2.0 and len(tensors) > 1 and all(t.numel() > 0 for t in tensors):
+        try:
+            return list(torch._foreach_norm(tensors, 2.0, dtype=norm_dtype))
+        except TypeError:
+            # torch < 2.4: the batched kernel has no ``dtype`` argument.
+            pass
+        except NotImplementedError:
+            # the backend has no batched norm kernel.
+            logger.debug("per_tensor_norm: batched reduction not implemented; using the loop")
+        except RuntimeError as error:
+            # Older torch on backends without the batched kernel fails here with a dispatch
+            # error. Re-raise anything else (OOM, device-side assert, ...) instead of hiding
+            # a real failure behind the slow path.
+            message = str(error)
+            if "Could not run" not in message and "not implemented" not in message.lower():
+                raise
+            logger.debug("per_tensor_norm: batched reduction unavailable (%s); using the loop", error)
+    return [t.to(norm_dtype).norm(norm_type) for t in tensors]
+
+
 def is_zero_supported_optimizer(optimizer):
     if dist.get_rank() == 0:
         logger.info(f'Checking ZeRO support for optimizer={optimizer.__class__.__name__} type={type(optimizer)}')
