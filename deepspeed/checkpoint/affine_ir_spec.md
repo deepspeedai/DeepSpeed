@@ -99,11 +99,13 @@ end to end on real training in #8385 — but they are not sufficient. Adam's upd
 depends on `lr` and `eps`, and those live in the coordinate the optimizer was training in:
 resuming a rescaled parameter needs `lr / s` and `eps * s`, and with weight decay the
 coupled decay (Adam's `weight_decay`) times `s²` or the decoupled decay (AdamW's) times
-`s`. Keeping the source values resumes on a different trajectory, with an error that grows
-every step and nothing to signal it. Since that transform is a property of the optimizer
-rather than of the parameter's geometry, it is outside this IR, and `rebuild` refuses a
-scaled optimizer state until the checkpoint contract covers it. A scaled *parameter*
-converts normally.
+`s`. The two runs must also start from matching states, that is, the moments at the powers
+above and the same step count, and the whole parameter must have one `s`, because an
+optimizer applies these settings to whole parameters. Keeping the source values resumes on a
+different trajectory, with an error that grows every step and nothing to signal it. Since
+that transform is a property of the optimizer rather than of the parameter's geometry, it is
+outside this IR, and `rebuild` refuses a scaled optimizer state until the checkpoint contract
+covers it. A scaled *parameter* converts normally.
 
 **Homogeneity.** A piece must cover elements that are all held by the same set of ranks and
 all carry the same scale. This is what makes `locations` exact rather than advisory, and it
@@ -639,7 +641,9 @@ under ZeRO-3, padding excluded), and the fp32 master copy with its optimizer sta
 (`zero_optimizer_storage_affine_maps`: ZeRO-1/2 fragments gathered from each rank's
 `_hp_mapping`, which may cut a parameter mid-row, and the ZeRO-3 fp32 partition). The
 matching `*_storage_shard` accessors return the flat views of ZeRO's own buffers, so a
-plan's writes land in the optimizer. Offloaded states, MiCS and hpZ have no map yet.
+plan's writes land in the optimizer. Optimizer states offloaded to the CPU have the same maps,
+and their shards are host tensors. NVMe-offloaded states, the moments SuperOffload keeps under
+ZeRO-3, MiCS and hpZ have no map yet.
 Both parameter storage accessors reject quantized ZeRO-3 storage (`ds_quant_scale`):
 its encoded values and separate quantization scales cannot be treated as ordinary
 parameter elements. They reject NVMe-offloaded ZeRO-3 storage too, whose partition is a
@@ -701,9 +705,9 @@ have the logical parameter's rank.
   `s` is `dest_offset` minus the row-major index of the box's origin. A box narrower than the
   rows a flat shard stores, such as a column block of a ZeRO-3 partition of the whole
   parameter, is stored this way, and the address ranges of such boxes interleave. With one
-  shift for the whole shard, `i -> i + s` is injective, so the shard is tiled when the boxes
-  are disjoint in the parameter, every address lies in the shard and the volumes sum to its
-  size.
+  shift for the whole shard, `i -> i + s` is injective, so the shard is tiled when every box
+  lies inside the parameter along every axis, the boxes are disjoint, every address lies in the
+  shard and the volumes sum to its size.
 
 If any piece of a shard is in parameter order, every piece of that shard must be at the
 parameter's strides with the same shift (a box of whole rows is both dense and in parameter
@@ -749,13 +753,16 @@ a ZeRO-3 `ds_tensor`. A write through the map therefore lasts. The runtime also 
 persistent ZeRO-3 parameter, ZeRO++ hpZ secondary partitions, fused inference weights.
 Writing a derived copy alone is lost or leaves the authoritative copy stale, so maps leave
 it out and shard accessors refuse it (`zero_param_storage_shard` on a gathered parameter).
+The gathered copy of a persistent ZeRO-3 parameter is current again after every step, so it can
+be a source: `zero3_gathered_copy_affine_map` describes it, to be read and never written.
 Whether a copy is authoritative depends on the side: the low-precision parameters are
 authoritative for a rollout engine, but on a training engine they are derived from the fp32
 master weights, which the next step casts back over them.
 
-**10.7 Not described.** Offload tiers, MiCS / hpZ, expert tensor parallelism, quantized
-ZeRO-3 storage, non-elementwise transforms, derived copies, and AutoEP expert optimizer
-states.
+**10.7 Not described.** NVMe-offloaded storage, SuperOffload's ZeRO-3 moments, MiCS / hpZ, the
+storage of tensor-sharded experts (`autoep_placement_to_affine_map` describes only their
+layout), quantized ZeRO-3 storage, non-elementwise transforms, derived copies other than the one
+in 10.6, and AutoEP expert optimizer states.
 
 **10.8 One parameter in several layouts.** A parameter can be held in two layouts at once, such
 as a trainer's ZeRO-3 partitions and a rollout replica's tensor-parallel shard that is still
