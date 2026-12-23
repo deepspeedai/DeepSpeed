@@ -845,9 +845,9 @@ class PipelineEngine(DeepSpeedEngine):
             if isinstance(outputs, tuple):
                 out_tensors = [t for t in outputs if t.is_floating_point()]
                 assert len(out_tensors) == len(grad_tensors)
-                # For multiple tensors, use retain_graph for all but the last
-                for i, (out, grad) in enumerate(zip(out_tensors, grad_tensors)):
-                    out.backward(gradient=grad, retain_graph=(i < len(out_tensors) - 1))
+                # The outputs may come from the same reentrant checkpoint, which frees its saved
+                # inputs after one backward, so all of them have to go through a single call.
+                torch.autograd.backward(tensors=out_tensors, grad_tensors=grad_tensors)
             else:
                 outputs.backward(gradient=grad_tensors)
         finally:

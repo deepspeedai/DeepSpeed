@@ -88,6 +88,70 @@ class TestPipeGradientAccumulationScaling(DistributedTest):
         assert torch.allclose(actual_weight, expected_weight)
 
 
+class TwoOutputLayer(nn.Module):
+
+    def __init__(self, hidden_size):
+        super().__init__()
+        self.fc = nn.Linear(hidden_size, hidden_size)
+
+    def forward(self, x):
+        hidden = torch.tanh(self.fc(x))
+        return hidden, hidden.square()
+
+
+class TwoInputLayer(nn.Module):
+
+    def __init__(self, hidden_size):
+        super().__init__()
+        self.fc = nn.Linear(hidden_size, hidden_size)
+
+    def forward(self, inputs):
+        hidden, squared = inputs
+        return self.fc(hidden) + squared
+
+
+class TestPipeMultipleOutputs(DistributedTest):
+    world_size = 2
+
+    @pytest.mark.parametrize("use_reentrant", [True, False])
+    def test_checkpointed_stage_matches_sequential_model(self, use_reentrant):
+        """A stage may send several float tensors that come from the same activation checkpoint."""
+        hidden_size, micro_batches, lr = 8, 2, 0.1
+        config = {
+            "train_batch_size": micro_batches,
+            "train_micro_batch_size_per_gpu": 1,
+            "gradient_accumulation_steps": micro_batches,
+            "gradient_clipping": 0.0,
+            "optimizer": {
+                "type": "SGD",
+                "params": {
+                    "lr": lr
+                }
+            },
+            "zero_allow_untested_optimizer": True,
+            "pipeline": {
+                "activation_checkpoint_interval": 1,
+                "use_reentrant": use_reentrant
+            },
+        }
+        torch.manual_seed(0)
+        layers = [TwoOutputLayer(hidden_size), TwoInputLayer(hidden_size)]
+        reference = copy.deepcopy(nn.Sequential(*layers))
+        data = [(torch.randn(1, hidden_size), torch.randn(1, hidden_size)) for _ in range(micro_batches)]
+        loss_fn = nn.MSELoss()
+
+        model = PipelineModule(layers=layers, num_stages=2, loss_fn=loss_fn, partition_method='uniform')
+        engine, _, _, _ = deepspeed.initialize(config=config, model=model, model_parameters=model.parameters())
+        engine.train_batch(iter(data))
+
+        for x, y in data:
+            (loss_fn(reference(x), y) / micro_batches).backward()
+        reference_params = dict(reference.named_parameters())
+        for name, p in engine.module.named_parameters():
+            expected = reference_params[name].detach() - lr * reference_params[name].grad
+            assert torch.allclose(p.detach().cpu(), expected, atol=1e-5), name
+
+
 @pytest.mark.parametrize('topo_config', [
     {
         "num_pp": 1,
