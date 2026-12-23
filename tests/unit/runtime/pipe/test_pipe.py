@@ -134,8 +134,12 @@ class TestPipeTiedWeightGradAccumDtype(DistributedTest):
         if offload_optimizer:
             config["zero_optimization"]["offload_optimizer"] = {"device": "cpu"}
 
+        # Older CPU builds of torch have no half-precision MSE kernel.
+        def loss_fn(output, label):
+            return nn.functional.mse_loss(output.float(), label.float())
+
         layers = [TiedLayerSpec("tied", nn.Linear, 1, 1, bias=False) for _ in range(2)]
-        model = PipelineModule(layers=layers, num_stages=2, loss_fn=nn.MSELoss())
+        model = PipelineModule(layers=layers, num_stages=2, loss_fn=loss_fn)
         model.tied_modules["tied"].weight.data.fill_(1.0)
         engine, _, _, _ = deepspeed.initialize(config=config, model=model, model_parameters=model.parameters())
         engine.train_batch(iter([(torch.ones(1, 1, dtype=dtype), torch.zeros(1, 1, dtype=dtype))] * gas))
