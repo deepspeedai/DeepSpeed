@@ -30,7 +30,7 @@ from deepspeed.runtime.bf16_optimizer import BF16_Optimizer
 from deepspeed.runtime.zero.partition_parameters import ZeroParamStatus
 from deepspeed.runtime.zero.stage_1_and_2 import DeepSpeedZeroOptimizer, split_half_float_double
 from deepspeed.utils.zero_to_fp32 import load_state_dict_from_zero_checkpoint
-from deepspeed.runtime.zero.utils import ZeRORuntimeException
+from deepspeed.runtime.zero.utils import ZeRORuntimeException, assert_ints_same_as_other_ranks
 from deepspeed.accelerator import get_accelerator
 from deepspeed.utils import safe_get_full_fp32_param, safe_get_full_grad
 
@@ -709,6 +709,22 @@ class TestZero3RankChecksParameterOrder(DistributedTest):
                 engine(x, y)
         finally:
             engine.destroy()
+
+
+class TestZero3RankChecksOverAGroup(DistributedTest):
+    """The rank checks can compare only a group's ranks, and the ranks outside it don't have to call them."""
+    world_size = 3
+
+    def test(self):
+        rank = dist.get_rank()
+        group = dist.new_group([1, 2])
+        if rank == 0:
+            return
+        assert_ints_same_as_other_ranks([3, 5], group=group)
+        with pytest.raises(RuntimeError, match="disagreement on list contents"):
+            assert_ints_same_as_other_ranks([3, rank], group=group)
+        with pytest.raises(RuntimeError, match="disagreement on list length"):
+            assert_ints_same_as_other_ranks([3] * rank, group=group)
 
 
 # testing the fix https://github.com/deepspeedai/DeepSpeed/pull/1227
