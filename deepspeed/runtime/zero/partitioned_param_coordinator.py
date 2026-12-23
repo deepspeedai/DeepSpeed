@@ -548,7 +548,10 @@ class PartitionedParameterCoordinator:
                 self.__release_param(param, free_data)
             if not free_data:
                 if param.ds_id in params_to_release and not param.is_external_param:
-                    # empty buffer ensures that all computations are complete
+                    # empty buffer ensures that all computations are complete. It keeps the parameter's dtype, since
+                    # autograd drops a parameter's gradient accumulator when the dtype changes.
+                    if empty_buffer.dtype != param.dtype:
+                        empty_buffer = torch.empty_like(empty_buffer, dtype=param.dtype)
                     param.data = empty_buffer
 
     @instrument_w_nvtx
