@@ -2801,12 +2801,23 @@ class DeepSpeedEngine(Module):
                 dtype=torch.int,
                 device=get_accelerator().current_device_name(),
             )
+            pp_group = None
+            if self.mpu is not None:
+                for getter_name in ("get_pipeline_model_parallel_group", "get_pipe_parallel_group"):
+                    getter = getattr(self.mpu, getter_name, None)
+                    if callable(getter):
+                        try:
+                            pp_group = getter()
+                        except AssertionError:
+                            # Megatron-style MPU getters assert when the PP group is uninitialized.
+                            pp_group = None
+                        if pp_group is not None:
+                            break
             groups_to_check = [
                 self.data_parallel_group,
                 self.mpu.get_model_parallel_group()
                 if self.mpu is not None and hasattr(self.mpu, "get_model_parallel_group") else None,
-                self.mpu.get_pipe_parallel_group()
-                if self.mpu is not None and hasattr(self.mpu, "get_pipe_parallel_group") else None,
+                pp_group,
             ]
             seen_groups = set()
             for pg_group in groups_to_check:

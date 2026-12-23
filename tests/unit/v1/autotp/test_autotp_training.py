@@ -3344,6 +3344,200 @@ class TestFusedFP16AndPipelineGradNorm(DistributedTest):
         finally:
             torch._dynamo.config.disable = prev_dynamo
 
+    @pytest.mark.parametrize("pp_getter_name", ["get_pipe_parallel_group", "get_pipeline_model_parallel_group"])
+    def test_muon_validation_pp_getter_variants_reject_all_stages(self, pp_getter_name):
+        """Both PP group getter conventions must propagate single-stage Muon rejection to all PP ranks."""
+        from deepspeed.runtime.zero.muon.muon_optimizer import MuonWithAuxAdam
+
+        class _SingleGetterPPMPU:
+
+            def __init__(self, dp_group, mp_group, pp_group):
+                self._dp_group = dp_group
+                self._mp_group = mp_group
+                self._pp_group = pp_group
+
+            def get_data_parallel_rank(self):
+                return 0
+
+            def get_data_parallel_world_size(self):
+                return 1
+
+            def get_data_parallel_group(self):
+                return self._dp_group
+
+            def get_model_parallel_rank(self):
+                return 0
+
+            def get_model_parallel_world_size(self):
+                return 1
+
+            def get_model_parallel_group(self):
+                return self._mp_group
+
+        rank = dist.get_rank()
+        device = get_accelerator().current_device_name()
+        dp_groups = [dist.new_group(ranks=[r]) for r in range(2)]
+        mp_groups = [dist.new_group(ranks=[r]) for r in range(2)]
+        pp_group = dist.new_group(ranks=[0, 1])
+
+        mpu = _SingleGetterPPMPU(dp_groups[rank], mp_groups[rank], pp_group)
+        setattr(mpu, pp_getter_name, lambda: mpu._pp_group)
+
+        other_getter = ("get_pipeline_model_parallel_group"
+                        if pp_getter_name == "get_pipe_parallel_group" else "get_pipe_parallel_group")
+        assert hasattr(mpu, pp_getter_name)
+        assert not hasattr(mpu, other_getter)
+
+        base_cfg = {
+            "train_micro_batch_size_per_gpu": 1,
+            "zero_optimization": {
+                "stage": 0,
+            },
+        }
+
+        prev_dynamo = torch._dynamo.config.disable
+        torch._dynamo.config.disable = True
+        try:
+            # Stage 0 holds a TP-replicated Muon parameter; stage 1 holds an ordinary AdamW parameter.
+            # Because DP and MP groups each have size 1, rank 1 can only reject via the PP group reduction.
+            model = nn.Linear(4, 4, bias=False, device=device)
+            if rank == 0:
+                model.weight.ds_tp_replicated_flat_range = (8, 16)
+                opt = MuonWithAuxAdam(
+                    [{
+                        "params": [model.weight],
+                        "use_muon": True,
+                        "lr": 0.02,
+                        "momentum": 0.95,
+                        "weight_decay": 0.0,
+                    }],
+                    adam_optimizer=torch.optim.AdamW,
+                    adam_optimizer_kwargs={},
+                )
+            else:
+                opt = torch.optim.AdamW([model.weight], lr=1e-3)
+
+            engine = None
+            try:
+                with pytest.raises(NotImplementedError, match="Muon optimizer is not supported"):
+                    engine, _, _, _ = deepspeed.initialize(model=model, optimizer=opt, mpu=mpu, config=base_cfg)
+            finally:
+                if engine is not None:
+                    engine.destroy()
+        finally:
+            torch._dynamo.config.disable = prev_dynamo
+
+    def test_muon_validation_tp_only_mpu_without_pp_getters(self):
+        """TP-only MPU exposing neither PP getter (or an uninitialized PP getter) must skip PP reduction cleanly."""
+        from deepspeed.runtime.zero.muon.muon_optimizer import MuonWithAuxAdam
+
+        class _TpOnlyNoPPMPU:
+
+            def __init__(self, rank, tp_group, dp_group):
+                self._rank = rank
+                self._tp_group = tp_group
+                self._dp_group = dp_group
+
+            def get_model_parallel_rank(self):
+                return self._rank
+
+            def get_model_parallel_world_size(self):
+                return 2
+
+            def get_model_parallel_group(self):
+                return self._tp_group
+
+            def get_data_parallel_rank(self):
+                return 0
+
+            def get_data_parallel_world_size(self):
+                return 1
+
+            def get_data_parallel_group(self):
+                return self._dp_group
+
+        def _make_muon_opt(weight):
+            return MuonWithAuxAdam(
+                [{
+                    "params": [weight],
+                    "use_muon": True,
+                    "lr": 0.02,
+                    "momentum": 0.95,
+                    "weight_decay": 0.0,
+                }],
+                adam_optimizer=torch.optim.AdamW,
+                adam_optimizer_kwargs={},
+            )
+
+        rank = dist.get_rank()
+        device = get_accelerator().current_device_name()
+        tp_group = dist.new_group(ranks=[0, 1])
+        dp_groups = [dist.new_group(ranks=[r]) for r in range(2)]
+        mpu = _TpOnlyNoPPMPU(rank, tp_group, dp_groups[rank])
+        assert not hasattr(mpu, "get_pipe_parallel_group")
+        assert not hasattr(mpu, "get_pipeline_model_parallel_group")
+
+        base_cfg = {
+            "train_micro_batch_size_per_gpu": 1,
+            "zero_optimization": {
+                "stage": 0,
+            },
+        }
+
+        prev_dynamo = torch._dynamo.config.disable
+        torch._dynamo.config.disable = True
+        try:
+            # Valid Muon model initializes cleanly on TP-only MPU with no PP getter.
+            valid_model = nn.Linear(4, 4, bias=False, device=device)
+            engine = None
+            try:
+                engine, _, _, _ = deepspeed.initialize(model=valid_model,
+                                                       optimizer=_make_muon_opt(valid_model.weight),
+                                                       mpu=mpu,
+                                                       config=base_cfg)
+            finally:
+                if engine is not None:
+                    engine.destroy()
+
+            # Single-rank replicated parameter still rejects on both TP ranks via get_model_parallel_group().
+            bad_model = nn.Linear(4, 4, bias=False, device=device)
+            if rank == 0:
+                bad_model.weight.ds_tp_replicated_flat_range = (8, 16)
+                bad_opt = _make_muon_opt(bad_model.weight)
+            else:
+                bad_opt = torch.optim.AdamW([bad_model.weight], lr=1e-3)
+
+            bad_engine = None
+            try:
+                with pytest.raises(NotImplementedError, match="Muon optimizer is not supported"):
+                    bad_engine, _, _, _ = deepspeed.initialize(model=bad_model,
+                                                               optimizer=bad_opt,
+                                                               mpu=mpu,
+                                                               config=base_cfg)
+            finally:
+                if bad_engine is not None:
+                    bad_engine.destroy()
+
+            # Megatron-style MPU whose PP getter asserts when PP is uninitialized must also initialize cleanly.
+            uninit_pp_mpu = _TpOnlyNoPPMPU(rank, tp_group, dp_groups[rank])
+
+            def _raise_uninitialized_pp():
+                raise AssertionError("pipeline model parallel group is not initialized")
+
+            uninit_pp_mpu.get_pipeline_model_parallel_group = _raise_uninitialized_pp
+            uninit_model = nn.Linear(4, 4, bias=False, device=device)
+            uninit_engine = None
+            try:
+                uninit_engine, _, _, _ = deepspeed.initialize(model=uninit_model,
+                                                              optimizer=_make_muon_opt(uninit_model.weight),
+                                                              mpu=uninit_pp_mpu,
+                                                              config=base_cfg)
+            finally:
+                if uninit_engine is not None:
+                    uninit_engine.destroy()
+        finally:
+            torch._dynamo.config.disable = prev_dynamo
+
     def test_zenflow_stage2_and_stage3_tp_replicated_grad_norm(self):
 
         class _TpOnlyMPU:
