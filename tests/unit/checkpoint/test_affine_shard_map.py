@@ -540,6 +540,12 @@ def test_strided_destination_outside_the_shard_is_refused():
         affine_map.validate()
 
 
+def test_source_outside_the_parameter_is_refused():
+    affine_map = ParamAffineMap((1, ), {0: (2, )}, {0: [AffinePiece((2, ), 0, (1, ), 0, (1, ), [0])]})
+    with pytest.raises(ValueError, match='outside the parameter'):
+        affine_map.validate()
+
+
 def test_strided_destination_that_wraps_a_shard_row_round_trips():
     # In a (3, 3) shard, a (2, 2) view starting at address 2 with the shard's strides writes
     # addresses 2, 3, 5 and 6. It wraps past the end of row 0 but stays inside the shard, so it

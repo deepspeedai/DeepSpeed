@@ -583,6 +583,14 @@ def test_sandbox_kwargs_are_fixed_and_secret_free():
         assert forbidden not in joined
 
 
+def test_torch_presets_install_wheels_built_for_the_image_cuda():
+    for name, preset in torch_latest.MODAL_TORCH_PRESETS.items():
+        cuda = preset["cuda_test_version"]
+        assert name.endswith(f"-cuda{cuda}")
+        assert f"-cuda{cuda}-" in preset["image"]
+        assert preset["index_url"].endswith("/cu" + cuda.replace(".", ""))
+
+
 def test_modal_infrastructure_smoke_uses_production_oci_shape_and_cleans_up():
     fake, state, sandbox = _fake_modal("a" * 40)
     assert torch_latest.run_modal_infrastructure_smoke({"MODAL_TORCH_PRESET": "2.10.0-cuda12.8"}, fake) == 0
