@@ -15,13 +15,13 @@ from torch.utils.cpp_extension import load
 from deepspeed.accelerator import get_accelerator
 from unit.common import is_rocm_pytorch
 
-if is_rocm_pytorch() or get_accelerator().device_name() != "cuda" or not get_accelerator().is_fp16_supported():
-    pytest.skip("FP16 CUDA LayerNorm backward kernels require CUDA with FP16 support.", allow_module_level=True)
+if is_rocm_pytorch() or get_accelerator().device_name() != "cuda":
+    pytest.skip("FP16 CUDA LayerNorm backward kernels require CUDA.", allow_module_level=True)
 
 if shutil.which("nvcc") is None:
     pytest.skip("nvcc is required to compile csrc/transformer/normalize_kernels.cu.", allow_module_level=True)
 
-_REPO_ROOT = Path(__file__).resolve().parents[4]
+_REPO_ROOT = Path(__file__).resolve().parents[5]
 _INCLUDE_DIR = _REPO_ROOT / "csrc" / "includes"
 _KERNEL_FILE = _REPO_ROOT / "csrc" / "transformer" / "normalize_kernels.cu"
 
@@ -186,6 +186,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 
 @pytest.fixture(scope="module")
 def ln_bwd_ext(tmp_path_factory):
+    if not get_accelerator().is_fp16_supported():
+        pytest.skip("FP16 CUDA LayerNorm backward kernels require CUDA with FP16 support.")
     build_dir = tmp_path_factory.mktemp("ln_bwd_fp16_ext")
     cpp_path = build_dir / "bindings.cpp"
     cpp_path.write_text(_CPP_SRC)
@@ -193,10 +195,10 @@ def ln_bwd_ext(tmp_path_factory):
         name=f"ds_ln_bwd_fp16_9377_{os.getpid()}",
         sources=[str(cpp_path), str(_KERNEL_FILE)],
         extra_include_paths=[str(_INCLUDE_DIR)],
-        extra_cflags=["-O2", "-std=c++17"],
+        extra_cflags=["-O3", "-Wno-reorder"],
         extra_cuda_cflags=[
-            "-O2",
-            "-std=c++17",
+            "-O3",
+            "--use_fast_math",
             "-U__CUDA_NO_HALF_OPERATORS__",
             "-U__CUDA_NO_HALF_CONVERSIONS__",
             "-U__CUDA_NO_HALF2_OPERATORS__",
@@ -399,8 +401,8 @@ def test_fp16_layernorm_backward_random_matches_torch_ref(ln_bwd_ext, batch, hid
 @pytest.mark.parametrize("fused_add", [False, True])
 def test_fp16_layernorm_backward_overflow_out_grad_times_gamma(ln_bwd_ext, kernel, fused_add):
     device = torch.device(get_accelerator().current_device_name())
-    # row_stride = hidden // 2 = 384 with blockDim.x = 256 hits both main loop and high_index tail.
-    hidden = 768
+    # row_stride = hidden // 2 = 320 with blockDim.x = 128 hits both main loop (0..255) and high_index tail (256..319).
+    hidden = 640
     signs = torch.where(torch.arange(hidden, device=device) % 2 == 0, 1.0, -1.0)
     x = signs.unsqueeze(0).half()
     # Both out_grad and gamma are finite in FP16, while out_grad * gamma = 90000 > FP16 max (65504).
@@ -443,7 +445,8 @@ def test_fp16_layernorm_backward_overflow_out_grad_times_gamma(ln_bwd_ext, kerne
 @pytest.mark.parametrize("fused_add", [False, True])
 def test_fp16_layernorm_backward_overflow_invertible_sub(ln_bwd_ext, fused_add):
     device = torch.device(get_accelerator().current_device_name())
-    hidden = 768
+    # row_stride = hidden // 2 = 320 with blockDim.x = 128 hits both main loop and high_index tail.
+    hidden = 640
     # vals_hat - betta = 65536 overflows FP16, while (vals_hat - betta) / gamma = ±3.2768 is finite.
     signs = torch.where(torch.arange(hidden, device=device) % 2 == 0, 1.0, -1.0)
     vals_hat = (32768.0 * signs).unsqueeze(0).half()
@@ -467,16 +470,18 @@ def test_fp16_layernorm_backward_overflow_invertible_sub(ln_bwd_ext, fused_add):
 
 
 @pytest.mark.parametrize("kernel", ["xhat", "x"])
-def test_fp16_layernorm_backward_overflow_fused_add_cancel(ln_bwd_ext, kernel):
+@pytest.mark.parametrize("idx", [0, 512])
+def test_fp16_layernorm_backward_overflow_fused_add_cancel(ln_bwd_ext, kernel, idx):
     device = torch.device(get_accelerator().current_device_name())
-    hidden = 768
+    # row_stride = hidden // 2 = 320 with blockDim.x = 128; idx=0 hits main loop and idx=512 hits high_index tail.
+    hidden = 640
     signs = torch.where(torch.arange(hidden, device=device) % 2 == 0, 1.0, -1.0)
     x = signs.unsqueeze(0).half()
     dy = torch.zeros((1, hidden), dtype=torch.float16, device=device)
-    dy[0, 0] = 300.0
+    dy[0, idx] = 300.0
     dy2 = torch.zeros((1, hidden), dtype=torch.float16, device=device)
-    # Exact dx[0, 0] = 89765.625 > FP16 max (65504), while dx[0, 0] + dy2[0, 0] = 49765.625 is finite.
-    dy2[0, 0] = -40000.0
+    # Exact dx[0, idx] = 89718.75 > FP16 max (65504), while dx[0, idx] + dy2[0, idx] = 49718.75 is finite.
+    dy2[0, idx] = -40000.0
     gamma = torch.full((hidden, ), 300.0, dtype=torch.float16, device=device)
     betta = torch.zeros(hidden, dtype=torch.float16, device=device)
     means_t = torch.tensor([0.0], dtype=torch.float16, device=device)
