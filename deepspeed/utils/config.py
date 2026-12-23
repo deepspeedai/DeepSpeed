@@ -39,6 +39,7 @@ class DeepSpeedThroughputTimerConfig(DeepSpeedConfigModel):
     """ Turn on/off throughput timers """
 
     synchronized: bool = True
-    """ Wait for device work to complete when reporting throughput. Without
-        periodic reports (``steps_per_print`` unset), the timer uses host time only.
+    """ Time report windows with device events where the accelerator supports them, so the
+        reporting rank waits for the device once per report. If false, use host time, which
+        does not wait for the device.
       """
