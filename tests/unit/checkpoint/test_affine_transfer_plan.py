@@ -1117,6 +1117,17 @@ def test_a_union_of_column_shards_with_different_boundaries():
     _assert_union_holds_what_each_layout_holds(union_affine_maps(layouts), layouts, full)
 
 
+def test_a_union_of_row_and_column_shards_keeps_both_rows():
+    """Columns have more distinct starts, but the second row shard starts back at column zero."""
+    rows, cols = 4, 6
+    layouts = [
+        contiguous_split_map((rows, cols), [2, 2], 0),
+        _surviving(contiguous_split_map((rows, cols), [1, 2, 3], 1), [0, 1, 2], first_location=10),
+    ]
+    full = _full(rows, cols, seed=7)
+    _assert_union_holds_what_each_layout_holds(union_affine_maps(layouts), layouts, full)
+
+
 def test_a_union_of_three_layouts_does_not_depend_on_their_order():
     """Merging folds pairwise, so every order must give the same holders and an exact plan."""
     rows, cols = 12, 5
