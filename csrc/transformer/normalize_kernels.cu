@@ -916,15 +916,18 @@ __global__ void LayerNormBackward2(const __half* out_grad,
         iterations++;
     }
     __half var_h = vars[row];
-    __half2 var_reg = __halves2half2(var_h, var_h);
+    float var_f = __half2float(var_h);
+    float sqrt_var = sqrtf(var_f);
+    float rsqrt_var = rsqrtf(var_f);
 
     float sum = 0.f;
     for (int i = 0; i < iterations; i++) {
-        __half2 result_h = (vals_hat_arr[i] * vals_arr[i] * h2sqrt(var_reg));
-        float2 result_f = __half22float2(result_h);
-        sum += result_f.x;
-        sum += result_f.y;
-        vals_arr[i] *= h2rsqrt(var_reg);
+        float2 vals_hat_f = __half22float2(vals_hat_arr[i]);
+        vals_arr_f[i] = __half22float2(vals_arr[i]);
+        sum += vals_hat_f.x * vals_arr_f[i].x * sqrt_var;
+        sum += vals_hat_f.y * vals_arr_f[i].y * sqrt_var;
+        vals_arr_f[i].x *= rsqrt_var;
+        vals_arr_f[i].y *= rsqrt_var;
     }
 
     for (int i = 1; i < WARP_SIZE; i *= 2) { sum += g.shfl_down(sum, i); }
@@ -943,14 +946,11 @@ __global__ void LayerNormBackward2(const __half* out_grad,
 
     sum = g.shfl(sum, 0);
     sum /= (2 * row_stride);
-    __half2 sum_h = __float2half2_rn(sum);
 
     for (int i = 0; i < iterations; i++) {
-        __half2 temp = ((-sum_h * vals_hat_arr[i]) / (var_reg));
-        vals_arr_f[i] = __half22float2(vals_arr[i]);
-        float2 temp_f = __half22float2(temp);
-        vals_arr_f[i].x += temp_f.x;
-        vals_arr_f[i].y += temp_f.y;
+        float2 vals_hat_f = __half22float2(vals_hat_arr[i]);
+        vals_arr_f[i].x += (-sum * vals_hat_f.x) / var_f;
+        vals_arr_f[i].y += (-sum * vals_hat_f.y) / var_f;
     }
     sum = 0.f;
 
@@ -1222,15 +1222,17 @@ __global__ void LayerNormBackward2(const __half* out_grad,
         iterations++;
     }
     __half var_h = vars[row];
-    __half2 var_reg = __halves2half2(var_h, var_h);
+    float var_f = __half2float(var_h);
+    float rsqrt_var = rsqrtf(var_f);
 
     float sum = 0.f;
     for (int i = 0; i < iterations; i++) {
-        __half2 result_h = (xu[i] * vals_arr[i]);
-        float2 result_f = __half22float2(result_h);
-        sum += result_f.x;
-        sum += result_f.y;
-        vals_arr[i] *= h2rsqrt(var_reg);
+        float2 xu_f = __half22float2(xu[i]);
+        vals_arr_f[i] = __half22float2(vals_arr[i]);
+        sum += xu_f.x * vals_arr_f[i].x;
+        sum += xu_f.y * vals_arr_f[i].y;
+        vals_arr_f[i].x *= rsqrt_var;
+        vals_arr_f[i].y *= rsqrt_var;
     }
 
     for (int i = 1; i < WARP_SIZE; i *= 2) { sum += g.shfl_down(sum, i); }
@@ -1249,14 +1251,11 @@ __global__ void LayerNormBackward2(const __half* out_grad,
 
     sum = g.shfl(sum, 0);
     sum /= (2 * row_stride);
-    __half2 sum_h = __float2half2_rn(sum);
 
     for (int i = 0; i < iterations; i++) {
-        __half2 xu_grad = ((-sum_h * xu[i] * h2rsqrt(var_reg)) / (var_reg));
-        vals_arr_f[i] = __half22float2(vals_arr[i]);
-        float2 xu_grad_f = __half22float2(xu_grad);
-        vals_arr_f[i].x += xu_grad_f.x;
-        vals_arr_f[i].y += xu_grad_f.y;
+        float2 xu_f = __half22float2(xu[i]);
+        vals_arr_f[i].x += (-sum * xu_f.x * rsqrt_var) / var_f;
+        vals_arr_f[i].y += (-sum * xu_f.y * rsqrt_var) / var_f;
     }
 
     sum = 0.f;
@@ -1658,15 +1657,18 @@ __global__ void LayerNormBackward2_fused_add(const __half* out_grad1,
         iterations++;
     }
     __half var_h = vars[row];
-    __half2 var_reg = __halves2half2(var_h, var_h);
+    float var_f = __half2float(var_h);
+    float sqrt_var = sqrtf(var_f);
+    float rsqrt_var = rsqrtf(var_f);
 
     float sum = 0.f;
     for (int i = 0; i < iterations; i++) {
-        __half2 result_h = (vals_hat_arr[i] * vals_arr[i] * h2sqrt(var_reg));
-        float2 result_f = __half22float2(result_h);
-        sum += result_f.x;
-        sum += result_f.y;
-        vals_arr[i] *= h2rsqrt(var_reg);
+        float2 vals_hat_f = __half22float2(vals_hat_arr[i]);
+        vals_arr_f[i] = __half22float2(vals_arr[i]);
+        sum += vals_hat_f.x * vals_arr_f[i].x * sqrt_var;
+        sum += vals_hat_f.y * vals_arr_f[i].y * sqrt_var;
+        vals_arr_f[i].x *= rsqrt_var;
+        vals_arr_f[i].y *= rsqrt_var;
     }
 
     for (int i = 1; i < WARP_SIZE; i *= 2) { sum += g.shfl_down(sum, i); }
@@ -1685,14 +1687,11 @@ __global__ void LayerNormBackward2_fused_add(const __half* out_grad1,
 
     sum = g.shfl(sum, 0);
     sum /= (2 * row_stride);
-    __half2 sum_h = __float2half2_rn(sum);
 
     for (int i = 0; i < iterations; i++) {
-        __half2 temp = ((-sum_h * vals_hat_arr[i]) / (var_reg));
-        vals_arr_f[i] = __half22float2(vals_arr[i]);
-        float2 temp_f = __half22float2(temp);
-        vals_arr_f[i].x += temp_f.x;
-        vals_arr_f[i].y += temp_f.y;
+        float2 vals_hat_f = __half22float2(vals_hat_arr[i]);
+        vals_arr_f[i].x += (-sum * vals_hat_f.x) / var_f;
+        vals_arr_f[i].y += (-sum * vals_hat_f.y) / var_f;
     }
     sum = 0.f;
     for (int i = 0; i < iterations; i++) {
@@ -1975,18 +1974,20 @@ __global__ void LayerNormBackward2_fused_add(const __half* out_grad1,
 
     __half mean_h = means[row];
     __half var_h = vars[row];
-    __half2 var_reg = __halves2half2(var_h, var_h);
+    float var_f = __half2float(var_h);
+    float rsqrt_var = rsqrtf(var_f);
     __half2 mean_reg = __halves2half2(mean_h, mean_h);
     __half2 xu[NORM_REG];
 
     float sum = 0.f;
     for (int i = 0; i < iterations; i++) {
         xu[i] = (vals_hat_arr[i] - mean_reg);
-        __half2 result_h = (xu[i] * vals_arr[i]);
-        float2 result_f = __half22float2(result_h);
-        sum += result_f.x;
-        sum += result_f.y;
-        vals_arr[i] *= h2rsqrt(var_reg);
+        float2 xu_f = __half22float2(xu[i]);
+        vals_arr_f[i] = __half22float2(vals_arr[i]);
+        sum += xu_f.x * vals_arr_f[i].x;
+        sum += xu_f.y * vals_arr_f[i].y;
+        vals_arr_f[i].x *= rsqrt_var;
+        vals_arr_f[i].y *= rsqrt_var;
     }
 
     for (int i = 1; i < WARP_SIZE; i *= 2) { sum += g.shfl_down(sum, i); }
@@ -2005,14 +2006,11 @@ __global__ void LayerNormBackward2_fused_add(const __half* out_grad1,
 
     sum = g.shfl(sum, 0);
     sum /= (2 * row_stride);
-    __half2 sum_h = __float2half2_rn(sum);
 
     for (int i = 0; i < iterations; i++) {
-        __half2 xu_grad = ((-sum_h * xu[i] * h2rsqrt(var_reg)) / (var_reg));
-        vals_arr_f[i] = __half22float2(vals_arr[i]);
-        float2 xu_grad_f = __half22float2(xu_grad);
-        vals_arr_f[i].x += xu_grad_f.x;
-        vals_arr_f[i].y += xu_grad_f.y;
+        float2 xu_f = __half22float2(xu[i]);
+        vals_arr_f[i].x += (-sum * xu_f.x * rsqrt_var) / var_f;
+        vals_arr_f[i].y += (-sum * xu_f.y * rsqrt_var) / var_f;
     }
 
     sum = 0.f;
