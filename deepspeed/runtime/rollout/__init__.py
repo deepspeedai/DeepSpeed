@@ -14,6 +14,7 @@ Provides:
 
 import warnings
 
+from deepspeed.module_inject.segment_ki import RolloutInvalidatedError
 from deepspeed.runtime.rollout.base import (
     FinishState,
     RolloutBatch,
@@ -33,6 +34,7 @@ __all__ = [
     "RolloutBatch",
     "RolloutConfig",
     "RolloutEngine",
+    "RolloutInvalidatedError",
     "RolloutRequest",
     "ResponseTokenBatch",
     "SamplingConfig",

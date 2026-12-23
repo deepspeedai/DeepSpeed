@@ -19,9 +19,21 @@ jobs:
     name: nv-pre-compile-ops / check paths
     uses: ./.github/workflows/check-paths.yml
     with:
-      pr-ignore: |
-        deepspeed/inference/v2/
-        tests/unit/inference/v2/
+      # Pull requests and merge queue entries build only when they change an input of the build below.
+      # The formatting self-test reads this `paths: |` block and the DS_BUILD_*=0 flags in "Compile DeepSpeed Ops".
+      # Before re-enabling GDS, DeepCompile or Evoformer, make sure their builders can list sources
+      # and include directories without PyTorch or CUTLASS.
+      paths: |
+        csrc/
+        op_builder/
+        accelerator/
+        deepspeed/inference/v2/kernels/
+        deepspeed/inference/v2/ragged/csrc/
+        deepspeed/inference/v2/ragged/includes/
+        setup.py
+        requirements/requirements.txt
+        .github/workflows/nv-pre-compile-ops.yml
+        .github/workflows/check-paths.yml
 
   unit-tests:
     name: nv-pre-compile-ops / precompile ops

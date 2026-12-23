@@ -6,7 +6,8 @@
 from collections import OrderedDict
 import torch
 import sys
-from torch._utils import _flatten_dense_tensors, _unflatten_dense_tensors
+from torch._utils import _unflatten_dense_tensors
+from deepspeed.runtime.utils import flatten_dense_tensors as _flatten_dense_tensors, set_tensor_data
 from deepspeed import comm as dist
 from deepspeed.runtime.constants import PIPE_REPLICATED
 from deepspeed.runtime.base_optimizer import ZeROOptimizer
@@ -49,8 +50,12 @@ class BF16_Optimizer(ZeROOptimizer):
                  dp_process_group=None,
                  timers=None,
                  grad_acc_dtype=None,
-                 has_moe_layers=False):
+                 has_moe_layers=False,
+                 torch_autocast_enabled=False,
+                 communication_data_type=None):
         super().__init__()
+        self.torch_autocast_enabled = torch_autocast_enabled
+        self.communication_data_type = communication_data_type
         see_memory_usage('begin bf16_optimizer', force=True)
         self.timers = timers
         self.optimizer = init_optimizer
@@ -387,7 +392,7 @@ class BF16_Optimizer(ZeROOptimizer):
     def _update_storage_to_flattened_tensor(self, tensor_list, flat_tensor):
         updated_params = self.unflatten(flat_tensor, tensor_list)
         for p, q in zip(tensor_list, updated_params):
-            p.data = q.data
+            set_tensor_data(p, q)
 
     def _flatten_dense_tensors_aligned(self, tensor_list, alignment):
         return self.flatten(align_dense_tensors(tensor_list, alignment))
