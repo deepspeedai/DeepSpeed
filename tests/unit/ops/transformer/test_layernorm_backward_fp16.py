@@ -393,3 +393,102 @@ def test_fp16_layernorm_backward_random_matches_torch_ref(ln_bwd_ext, batch, hid
     assert torch.isfinite(out_xhat).all()
     torch.testing.assert_close(out_x.float(), ref, rtol=1e-2, atol=2e-2)
     torch.testing.assert_close(out_xhat.float(), ref, rtol=1e-2, atol=2e-2)
+
+
+@pytest.mark.parametrize("kernel", ["xhat", "xhat_invertible", "x"])
+@pytest.mark.parametrize("fused_add", [False, True])
+def test_fp16_layernorm_backward_overflow_out_grad_times_gamma(ln_bwd_ext, kernel, fused_add):
+    device = torch.device(get_accelerator().current_device_name())
+    # row_stride = hidden // 2 = 384 with blockDim.x = 256 hits both main loop and high_index tail.
+    hidden = 768
+    signs = torch.where(torch.arange(hidden, device=device) % 2 == 0, 1.0, -1.0)
+    x = signs.unsqueeze(0).half()
+    # Both out_grad and gamma are finite in FP16, while out_grad * gamma = 90000 > FP16 max (65504).
+    # Because out_grad * gamma is constant across the row, the exact input gradient is 0 (or dy2).
+    dy = torch.full((1, hidden), 300.0, dtype=torch.float16, device=device)
+    dy2 = torch.full((1, hidden), 0.5, dtype=torch.float16, device=device)
+    gamma = torch.full((hidden, ), 300.0, dtype=torch.float16, device=device)
+    betta = torch.zeros(hidden, dtype=torch.float16, device=device)
+    means_t = torch.tensor([0.0], dtype=torch.float16, device=device)
+    vars_t = torch.tensor([1.0], dtype=torch.float16, device=device)
+
+    if kernel == "x":
+        if fused_add:
+            out = ln_bwd_ext.ln_bwd_fused_add_x(dy, dy2, x, vars_t, means_t, gamma)
+            ref = _ref_ln_bwd_from_x_f32(x, dy, gamma, means_t, vars_t, dy2)
+        else:
+            out = ln_bwd_ext.ln_bwd_x(dy, x, vars_t, means_t, gamma)
+            ref = _ref_ln_bwd_from_x_f32(x, dy, gamma, means_t, vars_t)
+    elif kernel == "xhat_invertible":
+        vals_hat = (x.float() * gamma.float().unsqueeze(0) + betta.float().unsqueeze(0)).half()
+        if fused_add:
+            out = ln_bwd_ext.ln_bwd_fused_add_xhat(dy, dy2, vals_hat, vars_t, gamma, betta, True)
+            ref = _ref_ln_bwd_from_xhat_f32(x, dy, gamma, vars_t, dy2)
+        else:
+            out = ln_bwd_ext.ln_bwd_xhat(dy, vals_hat, vars_t, gamma, betta, True)
+            ref = _ref_ln_bwd_from_xhat_f32(x, dy, gamma, vars_t)
+    else:
+        if fused_add:
+            out = ln_bwd_ext.ln_bwd_fused_add_xhat(dy, dy2, x, vars_t, gamma, betta, False)
+            ref = _ref_ln_bwd_from_xhat_f32(x, dy, gamma, vars_t, dy2)
+        else:
+            out = ln_bwd_ext.ln_bwd_xhat(dy, x, vars_t, gamma, betta, False)
+            ref = _ref_ln_bwd_from_xhat_f32(x, dy, gamma, vars_t)
+
+    assert torch.isfinite(out).all(), (f"non-finite outputs detected (nan={torch.isnan(out).sum().item()}, "
+                                       f"inf={torch.isinf(out).sum().item()})")
+    torch.testing.assert_close(out.float(), ref, rtol=1e-3, atol=1e-2)
+
+
+@pytest.mark.parametrize("fused_add", [False, True])
+def test_fp16_layernorm_backward_overflow_invertible_sub(ln_bwd_ext, fused_add):
+    device = torch.device(get_accelerator().current_device_name())
+    hidden = 768
+    # vals_hat - betta = 65536 overflows FP16, while (vals_hat - betta) / gamma = ±3.2768 is finite.
+    signs = torch.where(torch.arange(hidden, device=device) % 2 == 0, 1.0, -1.0)
+    vals_hat = (32768.0 * signs).unsqueeze(0).half()
+    betta = (-32768.0 * signs).half()
+    gamma = (20000.0 * signs).half()
+    dy = torch.full((1, hidden), 1e-3, dtype=torch.float16, device=device)
+    dy2 = torch.full((1, hidden), 0.5, dtype=torch.float16, device=device)
+    vars_t = torch.tensor([1.0], dtype=torch.float16, device=device)
+    xhat = ((vals_hat.float() - betta.float().unsqueeze(0)) / gamma.float().unsqueeze(0)).half()
+
+    if fused_add:
+        out = ln_bwd_ext.ln_bwd_fused_add_xhat(dy, dy2, vals_hat, vars_t, gamma, betta, True)
+        ref = _ref_ln_bwd_from_xhat_f32(xhat, dy, gamma, vars_t, dy2)
+    else:
+        out = ln_bwd_ext.ln_bwd_xhat(dy, vals_hat, vars_t, gamma, betta, True)
+        ref = _ref_ln_bwd_from_xhat_f32(xhat, dy, gamma, vars_t)
+
+    assert torch.isfinite(out).all(), (f"non-finite outputs detected (nan={torch.isnan(out).sum().item()}, "
+                                       f"inf={torch.isinf(out).sum().item()})")
+    torch.testing.assert_close(out.float(), ref, rtol=1e-2, atol=2e-2)
+
+
+@pytest.mark.parametrize("kernel", ["xhat", "x"])
+def test_fp16_layernorm_backward_overflow_fused_add_cancel(ln_bwd_ext, kernel):
+    device = torch.device(get_accelerator().current_device_name())
+    hidden = 768
+    signs = torch.where(torch.arange(hidden, device=device) % 2 == 0, 1.0, -1.0)
+    x = signs.unsqueeze(0).half()
+    dy = torch.zeros((1, hidden), dtype=torch.float16, device=device)
+    dy[0, 0] = 300.0
+    dy2 = torch.zeros((1, hidden), dtype=torch.float16, device=device)
+    # Exact dx[0, 0] = 89765.625 > FP16 max (65504), while dx[0, 0] + dy2[0, 0] = 49765.625 is finite.
+    dy2[0, 0] = -40000.0
+    gamma = torch.full((hidden, ), 300.0, dtype=torch.float16, device=device)
+    betta = torch.zeros(hidden, dtype=torch.float16, device=device)
+    means_t = torch.tensor([0.0], dtype=torch.float16, device=device)
+    vars_t = torch.tensor([1.0], dtype=torch.float16, device=device)
+
+    if kernel == "x":
+        out = ln_bwd_ext.ln_bwd_fused_add_x(dy, dy2, x, vars_t, means_t, gamma)
+        ref = _ref_ln_bwd_from_x_f32(x, dy, gamma, means_t, vars_t, dy2)
+    else:
+        out = ln_bwd_ext.ln_bwd_fused_add_xhat(dy, dy2, x, vars_t, gamma, betta, False)
+        ref = _ref_ln_bwd_from_xhat_f32(x, dy, gamma, vars_t, dy2)
+
+    assert torch.isfinite(out).all(), (f"non-finite outputs detected (nan={torch.isnan(out).sum().item()}, "
+                                       f"inf={torch.isinf(out).sum().item()})")
+    torch.testing.assert_close(out.float(), ref, rtol=1e-3, atol=1e-1)
