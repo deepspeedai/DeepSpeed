@@ -11,8 +11,9 @@ import torch
 
 import deepspeed
 import deepspeed.comm as dist
+from deepspeed.accelerator import get_accelerator
 from deepspeed.runtime.pipe.topology import PipeDataParallelTopology
-from deepspeed.runtime.pipe.module import PipelineModule
+from deepspeed.runtime.pipe.module import PipelineModule, TiedLayerSpec
 from deepspeed.utils import RepeatingLoader
 from unit.alexnet_model import AlexNetPipe, train_cifar
 from unit.common import DistributedTest
@@ -86,6 +87,62 @@ class TestPipeGradientAccumulationScaling(DistributedTest):
         expected_weight = torch.tensor([[1.0 - 2.0 * learning_rate]], device=engine.device)
         actual_weight = next(engine.module.parameters())
         assert torch.allclose(actual_weight, expected_weight)
+
+
+class TestPipeTiedWeightGradAccumDtype(DistributedTest):
+    world_size = 2
+
+    @pytest.mark.parametrize("dtype, offload_optimizer", [(torch.float16, False), (torch.bfloat16, True)])
+    def test_tied_gradients_are_summed_over_stages(self, dtype, offload_optimizer):
+        """ZeRO-1 with fp32 accumulation must still add up the gradients of a weight tied across stages."""
+        is_fp16 = dtype == torch.float16
+        accelerator = get_accelerator()
+        if not (accelerator.is_fp16_supported() if is_fp16 else accelerator.is_bf16_supported()):
+            pytest.skip(f"{dtype} is not supported on this accelerator")
+
+        gas, lr = 2, 0.1
+        config = {
+            "train_batch_size": gas,
+            "train_micro_batch_size_per_gpu": 1,
+            "gradient_accumulation_steps": gas,
+            "gradient_clipping": 0.0,
+            "optimizer": {
+                "type": "SGD",
+                "params": {
+                    "lr": lr
+                }
+            },
+            "fp16": {
+                "enabled": is_fp16,
+                "loss_scale": 128
+            },
+            "bf16": {
+                "enabled": not is_fp16
+            },
+            "data_types": {
+                "grad_accum_dtype": "fp32"
+            },
+            "zero_optimization": {
+                "stage": 1
+            },
+            "zero_allow_untested_optimizer": True,
+            "zero_force_ds_cpu_optimizer": False,
+            "pipeline": {
+                "activation_checkpoint_interval": 0
+            },
+        }
+        if offload_optimizer:
+            config["zero_optimization"]["offload_optimizer"] = {"device": "cpu"}
+
+        layers = [TiedLayerSpec("tied", nn.Linear, 1, 1, bias=False) for _ in range(2)]
+        model = PipelineModule(layers=layers, num_stages=2, loss_fn=nn.MSELoss())
+        model.tied_modules["tied"].weight.data.fill_(1.0)
+        engine, _, _, _ = deepspeed.initialize(config=config, model=model, model_parameters=model.parameters())
+        engine.train_batch(iter([(torch.ones(1, 1, dtype=dtype), torch.zeros(1, 1, dtype=dtype))] * gas))
+
+        # The loss is w**4, so d(loss)/dw is 4 at w = 1 and each stage computes half of it.
+        actual_weight = engine.module.tied_modules["tied"].weight.detach().float()
+        assert torch.allclose(actual_weight, torch.full_like(actual_weight, 1.0 - 4.0 * lr), atol=1e-2)
 
 
 @pytest.mark.parametrize('topo_config', [

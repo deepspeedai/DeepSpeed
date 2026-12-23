@@ -280,7 +280,14 @@ class PipelineEngine(DeepSpeedEngine):
 
         weight_group_list = self.module.get_tied_weights_and_groups()
         for weight, group in weight_group_list:
-            grad = weight._hp_grad if self.using_bf16_optimizer else weight.grad
+            if self.using_bf16_optimizer:
+                grad = weight._hp_grad
+            elif getattr(weight, 'grad_accum', None) is not None:
+                # ZeRO-1 moves the gradient here when grad_accum_dtype differs from the model dtype.
+                # Frozen weights never get this attribute.
+                grad = weight.grad_accum
+            else:
+                grad = weight.grad
             if grad is not None:
                 dist.all_reduce(grad, group=group)
 
