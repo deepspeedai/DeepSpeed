@@ -288,9 +288,15 @@ class ThroughputTimer(Timer):
         self.start()
 
     def avg_samples_per_sec(self):
-        """Samples per second over the completed report windows; ``-inf`` before the first report."""
+        """Samples per second over the completed report windows.
+
+        ``-inf`` before the first report, and ``None`` if the windows measured no time.
+        """
         if self.timed_steps == 0:
             return float("-inf")
+        # A coarse or mocked host clock can measure a window as zero.
+        if self.total_elapsed_msec == 0:
+            return None
         return self.batch_size * self.timed_steps / (self.total_elapsed_msec / 1000)
 
 

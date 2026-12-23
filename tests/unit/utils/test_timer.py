@@ -75,11 +75,11 @@ def test_reset_starts_a_new_total(run_matmuls):
     assert timer.mean() == pytest.approx(expected[0], abs=TOLERANCE_MS)
 
 
-@pytest.mark.parametrize("steps_per_print", [None, 2])
+@pytest.mark.parametrize("steps_per_print, synchronized", [(None, True), (2, True), (2, False)])
 class TestEngineThroughputTimer(DistributedTest):
     world_size = 1
 
-    def test_reports_without_device_synchronization(self, steps_per_print):
+    def test_reports_without_device_synchronization(self, steps_per_print, synchronized):
         hidden_dim = 10
         config = {
             "train_micro_batch_size_per_gpu": 2,
@@ -89,6 +89,11 @@ class TestEngineThroughputTimer(DistributedTest):
                 "params": {
                     "lr": 1e-3,
                     "torch_adam": True
+                }
+            },
+            "timers": {
+                "throughput": {
+                    "synchronized": synchronized
                 }
             },
         }
@@ -112,3 +117,7 @@ class TestEngineThroughputTimer(DistributedTest):
         # Six optimizer steps: the first window starts after step 2, and reports follow steps 4 and 6.
         assert synchronize.call_count == 0
         assert len(messages) == (0 if steps_per_print is None else 2)
+        if steps_per_print is None:
+            assert engine.tput_timer.avg_samples_per_sec() == float("-inf")
+        else:
+            assert engine.tput_timer.avg_samples_per_sec() > 0
