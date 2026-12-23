@@ -20,6 +20,17 @@ from unit.common import DistributedTest
 from unit.simple_model import random_dataloader
 
 
+def test_param_shard_write_invalidates_saved_weight():
+    param = torch.nn.Parameter(torch.ones(2, 3))
+    loss = param.square().sum()
+    shard = zero_param_storage_shard(param)
+    shard.zero_()
+    assert torch.equal(param, torch.zeros_like(param))
+    # Backward must detect the write rather than silently use the overwritten weight.
+    with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+        loss.backward()
+
+
 def test_replicas_list_every_holder():
     full = torch.arange(6.)
     affine_map = zero_storage_affine_map(6, [4, 1, 6])
