@@ -7,8 +7,8 @@ import sys
 import torch
 from collections import OrderedDict
 from deepspeed.utils import z3_leaf_module, set_z3_leaf_module
-from deepspeed.runtime.utils import see_memory_usage
-from deepspeed.runtime.zero.utils import apply_to_tensors_only, get_registered_tensor_container, is_zero_param
+from deepspeed.runtime.utils import see_memory_usage, get_registered_tensor_container
+from deepspeed.runtime.zero.utils import apply_to_tensors_only, is_zero_param
 from deepspeed.runtime.zero.offload_config import OffloadDeviceEnum
 from deepspeed.runtime.zero.partition_parameters import _init_external_params
 from deepspeed.runtime.zero.partition_parameters import *
@@ -375,25 +375,24 @@ class DeepSpeedZeRoOffload(object):
             FWD_MODULE_STACK.pop()
             if output is None:
                 output = []
-            elif not isinstance(output, (list, tuple)):
-                if torch.is_tensor(output):
-                    output = [output]
-                else:
-                    container = None if isinstance(output, dict) else get_registered_tensor_container(output)
-                    if container is not None:
-                        leaves, _ = container
-                        output = [leaf for leaf in leaves if torch.is_tensor(leaf)]
-                    else:
-                        outputs = []
-                        try:
-                            output = output if isinstance(output, dict) else vars(output)
-                        except TypeError as error:
-                            raise TypeError(f"ZeRO-3 cannot discover tensors in {type(output)}; "
-                                            "register the output type as a PyTorch pytree node.") from error
-                        for name, val in output.items():
-                            if not name.startswith('__') and torch.is_tensor(val):
-                                outputs.append(val)
-                        output = outputs
+            elif torch.is_tensor(output):
+                output = [output]
+            else:
+                container = get_registered_tensor_container(output)
+                if container is not None:
+                    leaves, _ = container
+                    output = [leaf for leaf in leaves if torch.is_tensor(leaf)]
+                elif not isinstance(output, (list, tuple)):
+                    outputs = []
+                    try:
+                        output = output if isinstance(output, dict) else vars(output)
+                    except TypeError as error:
+                        raise TypeError(f"ZeRO-3 cannot discover tensors in {type(output)}; "
+                                        "register the output type as a PyTorch pytree node.") from error
+                    for name, val in output.items():
+                        if not name.startswith('__') and torch.is_tensor(val):
+                            outputs.append(val)
+                    output = outputs
 
             for item in filter(lambda item: is_zero_param(item) or hasattr(item, 'ds_param_alias'), output):
                 key = id(item) if hasattr(item, 'ds_id') else id(item.ds_param_alias)

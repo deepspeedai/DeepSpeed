@@ -281,7 +281,7 @@ DeepSpeed can automatically detect the following external parameter scenarios:
 Custom Module Output Types
 ==========================
 
-ZeRO-3 uses the tensors in module outputs to coordinate parameter collection
+Eager ZeRO-3 uses the tensors in module outputs to coordinate parameter collection
 and backward hooks. For a module that returns a custom object, register its
 type as a PyTorch pytree node on every rank before initializing DeepSpeed.
 The flatten function exposes the tensors used by autograd, and the unflatten
@@ -309,23 +309,28 @@ the context to reconstruct the sparse tensor.
 
 
     def flatten_sparse(value):
-        return [value.F], (value.coordinate_map_key, value.coordinate_manager, value.quantization_mode)
+        mappings = {name: getattr(value, name) for name in ("inverse_mapping", "unique_index")
+                    if hasattr(value, name)}
+        return [value.F], (value.coordinate_map_key, value.coordinate_manager, value.quantization_mode, mappings)
 
 
     def unflatten_sparse(values, context):
-        key, manager, mode = context
-        return ME.SparseTensor(
+        key, manager, mode, mappings = context
+        result = ME.SparseTensor(
             values[0],
             coordinate_map_key=key,
             coordinate_manager=manager,
             quantization_mode=mode,
         )
+        for name, mapping in mappings.items():
+            setattr(result, name, mapping)
+        return result
 
 
     register_pytree_node(ME.SparseTensor, flatten_sparse, unflatten_sparse)
 
 Modules such as ``ME.MinkowskiLinear`` can then return registered sparse
-tensors when trained with ZeRO-3. MinkowskiEngine is only needed for this
+tensors when trained with eager ZeRO-3. MinkowskiEngine is only needed for this
 example, not for other ZeRO-3 workloads.
 
 

@@ -8,7 +8,6 @@ import gc
 from typing import List, Tuple
 
 import torch
-from torch.utils._pytree import LeafSpec, tree_flatten, tree_unflatten
 from deepspeed import comm as dist
 from deepspeed.utils import logger
 from deepspeed.ops.adam import DeepSpeedCPUAdam, ZenFlowCPUAdam
@@ -17,7 +16,7 @@ from deepspeed.ops.adam import FusedAdam
 from deepspeed.ops.lion import DeepSpeedCPULion, FusedLion
 from deepspeed.utils.nvtx import instrument_w_nvtx
 from deepspeed.accelerator import get_accelerator
-from deepspeed.runtime.utils import get_only_unique_item
+from deepspeed.runtime.utils import get_only_unique_item, get_registered_tensor_container
 from deepspeed.runtime.zero.offload_config import OffloadDeviceEnum
 
 # ensure we only warn once, otherwise every iteration will trigger a warning
@@ -203,71 +202,46 @@ def is_zero_param(parameter):
     return hasattr(parameter, 'ds_id')
 
 
-def get_registered_tensor_container(value):
-    """Return tensor-tree leaves and a rebuilding function for a registered output."""
-    leaves, spec = tree_flatten(value)
-    if isinstance(spec, LeafSpec):
-        return None
-    return leaves, lambda touched: tree_unflatten(touched, spec)
-
-
 def apply_to_tensors_only(function, value, warning_msg_fn=None):
-    """
-    Apply `function` to every Tensor in `value`.
+    """Apply `function` to each unique tensor, preserving aliases across the traversal."""
+    touched_tensors = {}
 
-    Args:
-        function: The function class to apply.
-        value (Any): Target object to apply `function` to.
+    def transform(value, warning_msg_fn=None):
+        if isinstance(value, torch.Tensor):
+            key = id(value)
+            if key not in touched_tensors:
+                touched_output = function(value)
+                # Restore zero param attributes if stripped by `backward_function`.
+                if not is_zero_param(touched_output) and is_zero_param(value):
+                    touched_output.ds_param_alias = value
+                # Keep the original alive for the duration of the traversal.
+                touched_tensors[key] = (value, touched_output)
+                # Legacy dicts are updated in place and may be visited again.
+                touched_tensors.setdefault(id(touched_output), (touched_output, touched_output))
+            return touched_tensors[key][1]
 
-    Returns:
-        Any: Output of `function`.
-    """
-    if isinstance(value, (tuple, list)):
-        touched_outputs = []
-        for elem in value:
-            touched_output = apply_to_tensors_only(function, elem)
-            touched_outputs.append(touched_output)
-
-        if isinstance_namedtuple(value):
-            # namedtuples require a slightly different syntax.
-            return value.__class__(*touched_outputs)
-
-        return value.__class__(touched_outputs)
-    elif isinstance(value, dict):
-        # apply inplace to avoid recreating dict inherited objects
-        for key in value.keys():
-            value[key] = apply_to_tensors_only(function, value[key])
-        return value
-
-    elif isinstance(value, torch.Tensor):
-        # this also applies to torch.Tensor's subclasses like torch.nn.parameter.Parameter
-        touched_output = function(value)
-
-        # restore zero param attributes if those get stripped by `backward_function`
-        if not is_zero_param(touched_output) and is_zero_param(value):
-            touched_output.ds_param_alias = value
-
-        return touched_output
-    else:
+        container = get_registered_tensor_container(value)
+        if container is not None:
+            leaves, rebuild = container
+            return rebuild([transform(leaf) if torch.is_tensor(leaf) else leaf for leaf in leaves])
+        if isinstance(value, (tuple, list)):
+            touched_outputs = [transform(elem) for elem in value]
+            if isinstance_namedtuple(value):
+                return value.__class__(*touched_outputs)
+            return value.__class__(touched_outputs)
+        if isinstance(value, dict):
+            # Apply inplace to avoid recreating dict inherited objects.
+            for key in value.keys():
+                value[key] = transform(value[key])
+            return value
         if not is_builtin_type(value):
-            container = get_registered_tensor_container(value)
-            if container is not None:
-                leaves, rebuild = container
-                touched_tensors = {}
-                touched_leaves = []
-                for leaf in leaves:
-                    if torch.is_tensor(leaf):
-                        # Repeated fields referring to one tensor must keep that alias.
-                        if id(leaf) not in touched_tensors:
-                            touched_tensors[id(leaf)] = apply_to_tensors_only(function, leaf)
-                        leaf = touched_tensors[id(leaf)]
-                    touched_leaves.append(leaf)
-                return rebuild(touched_leaves)
             global warned
             if warning_msg_fn and not warned and dist.get_rank() == 0:
                 logger.warning(warning_msg_fn(value))
                 warned = True
         return value
+
+    return transform(value, warning_msg_fn)
 
 
 def get_mapping_to_flat_buffer(tensors: List[torch.Tensor]) -> List[Tuple[torch.Tensor, int, int]]:

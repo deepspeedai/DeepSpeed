@@ -15,6 +15,7 @@ except ImportError:
     from torch.utils._pytree import _register_pytree_node as register_pytree_node
 from deepspeed.utils import safe_get_full_grad
 from deepspeed.runtime.zero.partition_parameters import ZeroParamStatus
+from deepspeed.runtime.utils import check_internal_apis_for_count_used_parameters
 from deepspeed.accelerator import get_accelerator
 
 from utils import setup_serial_env
@@ -253,6 +254,45 @@ register_pytree_node(_NestedSlottedOutput, lambda v: ([v.direct, v.aux], v.label
 register_pytree_node(_RegisteredOutput, lambda v: ([v.out, v.bias, v.alias], v.label),
                      lambda values, label: _RegisteredOutput(*values, label))
 
+
+class _RegisteredDict(dict):
+
+    def __init__(self, out, bias, alias=None, label='output'):
+        super().__init__(label=label)
+        self.out = out
+        self.bias = bias
+        self.alias = out if alias is None else alias
+        self.label = label
+
+
+class _RegisteredList(list):
+
+    def __init__(self, out, bias, alias=None, label='output'):
+        super().__init__([label])
+        self.out = out
+        self.bias = bias
+        self.alias = out if alias is None else alias
+        self.label = label
+
+
+class _RegisteredTuple(tuple):
+
+    def __new__(cls, out, bias, alias=None, label='output'):
+        value = super().__new__(cls, (label, ))
+        value.out = out
+        value.bias = bias
+        value.alias = out if alias is None else alias
+        value.label = label
+        return value
+
+
+for output_cls in (_RegisteredDict, _RegisteredList, _RegisteredTuple):
+    register_pytree_node(output_cls,
+                         lambda value: ([value.out, value.bias, value.alias], value.label),
+                         lambda values, label, cls=output_cls: cls(*values, label))
+
+_REGISTERED_CONTAINER_TYPES = (_RegisteredDict, _RegisteredList, _RegisteredTuple)
+
 _NamedOutput = namedtuple('_NamedOutput', ['out', 'bias'])
 
 
@@ -290,7 +330,17 @@ class _OutputLinear(torch.nn.Linear):
 
 class _OutputConsumer(torch.nn.Module):
 
-    def forward(self, value):
+    def forward(self, value, other=None, shared=None, repeated=None):
+        if other is not None:
+            assert value.out is other.out
+            assert value.bias is other.bias
+            assert shared is repeated
+            assert value.out is shared['out']
+            assert value.bias is shared['bias']
+        if isinstance(value, _REGISTERED_CONTAINER_TYPES):
+            assert value.label == 'output'
+            assert value.out is value.alias
+            return value.out + value.bias
         if isinstance(value, torch.Tensor):
             return value
         if isinstance(value, tuple):
@@ -321,23 +371,65 @@ class _NestedOutputModel(torch.nn.Module):
     def forward(self, inputs):
         result = self.producer(inputs)
         if self.require_external and self.producer.output_type is not torch.Tensor:
-            assert self.producer.bias.ds_status == ZeroParamStatus.AVAILABLE
+            if type(result) is dict:
+                bias = result['bias']
+            elif isinstance(result, _NestedSlottedOutput):
+                bias = result.aux['parts'][0][1]
+            elif isinstance(result, (_SlottedOutput, _RegisteredOutput) + _REGISTERED_CONTAINER_TYPES):
+                bias = result.bias
+            else:
+                bias = result[1]
+            assert hasattr(bias, 'ds_status') or hasattr(bias, 'ds_param_alias')
+            param = bias if hasattr(bias, 'ds_status') else bias.ds_param_alias
+            assert param.ds_status == ZeroParamStatus.AVAILABLE
         # The loss uses only the nested fields. The extra direct field aliases
         # the same activation, but it cannot stand in for the nested hook.
         if isinstance(result, _NestedSlottedOutput):
             assert result.direct is result.aux['parts'][0][0]
+        if isinstance(result, (_SlottedOutput, _RegisteredOutput) + _REGISTERED_CONTAINER_TYPES):
+            shared = {'out': result.out, 'bias': result.bias}
+            return self.consumer(result, result, shared, shared).square().mean()
         return self.consumer(result).square().mean()
+
+
+class _RootOutputModel(torch.nn.Module):
+
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(4, 4)
+
+    def forward(self, inputs):
+        return _RegisteredOutput(self.linear(inputs), None)
+
+
+class _RootAuxModel(_RootOutputModel):
+
+    def forward(self, inputs):
+        activation = self.linear(inputs)
+        return activation * 2, _RegisteredOutput(activation, None)
+
+
+class _OpaqueDict(dict):
+    pass
+
+
+class _RootOpaqueAuxModel(_RootOutputModel):
+
+    def forward(self, inputs):
+        activation = self.linear(inputs)
+        return _RegisteredOutput(activation * 2, _OpaqueDict(activation=activation))
 
 
 class TestNonDictOutput(DistributedTest):
     world_size = [1, 2]
 
-    def _make_engine(self, model):
+    def _make_engine(self, model, gradient_accumulation_steps=1, stage=3):
         ds_config = {
             'train_micro_batch_size_per_gpu': 1,
+            'gradient_accumulation_steps': gradient_accumulation_steps,
             'zero_allow_untested_optimizer': True,
             'zero_optimization': {
-                'stage': 3,
+                'stage': stage,
                 'stage3_param_persistence_threshold': 0,
                 'overlap_comm': False,
             },
@@ -348,9 +440,10 @@ class TestNonDictOutput(DistributedTest):
                                                config=ds_config)
         return engine
 
-    @pytest.mark.parametrize(
-        'output_type',
-        [torch.Tensor, tuple, dict, _NamedOutput, _SlottedOutput, _NestedSlottedOutput, _RegisteredOutput])
+    @pytest.mark.parametrize('output_type', [
+        torch.Tensor, tuple, dict, _NamedOutput, _SlottedOutput, _NestedSlottedOutput, _RegisteredOutput,
+        *_REGISTERED_CONTAINER_TYPES
+    ])
     def test_non_dict_output_training(self, output_type):
         torch.manual_seed(123)
         model = _NestedOutputModel(output_type)
@@ -378,6 +471,87 @@ class TestNonDictOutput(DistributedTest):
             for param, ref in zip(model.parameters(), reference.parameters()):
                 with deepspeed.zero.GatheredParameters([param]):
                     torch.testing.assert_close(param, ref)
+
+    @pytest.mark.parametrize('use_engine_backward', [True, False])
+    def test_registered_root_output_training(self, use_engine_backward):
+        if not use_engine_backward and not check_internal_apis_for_count_used_parameters():
+            pytest.skip("Direct backward requires PyTorch autograd graph APIs")
+        torch.manual_seed(123)
+        model = _RootOutputModel()
+        reference = _RootOutputModel()
+        reference.load_state_dict(model.state_dict())
+        engine = self._make_engine(model, gradient_accumulation_steps=2)
+        reference.to(engine.device)
+        reference_optimizer = torch.optim.AdamW(reference.parameters(), lr=1e-3)
+        try:
+            for step in range(2):
+                inputs = (torch.arange(4, device=engine.device, dtype=torch.float32).reshape(1, 4) + step) / 4
+                inputs.requires_grad_()
+                reference_inputs = inputs.detach().clone().requires_grad_()
+                expected = reference(reference_inputs)
+                expected_loss = (expected.out + expected.alias).square().mean()
+                (expected_loss / 2).backward()
+                output = engine(inputs)
+                assert output.out is output.alias
+                loss = (output.out + output.alias).square().mean()
+                torch.testing.assert_close(loss, expected_loss)
+                if use_engine_backward:
+                    engine.backward(loss)
+                else:
+                    loss.backward()
+                torch.testing.assert_close(inputs.grad, reference_inputs.grad)
+                if step == 1:
+                    for param, ref in zip(model.parameters(), reference.parameters()):
+                        torch.testing.assert_close(safe_get_full_grad(param), ref.grad)
+                engine.step()
+            reference_optimizer.step()
+            for param, ref in zip(model.parameters(), reference.parameters()):
+                with deepspeed.zero.GatheredParameters([param]):
+                    torch.testing.assert_close(param, ref)
+        finally:
+            engine.destroy()
+
+    def test_registered_root_keeps_non_tensor_pytree_leaves_opaque(self):
+        if not check_internal_apis_for_count_used_parameters():
+            pytest.skip("Direct backward requires PyTorch autograd graph APIs")
+        torch.manual_seed(123)
+        model = _RootOpaqueAuxModel()
+        reference = _RootOpaqueAuxModel()
+        reference.load_state_dict(model.state_dict())
+        engine = self._make_engine(model, gradient_accumulation_steps=2)
+        reference.to(engine.device)
+        try:
+            inputs = torch.arange(4, device=engine.device, dtype=torch.float32).reshape(1, 4) / 4
+            inputs.requires_grad_()
+            reference_inputs = inputs.detach().clone().requires_grad_()
+            expected = reference(reference_inputs)
+            (expected.out.square().mean() / 2).backward()
+            output = engine(inputs)
+            output.out.square().mean().backward()
+            torch.testing.assert_close(inputs.grad, reference_inputs.grad)
+        finally:
+            engine.destroy()
+
+    def test_zero2_registered_aux_does_not_double_scale(self):
+        if not check_internal_apis_for_count_used_parameters():
+            pytest.skip("Direct backward requires PyTorch autograd graph APIs")
+        torch.manual_seed(123)
+        model = _RootAuxModel()
+        reference = _RootAuxModel()
+        reference.load_state_dict(model.state_dict())
+        engine = self._make_engine(model, gradient_accumulation_steps=2, stage=2)
+        reference.to(engine.device)
+        try:
+            inputs = torch.arange(4, device=engine.device, dtype=torch.float32).reshape(1, 4) / 4
+            inputs.requires_grad_()
+            reference_inputs = inputs.detach().clone().requires_grad_()
+            expected, _ = reference(reference_inputs)
+            (expected.square().mean() / 2).backward()
+            output, _ = engine(inputs)
+            output.square().mean().backward()
+            torch.testing.assert_close(inputs.grad, reference_inputs.grad)
+        finally:
+            engine.destroy()
 
     def test_opaque_nested_output_requires_registration(self):
         model = _NestedOutputModel(_OpaqueOutput)
