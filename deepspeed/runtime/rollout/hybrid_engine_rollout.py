@@ -391,7 +391,9 @@ class HybridEngineRollout(RolloutEngine):
             yield model
 
     def _tensor_parallel_groups(self):
+        from deepspeed.module_inject.layers import TensorParallel_Layer
         from deepspeed.utils import groups
+        layer_group = None
         for candidate in self._parallel_layout_candidates():
             mpu = getattr(candidate, "mpu", None)
             if isinstance(mpu, groups.TensorParallelGroups):
@@ -401,6 +403,10 @@ class HybridEngineRollout(RolloutEngine):
                 if tp_group is not None:
                     dp_group = groups.get_module_handle(candidate, "_ds_autotp_dp_group")
                     return groups.TensorParallelGroups(dp_group, tp_group, process_wide=False)
+                if layer_group is None and isinstance(candidate, TensorParallel_Layer):
+                    layer_group = candidate.mp_group
+        if layer_group is not None:
+            return groups.TensorParallelGroups(None, layer_group)
         return groups
 
     def _configured_autotp_size(self):

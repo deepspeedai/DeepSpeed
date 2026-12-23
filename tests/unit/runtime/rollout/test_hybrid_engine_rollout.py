@@ -591,6 +591,16 @@ def test_rollout_uses_the_engines_own_tp_groups_for_rng_and_capture(monkeypatch,
     rollout._sync_rng_across_tp()
     assert broadcasts == [(2, own_tp)]
 
+    # A wrapper around an individual TP layer has no engine or model-level handles.
+    from deepspeed.module_inject.layers import LinearLayer
+    monkeypatch.setattr(dist, "get_rank", lambda group=None: 0)
+    broadcasts.clear()
+    layer = LinearLayer(torch.nn.Linear(4, 8), own_tp, skip_partition=True)
+    rollout.engine = SimpleNamespace(module=torch.nn.Sequential(layer) if wrapped else layer)
+    assert rollout._capture_groups() == [own_tp]
+    rollout._sync_rng_across_tp()
+    assert broadcasts == [(2, own_tp)]
+
     broadcasts.clear()
     sharded_module = torch.nn.Linear(2, 2)
     sharded_module.ds_autotp_size = 4

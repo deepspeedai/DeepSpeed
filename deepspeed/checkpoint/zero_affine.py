@@ -285,7 +285,8 @@ def autotp_storage_affine_maps(model, optimizer_states=False, tp_group=None, dp_
     ``zero.Init`` gave it, which describes it on its own. The experts of an AutoEP layer are
     described by its ``expert_storage_affine_maps``; their optimizer states are not supported.
     Without ``optimizer_states``, a given ``dp_group`` is the group the non-expert parameters outside ZeRO-3
-    are replicated over.
+    are replicated over. The model records the most recently initialized engine's groups. When engines share
+    a model, pass ``dp_group=engine.data_parallel_group`` to select a particular engine's replicas.
 
     Collective: the tensor-parallel ranks exchange their shards' storage maps in one all-gather
     over ``tp_group`` (the AutoTP group by default), and every rank must call this with the same
@@ -364,10 +365,10 @@ def autotp_storage_affine_maps(model, optimizer_states=False, tp_group=None, dp_
             from deepspeed.moe.utils import is_moe_param
             storage_maps = []
             for param in params:
-                replica_group = getattr(param, '_dp_group', None) or default_dp_group
-                if dp_group is not None and not is_moe_param(param):
-                    # The caller's group, rather than one an earlier engine's optimizer recorded on the parameter.
-                    replica_group = dp_group
+                replica_group = getattr(param, '_dp_group', None)
+                if replica_group is None or (default_dp_group is not None and not is_moe_param(param)):
+                    # A previous optimizer may have recorded a different group on this parameter.
+                    replica_group = default_dp_group
                 storage_maps.append(zero_param_storage_affine_map(param, replica_group=replica_group))
         local = [None if storage_map is None else storage_map.to_dict() for storage_map in storage_maps]
     if tp_group is None:

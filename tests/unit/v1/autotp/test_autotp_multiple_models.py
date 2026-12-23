@@ -928,11 +928,26 @@ class TestAutoTPEnginesWithDifferentLayouts(DistributedTest):
         # would gather them from ranks that do not hold them.
         first = build_engine(tp_size=2, shard=True)
         rank = dist.get_rank()
+        inputs = torch.full((1, 8), float(rank // 2 + 1), device=first.device)
+        labels = torch.zeros(1, dtype=torch.long, device=first.device)
+        expected = first(inputs, labels).detach()
         other_tp = [dist.new_group(ranks=[0, 2]), dist.new_group(ranks=[1, 3])][rank % 2]
+        other_dp = [dist.new_group(ranks=[0, 1]), dist.new_group(ranks=[2, 3])][rank // 2]
         with pytest.raises(ValueError, match="tensor parallel group"):
-            build_engine(tp_size=2, mpu=ExplicitLayoutMPU(other_tp, other_tp), model=first.module)
+            build_engine(tp_size=2, mpu=ExplicitLayoutMPU(other_tp, other_dp), model=first.module)
+        # The rejected layout would compare inputs belonging to different DP replicas.
+        torch.testing.assert_close(first(inputs, labels), expected)
         with pytest.raises(ValueError, match="tensor parallel size"):
             build_engine(tp_size=2, mpu=WorldMPU())
+
+    def test_optional_tp_group_on_presharded_model(self):
+        # Only rank 0 supplies the matching group. All ranks must issue the same validation collectives.
+        first = build_engine(tp_size=2, shard=True)
+        group = first.mpu.get_tensor_model_parallel_group() if dist.get_rank() == 0 else None
+        deepspeed.tp_model_init(first.module, tp_size=2, dtype=torch.float32, tp_group=group)
+        second = build_engine(tp_size=2, model=first.module)
+        assert second.get_tensor_parallel_rank() == first.get_tensor_parallel_rank()
+        assert second.module.linears[0].weight.shape == (4, 8)
 
     def test_zero3_inference_engine_populates_dp_process_group_for_rollout(self):
         from deepspeed.runtime.rollout.hybrid_engine_rollout import HybridEngineRollout
@@ -1081,14 +1096,22 @@ class TestAutoTPEnginesWithDifferentLayouts(DistributedTest):
         with pytest.raises(ValueError, match="some ranks"):
             build_engine(tp_size=1, model=model)
 
-    def test_independent_replicas_cannot_save_to_the_same_files(self, tmpdir):
+    @pytest.mark.parametrize("autotp_size", [1, 2])
+    def test_independent_replicas_cannot_save_to_the_same_files(self, tmpdir, autotp_size):
+        from deepspeed.checkpoint.zero_affine import autotp_storage_affine_maps
         # With single-rank data parallel groups, ranks 0 and 2 are both data parallel rank 0 of tensor parallel
         # rank 0, and both wrote mp_rank_00_model_states.pt.
         first = build_engine(tp_size=2, shard=True)
         single_dp = [dist.new_group(ranks=[r]) for r in range(dist.get_world_size())][dist.get_rank()]
-        second = build_engine(tp_size=2,
+        second = build_engine(tp_size=autotp_size,
                               mpu=ExplicitLayoutMPU(first.mpu.get_tensor_model_parallel_group(), single_dp),
                               model=first.module)
+        # Only the most recent engine's replica can supply the shard unless the caller selects another DP group.
+        maps = autotp_storage_affine_maps(second.module)
+        expected = {0, 1} if dist.get_rank() < 2 else {2, 3}
+        assert set(maps["linears.0.weight"].pieces_by_rank) == expected
+        original = autotp_storage_affine_maps(first.module, dp_group=first.data_parallel_group)
+        assert set(original["linears.0.weight"].pieces_by_rank) == set(range(dist.get_world_size()))
         with pytest.raises(RuntimeError, match="overwrite"):
             second.save_checkpoint(str(tmpdir))
         assert not os.path.exists(os.path.join(str(tmpdir), "global_step0"))

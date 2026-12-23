@@ -290,15 +290,12 @@ class CheckOverflow(object):
 
             # Only need to check groups.get_largest_expert_parallel_group()
             dist.all_reduce(overflow_gpu, op=dist.ReduceOp.MAX, group=groups._get_max_expert_parallel_group())
-        if self.mpu is not None:
-            if reduce_overflow and groups._is_dense_data_parallel(self.mpu):
-                dist.all_reduce(overflow_gpu, op=dist.ReduceOp.MAX, group=self.mpu.get_data_parallel_group())
-                dist.barrier(group=self.mpu.get_data_parallel_group())
-            else:
-                dist.all_reduce(overflow_gpu, op=dist.ReduceOp.MAX, group=self.mpu.get_model_parallel_group())
+        if self.mpu is not None and not groups._is_dense_data_parallel(self.mpu):
+            dist.all_reduce(overflow_gpu, op=dist.ReduceOp.MAX, group=self.mpu.get_model_parallel_group())
         elif reduce_overflow:
-            dist.all_reduce(overflow_gpu, op=dist.ReduceOp.MAX)
-            dist.barrier()
+            dp_group = self.mpu.get_data_parallel_group() if self.mpu is not None else None
+            dist.all_reduce(overflow_gpu, op=dist.ReduceOp.MAX, group=dp_group)
+            dist.barrier(group=dp_group)
         overflow = overflow_gpu[0].item()
         return bool(overflow)
 
