@@ -483,7 +483,8 @@ class TestInfNormKeepsNaNAcrossRanks(DistributedTest):
         # A NaN in a later parameter must not be lost to Python's max().
         later_param = torch.nn.Parameter(torch.tensor(values, device=device))
         later_param.grad = later_param.detach().clone()
-        finite_param = torch.nn.Parameter(torch.full((3, ), 9.0, device=device))
+        # The finite parameter stays on the CPU, so accelerator runs also cover mixed devices.
+        finite_param = torch.nn.Parameter(torch.full((3, ), 9.0))
         finite_param.grad = finite_param.detach().clone()
         assert ds_utils.get_weight_norm([finite_param, later_param], **kwargs) == -1
         assert ds_utils.get_flattened_grad_norm([finite_param, later_param], **kwargs) == -1

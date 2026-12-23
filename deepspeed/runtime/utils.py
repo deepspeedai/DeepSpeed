@@ -704,9 +704,9 @@ def get_flattened_grad_norm(parameters, norm_type=2, mpu=None, grad_norm_mask=No
 
     norm_type = float(norm_type)
     if norm_type == inf:
-        # Python's max() skips a NaN that is not first, so take the max in torch.
-        total_norm = torch.stack([p.grad.data.abs().max().float() for p in parameters]).max()
-        total_norm_cuda = get_accelerator().FloatTensor([float(_nan_to_inf(total_norm))])
+        local_max = _get_local_norm_contribution([p.grad.data for p in parameters], norm_type,
+                                                 get_accelerator().current_device_name())
+        total_norm_cuda = _nan_to_inf(local_max).reshape(1)
         # Take max across all GPUs.
         if mpu is not None:
             dist.all_reduce(total_norm_cuda, op=dist.ReduceOp.MAX, group=mpu.get_model_parallel_group())
@@ -811,9 +811,9 @@ def get_weight_norm(parameters, norm_type=2, mpu=None):
 
     norm_type = float(norm_type)
     if norm_type == inf:
-        # Python's max() skips a NaN that is not first, so take the max in torch.
-        total_norm = torch.stack([p.data.abs().max().float() for p in parameters]).max()
-        total_norm_cuda = get_accelerator().FloatTensor([float(_nan_to_inf(total_norm))])
+        local_max = _get_local_norm_contribution([p.data for p in parameters], norm_type,
+                                                 get_accelerator().current_device_name())
+        total_norm_cuda = _nan_to_inf(local_max).reshape(1)
         # Take max across all GPUs.
         if mpu is not None:
             dist.all_reduce(total_norm_cuda, op=dist.ReduceOp.MAX, group=mpu.get_model_parallel_group())
