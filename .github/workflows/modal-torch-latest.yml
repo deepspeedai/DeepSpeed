@@ -33,6 +33,7 @@ on:
           - '2.8.0-cuda12.8'
           - '2.9.1-cuda12.8'
           - '2.10.0-cuda12.8'
+          - '2.10.0-cuda13.0'
           - '2.11.0-cuda12.8'
       transformers_source:
         description: Hugging Face Transformers source for manual runs
