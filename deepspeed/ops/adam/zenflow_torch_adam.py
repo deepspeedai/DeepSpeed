@@ -332,7 +332,7 @@ class ZenFlowSelectiveAdamW_stage3(torch.optim.AdamW):
         """Size ``param``'s moments for the rows just selected, whose number on this rank can change with each selection.
         They start from zero again, as after ``clear_selected_mv``."""
         state = self.state.get(param, {})
-        for name in ("exp_avg", "exp_avg_sq"):
+        for name in ("exp_avg", "exp_avg_sq", "max_exp_avg_sq"):
             if name in state:
                 state[name] = state[name].new_zeros(param.selected_indices.numel(), param.ds_shape[1])
 

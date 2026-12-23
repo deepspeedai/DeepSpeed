@@ -103,11 +103,11 @@ def test_clear_selected_mv(Opt):
 def test_resize_selected_mv_restarts_the_moments():
     # Moments of the rows selected before must not reach the newly selected ones, however many there are.
     param = make_param(ZenFlowSelectiveAdamW_stage3, (4, 6), torch.tensor([1, 3, 4]))
-    opt = ZenFlowSelectiveAdamW_stage3([param], lr=1e-3, offload=False)
+    opt = ZenFlowSelectiveAdamW_stage3([param], lr=1e-3, offload=False, amsgrad=True)
     opt.step()
     param.selected_indices = torch.tensor([0, 5])
     opt.resize_selected_mv(param)
-    for name in ("exp_avg", "exp_avg_sq"):
+    for name in ("exp_avg", "exp_avg_sq", "max_exp_avg_sq"):
         assert torch.equal(opt.state[param][name], torch.zeros(2, 4))
 
 
