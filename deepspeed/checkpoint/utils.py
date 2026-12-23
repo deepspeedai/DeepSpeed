@@ -4,6 +4,7 @@
 # DeepSpeed Team
 
 from copy import deepcopy
+import glob
 import math
 import mmap
 import os
@@ -20,6 +21,11 @@ COPY_CHUNK_BYTES = 8 << 20
 DIRECT_IO_ALIGN = 4096
 # Linux ioctl that makes a file share the blocks of another, copy-on-write (XFS, Btrfs).
 FICLONE = 0x40049409
+
+
+def glob_checkpoint_files(directory, pattern):
+    """Match file names literally under the given directory except for wildcards in the pattern."""
+    return glob.glob(os.path.join(glob.escape(os.fspath(directory)), pattern))
 
 
 def get_model_ckpt_name_for_rank(base_folder, mp_rank_str):
