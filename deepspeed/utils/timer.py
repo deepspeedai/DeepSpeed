@@ -22,104 +22,108 @@ STEP_GLOBAL_TIMER = 'step'
 TIME_EPSILON = 1e-6
 
 
+class Timer:
+    """Timer."""
+
+    def __init__(self, name):
+        self.name_ = name
+        self.started_ = False
+        self.use_host_timer = get_accelerator().use_host_timers()
+        self.start_event = None
+        self.stop_event = None
+        self.start_time = 0.0
+        self.end_time = 0.0
+        # Reading device events waits for the device, so the latest interval is
+        # measured when it is first needed instead of in stop().
+        self.read_pending = False
+        self.latest_elapsed_msec = 0.0
+        self.total_elapsed_msec = 0.0
+        self.num_intervals = 0
+
+    def start(self):
+        """Start the timer."""
+        assert not self.started_, f"{self.name_} timer has already been started"
+        # Measure the previous interval before its events are recorded again.
+        self._read_latest()
+        if self.use_host_timer:
+            self.start_time = time.time()
+        else:
+            if self.start_event is None:
+                event_class = get_accelerator().Event
+                self.start_event = event_class(enable_timing=True)
+            self.start_event.record()
+        self.started_ = True
+
+    def stop(self, reset=False, record=False):
+        """Stop the timer."""
+        assert self.started_, "timer is not started"
+        if self.use_host_timer:
+            self.end_time = time.time()
+        else:
+            if self.stop_event is None:
+                event_class = get_accelerator().Event
+                self.stop_event = event_class(enable_timing=True)
+            self.stop_event.record()
+        self.read_pending = True
+        self.started_ = False
+
+    def _read_latest(self):
+        if not self.read_pending:
+            return
+        if self.use_host_timer:
+            self.latest_elapsed_msec = (self.end_time - self.start_time) * 1000.0
+        else:
+            get_accelerator().current_stream().wait_event(self.stop_event)
+            self.stop_event.synchronize()
+            self.latest_elapsed_msec = self.start_event.elapsed_time(self.stop_event)
+        self.total_elapsed_msec += self.latest_elapsed_msec
+        self.num_intervals += 1
+        self.read_pending = False
+
+    def reset(self):
+        """Reset timer."""
+        self.started_ = False
+        self.read_pending = False
+        self.latest_elapsed_msec = 0.0
+        self.total_elapsed_msec = 0.0
+        self.num_intervals = 0
+
+    def _elapsed(self, reset, total):
+        # A timer still running here was not stopped by its caller, so end its interval.
+        if self.started_:
+            self.stop()
+        # Get the elapsed time.
+        self._read_latest()
+        if total:
+            elapsed_ = self.total_elapsed_msec
+        else:
+            elapsed_ = self.latest_elapsed_msec
+        # Reset the elapsed time
+        if reset:
+            self.reset()
+        return elapsed_
+
+    def elapsed(self, reset=True):
+        """Elapsed time in ms of the latest start/stop interval."""
+        return self._elapsed(reset, total=False)
+
+    def elapsed_total(self, reset=True):
+        """Total elapsed time in ms of all intervals since the last reset."""
+        return self._elapsed(reset, total=True)
+
+    def mean(self):
+        """Mean elapsed time in ms of all intervals since the last reset."""
+        self.elapsed(reset=False)
+        if self.num_intervals == 0:
+            return 0.0
+        return self.total_elapsed_msec / self.num_intervals
+
+
 class SynchronizedWallClockTimer:
     """Group of timers. Borrowed from Nvidia Megatron code"""
 
-    class Timer:
-        """Timer."""
-
-        def __init__(self, name):
-            self.name_ = name
-            self.started_ = False
-            self.use_host_timer = get_accelerator().use_host_timers()
-            self.start_event = None
-            self.stop_event = None
-            self.start_time = 0.0
-            self.end_time = 0.0
-            # Reading device events waits for the device, so the latest interval is
-            # measured when it is first needed instead of in stop().
-            self.read_pending = False
-            self.latest_elapsed_msec = 0.0
-            self.total_elapsed_msec = 0.0
-            self.num_intervals = 0
-
-        def start(self):
-            """Start the timer."""
-            assert not self.started_, f"{self.name_} timer has already been started"
-            # Measure the previous interval before its events are recorded again.
-            self._read_latest()
-            if self.use_host_timer:
-                self.start_time = time.time()
-            else:
-                if self.start_event is None:
-                    event_class = get_accelerator().Event
-                    self.start_event = event_class(enable_timing=True)
-                self.start_event.record()
-            self.started_ = True
-
-        def stop(self, reset=False, record=False):
-            """Stop the timer."""
-            assert self.started_, "timer is not started"
-            if self.use_host_timer:
-                self.end_time = time.time()
-            else:
-                if self.stop_event is None:
-                    event_class = get_accelerator().Event
-                    self.stop_event = event_class(enable_timing=True)
-                self.stop_event.record()
-            self.read_pending = True
-            self.started_ = False
-
-        def _read_latest(self):
-            if not self.read_pending:
-                return
-            if self.use_host_timer:
-                self.latest_elapsed_msec = (self.end_time - self.start_time) * 1000.0
-            else:
-                get_accelerator().current_stream().wait_event(self.stop_event)
-                self.stop_event.synchronize()
-                self.latest_elapsed_msec = self.start_event.elapsed_time(self.stop_event)
-            self.total_elapsed_msec += self.latest_elapsed_msec
-            self.num_intervals += 1
-            self.read_pending = False
-
-        def reset(self):
-            """Reset timer."""
-            self.started_ = False
-            self.read_pending = False
-            self.latest_elapsed_msec = 0.0
-            self.total_elapsed_msec = 0.0
-            self.num_intervals = 0
-
-        def _elapsed(self, reset, total):
-            # A timer still running here was not stopped by its caller, so end its interval.
-            if self.started_:
-                self.stop()
-            # Get the elapsed time.
-            self._read_latest()
-            if total:
-                elapsed_ = self.total_elapsed_msec
-            else:
-                elapsed_ = self.latest_elapsed_msec
-            # Reset the elapsed time
-            if reset:
-                self.reset()
-            return elapsed_
-
-        def elapsed(self, reset=True):
-            """Elapsed time in ms of the latest start/stop interval."""
-            return self._elapsed(reset, total=False)
-
-        def elapsed_total(self, reset=True):
-            """Total elapsed time in ms of all intervals since the last reset."""
-            return self._elapsed(reset, total=True)
-
-        def mean(self):
-            """Mean elapsed time in ms of all intervals since the last reset."""
-            self.elapsed(reset=False)
-            if self.num_intervals == 0:
-                return 0.0
-            return self.total_elapsed_msec / self.num_intervals
+    # Downstream code refers to SynchronizedWallClockTimer.Timer.
+    Timer = Timer
 
     def __init__(self):
         self.timers = {}
@@ -203,7 +207,7 @@ class NoopTimer:
         ...
 
 
-class ThroughputTimer(SynchronizedWallClockTimer.Timer):
+class ThroughputTimer(Timer):
     """Samples per second, reported every ``steps_per_output`` optimizer steps.
 
     The inherited interval is the report window. It starts at the end of optimizer step ``start_step`` and
