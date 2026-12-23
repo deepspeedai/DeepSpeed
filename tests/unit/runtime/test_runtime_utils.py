@@ -461,6 +461,37 @@ class TestGlobalNormEmptyInput(DistributedTest):
             assert not norm.requires_grad
 
 
+class TestInfNormKeepsNaNAcrossRanks(DistributedTest):
+    world_size = 2
+
+    @pytest.mark.parametrize("nan_rank", [0, 1])
+    def test(self, nan_rank):
+        """A NaN on either rank must read as an invalid infinity norm on every rank."""
+        rank = dist.get_rank()
+        device = get_accelerator().current_device_name()
+        mpu = _NormModelParallelUnit(dist.get_world_group())
+        kwargs = dict(norm_type=float("inf"), mpu=mpu)
+
+        values = [1.0, 2.0, float("nan") if rank == nan_rank else 3.0]
+        param = torch.nn.Parameter(torch.tensor(values, device=device))
+        param.grad = param.detach().clone()
+
+        # The three getters report an invalid norm as -1.
+        assert ds_utils.get_weight_norm([param], **kwargs) == -1
+        assert ds_utils.get_flattened_grad_norm([param], **kwargs) == -1
+        assert ds_utils.get_global_norm_of_tensors([param.grad], **kwargs).item() == -1
+        # A NaN in a later parameter must not be lost to Python's max().
+        later_param = torch.nn.Parameter(torch.tensor(values, device=device))
+        later_param.grad = later_param.detach().clone()
+        finite_param = torch.nn.Parameter(torch.full((3, ), 9.0, device=device))
+        finite_param.grad = finite_param.detach().clone()
+        assert ds_utils.get_weight_norm([finite_param, later_param], **kwargs) == -1
+        assert ds_utils.get_flattened_grad_norm([finite_param, later_param], **kwargs) == -1
+
+        # clip_grad_norm_ returns the invalid norm itself, which is now inf on every rank.
+        assert not torch.isfinite(ds_utils.clip_grad_norm_([param], max_norm=1.0, **kwargs)).item()
+
+
 class TestGlobalNormIterable(DistributedTest):
     world_size = 1
 
