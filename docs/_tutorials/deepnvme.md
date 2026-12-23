@@ -182,6 +182,17 @@ True
 >>> h.unpin_device_tensor(t)
 ```
 
+### Saving Checkpoints
+`FastTorchWriter.save` is a drop-in for `torch.save` that writes the file with DeepNVMe. It writes the bytes that `torch.save` writes to a file object, and the file is synced and closed when it returns:
+
+```python
+>>> from deepspeed.io import FastTorchWriter
+>>> with FastTorchWriter(par=4) as writer:
+...     writer.save(model.state_dict(), '/local_nvme/ckpt.pt')
+```
+
+The file is written through a page-locked buffer of `window_bytes` (512 MiB by default), allocated by the first `save` and freed by `close`. To share a handle and buffer with other writers, pass `config=FastFileWriterConfig(dnvme_handle=h, pinned_tensor=buffer)` instead. There is no fallback to `torch.save`: `save` writes the zipfile format only, and raises (a `TypeError`, `ValueError` or `RuntimeError`, before it opens the file, so an existing file is left as it was) for a torch that does not support the zip fast path (2.6 or later), an object whose zip layout cannot be planned, or a page-locked buffer that is not in host memory or is too small. Each `save` writes through a `FastFileWriter`, which writes one object to one open file.
+
 
 ## Putting it together
 We hope that the above material helps you to get started with DeepNVMe. You can also use the following links to see DeepNVMe usage in real-world Deep Learning applications.
