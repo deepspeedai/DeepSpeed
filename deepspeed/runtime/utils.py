@@ -594,7 +594,7 @@ def clip_grad_norm_(parameters, max_norm, norm_type=2, mpu=None):
         # Everything may be an expert, leaving nothing replicated to take a max over.
         # Zero is the identity here: these are absolute values.
         total_norm = torch.stack(all_norms).max() if all_norms \
-            else torch.zeros((), device=get_accelerator().current_device_name())
+            else torch.zeros((), dtype=torch.float32, device=get_accelerator().current_device_name())
         total_norm = total_norm.to(get_accelerator().current_device_name())
         # Take max across all GPUs.
         if mpu is not None:
@@ -659,7 +659,8 @@ def clip_grad_norm_(parameters, max_norm, norm_type=2, mpu=None):
 
         dist.all_reduce(scaled_norm_tensor, group=pg)
         total_norm = scaled_norm_tensor
-        total_norm = total_norm.to(parameters[0].device)
+        if parameters:
+            total_norm = total_norm.to(parameters[0].device)
 
     max_norm = torch.tensor([float(max_norm)], device=total_norm.device)
     clip_coef = max_norm / (total_norm + 1e-6)
