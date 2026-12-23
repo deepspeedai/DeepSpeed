@@ -989,14 +989,9 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
         world_size = dist.get_world_size(self.dp_process_group)
         my_rank = dist.get_rank(self.dp_process_group)
 
-        # with PP we must create ipg buffer, since backward is handled outside zero
-        if pipeline_parallel and self.contiguous_gradients:
-            for dtype, bucket in self.ipg_buckets.items():
-                bucket.buffer.append(
-                    torch.empty(int(self.reduce_bucket_size),
-                                dtype=dtype,
-                                device=get_accelerator().current_device_name()))
-                bucket.index = 0
+        # Ensure IPG buffers are allocated before reducing gradients, including
+        # PP and non-overlap paths where process_gradients() defers setup_buckets().
+        self.setup_buckets()
 
         if not self.overlap_comm:
             for i, group in enumerate(self.bit16_groups):
@@ -2387,7 +2382,6 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
     def process_gradients(self, param, i):
         if self._coalesce_grad_reduction:
             return
-        self.setup_buckets()
         if self.use_grad_accum_attribute:
             self._fill_param_grad_accum_attribute(param)
         if self.partition_gradients or self.overlap_comm:
@@ -2395,6 +2389,7 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
 
     def reduce_ready_partitions_and_remove_grads(self, param, i):
         if self.partition_gradients or self.is_gradient_accumulation_boundary() or self.zenflow:
+            self.setup_buckets()
             self.reduce_independent_p_g_buckets_and_remove_grads(param, i)
 
     def zero_reduced_gradients(self, partition_id, i):
