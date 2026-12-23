@@ -20,8 +20,41 @@ If `async_io` operator is unavailable, you will need to install the appropriate 
 To enable `gds` operator, you will need to install NVIDIA GDS by consulting the appropriate guide for [bare-metal systems](https://docs.nvidia.com/gpudirect-storage/troubleshooting-guide/index.html) or Azure VMs (coming soon).
 
 
+## Using DeepNVMe with ZeRO-3 Offload
+
+ZeRO-3 creates and manages DeepNVMe handles internally when NVMe offloading is configured.
+For example, add the following settings to an AdamW training configuration to offload
+optimizer states to NVMe while keeping offloaded model parameters in CPU memory.
+
+```json
+{
+  "zero_optimization": {
+    "stage": 3,
+    "offload_param": {
+      "device": "cpu",
+      "pin_memory": true
+    },
+    "offload_optimizer": {
+      "device": "nvme",
+      "nvme_path": "/local_nvme",
+      "pin_memory": true,
+      "buffer_count": 4
+    }
+  }
+}
+```
+
+Replace `/local_nvme` with a writable directory on the NVMe device.
+
+The `aio` section is optional. Omitted options use the defaults documented in the
+[asynchronous I/O configuration guide](/docs/config-json/#asynchronous-io).
+
+To use GDS for ZeRO-3 parameter offloading, set `offload_param.device` to `nvme`,
+provide its `nvme_path`, and set `aio.use_gds` to `true` on a supported CUDA system
+with GDS available. NVMe optimizer-state offloading continues to use AIO.
+
 ## Creating DeepNVMe Handles
-DeepNVMe functionality can be accessed through two abstractions: `aio_handle` and `gds_handle`. The `aio_handle` is usable on both host and device tensors. while `gds_handle` works only on CUDA tensors, but is more efficient. The first step to use DeepNVMe is to create a desired handle. `aio_handle` requires `async_io` operator, while `gds_handle` requires both `async_io` and `gds` operators. The following snippets illustrate `aio_handle` and `gds_handle` creation respectively.
+DeepNVMe functionality can be accessed through two abstractions: `aio_handle` and `gds_handle`. The `aio_handle` is usable on both host and device tensors. while `gds_handle` works only on CUDA tensors, but is more efficient. For direct tensor I/O, first create the desired handle. `aio_handle` requires `async_io` operator, while `gds_handle` requires both `async_io` and `gds` operators. The following snippets illustrate `aio_handle` and `gds_handle` creation respectively.
 
 ```python
 ### Create aio_handle
