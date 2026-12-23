@@ -23,6 +23,21 @@ def get_local_rank_from_launcher():
     return int(rank)
 
 
+def get_local_world_size_from_launcher():
+    """Number of processes the launcher started on this node, or None if it did not say.
+
+    The DeepSpeed launcher exports LOCAL_SIZE, torchrun exports LOCAL_WORLD_SIZE and OpenMPI exports
+    OMPI_COMM_WORLD_LOCAL_SIZE. Values that are not positive integers are ignored."""
+    for var in ('LOCAL_SIZE', 'LOCAL_WORLD_SIZE', 'OMPI_COMM_WORLD_LOCAL_SIZE'):
+        try:
+            size = int(os.environ[var])
+        except (KeyError, ValueError):
+            continue
+        if size > 0:
+            return size
+    return None
+
+
 def get_world_rank_from_launcher():
 
     # DeepSpeed launcher will set it so get from there
