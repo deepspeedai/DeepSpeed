@@ -1180,5 +1180,21 @@ stores, so a plan built from it reads directly from runtime storage:
   describes the experts of an AutoEP layer with this method, so a model-wide
   description under AutoTP and AutoEP is consistent.
 
+To plan a transfer into tensor-sharded experts, split the intermediate
+dimension of each expert in the target placement. For example, for a
+``w1`` or ``w3`` tensor shaped ``[8, 4096, 1024]``::
+
+    from deepspeed.checkpoint.autoep_affine import autoep_placement_to_affine_map
+
+    target_map = autoep_placement_to_affine_map(
+        target, (8, 4096, 1024), partition_dim=1, shard_widths=[2048, 2048])
+    plan = plan_transfer(target_map, storage_maps["w1"])
+
+For ``w2`` shaped ``[8, 1024, 4096]``, use axis 2. The positive widths must
+sum to the size of the selected axis. Target locations are logical IDs
+``ep_rank * len(shard_widths) + etp_rank``. Omitting both keywords preserves
+EP-local numbering. This describes a layout for planning only. Live AutoEP
+training and checkpoint loading still require expert tensor parallel size 1.
+
 The maps and plans use the affine representation that Universal Checkpoint
 uses for expert parameters; see ``deepspeed/checkpoint/affine_ir_spec.md``.
