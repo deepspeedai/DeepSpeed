@@ -942,9 +942,9 @@ Configuring the asynchronous I/O module for offloading parameter and optimizer s
 
 ***use_gds***: [boolean]
 
-| Description                                                                                                                                                     | Default |
-| --------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- |
-| Use GDS for ZeRO-3 parameter offloading to NVMe. Requires a supported CUDA system and the `gds` operator. NVMe optimizer-state offloading continues to use AIO. | `false` |
+| Description                                                                                                                                                                                                 | Default |
+| ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- |
+| Use GDS for ZeRO-3 parameter offloading to NVMe and for the `FAST` checkpoint writer. Requires a supported CUDA system and the `gds` operator. ZeRO-3 NVMe optimizer-state offloading continues to use AIO. | `false` |
 
 ### Tensor Parallel (AutoTP)
 Configure AutoTP tensor parallelism for training via the DeepSpeed config and hybrid TP + ZeRO. AutoTP supports ZeRO stages 0, 1, 2, and 3, including checkpoint save/load and universal checkpoint conversion. `deepspeed.tp_model_init()` remains supported for backward compatibility but is not required when `tensor_parallel` is set in the config.

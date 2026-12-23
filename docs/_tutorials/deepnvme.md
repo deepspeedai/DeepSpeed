@@ -52,6 +52,7 @@ The `aio` section is optional. Omitted options use the defaults documented in th
 To use GDS for ZeRO-3 parameter offloading, set `offload_param.device` to `nvme`,
 provide its `nvme_path`, and set `aio.use_gds` to `true` on a supported CUDA system
 with GDS available. NVMe optimizer-state offloading continues to use AIO.
+The `aio.use_gds` option also applies to the `FAST` checkpoint writer when selected through `checkpoint.writer`.
 
 ## Creating DeepNVMe Handles
 DeepNVMe functionality can be accessed through two abstractions: `aio_handle` and `gds_handle`. The `aio_handle` is usable on both host and device tensors. while `gds_handle` works only on CUDA tensors, but is more efficient. For direct tensor I/O, first create the desired handle. `aio_handle` requires `async_io` operator, while `gds_handle` requires both `async_io` and `gds` operators. The following snippets illustrate `aio_handle` and `gds_handle` creation respectively.
