@@ -156,7 +156,8 @@ def zero_param_storage_shard(param):
             raise RuntimeError(f'ZeRO-3 parameter {param.ds_id} is gathered, so its shard is not its only copy; '
                                'call engine.empty_partition_cache() first.')
         return param.ds_tensor.data.view(-1).narrow(0, 0, _zero3_local_numel(param))
-    return param.data.view(-1)
+    # Share the version counter so writes through the shard are visible to parameter consumers.
+    return param.detach().view(-1)
 
 
 def _check_zero3_gathered_copy(param):

@@ -1150,7 +1150,9 @@ stores, so a plan built from it reads directly from runtime storage:
 - Map ranks are global ranks. The logical shape is the parameter's own shape,
   and each shard is a rank's flat storage, which
   ``zero_param_storage_shard(param)`` in ``deepspeed.checkpoint.zero_affine``
-  returns: ``param.data.view(-1)``, or under ZeRO-3 the partition
+  returns. Under ZeRO-0/1/2, this is ``param.detach().view(-1)``,
+  which shares the parameter's storage and version counter so that
+  autograd can detect in-place writes. Under ZeRO-3, it is the partition
   ``param.ds_tensor`` without its padding.
   ``target_map`` must use the same logical shape;
   ``autoep_storage_affine_map`` in ``deepspeed.checkpoint.autoep_affine`` builds
