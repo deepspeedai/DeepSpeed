@@ -13,13 +13,13 @@ from deepspeed.moe.utils import is_moe_param
 import torch
 
 from deepspeed.runtime.base_optimizer import DeepSpeedOptimizer
-from deepspeed.runtime.utils import (CheckOverflow, get_global_norm_of_tensors, get_norm_with_moe_layers,
-                                     is_invalid_grad_norm, is_model_parallel_parameter, is_optimized_parameter,
+from deepspeed.runtime.utils import (CheckOverflow, get_global_norm_of_tensors, is_invalid_grad_norm,
+                                     is_model_parallel_parameter, is_optimized_parameter,
                                      nonfinite_sentinel_for_slices, split_tp_replicated_tensor)
 from deepspeed.runtime.constants import PIPE_REPLICATED
 from deepspeed.runtime.fp16.loss_scaler import LossScaleConfig, LossScaleProfile
 from deepspeed.utils import groups, logger
-from deepspeed.utils.bwc import bwc_pipeline_parallel_world_size, bwc_tensor_model_parallel_rank
+from deepspeed.utils.bwc import bwc_tensor_model_parallel_rank
 from deepspeed.utils.torch import required_torch_version
 from deepspeed.checkpoint.constants import OPTIMIZER_STATE_DICT
 from deepspeed.accelerator import get_accelerator
@@ -136,20 +136,29 @@ class FP16_UnfusedOptimizer(DeepSpeedOptimizer):
                 param.grad = None
         return self.overflow
 
-    def _shared_grads_norm(self):
-        """The norm of the non-expert gradients over the model-parallel group.
+    def _grad_norm(self):
+        """The norm of all gradients over the model-parallel group, which clipping is decided from.
 
         Every rank adds its model-parallel shards (excluding slices replicated across all tensor-parallel ranks on
         ranks > 0), and only tensor-parallel rank 0 adds the parameters each rank holds whole. That choice is made on
         the parameters, because their gradients do not carry the model-parallel attribute: handed the gradients,
         ``get_weight_norm`` counts tensor-parallel rank 0's alone.
 
-        All param groups share one reduction, since pipeline stages may hold different numbers of them.
+        Experts are split across their expert-parallel group, so their norm is taken over that group first. A pipeline
+        stage knows only the expert groups of its own layers, so that norm joins the shared gradients in the one
+        reduction that every rank enters, whatever experts or param groups it holds.
         """
         tensor_mp_rank = bwc_tensor_model_parallel_rank(mpu=self.mpu)
         grads = []
+        # All expert groups of this rank, also without a gradient here, since the other ranks of the group wait for it.
+        # An optimizer without experts joins none of them, as in the overflow check.
+        names = sorted(groups._get_expert_parallel_group_dict()) if self.overflow_checker.has_moe_params else []
+        expert_grads = {name: [] for name in names}
         for param in chain(*self.fp16_groups):
-            if param.grad is None or is_moe_param(param):
+            if param.grad is None:
+                continue
+            if is_moe_param(param):
+                expert_grads[param.group_name].append(param.grad)
                 continue
             if (hasattr(param, PIPE_REPLICATED)
                     and param.ds_pipe_replicated) or (tensor_mp_rank > 0 and not is_model_parallel_parameter(param)):
@@ -162,35 +171,15 @@ class FP16_UnfusedOptimizer(DeepSpeedOptimizer):
             sentinel = nonfinite_sentinel_for_slices(excluded, dtype=torch.float32, device=param.grad.device)
             if sentinel is not None:
                 grads.append(sentinel)
+        for name, tensors in expert_grads.items():
+            norm = get_global_norm_of_tensors(tensors, moe_ep_group=groups._get_expert_parallel_group(name))
+            if is_invalid_grad_norm(norm):
+                grads.append(torch.full_like(norm, float("inf")))  # it comes back as -1, which would count as 1
+            elif tensor_mp_rank == 0 or groups._get_expert_model_parallel_world_size() > 1:
+                # Every tensor-parallel rank has the same norm, unless the experts are tensor parallel themselves.
+                grads.append(norm)
         # Every rank joins the reduction, also with nothing to add, since the others wait in it.
         return get_global_norm_of_tensors(grads, mpu=self.mpu).item()
-
-    def _grad_norm(self):
-        """The norm that clipping is decided from: the shared gradients plus the expert ones.
-
-        The experts are split across the expert-parallel group, so their norm needs a sum over that group. They are
-        collected by each parameter's own ``group_name``, since a client optimizer built from ``model.parameters()``
-        has one unnamed param group mixing both kinds.
-        """
-        expert_grads = {}
-        if bwc_pipeline_parallel_world_size(self.mpu) > 1:
-            # The expert norm is also reduced over the pipeline stages, and a stage may hold no expert, so every stage
-            # joins the reduction of every expert group.
-            expert_grads = {name: [] for name in groups._get_expert_parallel_group_dict()}
-        for param in chain(*self.fp16_groups):
-            if is_moe_param(param):
-                # An expert without a gradient still joins: the ranks that have one wait for it.
-                grads = expert_grads.setdefault(param.group_name, [])
-                if param.grad is not None:
-                    grads.append(param.grad)
-        shared_norm = self._shared_grads_norm()
-        if not expert_grads:
-            return shared_norm
-        # Ranks can list their expert groups in different orders, so reduce them by name.
-        return get_norm_with_moe_layers(shared_norm,
-                                        mpu=self.mpu,
-                                        expert_tensors=dict(sorted(expert_grads.items())),
-                                        norm_type=self.norm_type)
 
     def step_fused_lamb(self, closure=None):
         """
