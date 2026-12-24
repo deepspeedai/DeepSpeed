@@ -668,12 +668,6 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
             self._offload_unpublished_param_ids = set()
             # Compact partitions freed at a boundary; the host gradient holds their running sum.
             self._host_owned_compact_partitions = set()
-            self.temp_grad_buffer_for_cpu_offload = torch.zeros(largest_param_numel,
-                                                                device=self.device,
-                                                                dtype=self.dtype)
-            if self.cpu_offload_pin_memory:
-                self.temp_grad_buffer_for_cpu_offload = get_accelerator().pin_memory(
-                    self.temp_grad_buffer_for_cpu_offload)
             self.temp_grad_buffer_for_gpu_offload = torch.zeros(largest_param_numel,
                                                                 device=get_accelerator().current_device_name(),
                                                                 dtype=self.dtype)
@@ -808,9 +802,6 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
         for buffer in self.accumulated_grads_in_cpu:
             if buffer is not None:
                 accelerator.unpin_memory(buffer)
-        temp_grad_buffer = getattr(self, 'temp_grad_buffer_for_cpu_offload', None)
-        if temp_grad_buffer is not None:
-            accelerator.unpin_memory(temp_grad_buffer)
 
     def _enable_universal_checkpoint(self):
         self._universal_checkpoint_info = None
