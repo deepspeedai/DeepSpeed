@@ -6,6 +6,7 @@
 import sys
 import torch
 from collections import OrderedDict
+from torch.utils._pytree import tree_leaves
 from deepspeed.utils import z3_leaf_module, set_z3_leaf_module
 from deepspeed.runtime.utils import see_memory_usage
 from deepspeed.runtime.zero.utils import apply_to_tensors_only, is_zero_param
@@ -36,6 +37,17 @@ def _apply_forward_and_backward_to_tensors_only(module, forward_function, backwa
         return outputs
     else:
         return outputs
+
+
+def _may_require_grad(outputs):
+    """Whether autograd can reach a module through its outputs. Objects that can't be searched for tensors count as yes."""
+    for leaf in tree_leaves(outputs):
+        if torch.is_tensor(leaf):
+            if leaf.requires_grad:
+                return True
+        elif leaf is not None and not isinstance(leaf, (bool, int, float, str)):
+            return True
+    return False
 
 
 class ZeROOrderedDict(OrderedDict):
@@ -354,7 +366,6 @@ class DeepSpeedZeRoOffload(object):
                 coordinator._invalidate_trace()
         my_count = count[0]
         module.ds_id = my_count
-        module.ds_recompute_parameters = set()
 
         if z3_leaf_module(module):
             for param in module.parameters():
@@ -373,6 +384,10 @@ class DeepSpeedZeRoOffload(object):
 
             global FWD_MODULE_STACK
             FWD_MODULE_STACK.pop()
+            # Non-reentrant checkpointing compares the frozen params it saved with the recomputed ones, so after a
+            # recompute they can't be freed before the module's own backward. A module that backward can't reach
+            # saved nothing, and is released as in any other forward.
+            keep_frozen = self.get_param_coordinator().is_recomputed(module) and _may_require_grad(output)
             if output is None:
                 output = []
             elif not isinstance(output, (list, tuple)):
@@ -408,7 +423,7 @@ class DeepSpeedZeRoOffload(object):
 
                     actual_external_param.all_gather()
 
-            self.post_sub_module_forward_function(module)
+            self.post_sub_module_forward_function(module, keep_frozen)
 
         def _bwd_hook_unexpected_inputs_msg(value):
             return f"A module has unknown inputs or outputs type ({type(value)}) and the tensors embedded in it cannot be detected. " \
@@ -549,7 +564,7 @@ class DeepSpeedZeRoOffload(object):
             force=False)
 
     @torch.no_grad()
-    def post_sub_module_forward_function(self, sub_module):
+    def post_sub_module_forward_function(self, sub_module, keep_frozen=False):
         see_memory_usage(
             f"After sub module forward function {sub_module.__class__.__name__} {sub_module.ds_id=} before release",
             force=False)
@@ -560,7 +575,7 @@ class DeepSpeedZeRoOffload(object):
                 param.data = param.data.t() if len(param.ds_shape) != 1 else param.data
 
         param_coordinator = self.get_param_coordinator()
-        param_coordinator.release_sub_module(sub_module, forward=True)
+        param_coordinator.release_sub_module(sub_module, forward=True, keep_frozen=keep_frozen)
 
         see_memory_usage(
             f"After sub module forward function {sub_module.__class__.__name__}  {sub_module.ds_id} after release",
