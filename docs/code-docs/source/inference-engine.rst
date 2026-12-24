@@ -79,9 +79,24 @@ The values are taken after the repetition penalty and the temperature, as
 processor, and the graph and continuous paths from the logits they already
 select tokens from. Sampling with log-probabilities requires ``top_p=1`` and
 ``top_k<=0``, since a training forward cannot reproduce a truncated
-distribution, and a repetition penalty logs a warning for the same reason. The
-batch-of-one graph step kernel, which picks greedy tokens inside the graph, is
-not used while log-probabilities are recorded.
+distribution, and a repetition penalty logs a warning for the same reason.
+
+On the static graph path, the captured decode step still picks each token and
+records its log-probability inside the graph, so recording them adds no host
+work per step. One case changes: batch-of-one greedy decoding in bf16 without a
+repetition penalty picks the token with a fused kernel, ``decode_step_graph``,
+when it is available, and that kernel does not compute a log-probability. With
+``return_log_probs=True`` that step uses PyTorch operations inside the graph
+instead. Sampling never uses the fused kernel, so recording log-probabilities
+only adds the log-softmax to its decode step.
+
+Recorded log-probabilities are close to a training forward's, but not equal to
+them. The rollout scores each token in a cached decode step, while a training
+forward scores the whole sequence at once, and the two round differently in the
+model's dtype. The gap is negligible in fp32 and small in fp16. In bf16 it is
+large enough to show in the PPO importance ratio, on every generation path,
+including ``generate()``. A trainer that uses these values in its ratio should
+treat that gap as noise in the ratio.
 
 HybridEngine Rollout Profiling
 ------------------------------
