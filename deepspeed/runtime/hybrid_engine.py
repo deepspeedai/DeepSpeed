@@ -545,10 +545,13 @@ class DeepSpeedHybridEngine(DeepSpeedEngine):
 
     def reload_states(self, non_blocking: bool = False) -> None:
         lp_params_offloaded = OffloadStateTypeEnum.lp_params in getattr(self.optimizer, "offloaded_states", ())
+        # Invalidate any surviving graphs (e.g. if optimizer.offload_states() bypassed
+        # the engine) before super().reload_states() allocates GPU parameter buffers.
+        if (lp_params_offloaded and self._decode_graphs is not None
+                and not isinstance(self.optimizer, DeepSpeedZeRoOffload)):
+            self._decode_graphs.invalidate()
         super().reload_states(non_blocking=non_blocking)
         if lp_params_offloaded:
-            if self._decode_graphs is not None:
-                self._decode_graphs.invalidate()
             # Re-sync fused container views (e.g. qkvw / _h4h_w), matching step(),
             # because reload_states() rebinds parameter .data onto new storage.
             if len(self._inference_containers) > 0 and not self.Z3_enabled:

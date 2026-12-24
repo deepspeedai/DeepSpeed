@@ -362,8 +362,17 @@ def test_hybrid_engine_sequential_partial_offload_then_reload_invalidates_and_re
     assert engine._decode_graphs.captured_positions == 0
     engine.offload_states(include=[OffloadStateTypeEnum.optim_states])
     _populate_graph_cache(engine._decode_graphs)
+    captured_before_alloc = []
+    orig_reload = optimizer.reload_states
+
+    def _recording_reload(non_blocking=False):
+        captured_before_alloc.append(engine._decode_graphs.captured_positions)
+        orig_reload(non_blocking=non_blocking)
+
+    optimizer.reload_states = _recording_reload
     engine.reload_states()
 
+    assert captured_before_alloc == [0]
     assert engine._decode_graphs.captured_positions == 0
     assert torch.equal(qkv_container.qkvw[:h], torch.full((h, h), 1.5))
 
@@ -459,14 +468,11 @@ def test_hybrid_engine_offload_reload_rejects_zero_offload_without_invalidating(
 # End-to-end equivalence: needs a GPU and the inference kernels
 # ---------------------------------------------------------------------------
 
-if not deepspeed.ops.__compatible_ops__[InferenceBuilder.NAME]:
-    pytest.skip("This op had not been implemented on this system.", allow_module_level=True)
-
-if CUDAOpBuilder.installed_rocm_version() != (0, 0):
-    pytest.skip("skip inference tests on rocm for now", allow_module_level=True)
-
 
 @pytest.mark.seq_inference
+@pytest.mark.skipif(not deepspeed.ops.__compatible_ops__[InferenceBuilder.NAME],
+                    reason="This op had not been implemented on this system.")
+@pytest.mark.skipif(CUDAOpBuilder.installed_rocm_version() != (0, 0), reason="skip inference tests on rocm for now")
 class TestHybridEngineGraphEquivalence(DistributedTest):
     world_size = 1
 
@@ -528,6 +534,112 @@ class TestHybridEngineGraphEquivalence(DistributedTest):
             eager = engine.generate(**gen_kwargs).clone()
 
         assert torch.equal(graphed, eager), "graph generation diverged from eager generation"
+
+    def test_graph_generation_matches_eager_after_offload_reload(self):
+        from transformers import LlamaConfig
+        from transformers.models.llama.modeling_llama import LlamaDecoderLayer
+
+        class _TinyLlamaForHybridEngine(torch.nn.Module):
+
+            def __init__(self, cfg):
+                super().__init__()
+                self.config = cfg
+                self.embed = torch.nn.Embedding(cfg.vocab_size, cfg.hidden_size)
+                self.layers = torch.nn.ModuleList([LlamaDecoderLayer(cfg, layer_idx=0)])
+                self.lm_head = torch.nn.Linear(cfg.hidden_size, cfg.vocab_size, bias=False)
+
+            def forward(self, input_ids, past_key_values=None, use_cache=True):
+                hidden = self.embed(input_ids)
+                out = self.layers[0](hidden, use_cache=use_cache)
+                if isinstance(out, tuple):
+                    hidden = out[0]
+                    present = out[1] if len(out) > 1 else None
+                else:
+                    hidden, present = out, None
+                return self.lm_head(hidden), present
+
+            def generate(self, input_ids, max_new_tokens, min_new_tokens=None):
+                seq = input_ids
+                logits, past = self(input_ids=seq, past_key_values=None, use_cache=True)
+                next_tok = logits[:, -1:, :].argmax(dim=-1)
+                seq = torch.cat([seq, next_tok], dim=1)
+                for _ in range(max_new_tokens - 1):
+                    logits, past = self(input_ids=next_tok, past_key_values=past, use_cache=True)
+                    next_tok = logits[:, -1:, :].argmax(dim=-1)
+                    seq = torch.cat([seq, next_tok], dim=1)
+                return seq
+
+        prompt_len, gen_len, bsz = 16, 8, 2
+        local_rank = int(os.getenv("LOCAL_RANK", "0"))
+        device = f"{get_accelerator().device_name()}:{local_rank}"
+
+        config = {
+            "train_batch_size": bsz,
+            "train_micro_batch_size_per_gpu": bsz,
+            "steps_per_print": 10**9,
+            "zero_optimization": {
+                "stage": 2
+            },
+            "fp16": {
+                "enabled": True
+            },
+            "hybrid_engine": {
+                "enabled": True,
+                "max_out_tokens": prompt_len + gen_len,
+                "enable_graph_capture": True,
+            },
+            "optimizer": {
+                "type": "AdamW",
+                "params": {
+                    "lr": 1e-7
+                }
+            },
+        }
+
+        torch.manual_seed(0)
+        llama_cfg = LlamaConfig(
+            vocab_size=1024,
+            hidden_size=128,
+            intermediate_size=256,
+            num_hidden_layers=1,
+            num_attention_heads=4,
+            num_key_value_heads=4,
+            max_position_embeddings=256,
+            use_cache=True,
+        )
+        model = _TinyLlamaForHybridEngine(llama_cfg).half()
+        engine, *_ = deepspeed.initialize(model=model, model_parameters=model.parameters(), config=config)
+        assert engine._decode_graphs is not None, "graph capture should be active for this config"
+        assert len(engine._inference_containers) > 0, "expected HybridEngine inference containers"
+
+        input_ids = torch.randint(10, 500, (bsz, prompt_len), device=device)
+        gen_kwargs = dict(input_ids=input_ids, max_new_tokens=gen_len, min_new_tokens=gen_len)
+
+        engine.eval()
+        with torch.no_grad():
+            before_offload = engine.generate(**gen_kwargs).clone()
+        assert engine._decode_graphs.captured_positions == gen_len - 1
+
+        engine.offload_states()
+        assert engine._decode_graphs.captured_positions == 0
+        # Occupy freed GPU memory with non-zero data so reloaded parameters land at a fresh address.
+        poison = torch.full((4 * 1024 * 1024, ), 100.0, dtype=torch.half, device=device)
+        engine.reload_states()
+        assert engine._decode_graphs.captured_positions == 0
+
+        with torch.no_grad():
+            recaptured = engine.generate(**gen_kwargs).clone()
+        assert engine._decode_graphs.captured_positions == gen_len - 1
+        del poison
+
+        # Detach the graph dispatcher and repeat the same generation eagerly.
+        engine.module.forward = engine._orig_module_forward
+        engine._decode_graphs = None
+        with torch.no_grad():
+            eager = engine.generate(**gen_kwargs).clone()
+
+        assert torch.equal(recaptured, eager), "recaptured graph generation diverged from eager after reload"
+        assert torch.equal(recaptured, before_offload), "reloaded generation diverged from pre-offload generation"
 
 
 # ---------------------------------------------------------------------------
