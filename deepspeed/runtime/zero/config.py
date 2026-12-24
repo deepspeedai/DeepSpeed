@@ -433,7 +433,7 @@ class DeepSpeedZeroConfig(DeepSpeedConfigModel):
         return self
 
     @model_validator(mode="after")
-    def hpz_optimizer_sharding_compat_check(self):
+    def optimizer_replication_compat_check(self):
         if self.zero_optimizer_replicas == 1:
             return self
         feature = "zero_optimizer_replicas"

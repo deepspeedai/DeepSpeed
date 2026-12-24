@@ -303,9 +303,9 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
         self.zero_hpz_partition_size = zero_hpz_partition_size
 
         self.zero_optimizer_replicas = zero_optimizer_replicas
-        self.zero_hpz_optimizer_sharding = zero_optimizer_replicas > 1
+        self.optimizer_replication_enabled = zero_optimizer_replicas > 1
         self._hpz_adam_step_complete = False
-        if self.zero_hpz_optimizer_sharding:
+        if self.optimizer_replication_enabled:
             groups._validate_optimizer_replica_topology(zero_optimizer_replicas, dp_process_group)
             if mpu is not None or all2all_process_group is not None:
                 raise ValueError("zero_optimizer_replicas supports only dense, full-world data parallelism.")
@@ -334,7 +334,7 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
             self._set_zero_group_parallelism()
             zero_param_parallel_group = groups._get_zero_param_intra_parallel_group()
 
-        if self.zero_hpz_optimizer_sharding:
+        if self.optimizer_replication_enabled:
             self._initialize_hpz_optimizer_group(module, zero_param_parallel_group)
 
         self.parameter_offload = self.initialize_ds_offload(
@@ -1302,7 +1302,7 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
             ds_id = ds_id_begin + '_' + ds_id_end
 
             # a partition of the fp32 master weights that will be updated by this process
-            if self.zero_hpz_optimizer_sharding:
+            if self.optimizer_replication_enabled:
                 master = self._gather_hpz_master(i)
                 master.ds_id = ds_id
                 self.fp32_partitioned_groups_flat.append(master)
@@ -1543,7 +1543,7 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
         num_subgroups = len(self.fp16_groups)
 
         largest_numel = max([sum([p.ds_numel for p in psg]) for psg in self.fp16_partitioned_groups])
-        if self.zero_hpz_optimizer_sharding:
+        if self.optimizer_replication_enabled:
             largest_numel *= len(self._hpz_replica_ranks)
         gradient_dtype = self.fp32_partitioned_groups_flat[0].dtype
         gradient_buffer = torch.zeros(int(largest_numel), dtype=gradient_dtype, device=self.device)
@@ -1584,7 +1584,7 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
 
                 self.fp32_partitioned_groups_flat[i].grad = subgroup_gradient_buffer.to(self.subgroup_to_device[i])
             else:
-                if self.zero_hpz_optimizer_sharding:
+                if self.optimizer_replication_enabled:
                     num_elements *= len(self._hpz_replica_ranks)
                 self.fp32_partitioned_groups_flat[i].grad = gradient_buffer.narrow(0, 0, num_elements)
 
@@ -3071,7 +3071,7 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
         single_grad_partition = self.flatten(self.averaged_gradients[sub_group_id]).to(
             self.fp32_partitioned_groups_flat[sub_group_id].dtype)
 
-        if self.zero_hpz_optimizer_sharding:
+        if self.optimizer_replication_enabled:
             single_grad_partition = self._gather_hpz_optimizer_lanes(single_grad_partition)
 
         assert single_grad_partition.numel() == self.fp32_partitioned_groups_flat[sub_group_id].numel(), \
@@ -3318,7 +3318,7 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
             # fp32_partitioned_groups are aliases. Calling tensor.data.copy_ will not trigger any copy in that case.
             dst = self.fp16_partitioned_groups_flat[sub_group_id].data
             src = self.fp32_partitioned_groups_flat[sub_group_id].data
-            if self.zero_hpz_optimizer_sharding:
+            if self.optimizer_replication_enabled:
                 src = self._hpz_primary_lane(src)
             if self._master_pinned_at_construction(sub_group_id) and dst.device.type != "cpu":
                 self._copy_pinned_master_to_device(dst, src)
@@ -3352,7 +3352,7 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
             self._apply_muon_to_accumulated_grads()
             norm_groups = self._get_norm_groups()
             scaled_global_grad_norm = combine_grad_norm_groups(norm_groups)
-            if self.zero_hpz_optimizer_sharding:
+            if self.optimizer_replication_enabled:
                 dist.broadcast(scaled_global_grad_norm, src=0, group=self.dp_process_group)
             if is_invalid_grad_norm(scaled_global_grad_norm):
                 self.overflow = True
@@ -3375,7 +3375,7 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
             # model gradients once, rather than visiting every parameter for each sub-group.
             self.zero_grad(set_to_none=True)
 
-        if self.zero_hpz_optimizer_sharding:
+        if self.optimizer_replication_enabled:
             self._hpz_adam_step_complete = False
 
         #update parameters one sub group at a time
@@ -3412,7 +3412,7 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
         self.timers(OPTIMIZER_STEP_TIMER).stop()
 
         self._post_step(timer_names)
-        if self.zero_hpz_optimizer_sharding:
+        if self.optimizer_replication_enabled:
             if self._hpz_adam_step_event is not None:
                 self._hpz_adam_step_event.record()
             self._hpz_adam_step_complete = True
@@ -3682,7 +3682,7 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
             self._optimizer_states_and_gradient_swap_in(group_idx)
 
         fp32_param = self.fp32_partitioned_groups_flat[group_idx]
-        if self.zero_hpz_optimizer_sharding:
+        if self.optimizer_replication_enabled:
             dest_offset += self._hpz_lane * self.fp16_partitioned_groups_flat_numel[group_idx]
         if optim_state_key is None:
             fp32_opt_state = fp32_param.narrow(0, dest_offset, num_elements)
@@ -3708,7 +3708,7 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
         return hp_param
 
     def set_full_hp_param(self, value, param, optim_state_key=None):
-        if self.zero_hpz_optimizer_sharding:
+        if self.optimizer_replication_enabled:
             raise NotImplementedError("zero_optimizer_replicas does not support manual optimizer state mutation.")
         if not param.requires_grad:
             return
@@ -3768,7 +3768,7 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
         Each tensor has shape (len(replica_ranks), primary_partition_width), including any
         primary partition padding. Rows are ordered by the corresponding global rank.
         """
-        if not self.zero_hpz_optimizer_sharding:
+        if not self.optimizer_replication_enabled:
             raise RuntimeError("get_local_hpz_adam_state requires zero_optimizer_replicas > 1.")
         if not self._hpz_adam_step_complete:
             raise RuntimeError("get_local_hpz_adam_state requires a completed optimizer step.")
@@ -3799,12 +3799,12 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
                                                                        release_swap_buffers=True,
                                                                        optim_state_key=optim_state_key)
         fp32_opt_state = fp32_opt_state.to(get_accelerator().current_device_name())
-        if self.zero_hpz_optimizer_sharding:
+        if self.optimizer_replication_enabled:
             return fp32_opt_state.detach().clone()
         return fp32_opt_state
 
     def set_local_hp_param(self, value, param, optim_state_key=None):
-        if self.zero_hpz_optimizer_sharding:
+        if self.optimizer_replication_enabled:
             raise NotImplementedError("zero_optimizer_replicas does not support manual optimizer state mutation.")
         if not param.requires_grad:
             return
@@ -4012,7 +4012,7 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
         state_dict[FP32_FLAT_GROUPS] = self.fp32_partitioned_groups_flat
         self._clear_fp32_optimizer_param_groups()
 
-        if self.zero_hpz_optimizer_sharding:
+        if self.optimizer_replication_enabled:
             # torch.save serializes a view's entire backing storage. Give each rank its own compact tensors.
             def checkpoint_partition(tensor):
                 return clone_tensors_for_torch_save(self._hpz_primary_lane(tensor))
@@ -4153,7 +4153,7 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
 
     # Refresh the fp32 master params from the fp16 copies.
     def refresh_fp32_params(self):
-        if self.zero_hpz_optimizer_sharding:
+        if self.optimizer_replication_enabled:
             self._hpz_adam_step_complete = False
             for i, master in enumerate(self.fp32_partitioned_groups_flat):
                 master.data.copy_(self._gather_hpz_master(i))
@@ -4210,7 +4210,7 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
     def _rigid_load_state_dict(self, state_dict, load_optimizer_states=True, load_from_fp32_weights=True):
         # I think it should actually be ok to reload the optimizer before the model.
         if load_optimizer_states:
-            if self.zero_hpz_optimizer_sharding:
+            if self.optimizer_replication_enabled:
                 self._validate_hpz_adam_groups(state_dict[OPTIMIZER_STATE_DICT]['param_groups'])
             self.loss_scaler = state_dict[LOSS_SCALER]
             self.dynamic_loss_scale = state_dict['dynamic_loss_scale']
@@ -4242,7 +4242,7 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
 
         # restore fp32 partitions
         local_masters = self.fp32_partitioned_groups_flat
-        if self.zero_hpz_optimizer_sharding:
+        if self.optimizer_replication_enabled:
             local_masters = [self._hpz_primary_lane(p) for p in local_masters]
         for curr_param, saved_param in zip(local_masters, state_dict[FP32_FLAT_GROUPS]):
             curr_param.data.copy_(saved_param.data)
@@ -4319,7 +4319,7 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
         if checkpoint_folder:
             self._load_universal_checkpoint(checkpoint_folder, load_optimizer_states, load_from_fp32_weights)
         else:
-            if self.zero_hpz_optimizer_sharding:
+            if self.optimizer_replication_enabled:
                 self._hpz_adam_step_complete = False
             self._rigid_load_state_dict(state_dict_list[dist.get_rank(group=self.dp_process_group)],
                                         load_optimizer_states=load_optimizer_states,
@@ -4339,7 +4339,7 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
                 if local_rank + 1 < local_size and rank + 1 < dist.get_world_size():
                     dist.send(tensor=load_serial, dst=rank + 1)
 
-            if self.zero_hpz_optimizer_sharding:
+            if self.optimizer_replication_enabled:
                 # Release the next serial reader before waiting for its partition.
                 self._restore_hpz_optimizer_lanes(load_optimizer_states)
             if len(self.persistent_parameters) > 0:
@@ -4595,7 +4595,7 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
                        device: OffloadDeviceEnum = OffloadDeviceEnum.cpu,
                        pin_memory: bool = True,
                        non_blocking: bool = False):
-        if self.zero_hpz_optimizer_sharding:
+        if self.optimizer_replication_enabled:
             raise NotImplementedError("zero_optimizer_replicas does not support offloading optimizer states.")
         device = device.value
 

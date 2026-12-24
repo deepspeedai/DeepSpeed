@@ -629,7 +629,7 @@ class DeepSpeedEngine(Module):
         self._configure_with_arguments(args, mpu)
         self.pipeline_parallelism = isinstance(model, PipelineModule)
         if self.zero_optimizer_replicas() > 1:
-            self._validate_hpz_optimizer_sharding(optimizer)
+            self._validate_optimizer_replication(optimizer)
         self._do_sanity_check()
         from .quantization.quantizer import create_training_quantizer
 
@@ -2384,7 +2384,7 @@ class DeepSpeedEngine(Module):
         if not is_zero_init_model:
             self._broadcast_model()
 
-    def _validate_hpz_optimizer_sharding(self, optimizer):
+    def _validate_optimizer_replication(self, optimizer):
         feature = "zero_optimizer_replicas"
         autoep = self._config.expert_parallel_config
         if self.mpu is not None or self.mesh_device is not None or self.pipeline_parallelism or self.autotp_size() > 1 \
