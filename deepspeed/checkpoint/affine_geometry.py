@@ -10,8 +10,8 @@ from dataclasses import dataclass
 from typing import List, Optional, Sequence, Tuple
 
 __all__ = [
-    'LogicalBox', 'address_range', 'coordinate', 'dot', 'overlaps_itself', 'product', 'row_major_range_boxes',
-    'row_major_strides', 'strided_address', 'subtract'
+    'LogicalBox', 'address_range', 'box_candidates', 'coordinate', 'dot', 'overlaps_itself', 'product',
+    'row_major_range_boxes', 'row_major_strides', 'strided_address', 'subtract'
 ]
 
 
@@ -193,6 +193,47 @@ def boxes_disjoint(boxes: Sequence[LogicalBox], max_checks: Optional[int] = None
             return False
         open_boxes.append(box)
     return True
+
+
+def box_candidates(sources: Sequence[LogicalBox], targets: Sequence[LogicalBox],
+                   max_checks: int) -> Optional[List[List[int]]]:
+    """Group source indices by target for boxes overlapping on the source sweep axis.
+
+    Other axes still need an exact intersection. Return None if the candidate count exceeds
+    max_checks, so callers never mistake a partial sweep for a complete result.
+    """
+    candidates = [[] for _ in targets]
+    if not sources:
+        return candidates
+    axis = _sweep_axis(sources)
+    events = []
+    for is_target, boxes in ((False, sources), (True, targets)):
+        for index, box in enumerate(boxes):
+            if box.is_empty:
+                continue
+            # Scalars occupy a single point. Ends sort before starts for touching half-open intervals.
+            start, end = (0, 1) if axis is None else (box.origin[axis], box.origin[axis] + box.extent[axis])
+            events.append((start, True, is_target, index))
+            events.append((end, False, is_target, index))
+
+    active = (set(), set())
+    checks = 0
+    events.sort()
+    for _, opening, is_target, index in events:
+        if not opening:
+            active[is_target].remove(index)
+            continue
+        opposite = active[not is_target]
+        checks += len(opposite)
+        if checks > max_checks:
+            return None
+        if is_target:
+            candidates[index].extend(opposite)
+        else:
+            for target in opposite:
+                candidates[target].append(index)
+        active[is_target].add(index)
+    return candidates
 
 
 def subtract(region: LogicalBox, cut: LogicalBox) -> List[LogicalBox]:

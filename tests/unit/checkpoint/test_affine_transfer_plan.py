@@ -801,6 +801,20 @@ def test_many_pieces_on_one_rank_need_no_pairwise_address_checks():
         torch.testing.assert_close(shard, target.extract(full, rank))
 
 
+def test_resize_only_charges_overlapping_partitions_to_the_pair_budget():
+    source = contiguous_split_map((2, 12), [3, 3, 3, 3], 1)
+    target = contiguous_split_map((2, 12), [4, 4, 4], 1)
+    # The two target cuts split two source partitions, giving six nonempty intersections.
+    plan = plan_transfer(target, source, PlanBudget(max_pair_checks=6))
+    assert plan.statistics.pair_checks == 6
+    full = torch.arange(24, dtype=torch.float64).reshape(2, 12)
+    copied = _apply_plan(plan, target, _shards(source, lambda m, r: m.extract(full, r)))
+    for rank, shard in copied.items():
+        torch.testing.assert_close(shard, target.extract(full, rank))
+    with pytest.raises(AffineTransferError, match='max_pair_checks'):
+        plan_transfer(target, source, PlanBudget(max_pair_checks=5))
+
+
 def test_sweep_comparisons_count_against_the_pair_budget():
     """A disjoint layout can keep every box open for the whole sweep, so the sweep is budgeted too.
 
