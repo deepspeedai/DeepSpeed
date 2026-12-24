@@ -1911,6 +1911,11 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
         if grad is not None and self._has_inf_or_nan(grad.data):
             self.local_overflow = True
 
+    def update_offload_grad_norm(self, param, grad, source_offset):
+        # Offload clipping reads the norm cached during backward, even after a gradient replacement.
+        param_id = self.get_param_id(param)
+        self.norm_for_param_grads[param_id] = self._param_norm2(grad.detach(), param, flat_offset=source_offset)
+
     def update_offload_overflow_tracker_for_param_grad(self, param):
         grad_accum = self.get_param_gradient_attribute(param)
         self.update_offload_overflow_tracker(grad_accum)
