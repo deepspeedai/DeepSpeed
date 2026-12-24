@@ -367,6 +367,65 @@ These routines can be used in a training loop as shown in the following snippet.
 
 
 
+Recover Adam state from a replica peer
+--------------------------------------
+
+Set ``zero_optimizer_replicas`` to the number of copies ``R`` in
+``zero_optimization``. Use the same configuration in ``deepspeed.zero.Init`` if
+you partition the model at construction. With ``D`` data-parallel ranks, the
+ranks that share a shard are ``D / R`` apart, any ``D / R`` consecutive ranks
+hold a complete set of optimizer shards, and hpZ may be enabled or not. With four
+ranks and ``R = 2``, ranks 0 and 2 share one shard. Ranks 1 and 3 share the other.
+With ranks numbered node by node, the copies of a shard sit on different nodes
+only when ``D / R`` is at least the number of ranks per node.
+
+Once every rank has completed the optimizer step, pause the surviving workers
+between steps. For example, run this on rank 2 to read rank 0's shard directly
+from rank 2's optimizer memory.
+
+.. code-block:: python
+
+    param = engine.module.get_parameter("layer.weight")
+    shard = engine.optimizer.get_local_hpz_adam_state(param)
+    assert 0 in shard.replica_ranks
+    master = shard.fp32_master
+    first_moment = shard.exp_avg
+    second_moment = shard.exp_avg_sq
+    adam_step = shard.step
+
+The three FP32 tensors are detached copies on the local device. Each tensor's
+first dimension follows ``replica_ranks``. Each row has the width of an ordinary
+ZeRO-3 primary partition and includes its padding. For a parameter with
+``N`` elements and ``D`` data-parallel ranks, row ``i`` starts at element
+``replica_ranks[i] * ceil(N / D)`` in the flattened parameter. ``step`` is the
+Adam counter for the flat optimizer group that contains the parameter.
+This call uses the live peer's local tensors and performs no collectives
+or checkpoint reads. A worker must remain alive to make the call.
+
+The first version supports dense data parallelism with torch Adam, torch AdamW,
+or DeepSpeed FusedAdam and resident FP32 master weights and moments. Use
+matching hardware and training settings across ranks. The opt-in layout requires unquantized
+parameter and gradient communication. Optimizer or parameter offload and manual
+master or optimizer state edits are unsupported when ``R`` is greater than 1.
+The memory guarantee applies between completed updates on surviving workers.
+
+Call ``engine.save_checkpoint()`` on all ranks. Each file stores its ordinary
+ZeRO-3 partition of the FP32 master and Adam state. On a fresh engine,
+``engine.load_checkpoint()`` restores those partitions and rebuilds the
+replicas. A checkpoint saved after an Adam update is ready for a local recovery
+read immediately after a full load. A weights-only load keeps the saved FP32
+masters and leaves Adam and the loss scaler at their current settings.
+
+Keep the data-parallel world size and optimizer parameter groups the same. You
+can change the hpZ subgroup size or ``zero_optimizer_replicas``.
+The standard ``zero_to_fp32.py`` tool can consolidate checkpoints saved with
+any ``zero_optimizer_replicas`` value. Changing
+the shape of the tensors passed to Adam can change floating-point rounding in
+subsequent updates.
+
+.. automethod:: deepspeed.runtime.zero.stage3.DeepSpeedZeroOptimizer_Stage3.get_local_hpz_adam_state
+
+
 Modifying Partitioned States
 ----------------------------
 
