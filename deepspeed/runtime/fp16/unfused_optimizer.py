@@ -7,19 +7,19 @@ Copyright NVIDIA/apex
 This file is adapted from FP16_Optimizer in NVIDIA/apex
 """
 
-from deepspeed.moe.utils import is_moe_param, split_params_grads_into_shared_and_expert_params
+from itertools import chain
+
+from deepspeed.moe.utils import is_moe_param
 import torch
-from torch._utils import _flatten_dense_tensors
 
 from deepspeed.runtime.base_optimizer import DeepSpeedOptimizer
-from deepspeed.runtime.utils import (CheckOverflow, get_global_norm, get_global_norm_of_tensors,
-                                     get_norm_with_moe_layers, get_weight_norm, is_invalid_grad_norm,
-                                     is_model_parallel_parameter, is_optimized_parameter,
+from deepspeed.runtime.utils import (CheckOverflow, get_global_norm_of_tensors, get_norm_with_moe_layers,
+                                     is_invalid_grad_norm, is_model_parallel_parameter, is_optimized_parameter,
                                      nonfinite_sentinel_for_slices, split_tp_replicated_tensor)
 from deepspeed.runtime.constants import PIPE_REPLICATED
 from deepspeed.runtime.fp16.loss_scaler import LossScaleConfig, LossScaleProfile
-from deepspeed.utils import logger
-from deepspeed.utils.bwc import bwc_tensor_model_parallel_rank
+from deepspeed.utils import groups, logger
+from deepspeed.utils.bwc import bwc_pipeline_parallel_world_size, bwc_tensor_model_parallel_rank
 from deepspeed.utils.torch import required_torch_version
 from deepspeed.checkpoint.constants import OPTIMIZER_STATE_DICT
 from deepspeed.accelerator import get_accelerator
@@ -44,11 +44,9 @@ class FP16_UnfusedOptimizer(DeepSpeedOptimizer):
                  verbose=True,
                  mpu=None,
                  clip_grad=0.0,
-                 fused_lamb_legacy=False,
-                 has_moe_layers=False):
+                 fused_lamb_legacy=False):
 
         self.fused_lamb_legacy = fused_lamb_legacy
-        self.has_moe_layers = has_moe_layers
         self._global_grad_norm = 0.
 
         if dist.get_rank() == 0:
@@ -138,17 +136,19 @@ class FP16_UnfusedOptimizer(DeepSpeedOptimizer):
                 param.grad = None
         return self.overflow
 
-    def _shared_grads_norm(self, group):
-        """The norm of the non-expert gradients of ``group`` over the model-parallel group.
+    def _shared_grads_norm(self):
+        """The norm of the non-expert gradients over the model-parallel group.
 
         Every rank adds its model-parallel shards (excluding slices replicated across all tensor-parallel ranks on
         ranks > 0), and only tensor-parallel rank 0 adds the parameters each rank holds whole. That choice is made on
         the parameters, because their gradients do not carry the model-parallel attribute: handed the gradients,
         ``get_weight_norm`` counts tensor-parallel rank 0's alone.
+
+        All param groups share one reduction, since pipeline stages may hold different numbers of them.
         """
         tensor_mp_rank = bwc_tensor_model_parallel_rank(mpu=self.mpu)
         grads = []
-        for param in group:
+        for param in chain(*self.fp16_groups):
             if param.grad is None or is_moe_param(param):
                 continue
             if (hasattr(param, PIPE_REPLICATED)
@@ -165,34 +165,48 @@ class FP16_UnfusedOptimizer(DeepSpeedOptimizer):
         # Every rank joins the reduction, also with nothing to add, since the others wait in it.
         return get_global_norm_of_tensors(grads, mpu=self.mpu).item()
 
+    def _grad_norm(self):
+        """The norm that clipping is decided from: the shared gradients plus the expert ones.
+
+        The experts are split across the expert-parallel group, so their norm needs a sum over that group. They are
+        collected by each parameter's own ``group_name``, since a client optimizer built from ``model.parameters()``
+        has one unnamed param group mixing both kinds.
+        """
+        expert_grads = {}
+        if bwc_pipeline_parallel_world_size(self.mpu) > 1:
+            # The expert norm is also reduced over the pipeline stages, and a stage may hold no expert, so every stage
+            # joins the reduction of every expert group.
+            expert_grads = {name: [] for name in groups._get_expert_parallel_group_dict()}
+        for param in chain(*self.fp16_groups):
+            if is_moe_param(param):
+                # An expert without a gradient still joins: the ranks that have one wait for it.
+                grads = expert_grads.setdefault(param.group_name, [])
+                if param.grad is not None:
+                    grads.append(param.grad)
+        shared_norm = self._shared_grads_norm()
+        if not expert_grads:
+            return shared_norm
+        # Ranks can list their expert groups in different orders, so reduce them by name.
+        return get_norm_with_moe_layers(shared_norm,
+                                        mpu=self.mpu,
+                                        expert_tensors=dict(sorted(expert_grads.items())),
+                                        norm_type=self.norm_type)
+
     def step_fused_lamb(self, closure=None):
         """
         Not supporting closure.
         """
         # First compute norm for all group so we know if there is overflow
-        grads_groups_flat = []
         grads_groups = []
-        norm_groups = []
-        expert_norm_groups = []
         for i, group in enumerate(self.fp16_groups):
             grads = [
                 torch.zeros(p.size(), dtype=p.dtype, device=p.device) if p.grad is None else p.grad for p in group
             ]
             grads_groups.append(grads)
-            grads_groups_flat.append(_flatten_dense_tensors(grads))
-            _, expert_grads_for_norm = split_params_grads_into_shared_and_expert_params(group)
-            norm_groups.append(self._shared_grads_norm(group))
-            expert_norm_group_value = 0.0
-            if len(expert_grads_for_norm) > 0:
-                expert_norm_group_value = get_weight_norm(_flatten_dense_tensors(expert_grads_for_norm), mpu=self.mpu)
-            expert_norm_groups.append(expert_norm_group_value)
 
-        self.overflow = self.overflow_checker.check_using_norm(norm_groups + expert_norm_groups)
+        self._global_grad_norm = self._grad_norm()
+        self.overflow = self.overflow_checker.check_using_norm([self._global_grad_norm])
         if self.overflow:
-            return self._skip_invalid_grad_norm()
-
-        self._global_grad_norm = self._norm_with_experts(get_global_norm(norm_list=norm_groups))
-        if is_invalid_grad_norm(self._global_grad_norm):
             return self._skip_invalid_grad_norm()
         self._update_scale(False)
         combined_scale = self.unscale_and_clip_grads(self._global_grad_norm, apply_scale=False)
@@ -236,10 +250,7 @@ class FP16_UnfusedOptimizer(DeepSpeedOptimizer):
         if self.overflow:
             return self._skip_invalid_grad_norm()
 
-        norm_groups = []
         for i, group in enumerate(self.fp16_groups):
-            norm_groups.append(self._shared_grads_norm(group))
-
             # copying gradients to fp32 to work with fp32 parameters
             for fp32_param, fp16_param in zip(self.fp32_groups[i], self.fp16_groups[i]):
                 if fp16_param.grad is None:
@@ -247,7 +258,7 @@ class FP16_UnfusedOptimizer(DeepSpeedOptimizer):
                 else:
                     fp32_param.grad = fp16_param.grad.to(fp32_param.dtype)
 
-        self._global_grad_norm = self._norm_with_experts(get_global_norm(norm_list=norm_groups))
+        self._global_grad_norm = self._grad_norm()
         if is_invalid_grad_norm(self._global_grad_norm):
             return self._skip_invalid_grad_norm()
         self._update_scale(False)
@@ -265,32 +276,6 @@ class FP16_UnfusedOptimizer(DeepSpeedOptimizer):
                 fp16_param.data.copy_(fp32_param.data)
 
         return self.overflow
-
-    def _norm_with_experts(self, shared_norm):
-        """Fold the expert gradients into the norm that clipping is decided from.
-
-        Expert parameters are replicated across the expert-parallel group rather than the data-parallel
-        one, so their norm needs a reduction over that group, and `_shared_grads_norm` leaves them out.
-        Without the fold, the norm is built from the shared parameters only, so the clip coefficient is
-        too large and every gradient, expert ones included, is under-clipped. `FP16_Optimizer` already
-        folds them the same way.
-
-        Bucketed by each parameter's own `group_name` rather than optimizer-group metadata, since a
-        client optimizer built from `model.parameters()` has one unnamed group mixing both kinds.
-        """
-        if not self.has_moe_layers:
-            return shared_norm
-        expert_tensors = {}
-        for group in self.fp16_groups:
-            for p in group:
-                if p.grad is not None and is_moe_param(p):
-                    expert_tensors.setdefault(p.group_name, []).append(p.grad)
-        if not expert_tensors:
-            return shared_norm
-        return get_norm_with_moe_layers(shared_norm,
-                                        mpu=self.mpu,
-                                        expert_tensors=expert_tensors,
-                                        norm_type=self.norm_type)
 
     def unscale_and_clip_grads(self, total_norm, apply_scale=True):
         # compute combined scale factor for this group
