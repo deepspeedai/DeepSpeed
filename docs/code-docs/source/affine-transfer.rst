@@ -471,16 +471,50 @@ of running a move from its schedule and keeps the cheapest::
 
 Each candidate is a list of stages, one ``execute_transfers`` call each, run one
 after another. Within a call, each round costs its most loaded resource's bytes
-over that resource's capacity, plus ``seconds_per_round``. The host's copy
-launches, ``seconds_per_region`` for each staged or local region, overlap the
-bytes rather than adding to them, so the larger of the two counts, and each call
-adds ``seconds_per_call``. ``node_route`` sends a message between nodes through
+over that resource's capacity, plus ``seconds_per_round``. The estimate follows
+each process's host and device through the rounds. The host launches a copy per
+region and posts the messages (``seconds_per_post`` for a round, plus
+``seconds_per_message`` for each), and the device makes the copies, at
+``copy_capacity`` and ``device_seconds_per_region``. So the launches of one round
+overlap the bytes of the rounds before it, but a message leaves only once its own
+regions are packed. The host waits for its messages every 32 rounds and at the
+end, which takes ``seconds_per_wait``. Each call adds ``seconds_per_call``,
+``seconds_per_segment`` for each segment of its distinct plans, and
+``seconds_per_region`` for each region it moves. Costs that are left out count as
+zero. ``node_route`` sends a message between nodes through
 the sender's ``network_send`` and the receiver's ``network_receive``, and within
 a node through ``device_send`` and ``device_receive`` (each GPU's own link, as on
 NVSwitch) or ``device_pair`` (NVLink between two GPUs); any callable that names
 a message's resources can replace it. ``choice.name`` is the cheapest candidate
 and ``choice.seconds`` holds every estimate. A tie goes to the name that sorts
 first.
+
+A stage can also say how it runs. With ``prepared=True`` it is priced as
+``PreparedTransfer.run``, which pays ``seconds_per_run`` instead of
+``seconds_per_call`` and ``seconds_per_run_region`` instead of
+``seconds_per_region``, since ``prepare_transfers`` already validated the batch,
+agreed on it, allocated its staging and built its views, plus
+``seconds_per_buffer`` for each buffer it checks. With ``fused=True`` as well,
+the handle was built with ``copier=fused_copies``, and its copies cost
+``seconds_per_launch`` per copy list (per round, one for the packs and one for
+the unpacks, and one for the local copies) instead of a cost per region.
+``window_locations`` and ``window_direction`` describe a ``TransferWindow``
+passed to the call: the operations it copies in place leave the rounds, and each
+process makes its own after its rounds, one after another, at
+``window_capacity`` (``capacity`` when it is not given), or at
+``kernel_window_capacity`` when a kernel makes them, as it does fused and
+strided copies. ``seconds_per_last_peer_byte`` is for machines where plain
+copies queued to several peers slow down on the last one, as on four A100s with
+NVLink between each pair. The barrier that ends the call takes
+``seconds_per_window_barrier``. For a window across hosts,
+``window_hosts``, ``window_puts`` and ``window_pack_bytes`` describe its puts:
+they go out all at once, while the copies inside each host run, and take their
+bytes over ``put_capacity`` plus ``seconds_per_put`` each. Packed operations add
+their copies before and after. So ``cheapest`` can weigh the same
+move put and staged for a given machine, where ``puts='auto'`` uses fixed
+thresholds. A model without ``seconds_per_run``, ``seconds_per_run_region``,
+``seconds_per_launch`` or ``put_capacity`` refuses the stages that need them
+instead of guessing.
 
 The capacities and costs are calibrated for each machine, transport
 configuration and executor. Every rank must build the same model and the same

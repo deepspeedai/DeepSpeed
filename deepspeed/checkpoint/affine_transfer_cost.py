@@ -10,18 +10,58 @@ the staging budget cuts each message into. A plan says what moves, and by the pl
 it is exact whichever holder it reads (``affine_transfer``). This module only prices plans, so
 choosing between them never changes what arrives.
 
-The model is the one of RFC #9026. ``execute_transfers`` runs a batch as rounds: in round ``k``,
+The model starts from the one of RFC #9026. ``execute_transfers`` runs a batch as rounds: in round ``k``,
 each process posts its ``k``-th message to or from every peer in one ``batch_isend_irecv``, which
 ``schedule_transfers`` lists without running anything. Every byte of a message occupies resources
 on its way, such as the sender's network send, the receiver's network receive, or the link between
-two GPUs of a node. Each resource binds on its own, so a round takes its most loaded resource's
-bytes over that resource's capacity, plus a fixed cost per round::
+two GPUs of a node. Each resource binds on its own, so a message takes the bytes of its most loaded
+resource in that round over that resource's capacity, plus ``seconds_per_round``.
 
-    rounds = sum over rounds k of (seconds_per_round + max over resources r of B[r, k] / C[r])
+Around the messages, each process has a host that launches work and a device that does it in order. The
+estimate follows both through the rounds, as the executor runs them:
 
-The host also launches one copy per staged or local region. Those launches overlap the bytes
-rather than adding to them, so a call takes ``seconds_per_call + max(rounds, launches)``, where
-``launches`` is the region count of the process with the most regions times ``seconds_per_region``.
+- the host launches one copy for each region it packs, then posts the round's messages, which takes
+  ``seconds_per_post`` and ``seconds_per_message`` for each one;
+- the device makes the copies, at ``copy_capacity`` and ``device_seconds_per_region``, and the messages start
+  once both sides have finished their earlier work;
+- the receiver unpacks what it did not receive in place, and every ``ROUNDS_PER_WAIT`` rounds and after the
+  last one, the host waits for its messages, which takes ``seconds_per_wait``.
+
+Local copies come last. So the launches of one round overlap the bytes of the rounds before it, but a message
+never leaves before its own regions are packed.
+
+A one-shot call first takes ``seconds_per_call``, and ``seconds_per_segment`` for each segment of each distinct
+plan, which every process turns into operations and digests. In the rounds it then takes ``seconds_per_region`` for
+each region, to build its views and launch its copy; one sent or received in place needs the view too. A prepared
+transfer
+(``prepare_transfers``) validates, agrees, allocates and builds its views once, so each ``run`` pays
+``seconds_per_run`` in place of ``seconds_per_call``, and ``seconds_per_run_region`` for each region it copies. By
+default ``run`` also checks that no buffer has moved, which costs ``seconds_per_buffer`` for each buffer on the
+process that holds the most. Built with ``copier=fused_copies``, it copies each list of regions in one launch of
+``seconds_per_launch``: per round, one list for the packs and one for the unpacks, each across every peer, and one
+list for the local copies.
+
+A batch run with a ``TransferWindow`` copies the operations that touch a window shard in place. Each process
+starts on its own as soon as its rounds and local copies are done, and all of them then wait at a barrier, which
+takes ``seconds_per_window_barrier``. A process makes its copies one after another, each over the slowest resource
+on its route plus ``device_seconds_per_region``, while its host launches them at the cost of a region each. A
+resource that several processes copy over is also busy for all of their bytes. Both use ``window_capacity`` (the
+message capacity when none is given), and each copy is routed from its source's process to its target's and counted
+once, by the process that makes it. A fused stage makes a process's copies in one launch of
+``seconds_per_launch``. A kernel makes those and the strided ones of any other stage, at ``kernel_window_capacity``
+when it is given, since a kernel can be slower than the copy engine that moves a contiguous region.
+
+Plain copies of contiguous regions to several peers can take longer than the same copies one at a time. On nodes of
+four A100s with NVLink between each pair, a GPU that queued them one behind the other made those to one of its peers,
+usually the last, at 39 GB/s instead of 94. ``seconds_per_last_peer_byte`` is what each contiguous byte copied to or
+from the last peer takes on top of its ``window_capacity``. The copies a kernel makes did not slow down there, and on
+A100s joined by NVSwitch neither kind did.
+
+A window across hosts can also put data straight into another host's window. All of a process's puts go out in
+one call, and the network carries them while the copies inside each host run. They take their bytes over
+``put_capacity`` on the busiest resource, which differs from a message's, plus ``seconds_per_put`` for each put of
+the process with the most. The launches that gather strided regions into one run come before a process's puts, and
+those that spread it again after its peers'.
 
 The capacities and costs depend on the machine, the transport configuration and the executor, so
 they are calibrated for each. Every rank must reach the same choice, because each rank runs its own
@@ -31,11 +71,12 @@ rank-local measurement. A plan's one-time preparation is not priced here.
 
 import math
 from dataclasses import dataclass
-from typing import Callable, Dict, Hashable, Mapping, Optional, Sequence, Tuple
+from typing import AbstractSet, Callable, Dict, Hashable, Mapping, Optional, Sequence, Set, Tuple, Union
 
 from .affine import ParamAffineMap
 from .affine_transfer import AffineTransferError, PlanBudget, ReplicaPolicy, TransferPlan, plan_transfers
-from .affine_transfer_executor import StagingBudget, TransferEndpoints, schedule_transfers
+from .affine_transfer_executor import (ROUNDS_PER_WAIT, ProcessSchedule, ScheduledRound, StagingBudget,
+                                       TransferEndpoints, schedule_transfers)
 
 __all__ = [
     'TransferCostModel', 'TransferStage', 'PlanChoice', 'node_route', 'estimate_seconds', 'cheapest', 'cheapest_plans'
@@ -54,20 +95,54 @@ class TransferCostModel:
 
     ``route(sender, receiver)`` names the resources that a message between two processes occupies.
     ``capacity`` gives bytes per second for every kind of resource a route names; a resource that no
-    route names does not limit anything. The other fields are in seconds.
+    route names does not limit anything. ``copy_capacity`` is the bytes per second of the copies a device makes
+    of its staged and local regions, which take no time for their bytes without it. ``seconds_per_run`` and
+    ``seconds_per_run_region`` price prepared runs, and ``seconds_per_launch`` fused copies; a model
+    calibrated without them refuses such stages rather than pricing them as free. ``window_capacity``
+    gives bytes per second for copies through a window, by resource kind as ``capacity`` does; without
+    it they move at ``capacity``. ``kernel_window_capacity`` replaces it for the copies a kernel makes, which are the
+    fused and the strided ones. ``put_capacity`` does the same for puts to another host, and a model without it
+    refuses them: priced at ``capacity``, a put would always look cheaper than the message it replaces.
     """
     route: Route
     capacity: Mapping[Hashable, float]
     seconds_per_call: float = 0.0
     seconds_per_round: float = 0.0
     seconds_per_region: float = 0.0
+    seconds_per_run: Optional[float] = None
+    seconds_per_run_region: Optional[float] = None
+    seconds_per_buffer: float = 0.0
+    seconds_per_launch: Optional[float] = None
+    window_capacity: Optional[Mapping[Hashable, float]] = None
+    seconds_per_window_barrier: float = 0.0
+    put_capacity: Optional[Mapping[Hashable, float]] = None
+    seconds_per_put: float = 0.0
+    seconds_per_segment: float = 0.0
+    seconds_per_post: float = 0.0
+    seconds_per_message: float = 0.0
+    seconds_per_wait: float = 0.0
+    device_seconds_per_region: float = 0.0
+    copy_capacity: Optional[float] = None
+    kernel_window_capacity: Optional[Mapping[Hashable, float]] = None
+    seconds_per_last_peer_byte: float = 0.0
 
     def __post_init__(self):
-        for kind, value in self.capacity.items():
-            if not _is_number(value) or not value > 0 or math.isinf(value):
-                raise AffineTransferError(f'capacity of {kind!r} is {value!r}, not a positive finite number')
-        for name in ('seconds_per_call', 'seconds_per_round', 'seconds_per_region'):
+        for name in ('capacity', 'window_capacity', 'kernel_window_capacity', 'put_capacity'):
+            for kind, value in (getattr(self, name) or {}).items():
+                if not _is_number(value) or not value > 0 or math.isinf(value):
+                    raise AffineTransferError(f'{name.replace("_", " ")} of {kind!r} is {value!r}, not a positive '
+                                              'finite number')
+        copying = self.copy_capacity
+        if copying is not None and (not _is_number(copying) or not copying > 0 or math.isinf(copying)):
+            raise AffineTransferError(f'copy_capacity is {copying!r}, not a positive finite number')
+        for name in ('seconds_per_call', 'seconds_per_round', 'seconds_per_region', 'seconds_per_run',
+                     'seconds_per_run_region', 'seconds_per_buffer', 'seconds_per_launch',
+                     'seconds_per_window_barrier', 'seconds_per_put', 'seconds_per_segment', 'seconds_per_post',
+                     'seconds_per_message', 'seconds_per_wait', 'device_seconds_per_region',
+                     'seconds_per_last_peer_byte'):
             value = getattr(self, name)
+            if value is None and name in ('seconds_per_run', 'seconds_per_run_region', 'seconds_per_launch'):
+                continue
             if not _is_number(value) or not value >= 0 or math.isinf(value):
                 raise AffineTransferError(f'{name} is {value!r}, not a non-negative finite number')
 
@@ -76,12 +151,26 @@ class TransferCostModel:
 class TransferStage:
     """What one ``execute_transfers`` call is given, apart from the buffers.
 
-    ``plans`` are in request order, since that order fixes how chunks are packed into rounds.
+    ``plans`` are in request order, since that order fixes how chunks are packed into rounds. With
+    ``prepared``, the stage runs as ``PreparedTransfer.run`` instead, and with ``fused`` as well, on a
+    prepared transfer built with ``copier=fused_copies``; where ``fused_copies`` falls back to one copy
+    per region (a device without Triton), leave ``fused`` unset. ``window_locations`` describes a
+    ``TransferWindow`` the call is given: per plan, the source and the target locations whose shards
+    lie in it, as ``schedule_transfers`` takes them; ``window_direction`` is the window's ``direction``, and
+    for one across hosts, ``window_hosts``, ``window_puts`` and ``window_pack_bytes`` are its ``hosts``, ``puts``
+    and ``pack_bytes``.
     """
     plans: Sequence[TransferPlan]
     endpoints: TransferEndpoints
     element_size: int
     budget: StagingBudget = StagingBudget()
+    prepared: bool = False
+    fused: bool = False
+    window_locations: Optional[Sequence[Tuple[AbstractSet[int], AbstractSet[int]]]] = None
+    window_direction: str = 'pull'
+    window_hosts: Optional[Sequence[int]] = None
+    window_puts: Union[bool, str] = False
+    window_pack_bytes: int = 0
 
 
 @dataclass(frozen=True)
@@ -194,33 +283,228 @@ def cheapest_plans(pairs: Mapping[str, Tuple[ParamAffineMap, ParamAffineMap]],
 
 
 def _call_seconds(stage: TransferStage, model: TransferCostModel) -> float:
-    schedules = schedule_transfers(stage.plans, stage.endpoints, stage.budget, stage.element_size)
+    if stage.fused and not stage.prepared:
+        raise AffineTransferError('fused copies need a prepared transfer, so a fused stage must be prepared')
+    if stage.prepared and model.seconds_per_run is None:
+        raise AffineTransferError('the model has no seconds_per_run, so it cannot price a prepared run')
+    if stage.fused and model.seconds_per_launch is None:
+        raise AffineTransferError('the model has no seconds_per_launch, so it cannot price fused copies')
+    if stage.prepared and not stage.fused and model.seconds_per_run_region is None:
+        raise AffineTransferError('the model has no seconds_per_run_region, so it cannot price the copies of a '
+                                  'prepared run')
+    region_seconds = model.seconds_per_run_region if stage.prepared else model.seconds_per_region
+    schedules = schedule_transfers(stage.plans,
+                                   stage.endpoints,
+                                   stage.budget,
+                                   stage.element_size,
+                                   window_locations=stage.window_locations,
+                                   window_direction=stage.window_direction,
+                                   window_hosts=stage.window_hosts,
+                                   window_puts=stage.window_puts,
+                                   window_pack_bytes=stage.window_pack_bytes)
 
-    # Bytes through each resource in each round. Every message is listed once by its sender and once
-    # by its receiver, with the same rounds, so counting the senders' side counts each byte once.
-    loads: Dict[int, Dict[Resource, int]] = {}
-    most_regions = 0
+    if stage.prepared:
+        call_seconds = model.seconds_per_run + _most_buffers(stage) * model.seconds_per_buffer
+    else:
+        # Requests that share a plan object share this work, as they do in the executor.
+        distinct_plans = {id(plan): plan for plan in stage.plans}.values()
+        segments = sum(len(plan.segments) for plan in distinct_plans)
+        call_seconds = model.seconds_per_call + segments * model.seconds_per_segment
+    finished = _move_seconds(stage, model, schedules, region_seconds)
+    if any(schedule.window_copy_chunks or schedule.window_puts for schedule in schedules.values()):
+        finished = _window_seconds(stage, model, schedules, region_seconds, finished)
+    return call_seconds + max(finished.values(), default=0.0)
+
+
+@dataclass
+class _Clock:
+    """When one process's host is free to launch more work, and when its device has done what was launched."""
+    host: float = 0.0
+    device: float = 0.0
+
+    @property
+    def done(self) -> float:
+        return max(self.host, self.device)
+
+    def copy(self, launch_seconds: float, device_seconds: float) -> None:
+        # The device starts with the first copy launched, while the host is still launching the others.
+        self.device = self.done + device_seconds
+        self.host += launch_seconds
+
+
+def _move_seconds(stage: TransferStage, model: TransferCostModel, schedules: Mapping[int, ProcessSchedule],
+                  region_seconds: Optional[float]) -> Dict[int, float]:
+    """When each process has finished its rounds and its local copies, in the order ``_run_rounds`` makes them."""
+
+    def copy_all(process: int, regions: int, elements: int) -> None:
+        if regions:
+            launch_seconds = _list_seconds(stage, model, regions, region_seconds)
+            device_seconds = 0.0 if stage.fused else regions * model.device_seconds_per_region
+            if model.copy_capacity is not None:
+                device_seconds += elements * stage.element_size / model.copy_capacity
+            clocks[process].copy(launch_seconds, device_seconds)
+
+    clocks = {process: _Clock() for process in schedules}
+    round_counts = {process: _round_count(schedule) for process, schedule in schedules.items()}
+    for index in range(max(round_counts.values(), default=0)):
+        active = [process for process, count in round_counts.items() if index < count]
+        sends = {process: _messages(schedules[process].sends, index) for process in active}
+        receives = {process: _messages(schedules[process].receives, index) for process in active}
+
+        # The sender and the receiver both list a message, so the senders' side counts each byte once.
+        loads: Dict[Resource, int] = {}
+        for process in active:
+            for peer, message in sends[process].items():
+                for resource in model.route(process, peer):
+                    loads[resource] = loads.get(resource, 0) + message.elements * stage.element_size
+
+        for process in active:
+            messages = list(sends[process].values()) + list(receives[process].values())
+            clock = clocks[process]
+            if not stage.prepared:
+                clock.host += region_seconds * sum(message.chunks for message in messages if message.direct)
+            copy_all(process, *_staged(sends[process]))
+            clock.host += model.seconds_per_post + len(messages) * model.seconds_per_message
+
+        # A process's messages start once it and all its peers of this round are ready, and take the slowest one.
+        ready = {process: clocks[process].done for process in active}
+        for process in active:
+            routes = [model.route(process, peer) for peer in sends[process]]
+            routes += [model.route(peer, process) for peer in receives[process]]
+            slowest = max((loads[resource] / _capacity(model, resource) for route in routes for resource in route),
+                          default=0.0)
+            start = max(ready[other] for other in (process, *sends[process], *receives[process]))
+            clocks[process].device = start + model.seconds_per_round + slowest
+
+        for process in active:
+            copy_all(process, *_staged(receives[process]))
+            if (index + 1) % ROUNDS_PER_WAIT == 0 or index + 1 == round_counts[process]:
+                clocks[process].host = clocks[process].done + model.seconds_per_wait
+
     for process, schedule in schedules.items():
-        for peer, rounds in schedule.sends.items():
-            resources = model.route(process, peer)
-            for index, scheduled in enumerate(rounds):
-                load = loads.setdefault(index, {})
-                for resource in resources:
-                    load[resource] = load.get(resource, 0) + scheduled.elements * stage.element_size
-        # A round sent or received in place needs no copy; a staged one packs or unpacks each chunk.
-        staged = [
-            scheduled for rounds in list(schedule.sends.values()) + list(schedule.receives.values())
-            for scheduled in rounds if not scheduled.direct
-        ]
-        regions = sum(scheduled.chunks for scheduled in staged) + schedule.local_copy_chunks
-        most_regions = max(most_regions, regions)
+        copy_all(process, schedule.local_copy_chunks, schedule.local_copy_elements)
+    return {process: clock.done for process, clock in clocks.items()}
 
-    round_seconds = 0.0
-    for index in sorted(loads):
-        busiest = max((load / _capacity(model, resource) for resource, load in loads[index].items()), default=0.0)
-        round_seconds += model.seconds_per_round + busiest
-    launch_seconds = most_regions * model.seconds_per_region
-    return model.seconds_per_call + max(round_seconds, launch_seconds)
+
+def _round_count(schedule: ProcessSchedule) -> int:
+    return max((len(rounds) for rounds in (*schedule.sends.values(), *schedule.receives.values())), default=0)
+
+
+def _messages(rounds_by_peer: Mapping[int, Sequence[ScheduledRound]], index: int) -> Dict[int, ScheduledRound]:
+    """Each peer's message in round ``index``."""
+    return {peer: rounds[index] for peer, rounds in rounds_by_peer.items() if index < len(rounds)}
+
+
+def _staged(messages: Mapping[int, ScheduledRound]) -> Tuple[int, int]:
+    """The regions and elements copied between the buffers and the staging arena for these messages."""
+    staged = [message for message in messages.values() if not message.direct]
+    return sum(message.chunks for message in staged), sum(message.elements for message in staged)
+
+
+def _most_buffers(stage: TransferStage) -> int:
+    """The buffers of the process that holds the most, of those the plans read or write."""
+    buffers: Dict[int, Set[Tuple[int, str, int]]] = {}
+    for item, plan in enumerate(stage.plans):
+        for segment in plan.segments:
+            source, target = segment.source_rank, segment.target_rank
+            buffers.setdefault(stage.endpoints.source[source], set()).add((item, 'source', source))
+            buffers.setdefault(stage.endpoints.target[target], set()).add((item, 'target', target))
+    return max((len(held) for held in buffers.values()), default=0)
+
+
+def _window_seconds(stage: TransferStage, model: TransferCostModel, schedules: Mapping[int, ProcessSchedule],
+                    region_seconds: Optional[float], finished: Mapping[int, float]) -> Dict[int, float]:
+    """When each process leaves the barrier that ends its window copies and puts, given when it could start them."""
+
+    def list_seconds(regions: int) -> float:
+        return _list_seconds(stage, model, regions, region_seconds)
+
+    # Only the barrier orders the processes: each packs and copies as soon as its own rounds are done.
+    started = {
+        process: finished[process] + list_seconds(schedule.window_packs)
+        for process, schedule in schedules.items()
+    }
+    copied = dict(started)
+    busy: Dict[Resource, float] = {}
+    for process, schedule in schedules.items():
+        # Each copy is listed once, by the process that makes it, and crosses from its source's process
+        # to its target's.
+        copies = [(peer, process, elements) for peer, elements in schedule.window_reads.items()]
+        copies += [(process, peer, elements) for peer, elements in schedule.window_writes.items()]
+        copier_seconds = 0.0
+        for sender, receiver, elements in copies:
+            plain = 0 if stage.fused else schedule.window_contiguous.get((sender, receiver), 0)
+            crossing = {
+                resource:
+                _crossing_seconds(model, resource, plain * stage.element_size, (elements - plain) * stage.element_size)
+                for resource in model.route(sender, receiver)
+            }
+            for resource, seconds in crossing.items():
+                busy[resource] = busy.get(resource, 0.0) + seconds
+            copier_seconds += max(crossing.values(), default=0.0)
+        if not stage.fused:
+            copier_seconds += schedule.window_copy_chunks * model.device_seconds_per_region
+            copier_seconds += _last_peer_elements(schedule) * stage.element_size * model.seconds_per_last_peer_byte
+        copied[process] += max(copier_seconds, list_seconds(schedule.window_copy_chunks))
+
+    # A resource that several processes copy over is busy at least this long after the first of them starts.
+    busiest = max(busy.values(), default=0.0)
+    first = min((started[process] for process, schedule in schedules.items() if schedule.window_copy_chunks),
+                default=0.0)
+    landed = max((started[process] for process, schedule in schedules.items() if schedule.window_puts), default=0.0)
+    landed += _put_seconds(stage, model, schedules)
+    moved = max(first + busiest, landed)
+    ended = max(
+        max(copied[process], moved) + list_seconds(schedule.window_unpacks) for process, schedule in schedules.items())
+    return dict.fromkeys(schedules, ended + model.seconds_per_window_barrier)
+
+
+def _crossing_seconds(model: TransferCostModel, resource: Resource, plain_bytes: int, kernel_bytes: int) -> float:
+    """How long window copies of these many bytes occupy ``resource``."""
+    seconds = 0.0
+    if plain_bytes:
+        seconds += plain_bytes / _window_capacity(model, resource)
+    if kernel_bytes:
+        seconds += kernel_bytes / _kernel_window_capacity(model, resource)
+    return seconds
+
+
+def _last_peer_elements(schedule: ProcessSchedule) -> int:
+    """The contiguous elements copied to or from the last peer, when a process makes such copies with several."""
+    by_peer: Dict[int, int] = {}
+    for (sender, receiver), elements in schedule.window_contiguous.items():
+        peer = receiver if sender == schedule.process else sender
+        by_peer[peer] = by_peer.get(peer, 0) + elements
+    return list(by_peer.values())[-1] if len(by_peer) > 1 else 0
+
+
+def _list_seconds(stage: TransferStage, model: TransferCostModel, regions: int,
+                  region_seconds: Optional[float]) -> float:
+    """The launches of one list of region copies: one when fused, and one per region otherwise."""
+    if not regions:
+        return 0.0
+    return model.seconds_per_launch if stage.fused else regions * region_seconds
+
+
+def _put_seconds(stage: TransferStage, model: TransferCostModel, schedules: Mapping[int, ProcessSchedule]) -> float:
+    """Every process's puts to other hosts, which are all under way at once."""
+    loads: Dict[Resource, int] = {}
+    for process, schedule in schedules.items():
+        for peer, elements in schedule.window_puts.items():
+            for resource in model.route(process, peer):
+                loads[resource] = loads.get(resource, 0) + elements * stage.element_size
+    if not loads:
+        return 0.0
+    if model.put_capacity is None:
+        raise AffineTransferError('the model has no put_capacity, so it cannot price puts to another host')
+    busiest = 0.0
+    for resource, load in loads.items():
+        if resource[0] not in model.put_capacity:
+            raise AffineTransferError(f'resource {resource!r} carries puts, but the model has no put capacity for '
+                                      f'{resource[0]!r}')
+        busiest = max(busiest, load / model.put_capacity[resource[0]])
+    most_puts = max(schedule.window_put_runs for schedule in schedules.values())
+    return busiest + most_puts * model.seconds_per_put
 
 
 def _capacity(model: TransferCostModel, resource: Resource) -> float:
@@ -228,6 +512,26 @@ def _capacity(model: TransferCostModel, resource: Resource) -> float:
     if kind not in model.capacity:
         raise AffineTransferError(f'resource {resource!r} is routed, but the model has no capacity for {kind!r}')
     return model.capacity[kind]
+
+
+def _window_capacity(model: TransferCostModel, resource: Resource) -> float:
+    if model.window_capacity is None:
+        return _capacity(model, resource)
+    kind = resource[0]
+    if kind not in model.window_capacity:
+        raise AffineTransferError(f'resource {resource!r} is copied through a window, but the model has no window '
+                                  f'capacity for {kind!r}')
+    return model.window_capacity[kind]
+
+
+def _kernel_window_capacity(model: TransferCostModel, resource: Resource) -> float:
+    if model.kernel_window_capacity is None:
+        return _window_capacity(model, resource)
+    kind = resource[0]
+    if kind not in model.kernel_window_capacity:
+        raise AffineTransferError(f'resource {resource!r} is copied through a window, but the model has no kernel '
+                                  f'window capacity for {kind!r}')
+    return model.kernel_window_capacity[kind]
 
 
 def _is_number(value: object) -> bool:
