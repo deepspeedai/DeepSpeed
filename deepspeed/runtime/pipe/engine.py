@@ -783,6 +783,9 @@ class PipelineEngine(DeepSpeedEngine):
         # mechanisms.
         if self.is_last_stage():
             super().backward(self.loss)
+            # Free up the memory from the output of forward()
+            self.pipe_buffers['output_tensors'][buffer_id] = None
+            self.pipe_buffers['outputs'][buffer_id] = None
             return
 
         outputs = self.pipe_buffers['outputs'][buffer_id]
