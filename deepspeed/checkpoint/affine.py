@@ -23,7 +23,7 @@ from bisect import bisect_left
 
 import torch
 
-from .affine_geometry import LogicalBox, address_range, boxes_disjoint, coordinate, overlaps_itself, subtract
+from .affine_geometry import LogicalBox, address_range, boxes_disjoint, coordinate, overlaps_itself, subtract, _sweep_axis
 from .affine_geometry import (dot as _dot, product as _product, row_major_range_boxes as _row_major_range_boxes,
                               row_major_strides as _row_major_strides, strided_address as _strided_address)
 
@@ -232,7 +232,7 @@ class ParamAffineMap:
         return holders
 
     def validate(self):
-        """Check shard element counts, and destination bounds and overlap from piece metadata."""
+        """Check shard element counts, source bounds, and destination bounds and overlap from piece metadata."""
         for rank in self.pieces_by_rank:
             self._validate_rank(rank)
 
@@ -248,6 +248,11 @@ class ParamAffineMap:
                 if overlaps_itself(piece.shape, strides):
                     raise ValueError(f'Rank {rank} piece {piece} reaches one {side} address twice within itself, '
                                      'so one of its elements would silently overwrite another.')
+            if piece.numel:
+                low, high = address_range(piece.source_offset, piece.shape, piece.source_strides)
+                if low < 0 or high >= self.numel:
+                    raise ValueError(f'Rank {rank} piece {piece} reads parameter offsets [{low}, {high}], '
+                                     f'outside the parameter of {self.numel} elements.')
         self._validate_destinations(rank, pieces, self.shard_shapes[rank])
 
     def _validate_destinations(self, rank, pieces, shard_shape):
@@ -365,7 +370,7 @@ class ParamAffineMap:
         any_shard = next(iter(shards.values()))
         full_param = torch.empty(self.numel, dtype=any_shard.dtype, device=any_shard.device)
 
-        # validate() reads destinations from metadata and never looks at sources, so a map can
+        # validate() reads destinations from metadata and checks each piece's source on its own, so a map can
         # pass it while two ranks claim one block and nothing holds another. Recording who wrote
         # each element, one byte each, catches both for any strides; otherwise the result would
         # keep whatever torch.empty left behind.
@@ -976,13 +981,13 @@ def _union_of_two(first, second):
     if shared:
         raise InvalidMapError(f'Locations {shared} appear in both layouts; give each layout its own locations, '
                               'one per buffer.')
-    blocks = _disjoint_blocks(first, second)
-    first_rows = [_rows(box)[0] for box, _ in blocks]
+    blocks, axis = _disjoint_blocks(first, second)
+    starts = [box.interval(axis)[0] for box, _ in blocks]
     pieces_by_rank = {}
     for affine_map in (first, second):
         for rank, pieces in affine_map.pieces_by_rank.items():
             pieces_by_rank[rank] = [
-                part for piece in pieces for part in _cut(piece, first.logical_shape, blocks, first_rows)
+                part for piece in pieces for part in _cut(piece, first.logical_shape, blocks, starts, axis)
             ]
     affine_map = ParamAffineMap(logical_shape=first.logical_shape,
                                 shard_shapes={
@@ -1008,15 +1013,19 @@ def _disjoint_blocks(*maps):
                 if piece.numel:
                     block = _block_of(piece, affine_map.logical_shape)
                     holders[block] = holders.get(block, frozenset()) | piece.locations
-    # The blocks come in order of their first row, so a part that ends at or above a block's first row meets
-    # neither that block nor any later one, and is final. Comparing each block only with the parts still open,
-    # those reaching into its rows, keeps the work close to linear in the number of partitions.
+    ordered = sorted(holders, key=lambda box: (box.origin, box.extent))
+    axis = _sweep_axis(ordered) if ordered else None
+    # Keep the original cutting order: changing it can change how overlapping boxes are tiled.
+    # The first axis is always monotone when the preferred axis is not.
+    if axis and any(a.origin[axis] > b.origin[axis] for a, b in zip(ordered, ordered[1:])):
+        axis = 0
     final, open_parts = [], []
-    for block, block_holders in sorted(holders.items(), key=lambda item: (item[0].origin, item[0].extent)):
-        first_row = _rows(block)[0]
+    for block in ordered:
+        block_holders = holders[block]
+        start = block.interval(axis)[0]
         reached = []
         for part, part_holders in open_parts:
-            (final if _rows(part)[1] <= first_row else reached).append((part, part_holders))
+            (final if part.interval(axis)[1] <= start else reached).append((part, part_holders))
         open_parts = []
         rest = [block]
         for part, part_holders in reached:
@@ -1028,14 +1037,10 @@ def _disjoint_blocks(*maps):
             open_parts.extend((box, part_holders) for box in subtract(part, block))
             rest = [box for remaining in rest for box in subtract(remaining, part)]
         open_parts.extend((box, block_holders) for box in rest)
-    return sorted(final + open_parts, key=lambda item: (item[0].origin, item[0].extent))
-
-
-def _rows(box):
-    # The rows a block spans on the parameter's first axis; a scalar has one.
-    if not box.origin:
-        return 0, 1
-    return box.origin[0], box.origin[0] + box.extent[0]
+    blocks = sorted(final + open_parts, key=lambda item: (item[0].origin, item[0].extent))
+    if axis:
+        blocks.sort(key=lambda item: item[0].origin[axis])
+    return blocks, axis
 
 
 def _block_of(piece, logical_shape):
@@ -1056,19 +1061,19 @@ def _block_of(piece, logical_shape):
     return LogicalBox(origin, piece.shape)
 
 
-def _cut(piece, logical_shape, blocks, first_rows):
-    # ``piece`` cut into the disjoint ``blocks`` that cover it, each part with that block's holders. The blocks
-    # refine every block a layout holds, so one that meets this piece lies inside it and starts in its rows:
-    # ``first_rows`` (the blocks' first rows, in their sorted order) finds those without comparing the rest.
+def _cut(piece, logical_shape, blocks, starts, axis):
+    # The blocks refine every input piece. Any block meeting this piece starts inside its projection.
     if not piece.numel:
         return [piece]
     block = _block_of(piece, logical_shape)
-    low, high = _rows(block)
+    low, high = block.interval(axis)
     parts = []
-    for other, holders in blocks[bisect_left(first_rows, low):bisect_left(first_rows, high)]:
+    for other, holders in blocks[bisect_left(starts, low):bisect_left(starts, high)]:
         overlap = block.intersection(other)
         if not overlap.is_empty:
             parts.append((overlap, holders))
+    if axis:
+        parts.sort(key=lambda item: (item[0].origin, item[0].extent))
     return [_part_of(piece, block.origin, box, locations) for box, locations in parts]
 
 
