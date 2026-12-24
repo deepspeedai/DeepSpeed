@@ -395,10 +395,8 @@ class TestAutoTPEnginesWithDifferentLayouts(DistributedTest):
         assert groups.get_tensor_model_parallel_world_size() == 2
 
     @pytest.mark.parametrize("matching_ranks", ["all", "none", "some"])
-    def test_tp_model_init_group_must_match_the_engines(self, monkeypatch, matching_ranks):
+    def test_tp_model_init_group_must_match_the_engines(self, matching_ranks):
         # The layers sharded over the tp_model_init group while the engine broadcast over its own DP group.
-        from deepspeed.runtime.tensor_parallel import init_utils
-        monkeypatch.setattr(init_utils, "_TP_MODEL_INIT_ARGS", None)
         build_engine(tp_size=2)
         engine_layout = [dist.new_group(ranks=[0, 1]), dist.new_group(ranks=[2, 3])]
         other_layout = [dist.new_group(ranks=[0, 2]), dist.new_group(ranks=[1, 3])]
@@ -457,9 +455,7 @@ class TestAutoTPEnginesWithDifferentLayouts(DistributedTest):
                                  },
                                  mesh_param=(2, 2))
 
-    def test_tp_model_init_at_tp1_after_an_autotp_engine(self, monkeypatch):
-        from deepspeed.runtime.tensor_parallel import init_utils
-        monkeypatch.setattr(init_utils, "_TP_MODEL_INIT_ARGS", None)
+    def test_tp_model_init_at_tp1_after_an_autotp_engine(self):
         build_engine(tp_size=2)
         model = SimpleModel(hidden_dim=8)
         deepspeed.tp_model_init(model, tp_size=1, dtype=torch.float32)

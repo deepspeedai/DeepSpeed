@@ -13,8 +13,6 @@ import torch
 
 from deepspeed.runtime.config_utils import dict_raise_error_on_duplicate_keys
 
-_TP_MODEL_INIT_ARGS = None
-
 
 def load_ds_config(config: Union[str, dict]) -> dict:
     if isinstance(config, dict):
@@ -47,29 +45,16 @@ def _validate_same_tp_model_init_args(existing_args, tp_size, dtype, tp_group, d
         raise ValueError("Conflicting tp_model_init arguments detected across multiple calls.")
 
 
-def record_tp_model_init_args(tp_size, dtype, tp_group, dist_module, model=None):
-    global _TP_MODEL_INIT_ARGS
-    new_args = {
-        "tp_size": tp_size,
-        "dtype": dtype,
-        "tp_group": tp_group,
-    }
-
-    if model is not None:
-        from deepspeed.utils import groups
-        existing_args = groups.get_module_handle(model, "_ds_tp_model_init_args")
-        if existing_args is not None:
-            _validate_same_tp_model_init_args(existing_args, tp_size, dtype, tp_group, dist_module)
-            return
-        # The arguments may hold a process group, which must not make the model uncopyable.
-        groups.set_module_handle(model, "_ds_tp_model_init_args", new_args)
+def record_tp_model_init_args(tp_size, dtype, tp_group, dist_module, model):
+    from deepspeed.utils import groups
+    existing_args = groups.get_module_handle(model, "_ds_tp_model_init_args")
+    if existing_args is not None:
+        _validate_same_tp_model_init_args(existing_args, tp_size, dtype, tp_group, dist_module)
         return
 
-    if _TP_MODEL_INIT_ARGS is None:
-        _TP_MODEL_INIT_ARGS = new_args
-        return
-
-    _validate_same_tp_model_init_args(_TP_MODEL_INIT_ARGS, tp_size, dtype, tp_group, dist_module)
+    # The arguments may hold a process group, which must not make the model uncopyable.
+    new_args = {"tp_size": tp_size, "dtype": dtype, "tp_group": tp_group}
+    groups.set_module_handle(model, "_ds_tp_model_init_args", new_args)
 
 
 def tp_group_world_size(tp_group, dist_module):
@@ -114,8 +99,6 @@ def _find_tp_model_init_args(model, dist_module):
                                                   dist_module)
             except ValueError:
                 return found_args, "The model's submodules were given conflicting tp_model_init arguments."
-    if found_args is None:
-        return _TP_MODEL_INIT_ARGS, None
     return found_args, None
 
 

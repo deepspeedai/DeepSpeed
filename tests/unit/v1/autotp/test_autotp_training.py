@@ -46,7 +46,6 @@ def skip_on_device():
 
 
 def reset_tp_model_init_state():
-    deepspeed._TP_MODEL_INIT_ARGS = None
     set_autotp_mode(training=False)
 
 
