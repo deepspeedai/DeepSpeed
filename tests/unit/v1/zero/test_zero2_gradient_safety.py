@@ -61,7 +61,7 @@ def make_optimizer(dtype=torch.bfloat16, device=None, low_precision=False, cpu_o
     opt.accumulated_grads_in_cpu = [None]
     opt.partition_size = [8]
     opt.norm_for_param_grads = {}
-    opt.local_overflow = False
+    opt.local_overflow = torch.zeros(1, dtype=torch.bool, device=device)
     opt.overflow = False
     opt.dp_process_group = None
     opt.model_parallel_rank = 0
@@ -95,6 +95,26 @@ def backward_values(opt, param, values, boundaries):
         opt.copy_grads_in_partition(param)
         param.grad = None
     opt._wait_for_offload_copies()
+
+
+@pytest.mark.parametrize("bad", [float("inf"), float("nan")])
+def test_offload_overflow_tracking_does_not_read_device_scalars(bad):
+    opt, param, _ = make_optimizer()
+    finite = torch.ones_like(param)
+    invalid = torch.full_like(param, bad)
+
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as profiler:
+        opt.update_offload_overflow_tracker(finite)
+        opt.update_offload_overflow_tracker(None)
+        opt.update_offload_overflow_tracker(invalid)
+        opt.update_offload_overflow_tracker(finite)
+
+    # A Python bool conversion here synchronizes once per parameter during backward.
+    assert "aten::_local_scalar_dense" not in {event.key for event in profiler.key_averages()}
+    assert opt.local_overflow.item()
+    opt.reset_cpu_buffers()
+    opt.update_offload_overflow_tracker(finite)
+    assert not opt.local_overflow.item()
 
 
 def test_allreduce_and_scatter_accepts_legacy_rank_tensor_buckets():
@@ -227,7 +247,7 @@ def test_reduction_and_offload_consume_owned_oversized_buffer():
     assert param.grad is None
     assert not opt.extra_large_param_to_reduce
     assert not opt.ipg_buckets[torch.float32].params
-    assert not opt.local_overflow
+    assert not opt.local_overflow.item()
 
 
 class FakeEvent:
@@ -534,6 +554,7 @@ def test_cpu_offload_orders_successive_writes_across_streams(monkeypatch):
     opt._record_gradient_stream = lambda tensor, stream: None
     monkeypatch.setattr(zero, "get_accelerator", lambda: fake_accelerator(first))
     param.grad = torch.ones_like(param)
+    opt.update_offload_overflow_tracker_for_param_grad(param)
     opt.async_inplace_copy_grad_to_fp32_buffer_from_gpu(param)
     assert not first.waited
     event = opt._pending_offload_events.get(first)
@@ -541,12 +562,14 @@ def test_cpu_offload_orders_successive_writes_across_streams(monkeypatch):
     original_copy = torch.Tensor.copy_
 
     def copy_after_wait(destination, source, **kwargs):
-        assert second.waited == [event]
+        assert event in second.waited
         return original_copy(destination, source, **kwargs)
 
     monkeypatch.setattr(zero, "get_accelerator", lambda: fake_accelerator(second))
     monkeypatch.setattr(torch.Tensor, "copy_", copy_after_wait)
     param.grad = torch.full_like(param, 3)
+    opt.update_offload_overflow_tracker_for_param_grad(param)
+    assert event in second.waited
     opt.async_inplace_copy_grad_to_fp32_buffer_from_gpu(param)
     assert torch.equal(master.grad, torch.full_like(master, 3))
     assert opt._pending_offload_events[first] is event
@@ -653,7 +676,7 @@ def test_offload_first_use_after_another_backward_starts_fresh(monkeypatch, low_
         # A boundary-only overflow must clear partition-only state without reusing the warmed buffer.
         backward_values(opt, param, [7], [True])
         opt.finalize_gradient_accumulation_boundary()
-        opt.local_overflow = True
+        opt.local_overflow.fill_(True)
         opt.step()
         assert opt.overflow
         assert torch.equal(master, ref)
