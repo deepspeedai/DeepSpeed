@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -31,6 +32,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # import the sibling module
 
+import check_paths  # noqa: E402
 import tests_fetcher  # noqa: E402
 from tests_fetcher import Selection, TestSelector, WorkflowConfig  # noqa: E402
 
@@ -292,27 +294,27 @@ _GATE_RUNS = (0, "should_run=true\n")
 _GATE_SKIPS = (0, "should_run=false\n")
 
 
-def _run_gate(repo: TmpRepo, ignore: str = "", base: str = "master") -> tuple[int, str]:
+def _run_gate(repo: TmpRepo, ignore: str = "", base: str = "master", only: str = "") -> tuple[int, str]:
     """Run ci/check_paths.py in ``repo``; return its exit code and what it wrote to GITHUB_OUTPUT."""
     script = Path(__file__).resolve().parent / "check_paths.py"
     fd, output = tempfile.mkstemp(prefix="ds-gate-output-")
     os.close(fd)
     try:
         env = dict(os.environ, GITHUB_OUTPUT=output)
-        command = [sys.executable, str(script), "--base", base, "--ignore", ignore]
+        command = [sys.executable, str(script), "--base", base, "--ignore", ignore, "--only", only]
         result = subprocess.run(command, cwd=repo.root, env=env, capture_output=True)
         return result.returncode, Path(output).read_text(encoding="utf-8")
     finally:
         os.unlink(output)
 
 
-def _gate_after_writing(paths: tuple[str, ...], ignore: str = "") -> tuple[int, str]:
+def _gate_after_writing(paths: tuple[str, ...], ignore: str = "", only: str = "") -> tuple[int, str]:
     repo = TmpRepo()
     try:
         for rel in paths:
             repo.write(rel, "# changed\n")
         repo.commit("change paths")
-        return _run_gate(repo, ignore)
+        return _run_gate(repo, ignore, only=only)
     finally:
         repo.cleanup()
 
@@ -345,6 +347,14 @@ def test_check_paths_pr_ignore_matches_exact_files_and_directories() -> None:
         assert _gate_after_writing(ignored + (near_miss, ), ignore) == _GATE_RUNS, near_miss
 
 
+def test_check_paths_only_matches_exact_files_and_directories() -> None:
+    only = "./csrc/ ./deepspeed/shared.py"
+    for listed in ("csrc/kernel.cu", "csrc/new/kernel.h", "deepspeed/shared.py"):
+        assert _gate_after_writing(("deepspeed/leaf.py", listed), only=only) == _GATE_RUNS, listed
+    for unlisted in ("deepspeed/leaf.py", "csrc/README.md", "csrc2/kernel.cu", "deepspeed/shared.py.bak"):
+        assert _gate_after_writing((unlisted, ), only=only) == _GATE_SKIPS, unlisted
+
+
 def test_check_paths_runs_ci_when_unsure() -> None:
     repo = TmpRepo()
     try:
@@ -356,6 +366,10 @@ def test_check_paths_runs_ci_when_unsure() -> None:
         assert code != 0 and output == "", "a git failure did not fail the gate"
         code, output = _run_gate(repo, ignore="deepspeed/inference/v2/**")
         assert code != 0 and output == "", "a glob in --ignore was accepted"
+        # An invalid --only entry could otherwise match nothing and skip CI for every change.
+        for invalid in ("csrc", "kernels/", "../"):
+            code, output = _run_gate(repo, only=invalid)
+            assert code != 0 and output == "", f"--only accepted {invalid!r}"
     finally:
         repo.cleanup()
 
@@ -363,19 +377,60 @@ def test_check_paths_runs_ci_when_unsure() -> None:
 _CHECK_PATHS_WORKFLOW = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "check-paths.yml"
 
 
+def _workflow_block(lines: list[str], key: str, start: int = 0) -> str:
+    """Read a literal block without requiring a YAML package in the self-test jobs."""
+    key_line = next(i for i in range(start, len(lines)) if lines[i].strip() == f"{key}: |")
+    key_indent = len(lines[key_line]) - len(lines[key_line].lstrip())
+    block: list[str] = []
+    for line in lines[key_line + 1:]:
+        if line.strip() and len(line) - len(line.lstrip()) <= key_indent:
+            break
+        block.append(line)
+    return textwrap.dedent("\n".join(block))
+
+
+def _check_nv_precompile_paths() -> None:
+    from op_builder.all_ops import ALL_OPS
+
+    workflow = _CHECK_PATHS_WORKFLOW.with_name("nv-pre-compile-ops.yml")
+    lines = workflow.read_text(encoding="utf-8").splitlines()
+    paths = check_paths.parse_paths(_workflow_block(lines, "paths"))
+    build_step = next(i for i, line in enumerate(lines) if line.strip() == "- name: Compile DeepSpeed Ops")
+    # Join continued lines as Bash does; shlex would keep the newline in the next argument.
+    build_script = _workflow_block(lines, "run", build_step).replace("\\\n", "")
+    build_args = shlex.split(build_script, comments=True)
+    root = tests_fetcher.REPO_ROOT
+    missing = []
+    for name, builder in ALL_OPS.items():
+        if f"{builder.BUILD_VAR}=0" in build_args:
+            continue
+        inputs = [Path(src).resolve().relative_to(root).as_posix() for src in builder.sources()]
+        for include in builder.absolute_include_paths():
+            directory = Path(include)
+            if directory.is_relative_to(root):
+                inputs.append(directory.relative_to(root).as_posix() + "/")
+        for path in inputs:
+            if not check_paths.matches_path(path, paths):
+                missing.append(f"{name}: {path}")
+    assert not missing, f"Add missing build inputs to {workflow.name} paths:\n" + "\n".join(missing)
+
+
+def test_nv_precompile_paths_cover_cuda_builders() -> None:
+    # Isolate accelerator discovery from pytest's cached accelerator and any installed torch.
+    check = "from ci.test_tests_fetcher import _check_nv_precompile_paths; _check_nv_precompile_paths()"
+    result = subprocess.run([sys.executable, "-E", "-S", "-c", check],
+                            cwd=tests_fetcher.REPO_ROOT,
+                            env=dict(os.environ, DS_ACCELERATOR="cuda"),
+                            capture_output=True,
+                            text=True)
+    assert result.returncode == 0, result.stderr
+
+
 def _gate_step_script() -> str:
     """The ``run:`` script of the detection step (``id: filter``) in check-paths.yml."""
     lines = _CHECK_PATHS_WORKFLOW.read_text(encoding="utf-8").splitlines()
     step_start = next(i for i, line in enumerate(lines) if line.strip() == "id: filter")
-    run_key = next(i for i in range(step_start, len(lines)) if lines[i].strip() == "run: |")
-    key_indent = len(lines[run_key]) - len(lines[run_key].lstrip())
-    script: list[str] = []
-    for line in lines[run_key + 1:]:
-        # The YAML block ends at the first non-blank line indented no deeper than "run:".
-        if line.strip() and len(line) - len(line.lstrip()) <= key_indent:
-            break
-        script.append(line)
-    return textwrap.dedent("\n".join(script))
+    return _workflow_block(lines, "run", step_start)
 
 
 def _gate_fetch_depth() -> int:
@@ -422,6 +477,7 @@ def _run_gate_step(repo: TmpRepo, event: str) -> tuple[int, str]:
             GITHUB_EVENT_NAME=event,
             MERGE_GROUP_BASE_SHA=base if event == "merge_group" else "",
             PR_IGNORE="",
+            ONLY_PATHS="",
             GITHUB_OUTPUT=str(output),
             RUNNER_TEMP=str(work),
         )
@@ -664,3 +720,13 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
+def test_registered_workflows_select_from_the_v1_scope() -> None:
+    """Every registered workflow must narrow to the v1 tree it actually runs."""
+    for name in ("modal-torch-latest", "cpu-torch-latest-v1-multirank"):
+        config = tests_fetcher.WORKFLOWS[name]
+        assert config.name == name
+        assert config.test_scopes == ("tests/unit/v1", ), name
+    assert (".github/workflows/cpu-torch-latest-v1-multirank.yml"
+            in tests_fetcher.WORKFLOWS["cpu-torch-latest-v1-multirank"].extra_run_all_globs)

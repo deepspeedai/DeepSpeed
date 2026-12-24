@@ -126,11 +126,13 @@ def _has_3d_expert_params(module: nn.Module, preset: MoEModelPreset) -> bool:
 
 def _get_num_experts_from_config(model_config, preset: MoEModelPreset) -> int | None:
     """Extract num_experts from model.config using the preset's attribute name."""
+    model_config = getattr(model_config, "text_config", model_config)
     return getattr(model_config, preset.num_experts_attr, None)
 
 
 def _get_top_k_from_config(model_config, preset: MoEModelPreset) -> int | None:
     """Extract top_k from model.config using the preset's attribute name."""
+    model_config = getattr(model_config, "text_config", model_config)
     return getattr(model_config, preset.top_k_attr, None)
 
 
@@ -611,6 +613,8 @@ class AutoEP:
                     router_logits_capture_mode=forward_contract.router_logits_capture_mode,
                     moe_output_shape=forward_contract.moe_output_shape,
                     e_score_correction_bias_path=e_score_correction_bias_path,
+                    router_topk_sorted=preset.router_topk_sorted,
+                    router_scores_in_gate_dtype=preset.router_scores_in_gate_dtype,
                     expert_activation=expert_activation,
                     expert_activation_alpha=activation_alpha,
                     expert_activation_limit=activation_limit,
@@ -655,6 +659,9 @@ class AutoEP:
             config=self.config,
             deepep_scope=self.deepep_scope,
         )
+
+        if self.config.skip_recompute_combine:
+            replacement.attach_decoder_layer(parent)
 
         # Collected before the source module leaves the tree, and only when a caller-supplied
         # optimizer needs it: the values are the discarded pre-shard expert weights.

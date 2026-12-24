@@ -6,7 +6,8 @@
 from collections import OrderedDict
 import torch
 import sys
-from torch._utils import _flatten_dense_tensors, _unflatten_dense_tensors
+from torch._utils import _unflatten_dense_tensors
+from deepspeed.runtime.utils import flatten_dense_tensors as _flatten_dense_tensors, set_tensor_data
 from deepspeed import comm as dist
 from deepspeed.runtime.constants import PIPE_REPLICATED
 from deepspeed.runtime.base_optimizer import ZeROOptimizer
@@ -15,7 +16,8 @@ from deepspeed.git_version_info import version
 from deepspeed.runtime.utils import (get_global_norm_of_tensors, clip_tensors_by_global_norm, DummyOptim,
                                      align_dense_tensors, all_gather_dp_groups, is_model_parallel_parameter,
                                      see_memory_usage, get_norm_with_moe_layers, is_invalid_grad_norm,
-                                     is_optimized_parameter)
+                                     is_optimized_parameter, nonfinite_sentinel_for_slices, split_tp_replicated_tensor,
+                                     validate_muon_tp_replicated_param)
 from deepspeed.utils import link_hp_params, lazy_init_hp_params_optimizer_state, fragment_address, groups
 from deepspeed.moe.utils import is_moe_param, is_moe_param_group
 from deepspeed.utils.bwc import bwc_tensor_model_parallel_rank
@@ -49,8 +51,12 @@ class BF16_Optimizer(ZeROOptimizer):
                  dp_process_group=None,
                  timers=None,
                  grad_acc_dtype=None,
-                 has_moe_layers=False):
+                 has_moe_layers=False,
+                 torch_autocast_enabled=False,
+                 communication_data_type=None):
         super().__init__()
+        self.torch_autocast_enabled = torch_autocast_enabled
+        self.communication_data_type = communication_data_type
         see_memory_usage('begin bf16_optimizer', force=True)
         self.timers = timers
         self.optimizer = init_optimizer
@@ -130,6 +136,10 @@ class BF16_Optimizer(ZeROOptimizer):
             for p in self.bf16_groups[i]:
                 if getattr(p, '_hp_mapping', None):
                     p._hp_mapping = None
+                # _update_hp_grad() leaves a view of the fp32 gradient buffer here; a model kept after
+                # destroy() would otherwise keep the whole buffer alive.
+                if getattr(p, '_hp_grad', None) is not None:
+                    p._hp_grad = None
         for hook in self._grad_acc_hooks:
             hook.remove()
         print_rank_0("Removed grad acc hooks")
@@ -361,6 +371,14 @@ class BF16_Optimizer(ZeROOptimizer):
                                                     self.optimizer.state)
             self._hp_optimizer_states_linked = True
 
+    def _relink_hp_params_optimizer_state(self):
+        """Link the optimizer state into the params' fragments again: loading a checkpoint replaces the state's
+        tensors, and _link_all_hp_params() rebuilds the fragments without it. Before the first step the state is
+        empty, and step() links it."""
+        self._hp_optimizer_states_linked = False
+        if any(self.optimizer.state.values()):
+            self._lazy_init_hp_params_optimizer_state()
+
     def _split_flat_tensor(self, flat_tensor, num_elem_list):
         assert sum(num_elem_list) <= flat_tensor.numel()
         tensor_list = []
@@ -375,7 +393,7 @@ class BF16_Optimizer(ZeROOptimizer):
     def _update_storage_to_flattened_tensor(self, tensor_list, flat_tensor):
         updated_params = self.unflatten(flat_tensor, tensor_list)
         for p, q in zip(tensor_list, updated_params):
-            p.data = q.data
+            set_tensor_data(p, q)
 
     def _flatten_dense_tensors_aligned(self, tensor_list, alignment):
         return self.flatten(align_dense_tensors(tensor_list, alignment))
@@ -475,6 +493,7 @@ class BF16_Optimizer(ZeROOptimizer):
             gradients = self.fp32_groups_gradients[group_index]
             for param_index, local_offset, matrix_offset, length, is_split in layout['local_matrices']:
                 param = params[param_index]
+                validate_muon_tp_replicated_param(param)
                 if is_split:
                     momentum = committed.new_empty(param.numel())
                     momentum.narrow(0, matrix_offset, length).copy_(committed.narrow(0, local_offset, length))
@@ -486,7 +505,8 @@ class BF16_Optimizer(ZeROOptimizer):
                 update = muon_update(gradients[param_index].view(param.shape).clone(),
                                      momentum.view(param.shape),
                                      beta=group['momentum'],
-                                     ns_method=group.get('ns_method', 'gram'))
+                                     ns_method=group.get('ns_method', 'gram'),
+                                     num_heads=getattr(param, 'muon_num_heads', None))
                 partition.grad.narrow(0, local_offset,
                                       length).copy_(update.reshape(-1).narrow(0, matrix_offset, length))
                 committed.narrow(0, local_offset, length).copy_(momentum.narrow(0, matrix_offset, length))
@@ -576,13 +596,20 @@ class BF16_Optimizer(ZeROOptimizer):
                 if not self.fp32_groups_has_gradients[i][j]:
                     continue
                 if not for_clipping:
+                    grad_tensor = self.fp32_groups_gradients[i][j]
+                    norm_slices, excluded_slices = split_tp_replicated_tensor(grad_tensor, lp, tensor_mp_rank)
+                    sentinel = nonfinite_sentinel_for_slices(excluded_slices,
+                                                             dtype=torch.float32,
+                                                             device=grad_tensor.device)
+                    if sentinel is not None:
+                        norm_slices = [*norm_slices, sentinel]
                     param_group = self.optimizer.param_groups[i]
                     if self.has_moe_layers and is_moe_param_group(param_group):
                         if param_group['name'] not in expert_grads_for_norm:
                             expert_grads_for_norm[param_group['name']] = []
-                        expert_grads_for_norm[param_group['name']].append(self.fp32_groups_gradients[i][j])
+                        expert_grads_for_norm[param_group['name']].extend(norm_slices)
                     else:
-                        non_expert_grads_for_norm.append(self.fp32_groups_gradients[i][j])
+                        non_expert_grads_for_norm.extend(norm_slices)
                 else:
                     all_grads_for_clip.append(self.fp32_groups_gradients[i][j])
         if not for_clipping:
@@ -594,7 +621,7 @@ class BF16_Optimizer(ZeROOptimizer):
         for i, (bf16_partitions,
                 fp32_partition) in enumerate(zip(self.bf16_partitioned_groups, self.fp32_groups_flat_partition)):
             partition_id = dist.get_rank(group=self.real_dp_process_group[i])
-            bf16_partitions[partition_id].data.copy_(fp32_partition.data)
+            bf16_partitions[partition_id].copy_(fp32_partition)
 
         all_gather_dp_groups(groups_flat=self.bf16_groups_flat,
                              partitioned_param_groups=self.bf16_partitioned_groups,
@@ -673,10 +700,8 @@ class BF16_Optimizer(ZeROOptimizer):
         assert ckpt_version, "Empty ds_version in checkpoint, not clear how to proceed"
         ckpt_version = pkg_version.parse(ckpt_version)
 
-        self.clip_grad = current_rank_sd.get(CLIP_GRAD, self.clip_grad)
-
         if load_optimizer_states:
-            print("_load_legacy_checkpoint current_rank_sd[BASE_OPTIMIZER_STATE]")
+            self.clip_grad = current_rank_sd.get(CLIP_GRAD, self.clip_grad)
             self.optimizer.load_state_dict(current_rank_sd[BASE_OPTIMIZER_STATE])
 
         if load_from_fp32_weights:
@@ -684,12 +709,17 @@ class BF16_Optimizer(ZeROOptimizer):
                                       current_rank_sd[SINGLE_PARTITION_OF_FP32_GROUPS]):
                 src_tensor = _get_padded_tensor(saved, current.numel())
                 current.data.copy_(src_tensor.data)
+        else:
+            self._restore_from_bit16_weights()
 
         if load_optimizer_states:
             self._link_all_hp_params()
+            self._relink_hp_params_optimizer_state()
 
     def _load_universal_checkpoint(self, checkpoint_folder, load_optimizer_states, load_from_fp32_weights):
-        self.load_hp_checkpoint_state_from_checkpoint_dir("bf16_groups", checkpoint_folder)
+        self.load_hp_checkpoint_state_from_checkpoint_dir("bf16_groups",
+                                                          checkpoint_folder,
+                                                          load_optimizer_states=load_optimizer_states)
 
     def _load_global_state(self, sd):
         pass

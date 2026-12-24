@@ -2,12 +2,16 @@
 # DeepSpeed Team
 """AutoEP expert placement descriptors and their affine lowering.
 
-The descriptor records placement in EP-local rank coordinates. ZeRO and EDP
-fragments are deliberately outside this map: callers must first normalize
-storage to one logical, packed expert tensor per EP rank.
+The descriptor records placement in EP-local rank coordinates, and
+``autoep_placement_to_affine_map`` describes one logical, packed expert tensor
+per EP rank. ``autoep_storage_affine_map`` adds the expert-data-parallel and
+ZeRO layer on top: it describes what each global rank actually stores.
 """
 
-from deepspeed.checkpoint.affine import AFFINE_MAP_FORMAT_VERSION, AffinePiece, ParamAffineMap
+from deepspeed.checkpoint.affine import AFFINE_MAP_FORMAT_VERSION, AffinePiece, ParamAffineMap, nest_affine_maps
+from deepspeed.checkpoint.affine_geometry import product as _product, row_major_strides as _row_major_strides
+from deepspeed.checkpoint.affine_transfer import plan_transfer
+from deepspeed.checkpoint.zero_affine import zero_storage_affine_map
 from deepspeed.checkpoint.constants import (AFFINE_MAP, AFFINE_MAP_PARAMS, AFFINE_MAP_VERSION, AUTOEP_AFFINE_MAPS,
                                             AUTOEP_EXPERT_PLACEMENT, AUTOEP_PLACEMENT_EP_SIZE,
                                             AUTOEP_PLACEMENT_EXPERTS, AUTOEP_PLACEMENT_NUM_EXPERTS,
@@ -20,9 +24,12 @@ __all__ = [
     'validate_autoep_placement_descriptor',
     'autoep_experts_for_rank',
     'legacy_uniform_autoep_placement_descriptor',
+    'autoep_placements_equal',
     'autoep_placement_to_affine_map',
+    'autoep_storage_affine_map',
     'autoep_metadata_to_affine_map',
     'extract_autoep_rank_tensor',
+    'plan_autoep_placement_transfer',
 ]
 
 
@@ -114,8 +121,30 @@ def legacy_uniform_autoep_placement_descriptor(num_experts, num_local_experts, e
     return make_autoep_placement_descriptor(num_experts, experts_by_rank)
 
 
-def autoep_placement_to_affine_map(descriptor, logical_shape):
-    """Lower one ``[num_experts, ...]`` parameter to a :class:`ParamAffineMap`."""
+def autoep_placements_equal(descriptor, other):
+    """Return whether two descriptors place the same experts, in the same order, on each rank ID.
+
+    Rank entries are identified by their explicit rank IDs, so listing them in another order does
+    not change the placement.
+    """
+    validate_autoep_placement_descriptor(descriptor)
+    validate_autoep_placement_descriptor(other)
+    if descriptor[AUTOEP_PLACEMENT_NUM_EXPERTS] != other[AUTOEP_PLACEMENT_NUM_EXPERTS]:
+        return False
+    if descriptor[AUTOEP_PLACEMENT_EP_SIZE] != other[AUTOEP_PLACEMENT_EP_SIZE]:
+        return False
+    for rank in range(descriptor[AUTOEP_PLACEMENT_EP_SIZE]):
+        if autoep_experts_for_rank(descriptor, rank) != autoep_experts_for_rank(other, rank):
+            return False
+    return True
+
+
+def autoep_placement_to_affine_map(descriptor, logical_shape, *, partition_dim=None, shard_widths=None):
+    """Lower one ``[num_experts, ...]`` parameter to a :class:`ParamAffineMap`.
+
+    For expert tensor parallelism, supply positive shard widths covering a non-expert axis.
+    Logical location ``ep_rank * len(shard_widths) + etp_rank`` packs that slice of each local expert.
+    """
     validate_autoep_placement_descriptor(descriptor)
     logical_shape = tuple(int(dim) for dim in logical_shape)
     num_experts = descriptor[AUTOEP_PLACEMENT_NUM_EXPERTS]
@@ -141,11 +170,79 @@ def autoep_placement_to_affine_map(descriptor, logical_shape):
         pieces_by_rank[rank] = _pieces_for_rank(experts, holders, expert_shape, expert_numel, source_strides,
                                                 dest_strides)
 
+    if partition_dim is not None or shard_widths is not None:
+        _positive_int(partition_dim, 'partition_dim')
+        if partition_dim >= len(logical_shape):
+            raise ValueError('partition_dim must index a dimension within each expert.')
+        if not shard_widths:
+            raise ValueError('shard_widths must specify at least one slice.')
+        widths = [_positive_int(width, 'shard width') for width in shard_widths]
+        if sum(widths) != logical_shape[partition_dim]:
+            raise ValueError('shard_widths must cover the partition dimension exactly.')
+        shard_shapes, pieces_by_rank = _split_experts(shard_shapes, pieces_by_rank, partition_dim, widths)
+
     affine_map = ParamAffineMap(logical_shape=logical_shape, shard_shapes=shard_shapes, pieces_by_rank=pieces_by_rank)
     # Descriptor validation already proves expert-level coverage. Expanding that
     # check to every tensor element is prohibitively expensive for expert weights.
     affine_map.validate()
     return affine_map
+
+
+def _split_experts(shapes, pieces, axis, widths):
+    shard_shapes = {}
+    shards = {}
+    for rank, shape in shapes.items():
+        start = 0
+        for lane, width in enumerate(widths):
+            location = rank * len(widths) + lane
+            local_shape = shape[:axis] + (width, ) + shape[axis + 1:]
+            shard_shapes[location] = local_shape
+            strides = _row_major_strides(local_shape)
+            shards[location] = []
+            offset = 0
+            for piece in pieces[rank]:
+                # Preserve packed expert order. Replicas share only the corresponding slice.
+                holders = {holder * len(widths) + lane for holder in piece.locations}
+                source = piece.source_offset + start * piece.source_strides[axis]
+                extent = (piece.shape[0], ) + local_shape[1:]
+                shards[location].append(AffinePiece(extent, source, piece.source_strides, offset, strides, holders))
+                offset += _product(extent)
+            start += width
+    return shard_shapes, shards
+
+
+def autoep_storage_affine_map(descriptor, logical_shape, holders_by_ep_rank, partition_numel_by_ep_rank=None):
+    """Lower one expert parameter to the storage each global rank actually holds.
+
+    ``holders_by_ep_rank`` maps every rank ID of ``descriptor`` to the global ranks that store that
+    EP rank's packed ``[local_experts, ...]`` tensor, in expert-data-parallel (EDP) rank order.
+
+    Without ``partition_numel_by_ep_rank``, every holder stores the whole packed tensor, as EDP
+    replicas do under ZeRO-0/1/2. With it, holder ``d`` of EP rank ``r`` stores elements
+    ``[d * n, (d + 1) * n)`` of the flattened packed tensor, where ``n`` is
+    ``partition_numel_by_ep_rank[r]``, as ZeRO-3 does. ZeRO-3's trailing padding holds no
+    parameter elements and is not part of the shard, so a holder whose partition is all padding,
+    like every holder of an EP rank without experts, has an empty shard.
+
+    The returned map describes the parameter in its own shape and is keyed by global rank; each
+    shard is the holder's flat storage. It nests the placement's layout map with ZeRO's
+    storage map of each packed tensor, so every holder of an element, across EDP replicas and
+    redundant experts, is listed in the piece's ``locations``; choosing among them is left to the
+    transfer planner's replica selection.
+    """
+    layout = autoep_placement_to_affine_map(descriptor, logical_shape)
+    entries_by_rank = {entry[AUTOEP_PLACEMENT_RANK]: entry for entry in descriptor[AUTOEP_PLACEMENT_RANKS]}
+    holders_by_ep_rank = _validated_storage_holders(holders_by_ep_rank, entries_by_rank)
+
+    storage_by_ep_rank = {}
+    for ep_rank, global_ranks in holders_by_ep_rank.items():
+        packed_numel = _product(layout.shard_shapes[ep_rank])
+        partition_numel = None
+        if partition_numel_by_ep_rank is not None:
+            partition_numel = _storage_partition_numel(partition_numel_by_ep_rank, ep_rank, len(global_ranks),
+                                                       packed_numel)
+        storage_by_ep_rank[ep_rank] = zero_storage_affine_map(packed_numel, global_ranks, partition_numel)
+    return nest_affine_maps(layout, storage_by_ep_rank)
 
 
 def autoep_metadata_to_affine_map(metadata, logical_shape, param_name=None):
@@ -188,6 +285,24 @@ def extract_autoep_rank_tensor(full_param, target_map, ep_rank):
     return target_map.extract(full_param, ep_rank)
 
 
+def plan_autoep_placement_transfer(source_placement,
+                                   target_placement,
+                                   logical_shape,
+                                   limits=None,
+                                   *,
+                                   replica_selector=None):
+    """Plan copies that move one expert parameter from ``source_placement`` to ``target_placement``.
+
+    Both placements are lowered with :func:`autoep_placement_to_affine_map`, so plan ranks are
+    EP-local ranks of the respective placements, and offsets follow each rank's local packed order.
+    The plan only describes the copies; it does not require that the AutoEP runtime can execute
+    with ``target_placement``.
+    """
+    source_map = autoep_placement_to_affine_map(source_placement, logical_shape)
+    target_map = autoep_placement_to_affine_map(target_placement, logical_shape)
+    return plan_transfer(target_map, source_map, limits, replica_selector=replica_selector)
+
+
 def _pieces_for_rank(experts, holders, expert_shape, expert_numel, source_strides, dest_strides):
     pieces = []
     run_start = 0
@@ -213,6 +328,39 @@ def _pieces_for_rank(experts, holders, expert_shape, expert_numel, source_stride
     return pieces
 
 
+def _validated_storage_holders(holders_by_ep_rank, entries_by_rank):
+    if not isinstance(holders_by_ep_rank, dict):
+        raise TypeError('holders_by_ep_rank must map each EP rank ID to its global holder ranks.')
+    if set(holders_by_ep_rank) != set(entries_by_rank):
+        raise ValueError(f'holders_by_ep_rank names EP ranks {sorted(holders_by_ep_rank)}; the placement '
+                         f'descriptor names {sorted(entries_by_rank)}.')
+    seen = set()
+    validated = {}
+    for ep_rank in sorted(holders_by_ep_rank):
+        global_ranks = list(holders_by_ep_rank[ep_rank])
+        if not global_ranks:
+            raise ValueError(f'EP rank {ep_rank} has no global holder rank.')
+        for global_rank in global_ranks:
+            if not isinstance(global_rank, int) or isinstance(global_rank, bool) or global_rank < 0:
+                raise ValueError(f'Global holder rank {global_rank!r} of EP rank {ep_rank} is not a '
+                                 'non-negative integer.')
+            if global_rank in seen:
+                raise ValueError(f'Global rank {global_rank} holds storage for more than one EP rank entry.')
+            seen.add(global_rank)
+        validated[ep_rank] = global_ranks
+    return validated
+
+
+def _storage_partition_numel(partition_numel_by_ep_rank, ep_rank, num_holders, packed_numel):
+    partition_numel = partition_numel_by_ep_rank.get(ep_rank)
+    if not isinstance(partition_numel, int) or isinstance(partition_numel, bool) or partition_numel < 0:
+        raise ValueError(f'Partition size {partition_numel!r} of EP rank {ep_rank} is not a non-negative integer.')
+    if partition_numel * num_holders < packed_numel:
+        raise ValueError(f'EP rank {ep_rank} packs {packed_numel} elements, but its {num_holders} holders of '
+                         f'{partition_numel} elements each cannot store them.')
+    return partition_numel
+
+
 def _expert_holders(entries_by_rank, num_experts):
     holders = {expert_id: set() for expert_id in range(num_experts)}
     for rank, entry in entries_by_rank.items():
@@ -225,17 +373,3 @@ def _positive_int(value, name):
     if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
         raise ValueError(f'{name} must be a positive integer; got {value!r}.')
     return value
-
-
-def _product(shape):
-    count = 1
-    for dim in shape:
-        count *= dim
-    return count
-
-
-def _row_major_strides(shape):
-    strides = [1] * len(shape)
-    for axis in range(len(shape) - 2, -1, -1):
-        strides[axis] = strides[axis + 1] * shape[axis + 1]
-    return tuple(strides)

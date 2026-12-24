@@ -19,15 +19,28 @@ jobs:
     name: nv-pre-compile-ops / check paths
     uses: ./.github/workflows/check-paths.yml
     with:
-      pr-ignore: |
-        deepspeed/inference/v2/
-        tests/unit/inference/v2/
+      # Pull requests and merge queue entries build only when they change an input of the build below.
+      # The formatting self-test reads this `paths: |` block and the DS_BUILD_*=0 flags in "Compile DeepSpeed Ops".
+      # Before re-enabling GDS, DeepCompile or Evoformer, make sure their builders can list sources
+      # and include directories without PyTorch or CUTLASS.
+      paths: |
+        csrc/
+        op_builder/
+        accelerator/
+        deepspeed/inference/v2/kernels/
+        deepspeed/inference/v2/ragged/csrc/
+        deepspeed/inference/v2/ragged/includes/
+        setup.py
+        requirements/requirements.txt
+        .github/workflows/nv-pre-compile-ops.yml
+        .github/workflows/check-paths.yml
 
   unit-tests:
     name: nv-pre-compile-ops / precompile ops
     needs: check-paths
     if: ${{ !cancelled() && (needs.check-paths.result != 'success' || needs.check-paths.outputs.should_run == 'true') }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     container:
       image: nvidia/cuda:12.6.3-devel-ubuntu22.04
 
@@ -52,10 +65,9 @@ jobs:
             which python
             python --version
             python -c "import torch; print('torch:', torch.__version__, torch)"
-            #python -c "import torch; print('CUDA available:', torch.cuda.is_available())"
         - name: Compile DeepSpeed Ops
           run: |
-            DS_ACCELERATOR=cuda DS_ENABLE_NINJA=1 TORCH_CUDA_ARCH_LIST="7.0;7.5;8.0;8.6;8.9;9.0" DS_BUILD_OPS=1 DS_BUILD_FP_QUANTIZER=0 DS_BUILD_CUTLASS_OPS=0 DS_BUILD_GDS=0 DS_BUILD_RAGGED_DEVICE_OPS=0 DS_BUILD_EVOFORMER_ATTN=0 DS_BUILD_DEEP_COMPILE=0 pip3 install .
+            DS_ACCELERATOR=cuda DS_ENABLE_NINJA=1 TORCH_CUDA_ARCH_LIST="7.0;8.0;9.0" MAX_JOBS=4 DS_NVCC_THREADS=2 DS_BUILD_OPS=1 DS_BUILD_FP_QUANTIZER=0 DS_BUILD_CUTLASS_OPS=0 DS_BUILD_GDS=0 DS_BUILD_RAGGED_DEVICE_OPS=0 DS_BUILD_EVOFORMER_ATTN=0 DS_BUILD_DEEP_COMPILE=0 pip3 install .
         - name: DS Report
           run: |
              DS_ACCELERATOR=cuda ds_report

@@ -9,6 +9,7 @@ import torch
 import deepspeed.comm as dist
 import deepspeed
 from datetime import timedelta
+from unittest import mock
 from deepspeed.comm.torch import TorchBackend
 from deepspeed.comm import pg_utils
 
@@ -171,6 +172,62 @@ class FakeP2PWork:
         if self.fill is not None:
             self.fill()
         return True
+
+
+@pytest.mark.parametrize(
+    "default_backend, subgroup_backend, group_argument, expected_device",
+    [
+        ("gloo", None, "omitted", "cpu"),
+        ("nccl", None, "omitted", "cuda"),
+        ("nccl", "gloo", "keyword", "cpu"),
+        ("gloo", "nccl", "positional", "cuda"),
+    ],
+)
+def test_cpu_staging_uses_requested_group(monkeypatch, default_backend, subgroup_backend, group_argument,
+                                          expected_device):
+    from types import SimpleNamespace
+    torch_backend = importlib.import_module("deepspeed.comm.torch")
+
+    subgroup = object()
+    backend_queries = []
+    captured = {}
+
+    class FakeTensor:
+
+        def __init__(self, device_type):
+            self.device = SimpleNamespace(type=device_type)
+
+        def to(self, device):
+            return FakeTensor(device)
+
+        def copy_(self, source):
+            return self
+
+    def get_backend(group=None):
+        backend_queries.append(group)
+        return default_backend if group is None else subgroup_backend
+
+    @torch_backend.stage_on_cpu
+    def collective(self, tensor, marker=None, group=None):
+        captured["tensor"] = tensor
+
+    monkeypatch.setattr(torch_backend.torch, "Tensor", FakeTensor)
+    monkeypatch.setattr(torch_backend.torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch_backend.torch.distributed, "get_backend", get_backend)
+    tensor = FakeTensor("cuda")
+
+    if group_argument == "keyword":
+        collective(None, tensor, group=subgroup)
+        expected_group = subgroup
+    elif group_argument == "positional":
+        collective(None, tensor, None, subgroup)
+        expected_group = subgroup
+    else:
+        collective(None, tensor)
+        expected_group = None
+
+    assert captured["tensor"].device.type == expected_device
+    assert backend_queries == [expected_group]
 
 
 @pytest.mark.skipif(get_accelerator().device_name() != 'mps', reason="covers the MPS CPU-staging path")
@@ -362,6 +419,39 @@ class TestDistInferenceAllReduce(DistributedTest):
         x = x.to(dtype)
         dist.inference_all_reduce(x)
         assert torch.all(x == result)
+
+
+@pytest.mark.skipif(get_accelerator().device_name() != 'cpu', reason="covers the CPU shm all-reduce")
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+class TestDistInferenceAllReduceNaN(DistributedTest):
+    world_size = 2
+
+    def _launch_procs(self, num_procs, init_method):
+        # device_count() is the NUMA node count on CPU and would skip these ranks on a one-node host.
+        with mock.patch.dict(os.environ, {'LOCAL_SIZE': str(num_procs)}):
+            super()._launch_procs(num_procs, init_method)
+
+    def test(self, dtype):
+        backend = dist.comm.cdb
+        required_level = 1 if dtype == torch.float32 else 2
+        if (backend.shm_comm_op is None or backend.shm_vector_kernel_level < required_level
+                or 'inference_all_reduce' in getattr(backend, 'available_coll', ())):
+            pytest.skip("inference_all_reduce does not take the CPU shm path for this dtype here")
+        shm_op = torch.ops.deepspeed.inference_all_reduce_
+        sum_of_ranks = (dist.get_world_size() * (dist.get_world_size() + 1)) // 2
+        # One NaN on rank 0 must come out as exactly one NaN: the vectorized reduce kernels
+        # convert four to sixteen elements at a time, and the NaN check has to stay per element.
+        for nan_index in [0, 1, 2, 3, 5, 15]:
+            x = torch.ones(1, 16) * (dist.get_rank() + 1)
+            if dist.get_rank() == 0:
+                x[0, nan_index] = float('nan')
+            x = x.to(dtype)
+            with mock.patch.object(torch.ops.deepspeed, 'inference_all_reduce_', wraps=shm_op) as shm_spy:
+                dist.inference_all_reduce(x)
+            shm_spy.assert_called_once()
+            nan_positions = torch.isnan(x[0]).nonzero().flatten().tolist()
+            assert nan_positions == [nan_index], f"NaN at elements {nan_positions}, expected only [{nan_index}]"
+            assert torch.all(x[0][~torch.isnan(x[0])] == sum_of_ranks)
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])

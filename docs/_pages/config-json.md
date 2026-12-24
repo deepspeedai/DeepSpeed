@@ -4,6 +4,20 @@ toc: true
 toc_label: "Contents"
 ---
 
+### Deterministic Execution
+
+`deterministic_mode` is a JSON boolean, default `false`. On NVIDIA CUDA, enabling it
+selects strict PyTorch deterministic algorithms, disables TF32 and cuDNN
+benchmarking, and enables deterministic cuDNN algorithms at engine initialization.
+Set `CUBLAS_WORKSPACE_CONFIG=:4096:8` or `:16:8` before CUDA use.
+Enabling it on any accelerator other than NVIDIA CUDA, including a CUDA-compatible accelerator such as KLXPU, is currently unsupported; disabled behavior is unchanged.
+
+The flag does not change precision, NCCL algorithm, parallelism or overlap.
+PyTorch checks do not cover all custom kernels or distributed scheduling;
+configuration acceptance does not certify workload bitwise repeatability or
+Megatron compatibility. Settings are process-global and not restored at teardown.
+See [Deterministic Mode](/tutorials/deterministic-mode/) for details.
+
 ### Batch Size Related Parameters
 
 **Note:** <i>**train_batch_size**</i> must be equal to  <i>**train_micro_batch_size_per_gpu**</i> * <i>**gradient_accumulation_steps**</i> * number of GPUs. For simplicity, you can choose to only specify two of the three parameters, the last one will be inferred automatically by DeepSpeed.
@@ -142,7 +156,7 @@ By default, non-Muon parameters use `FusedAdam`. When optimizer state is offload
     }
   }
 ```
-The Adam optimizer also supports the following two params keys/values in addition to the standard parameters from [torch.optim.Adam](https://pytorch.org/docs/stable/_modules/torch/optim/adam.html#Adam):
+The Adam optimizer also supports the following two params keys/values in addition to the standard parameters from [torch.optim.Adam](https://docs.pytorch.org/docs/stable/generated/torch.optim.Adam.html):
 
 | "params" key  | Description                                                                 | Default |
 | ------------- | --------------------------------------------------------------------------- | ------- |
@@ -353,6 +367,92 @@ Example of <i>**scheduler**</i>
 | 0 | Not supported | Not supported |
 | 1/2/3 | Requires ZeRO-Offload + `DeepSpeedCPUAdam` (optimizer states stay fp32 on CPU) | On GPU without offload, or on CPU with `offload_optimizer` + `DeepSpeedCPUAdam`; optimizer states kept in bf16 either way |
 
+### Training quantization
+
+`quantization` selects a training quantization backend, then its recipe.
+Use `quantization.torchao.hifloat8` for Ascend HiFloat8 with BF16 parameters
+and ZeRO stages 0–2. DeepSpeed selects modules and applies AO configs through
+one `quantize_` call. Use `quantization.subchannel.int8` or
+`quantization.subchannel.fp8` for the subchannel path. Enable one backend per engine.
+
+| HiFloat8 field | Meaning | Default |
+| --- | --- | --- |
+| `enabled` | Enable HiFloat8 conversion | `false` |
+| `backend` | AO implementation | `"torchao"` |
+| `module_name_patterns` | Glob scope over Linear and AutoEP expert container names | `[]` |
+| `min_numel` | Minimum matrix size, per expert for grouped weights | `0` |
+| `expected_module_count` | Required number of converted logical modules after exclusions | `null` |
+| `config` | Shared AO numerical overrides | `null`, using `15/15/224` ranges |
+| `module_configs` | Exact FQNs, `re:` full-match regexes and `_default` mapped to numerical overrides or `null` | `null` |
+
+```json
+{
+  "quantization": {
+    "torchao": {
+      "hifloat8": {
+        "enabled": true,
+        "module_configs": {
+          "model.layers.0.self_attn.q_proj": {
+            "grad_dst_type_max": 15
+          },
+          "re:model\\.layers\\.[0-9]+\\.self_attn\\.q_proj": {
+            "grad_dst_type_max": 224
+          },
+          "_default": null
+        }
+      }
+    }
+  }
+}
+```
+
+Exact names win over regexes, which are evaluated in JSON order, then `_default`.
+A recipe dictionary overrides the shared `config`. A null recipe skips the module.
+With `module_name_patterns`, unmatched modules inside that scope inherit the shared
+recipe. With only `module_configs`, unmatched modules are skipped. Every explicit
+selector must match an eligible module inside the scope. The old
+`quantization.hifloat8` and top-level `hifloat8` spellings remain accepted.
+Use a single spelling for the recipe.
+
+`engine.quantized_format_enabled("hifloat8")`, `("fp8")`, or `("int8")`
+queries whether the active training quantizer uses that format family. For
+subchannel, any enabled forward/dx/dw GEMM in the family makes the query true.
+BF16 parameter precision remains controlled by the top-level `bf16` setting.
+
+For experimental CUDA FP8 training, use `quantization.torchao.fp8`. It accepts the
+same module-selection fields as HiFloat8, scoped to dense `nn.Linear` modules.
+`config` and `module_configs` supply keyword arguments to AO's public
+`Float8TrainingOpConfig`, for example `float8_linear_recipe` set to `rowwise`,
+`tensorwise` or `rowwise_with_gw_hp`. Scaling and numerical behavior belong to AO.
+FP8 requires the selected Linear parameters to be unshared. Exclude tied
+layers with `module_name_patterns` or a `null` entry in `module_configs`.
+Enable one AO format per engine. This path requires BF16 parameters,
+`torchao>=0.18,<0.19` and NVIDIA compute capability 9.0 or newer. ZeRO-3,
+AutoTP, PipelineModule and custom model-parallel units are rejected; FP8 AutoEP
+and offload have not been validated.
+
+```json
+{
+  "bf16": {"enabled": true},
+  "quantization": {
+    "torchao": {
+      "fp8": {
+        "enabled": true,
+        "config": {"float8_linear_recipe": "rowwise"},
+        "module_configs": {
+          "model.layers.0.self_attn.q_proj": {"float8_linear_recipe": "tensorwise"},
+          "re:model\\.layers\\.[0-9]+\\.self_attn\\.q_proj": {},
+          "_default": null
+        }
+      }
+    }
+  }
+}
+```
+
+See [HiFloat8 training](../tutorials/hifloat8_training/) for numerical fields and
+the conversion lifecycle.
+
 ### PyTorch Automatic Mixed Precision (torch.autocast) training options
 
 <i>**torch_autocast**</i>: [dictionary]
@@ -418,6 +518,7 @@ Enabling and configuring ZeRO memory optimizations
     "zero_hpz_partition_size": 1,
     "zero_quantized_weights": [true|false],
     "zero_quantized_gradients": [true|false],
+    "zero_quantized_nontrainable_weights": [true|false],
     "log_trace_cache_warnings": [true|false],
     }
 ```
@@ -489,8 +590,8 @@ reduction and offload ordering and is not covered; a warning is logged.
 <i>**load_from_fp32_weights**</i>: [boolean]
 
 | Description                                                                                                                                                                                                                          | Default |
-| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------- |
-| Initialize fp32 master weights from fp32 copies in checkpoint (no precision loss) or from model's fp16 copies (with precision loss). This can be used to initialize optimizer state even when checkpoint is missing optimizer state. | `True`  |
+| ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- |
+| Deprecated and ignored by `DeepSpeedEngine.load_checkpoint`. Full ZeRO checkpoint loads always restore saved fp32 master weights. Module-only loads rebuild ZeRO-1/2 fp32 master weights from the loaded model weights, while ZeRO-3 still reads fp32 weights because its model checkpoint is empty. | `True`  |
 
 ***round_robin_gradients***: [boolean]
 
@@ -570,7 +671,7 @@ Most users can leave `sub_group_size` at its default value when not using NVMe o
 
 | Description                                                                                                                         | Default |
 | ----------------------------------------------------------------------------------------------------------------------------------- | ------- |
-| Number of ranks in hiearchical partitioning ZeRO (hpZ) secondary tensor group of ZeRO++, default is 1 meaning no hpZ, ideal is number of ranks (gpus) per node. | `1`   |
+| Number of ranks in hierarchical partitioning ZeRO (hpZ) secondary tensor group of ZeRO++, default is 1 meaning no hpZ, ideal is number of ranks (gpus) per node. | `1`   |
 
 ***zero_quantized_weights***: [boolean]
 
@@ -583,6 +684,12 @@ Most users can leave `sub_group_size` at its default value when not using NVMe o
 | Description                                                                                                                         | Default |
 | ----------------------------------------------------------------------------------------------------------------------------------- | ------- |
 |Boolean indicating whether to enable communication efficient quantized gradients of ZeRO++. | `False`   |
+
+***zero_quantized_nontrainable_weights***: [boolean]
+
+| Description                                                                                                                         | Default |
+| ----------------------------------------------------------------------------------------------------------------------------------- | ------- |
+|Boolean indicating whether to keep the frozen (non-trainable) weights of a ZeRO-3 model in quantized storage. Requires an fp16 model. | `False`   |
 
 <i>**log_trace_cache_warnings**</i>: [boolean]
 
@@ -651,6 +758,8 @@ Note that if the value of "device" is not specified or not supported, an asserti
 | ------------------------------------------------------------------------------------------ | ------- |
 | Number of parameter elements to maintain in CPU memory when offloading to NVMe is enabled. | 1e9     |
 
+Applies to ZeRO-3 training when `offload_param.device` is set to `nvme`.
+
 ### Optimizer offloading
 Enabling and configuring ZeRO optimization of offloading optimizer computation to CPU and state to CPU/NVMe. CPU offloading is available with ZeRO stage 1, 2, 3. NVMe offloading is available only with ZeRO stage 3.
 Note that if the value of "device" is not specified or not supported, an assertion will be triggered.
@@ -703,6 +812,91 @@ Note that if the value of "device" is not specified or not supported, an asserti
 | ------------------------------------------------------------- | ------- |
 | Enable fast optimizer initialization when offloading to NVMe. | `false` |
 
+### Reflow
+[Reflow](/tutorials/reflow/) is an asynchronous CPU-offload optimizer for ZeRO stage 3. The CPU optimizer runs per gradient bucket during backward, gradients move to CPU in BF16, and the FP32 master weights and optimizer state are committed in the background while the next forward runs.
+
+The `reflow` block enables it, so an empty block is enough to run with the defaults. Reflow requires `"stage": 3`, `"fp16": {"enabled": true}` or `"bf16": {"enabled": true}`, `offload_optimizer` on `cpu` (or `nvme`) with `"ratio": 1.0`, and CPU Adam/Lion kernels built with AVX2 or AVX-512. Model parameters and offloaded gradients must be FP16/BF16; master weights and optimizer states must be FP32. If `data_types.grad_accum_dtype` is set, it must match the model dtype. FP32 model parameters, `torch_autocast`, low-precision master weights/states, and `fp32_optimizer_states: false` are rejected. It uses `ReflowCPUAdam`/`ReflowCPULion`; a client `DeepSpeedCPUAdam`/`DeepSpeedCPULion` is remapped automatically. These Reflow optimizers require the `reflow` block even when passed directly. Adam/AdamW support `maximize`, including per-group settings preserved when remapping a PyTorch optimizer; the default is `false`. Call `engine.step()`; direct `ReflowCPUAdam.step()` and `ReflowCPULion.step()` calls are rejected. It is not compatible with partial optimizer offload, `super_offload`, ZenFlow, DeepCompile, the Muon optimizer (support to be implemented), or `managed_gradient_accumulation: false`.
+```json
+  "reflow": {
+    "num_threads": null,
+    "enable_cpu_affinity": false,
+    "main_thread_cores": 3,
+    "main_thread_core_type": "logical",
+    "pin_main_thread": true,
+    "worker_core_type": "logical",
+    "bucketwise_worker_affinity": "thread",
+    "bucketwise_cores_per_worker": null,
+    "h2d_chunk_size_mib": 16,
+    "state_update_cores": null,
+    "state_update_backward_cores": null
+  }
+```
+***num_threads***: [integer or null]
+
+| Description | Default |
+| ----------- | ------- |
+| CPU optimizer kernel thread limit. When unset, each kernel uses the CPUs available under its worker's affinity. | `null` |
+
+***enable_cpu_affinity***: [boolean]
+
+| Description | Default |
+| ----------- | ------- |
+| Restrict the main process to the rank's NUMA-local CPU slice. Optimizer workers are pinned regardless of this setting. Use `pin_main_thread` to restrict the initializing thread to the reserved main CPUs. | `false` |
+
+***main_thread_cores***: [integer]
+
+| Description | Default |
+| ----------- | ------- |
+| CPUs or physical cores reserved for the initializing thread, according to `main_thread_core_type`. Ranks sharing a CPU set divide it before reserving their main CPUs. The reservation shrinks to leave a worker CPU when possible; a single CPU is shared by main and worker. Ranks also share CPUs if there are fewer CPUs than ranks. Partially overlapping rank affinities are rejected when pinning is enabled. | `3` |
+
+***main_thread_core_type***: [string]
+
+| Description | Default |
+| ----------- | ------- |
+| Count the main reservation as logical CPUs (`logical`) or physical cores with all available SMT siblings (`physical`). | `"logical"` |
+
+***pin_main_thread***: [boolean]
+
+| Description | Default |
+| ----------- | ------- |
+| Pin the initializing thread to the reserved main CPUs. Its original affinity is restored on engine destruction. Requires OS thread-affinity support. | `true` |
+
+***worker_core_type***: [string]
+
+| Description | Default |
+| ----------- | ------- |
+| Use all available worker CPU IDs (`logical`) or one logical CPU per worker physical core (`physical`). | `"logical"` |
+
+***bucketwise_worker_affinity***: [string]
+
+| Description | Default |
+| ----------- | ------- |
+| Assign a CPU mask per bucketwise task (`task`) or reuse a fixed bucketwise mask on each pool thread (`thread`). A thread running a state commit temporarily uses the commit mask. | `"thread"` |
+
+***bucketwise_cores_per_worker***: [integer or null]
+
+| Description | Default |
+| ----------- | ------- |
+| By default one optimizer worker uses the CPUs assigned to the rank after the main-thread reservation. A positive integer splits each NUMA-local group into workers with at most that many CPU IDs. | `null` |
+
+***h2d_chunk_size_mib*** (positive integer)
+
+| Description | Default |
+| ----------- | ------- |
+| Maximum size in MiB (1,048,576 bytes) of a Ready parameter copy from CPU to the accelerator. Each completed chunk can transfer while the CPU computes the next one. Checkpointed ranges wait until they are safe to publish. | `16` |
+
+***state_update_cores***: [integer or null]
+
+| Description | Default |
+| ----------- | ------- |
+| Limit worker CPU IDs available to the background optimizer-state commit during forward. When unset, all worker CPUs are available. | `null` |
+
+***state_update_backward_cores***: [integer or null]
+
+| Description | Default |
+| ----------- | ------- |
+| Limit the background state commit's worker CPU IDs during backward. When unset, all worker CPUs are available. Affinity changes take effect between commit slices. | `null` |
+
 
 ### Asynchronous I/O
 Configuring the asynchronous I/O module for offloading parameter and optimizer states to persistent (NVMe) storage. This module uses Linux native asynchronous I/O (libaio).
@@ -710,7 +904,7 @@ Configuring the asynchronous I/O module for offloading parameter and optimizer s
   "aio": {
     "block_size": 1048576,
     "queue_depth": 8,
-    "thread_count": 1,
+    "intra_op_parallelism": 1,
     "single_submit": false,
     "overlap_events": true
   }
@@ -727,7 +921,7 @@ Configuring the asynchronous I/O module for offloading parameter and optimizer s
 | ---------------- | ------- |
 | I/O queue depth. | 8       |
 
-***thread_count***: [integer]
+***intra_op_parallelism***: [integer]
 
 | Description                                                               | Default |
 | ------------------------------------------------------------------------- | ------- |
@@ -804,6 +998,12 @@ Explicit `true` requests fail instead of silently downgrading. See
 [Vocabulary-parallel LM Loss](/tutorials/autotp-training/#vocabulary-parallel-lm-loss)
 for supported embedding semantics and compiler limitations.
 
+***vocab_parallel_embedding***: [boolean]
+
+| Description | Default |
+| ----------- | ------- |
+| Shard an input embedding that is not tied to the output layer along the vocabulary: each rank keeps 1/tp of the rows and the partial lookups are summed over the tensor-parallel group. A tied embedding is sharded with its output head instead. Not supported with the DeepCompile `autotp` pass. See [Untied Input Embedding](/tutorials/autotp-training/#untied-input-embedding). | `false` |
+
 ***partition_config***: [dictionary]
 
 | Description                                                                                                                     | Default |
@@ -870,17 +1070,17 @@ The Hybrid Engine (`DeepSpeedHybridEngine`) switches a model between training mo
     "release_inference_cache": false,
     "pin_parameters": true,
     "tp_gather_partition_size": 8,
-    "enable_cuda_graph": false
+    "enable_graph_capture": false
   }
 ```
 
-***enable_cuda_graph***: [boolean]
+***enable_graph_capture***: [boolean]
 
 | Description                                                                                                                                                                                                                                                                                                                                        | Default |
 | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- |
-| Capture token generation into CUDA graphs. Generation issues on the order of a thousand kernel launches per token and is bound by CPU launch overhead rather than by the GPU, so replaying a captured graph removes most of the per-token cost. One graph is captured per decode position, and generated tokens are unchanged. | `false` |
+| Capture token generation into device graphs. Generation issues on the order of a thousand kernel launches per token and is bound by CPU launch overhead rather than by the accelerator, so replaying a captured graph removes most of the per-token cost. One graph is captured per decode position, and generated tokens are unchanged. The previous key `enable_cuda_graph` is deprecated: its value migrates to this field with a warning, so existing configs keep working. | `false` |
 
-`enable_cuda_graph` requires a pinned generation length (`min_new_tokens` equal to `max_new_tokens`) and `max_out_tokens` large enough to cover the longest generation. It is ignored, with a warning, when any of the following apply, since captured graphs would not stay valid:
+`enable_graph_capture` requires a pinned generation length (`min_new_tokens` equal to `max_new_tokens`) and `max_out_tokens` large enough to cover the longest generation. It is ignored, with a warning, when any of the following apply, since captured graphs would not stay valid:
 
 * ZeRO stage 3, where parameters are gathered into fresh buffers for each generation
 * `release_inference_cache: true`, which frees the buffers the graphs write into
@@ -995,19 +1195,43 @@ smoke coverage used for this AutoEP surface produced the following version gates
 
 | Description                                                                                                    | Default  |
 | -------------------------------------------------------------------------------------------------------------- | -------- |
-| How expert outputs are weighted by their router scores and reduced over top-k. `"auto"` resolves to `"weighted_sum"`. `"fused_weighted_sum"` is experimental and computes the same reduction in one Triton pass, without materializing the scattered assignment buffer or the `[tokens, top_k, hidden]` FP32 intermediate; it requires CUDA, Triton, bfloat16/float16 activations, `tensor_parallel.autotp_size=1`, `expert_tensor_parallel_size=1`, and a resolved `score_apply="post"`, and is rejected rather than silently ignored when any of those does not hold. `"legacy_bmm"` is a debug reduction retained for model-family verification. | `"auto"` |
+| How expert outputs are weighted by their router scores and reduced over top-k. `"auto"` resolves to `"weighted_sum"`. `"fused_weighted_sum"` is experimental and computes the same reduction in one Triton pass, without materializing the scattered assignment buffer or the `[tokens, top_k, hidden]` FP32 intermediate; it requires CUDA, Triton, bfloat16, float16 or float32 activations, `expert_tensor_parallel_size=1`, and a resolved `score_apply="post"`, and is rejected rather than silently ignored when any of those does not hold. `"legacy_bmm"` is a debug reduction retained for model-family verification. | `"auto"` |
 
 ***row_weighting_impl***: [string]
 
 | Description                                                                                                    | Default  |
 | -------------------------------------------------------------------------------------------------------------- | -------- |
-| How the DeepEP route applies one FP32 routing weight to each received row at the existing `score_apply` boundary. `"auto"` resolves to `"eager"`, preserving `(rows.float() * weights).to(rows.dtype)`. `"fused"` is experimental and uses a separate Triton pointwise operator for that per-row product only; it does not perform the top-k reduction or move the BF16/FP16 rounding point. It requires `comm_backend="deepep"`, `autoep_size > 1`, CUDA, Triton, contiguous bfloat16/float16 rows shaped `[N, H]`, and contiguous FP32 weights shaped `[N, 1]` on the same device; DeepEP dispatch currently supports BF16 rows only. Fused weight gradients can differ from eager due to FP32 summation order. Unsupported configurations fail rather than falling back. | `"auto"` |
+| How the DeepEP route applies one FP32 routing weight to each received row at the existing `score_apply` boundary. `"auto"` resolves to `"eager"`, preserving `(rows.float() * weights).to(rows.dtype)`. `"fused"` is experimental and uses a separate Triton pointwise operator for that per-row product only; it does not perform the top-k reduction or move the BF16/FP16 rounding point. It requires `comm_backend="deepep"`, `autoep_size > 1`, CUDA, Triton, contiguous bfloat16/float16 rows shaped `[N, H]`, and contiguous FP32 weights shaped `[N, 1]` on the same device; DeepEP dispatch currently supports BF16 rows only. Fused weight gradients can differ from eager due to FP32 summation order. `"activation"` is experimental and applies the weight in FP32 inside the expert activation before the bias-free linear down projection, rounding to the projection dtype once. This is the same mathematical function as post-expert weighting, but changes evaluation order and intermediate rounding; bitwise equality is not guaranteed. Separate/fused gate+up and backward overlap are composable; only parameter gradients are deferred, not the FP32 router-weight gradient. Weighted Triton kernels are first-order only (`create_graph=True` raises). Requires a resolved `score_apply="post"`, `comm_backend="deepep"` and `autoep_size > 1`; overlap's restrictions also apply when enabled. Unsupported configurations or weight metadata fail explicitly. | `"auto"` |
 
 ***gate_up_impl***: [string]
 
 | Description                                                                                                    | Default  |
 | -------------------------------------------------------------------------------------------------------------- | -------- |
 | How the grouped experts compute their gate and up projections. `"separate"` runs two grouped GEMMs. `"fused"` is experimental and runs one `torch._grouped_mm` over the gate and up weights concatenated on each call, followed by an activation that reads the two halves of its output in place; for `swiglu` this is a Triton kernel with first-order gradients only (`create_graph=True` raises). Parameters, checkpoints and optimizer state keep the separate `w1`/`w3` layout. The forward expression and parameter-gradient semantics are unchanged, but exact numerical equality is not guaranteed across GEMM shapes/backends; the input gradient accumulates both projections in one FP32 GEMM instead of adding two rounded results. Requires `use_grouped_mm=true` and the `torch._grouped_mm` path (set `disable_triton_grouped_mm=true` on devices that prefer the Triton grouped GEMM); unsupported configurations fail rather than falling back. | `"separate"` |
+
+***overlap_weight_grad***: [boolean]
+
+| Description                                                                                                    | Default  |
+| -------------------------------------------------------------------------------------------------------------- | -------- |
+| Experimental. In the DeepEP backward, send the experts' input gradient back while computing their weight gradients. The expert backward returns its input gradient first and defers its weight-gradient GEMMs to the DeepEP dispatch backward, which launches its combine asynchronously, runs those GEMMs with `comm_num_sm` SMs withheld so the combine can run beside them, and waits before returning, including when weight-gradient computation raises. Parameter-gradient semantics are unchanged; exact cross-backend equality is not guaranteed. First-order gradients only (`create_graph=True` raises). Requires `comm_backend="deepep"` with `autoep_size > 1`, the `torch._grouped_mm` expert path (`use_grouped_mm=true`, and `disable_triton_grouped_mm=true` on devices that prefer the Triton grouped GEMM), ZeRO stage 1 or 2 (not 0 or 3), and PyTorch's SM carveout getter/setter APIs; unsupported configurations fail rather than falling back. | `false` |
+
+***deferred_dw_flush_period***: [integer]
+
+| Description                                                                                                    | Default  |
+| -------------------------------------------------------------------------------------------------------------- | -------- |
+| Experimental. Values above `1` stage the rows of the experts' weight-gradient GEMMs across backward passes instead of running the GEMMs in each one. A backward appends each expert's rows to a per-expert staging buffer and returns no expert weight gradient; one backward in every `deferred_dw_flush_period` runs the GEMMs once over everything staged. The backward that closes a gradient accumulation window always does the same, so every optimizer step sees the same accumulated gradient as before, up to floating-point summation order. This helps when each expert receives few rows per microbatch (many experts, small microbatches) and costs memory for the staged rows; with many rows per expert it is slower. First-order gradients only. Requires the `torch._grouped_mm` expert path (`use_grouped_mm=true`, and `disable_triton_grouped_mm=true` on devices that prefer the Triton grouped GEMM), and `managed_gradient_accumulation=true`; it cannot be combined with `overlap_weight_grad`, AutoEP+AutoTP folding, ZenFlow or DeepCompile. Unsupported configurations fail rather than falling back. | `1` |
+
+***deferred_dw_rows_per_expert***: [integer]
+
+| Description                                                                                                    | Default  |
+| -------------------------------------------------------------------------------------------------------------- | -------- |
+| Rows each local expert can stage when `deferred_dw_flush_period` is above `1`. Each MoE layer on each rank allocates `local experts * deferred_dw_rows_per_expert` rows of `2 * hidden + 3 * intermediate` values in the compute dtype. `0` sizes the buffer on the first backward, to `deferred_dw_flush_period` times the larger of that backward's busiest expert and twice its mean rows per expert. A buffer that is too small is still correct: the GEMMs run early to empty it, or at once for a backward that does not fit alone, and the result is held, at the size of the expert weight gradients, until the next backward that returns gradients. | `0` |
+
+***skip_recompute_combine***: [boolean]
+
+| Description                                                                                                    | Default  |
+| -------------------------------------------------------------------------------------------------------------- | -------- |
+| Experimental. In the reentrant recompute of a decoder layer, record the DeepEP route's post-expert row weighting and combine without running them: nothing reads that recomputed output, and their backward is unchanged. The skipped output is NaN. Requires `comm_backend="deepep"` with `autoep_size > 1`, a preset whose decoder layer adds the MoE output to the residual (`deepseek_v2`, `deepseek_v3`, `minimax_m3`, `mixtral`, `qwen3_5_moe`, `qwen3_moe`), and a decoder layer in training mode with Hugging Face per-layer gradient checkpointing and `use_reentrant=True`. Eval-mode outer recomputes are rejected because the decoder does not checkpoint; ordinary eval forwards are unchanged. Any non-null `moe_layer_pattern` is rejected, even alongside an explicit or auto-detected supported preset, because the override can select an unvalidated decoder parent. Leave the pattern unset or disable the skip; custom patterns are unchanged when the option is off. Unsupported settings are rejected rather than ignored. | `false` |
 
 ***route_norm***: [boolean]
 
@@ -1097,7 +1321,7 @@ smoke coverage used for this AutoEP surface produced the following version gates
 
 | Description                                                                                              | Default |
 | -------------------------------------------------------------------------------------------------------- | ------- |
-| How the expert MLP combines its gate and up projections, by a name registered in `deepspeed.moe.ep_experts.EXPERT_ACTIVATIONS`: `"swiglu"` (`silu(gate) * up`), `"geglu_tanh"` (`gelu_tanh(gate) * up`, Gemma-4), `"swiglu_clamped"` (`silu(clamp(gate)) * clamp(up)`, DeepSeek-V4) or `"swiglu_oai"` (`(clamp(up) + 1) * clamp(gate) * sigmoid(alpha * clamp(gate))`, GPT-OSS and MiniMax-M3). `null` = use preset default, which is `"swiglu"` for every built-in preset. AutoEP checks the name against the model: a clamp limit on the experts module or the model config, or an experts `act_fn` that is not the named form's gate function, is an error unless this key is set. The clamp limit and alpha are taken from the model when it states them. `deepspeed.moe.ep_experts.register_expert_activation` adds a form. | `null`  |
+| How the expert MLP combines its gate and up projections, by a name registered in `deepspeed.moe.ep_experts.EXPERT_ACTIVATIONS`: `"swiglu"` (`silu(gate) * up`), `"geglu_tanh"` (`gelu_tanh(gate) * up`, Gemma-4), `"swiglu_clamped"` (`silu(clamp(gate)) * clamp(up)`, DeepSeek-V4) or `"swiglu_oai"` (`(clamp(up) + 1) * clamp(gate) * sigmoid(alpha * clamp(gate))`, GPT-OSS and MiniMax-M3). `null` = use preset default, which is `"swiglu"` for every built-in preset. AutoEP checks the name against the model: a clamp limit on the experts module or the model config, or an experts `act_fn` that is not the named form's gate function, is an error unless this key is set. The clamp limit and alpha are taken from the model when it states them. With Triton on an accelerator, `"swiglu"` and the two clamped forms run a fused Triton kernel (one kernel forward, one backward, only the gate and up projections kept for backward); `"geglu_tanh"`, and every form on the CPU, runs in plain PyTorch. `deepspeed.moe.ep_experts.register_expert_activation` adds a form. | `null`  |
 
 #### Custom Model Example
 
@@ -1144,7 +1368,70 @@ Use a built-in preset but override specific naming/weight fields for a fine-tune
 - `autoep_size` must divide `num_experts` for all detected MoE layers
 - AutoEP combines with AutoTP (`tensor_parallel.autotp_size > 1`) by folding them onto the same ranks, at ZeRO stages 0 to 3, with `expert_tensor_parallel_size` 1 and without ZeRO offload or DeepCompile
 - AutoEP with ZeRO Stage 3 is supported only without sequence parallelism, hpZeRO secondary tensor groups, non-1 `expert_tensor_parallel_size`, or quantized gradients
-- ZeRO Stage 3 saves AutoEP checkpoints partition-natively and supports same-topology save/load, module-only loads, optimizer-state-skipping loads, and universal checkpoint conversion (not yet with AutoTP folding). Universal loads can resume at a different data-parallel world size, a different `autoep_size`, or both (when the target `autoep_size` divides the expert count), including weights-only/module-only loads from the converted `fp32.pt` parameter files
+- ZeRO Stage 3 saves AutoEP checkpoints partition-natively and supports same-topology save/load, module-only loads, optimizer-state-skipping loads, and universal checkpoint conversion, also with AutoTP folding. Universal loads can resume at a different data-parallel world size, a different `autoep_size`, a different `tensor_parallel.autotp_size` (folded or not), or any combination (when the target `autoep_size` divides the expert count and, with `tensor_parallel.autotp_size > 1`, is greater than 1), including weights-only/module-only loads from the converted `fp32.pt` parameter files
+
+### Subchannel quantized training
+
+<i>**quantization**</i>: [dictionary]
+
+| Description | Default |
+| ----------- | ------- |
+| Low-precision training recipes, one subsection per recipe. `subchannel` quantizes the GEMMs of `nn.Linear` modules and AutoEP grouped experts to FP8 or INT8 with one scale per block of the reduction dimension. Parameters, gradients, optimizer state and module outputs keep their usual precision; only the GEMM operands are quantized, on the fly. | None |
+
+The named `subchannel.int8` and `subchannel.fp8` forms take the same options
+as the flat `subchannel` form below. Within a named recipe, a GEMM with no
+format override uses `int8` or `e4m3`, respectively. The FP8 recipe also
+accepts `e5m2`. Both named recipes accept `none` for individual GEMMs.
+Use the flat spelling to assign different format families to different GEMMs.
+
+```json
+{
+  "quantization": {
+    "subchannel": {
+      "int8": {
+        "enabled": true,
+        "modules": ["*.experts"],
+        "forward": {"block_size": 128},
+        "dx": {"format": "none"}
+      }
+    }
+  }
+}
+```
+
+```json
+"quantization": {
+  "subchannel": {
+    "enabled": true,
+    "modules": ["*"],
+    "exclude_modules": ["*lm_head*", "*router*", "*.gate"],
+    "forward": {"format": "e4m3", "block_size": 128, "hadamard_size": 0, "stochastic_rounding": false},
+    "dx": {"format": "e4m3", "block_size": 128, "hadamard_size": 0, "stochastic_rounding": true},
+    "dw": {"format": "e4m3", "block_size": 128, "hadamard_size": 0, "stochastic_rounding": true}
+  }
+}
+```
+
+| Parameter | Type | Default | Description |
+| --------- | ---- | ------- | ----------- |
+| **enabled** | boolean | `false` | Convert the selected modules. |
+| **modules** | list | `["*"]` | `fnmatch` patterns over qualified module names. Matching `nn.Linear` modules (exact type) and AutoEP grouped experts are converted. Initialization fails if nothing matches. |
+| **exclude_modules** | list | `["*lm_head*", "*router*", "*.gate"]` | Patterns of modules left in full precision. The defaults keep the output head and MoE routers unquantized, since quantized router logits change which experts tokens reach. |
+| **forward** / **dx** / **dw** | dictionary | see below | Settings of the forward GEMM (`y = x W^T`), the input-gradient GEMM (`dx = dy W`) and the weight-gradient GEMM (`dW = dy^T x`). Each is configured independently. |
+
+Per-GEMM settings:
+
+| Parameter | Type | Default | Description |
+| --------- | ---- | ------- | ----------- |
+| **format** | string | `"e4m3"` | `"e4m3"` or `"e5m2"` (FP8), `"int8"`, or `"none"` to run this GEMM unquantized. |
+| **block_size** | integer | `128` | Elements of the reduction dimension sharing one FP32 scale: 32, 64, 128 or 256. For the weight gradient the reduction runs over tokens, and blocks restart at every expert. `0` gives each operand row a single scale over the whole reduction dimension (one per expert in the weight gradient); it requires an FP8 format and `hadamard_size` 0. See the performance note below. |
+| **hadamard_size** | integer | `0` | Rotate every `hadamard_size` chunk of a block by an orthonormal Hadamard matrix before quantizing, as a fused butterfly transform; the rotations of the two operands cancel in the product. A power of two up to `block_size`; `0` disables it. It spreads outlier channels across the block, which mainly helps `int8`: FP8 already gives every element of a block the same relative precision. |
+| **stochastic_rounding** | boolean | `false` forward, `true` for `dx` and `dw` | Round up or down at random with probabilities that make the rounding unbiased, so rounding errors average out over steps instead of accumulating. |
+
+**Constraints:**
+- The fused Triton kernels need Triton and a CUDA device of compute capability 8.9 or newer for FP8, 8.0 or newer for INT8. Elsewhere the GEMMs run on a PyTorch reference implementation that simulates the same quantization and multiplies in FP32, with a warning.
+- Performance: block scales have to be applied between tensor-core dot products, which keeps a block-scaled GEMM below BF16 speed; use it for its numerics. With `block_size` 0 the scales are applied once per output element and the FP8 GEMM itself runs about 1.6x faster than BF16, but both operands are still quantized in separate passes at every call. On an H200 a full layer step (forward, `dx` and `dw`) measured 1.16x to 1.39x faster than BF16 for layers 8192 wide with 16k or more tokens, and slower than BF16 for layers 4096 wide or narrower, including typical MoE experts.
+- Validated with ZeRO stages 1-3 for `nn.Linear`, and AutoEP with ZeRO-2. AutoEP's `gate_up_impl="fused"`, `overlap_weight_grad` and `deferred_dw_flush_period` above 1 are rejected for quantized experts. PipelineModule and AutoTP are not supported yet.
 
 ### Python cyclic garbage collection
 
@@ -1160,7 +1447,9 @@ Use a built-in preset but override specific naming/weight fields for a fine-tune
 
 | Description                                                                                                                                                                                                                             | Default |
 | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- |
-| Print progress report every N training steps. The report includes the number of training steps, number of skipped optimizer updates (likely due to overflows in mixed-precision training), current learning rate, and current momentum. | `10`    |
+| Print a progress report every N optimizer steps, including the step count, skipped updates, learning rate, and momentum. When unset, DeepSpeed does not print periodic reports. | `None` |
+
+The throughput timer is enabled by default and reports only when `steps_per_print` is set. Each report covers the window since the previous report, starting after the first two optimizer steps: `CurrSamplesPerSec` covers that window and `RunningAvgSamplesPerSec` all completed windows. A window is wall-clock time, so evaluation, checkpointing and data loading between steps count toward it. Windows are timed with device events where the accelerator supports them, so the reporting rank waits for the device once per report rather than on each micro-batch. `engine.tput_timer.avg_samples_per_sec()` returns the running average, or `-inf` before the first report. Set `timers.throughput.synchronized` to `false` to time on the host without waiting for the device, or `timers.throughput.enabled` to `false` to disable the timer.
 
 <i>**wall_clock_breakdown**</i>: [boolean]
 
@@ -1672,6 +1961,7 @@ Example of <i>**comms_logger**</i> configuration for logging specific operations
 "checkpoint": {
     "tag_validation"="Warn",
     "load_universal"=false,
+    "universal_skip_expert_fp32"=true,
     "use_node_local_storage"=false,
     "parallel_write":{
         "pipeline_stage": false
@@ -1691,6 +1981,12 @@ Example of <i>**comms_logger**</i> configuration for logging specific operations
 | -------------------------------------- | ------- |
 | Load the latest checkpoint for all.    | `false` |
 
+<i>**universal_skip_expert_fp32**</i>: [boolean]
+
+| Description | Default |
+| ----------- | ------- |
+| Read by `ds_to_universal` from the `ds_config` saved in the checkpoint it converts. For AutoEP models, the conversion consolidates the fp32 copy of every expert weight from the optimizer states, so it does not also write the fp32 copy of the expert stack held in the model-states file, which would be overwritten. Set to `false` to write it anyway. | `true` |
+
 <i>**use_node_local_storage**</i>: [boolean]
 
 | Description                                                                                                                                                               | Default |
@@ -1702,6 +1998,34 @@ Example of <i>**comms_logger**</i> configuration for logging specific operations
 | Description                                                   | Default |
 | ------------------------------------------------------------- | ------- |
 | Use pipeline stages to parallelize the writing of checkpoints.| `false` |
+
+<i>**writer**</i>: [dictionary]
+
+Selects how checkpoint files are written. Without a `writer` entry, checkpoints are written with `torch.save`.
+
+```json
+"checkpoint": {
+    "writer": {
+        "type": "FAST",
+        "io_buffer_size": 268435456,
+        "io_buffer_double": true,
+        "show_statistics": false
+    }
+}
+```
+
+| Option | Description | Default |
+| ------ | ----------- | ------- |
+| `type` | `FAST` writes through a pinned host buffer with DeepNVMe, `PYTHON` through Python file I/O, and `MOCK` writes nothing (for benchmarking). | `FAST` |
+| `io_buffer_size` | Size in bytes of the pinned buffer the `FAST` writer stages data in. Two halves are used, one filled while the other is written. | 256 MiB |
+| `io_buffer_double` | Use double buffering with the `FAST` writer. | `true` |
+| `show_statistics` | Print the writer's I/O statistics when a file is closed. | `false` |
+| `data_parallel` | Chooses the ranks that write checkpoint files: every data-parallel rank (`replica`), or one rank per socket (`socket`) or per machine (`machine`). Each writer saves the complete file under a name of its own. When unset, data-parallel rank 0 writes the model states (and the expert states of its expert-data-parallel group), and with ZeRO stages 1 and 2 every rank also writes its own ZeRO state. | unset |
+| `io_multiplier` | Multiplies the `<number of writers>` in the names of `FAST` files; it does not change which ranks write. | 1 |
+
+With ZeRO stages 0 to 2, the `FAST` writer names every file `<file>-<writer>.<number of writers>`, whether or not `data_parallel` is set: `<writer>` is the writer's index and `<number of writers>` is the number of writers `data_parallel` selects (1 when it is unset) times `io_multiplier`. With ZeRO stage 3 the names are unchanged. DeepSpeed's checkpoint-name lookup only matches file names that end in `.pt`, so `load_checkpoint` does not find the files written with ZeRO stages 0 to 2; load them by name.
+
+With the `FAST` writer every file is an ordinary `torch.save` checkpoint: for the default zip format it is byte-identical to `torch.save(obj, file)` and loads with `torch.load`. The speedup, which comes from computing checksums on a thread pool and overlapping them with DeepNVMe writes, needs stock PyTorch with `torch.serialization.skip_data` and the `async_io` op, and a pinned host buffer. The legacy format (`"checkpoint_serialization": false`), a GDS device buffer, and any object or PyTorch version that fails DeepSpeed's check of the zip layout, are written through a plain stream without the speedup.
 
 ### AutoSP options
 
@@ -1781,4 +2105,4 @@ The offload pass is **not** in the default DeepCompile schedule; enable it only 
 
 | Description | Default |
 | ----------- | ------- |
-| Buffers kept in fp32 while the model trains in bf16 or fp16. `"auto"` uses the model's Hugging Face transformers lists: `_keep_in_fp32_modules_strict`, plus `_keep_in_fp32_modules` under fp16. An example is the MoE routing bias `e_score_correction_bias` of DeepSeek-V3, GLM-4.5 and GLM-5, whose values bf16 cannot tell apart. A list gives name patterns, matched the way transformers matches them: `*` stands for any characters and a pattern may match anywhere in the buffer name. `[]` keeps nothing in fp32. Under ZeRO-3, `deepspeed.zero.Init` converts the buffers when it finishes building each module, before a checkpoint is loaded into them. Listed buffers stay fp32 even when `buffer_dtype` is set. Parameters named by the lists still follow the training dtype. | `"auto"` |
+| Parameters and buffers kept in fp32 while the model trains in bf16 or fp16. `"auto"` uses the model's Hugging Face transformers lists: `_keep_in_fp32_modules_strict`, plus `_keep_in_fp32_modules` under fp16. An example is the MoE routing bias `e_score_correction_bias` of DeepSeek-V3, GLM-4.5 and GLM-5, whose values bf16 cannot tell apart. A list gives name patterns, matched the way transformers matches them: `*` stands for any characters and a pattern may match anywhere in the parameter or buffer name. `[]` keeps nothing in fp32. Under ZeRO-3, `deepspeed.zero.Init` converts them when it finishes building each module, before a checkpoint is loaded into them. Listed buffers stay fp32 even when `buffer_dtype` is set. Listed parameters stay fp32 only under ZeRO stage 3 without parameter offload, where their gradients are also reduced and accumulated in fp32; with other stages or with parameter offload they follow the training dtype, with a warning for `"auto"` and an error for an explicit list. Frozen parameters stored quantized (`zero_quantized_nontrainable_weights`) stay quantized, with a warning. | `"auto"` |

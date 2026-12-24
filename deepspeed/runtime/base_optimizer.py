@@ -7,10 +7,12 @@ import os
 import torch
 from typing import Any
 
+from deepspeed import comm as dist
+from deepspeed.accelerator import get_accelerator
 from deepspeed.utils import logger
 from deepspeed.utils.tensor_fragment import map_to_flat_opt_states
 from deepspeed.runtime.utils import bwc_tensor_model_parallel_rank, see_memory_usage
-from deepspeed.runtime.torch_autocast import get_comm_dtype, is_autocast_initialized
+from deepspeed.runtime.torch_autocast import get_comm_dtype
 from deepspeed.runtime.utils import maybe_loss_for_backward
 
 
@@ -31,6 +33,33 @@ def _get_universal_checkpoint_ep_info() -> tuple[int, int]:
         return groups._get_expert_parallel_rank(max_ep_name), groups._get_expert_parallel_world_size(max_ep_name)
     except (RuntimeError, AttributeError, KeyError):
         return 0, 1
+
+
+def _universal_checkpoint_tp_info(mpu) -> tuple[int, int]:
+    if mpu is None:
+        logger.warning("MPU is not provided, setting tp size to 1 in checkpoint loading.")
+        return 0, 1
+    # A Ulysses sequence-parallel mpu reports its sequence-parallel group through the model-parallel
+    # accessors, but its ranks hold full parameter replicas.
+    if hasattr(mpu, 'initialize_sequence_parallel'):
+        return 0, 1
+    tp_world_size = mpu.get_slice_parallel_world_size() if hasattr(mpu, "get_slice_parallel_world_size") \
+        else mpu.get_tensor_model_parallel_world_size()
+    return bwc_tensor_model_parallel_rank(mpu=mpu), tp_world_size
+
+
+def place_restored_optimizer_step(state: dict, param: torch.Tensor, param_group: dict) -> None:
+    """Give a restored ``step`` the placement torch.optim expects for its param group.
+
+    Universal checkpoint loading writes ``step`` into the optimizer state directly, so it skips the
+    placement ``torch.optim.Optimizer.load_state_dict`` applies. Fused and capturable groups need a
+    float32 step on the parameter's device; other groups keep the step as loaded.
+    """
+    if 'step' not in state:
+        return
+    if not (param_group.get('fused') or param_group.get('capturable')):
+        return
+    state['step'] = torch.as_tensor(state['step'], dtype=torch.float32, device=param.device)
 
 
 class BackwardHookStateManager:
@@ -252,6 +281,9 @@ class ZeROOptimizer(DeepSpeedOptimizer):
 
     def __init__(self):
         self._backward_hook_state = BackwardHookStateManager()
+        # Whether this engine has torch_autocast enabled; kept per-engine because engines in the
+        # same process may each have independent torch_autocast settings.
+        self.torch_autocast_enabled = False
         # Mirrored copy of the engine GAS boundary for managed reduce/offload paths.
         # Engine owns the source of truth (micro-step / step() / set_*); ZeRO reads this
         # during backward. Prefer get/set methods over touching the private field.
@@ -329,35 +361,66 @@ class ZeROOptimizer(DeepSpeedOptimizer):
     def _grad_acc_post_hooks(self, value):
         self._backward_hook_state._grad_acc_post_hooks = value
 
-    def load_hp_checkpoint_state_from_checkpoint_dir(self, lp_groups_name: str, checkpoint_dir: str) -> None:
+    def load_hp_checkpoint_state_from_checkpoint_dir(self,
+                                                     lp_groups_name: str,
+                                                     checkpoint_dir: str,
+                                                     load_optimizer_states: bool = True) -> None:
         checkpoint_dir = os.path.join(checkpoint_dir, "zero")
+
+        tp_rank, tp_world_size = _universal_checkpoint_tp_info(self.mpu)
+
+        ep_rank, ep_size = _get_universal_checkpoint_ep_info()
+        lp_groups = getattr(self, lp_groups_name)
+
+        # Loading only the fp32 masters does not require optimizer metadata or moments.
+        if not load_optimizer_states:
+            for lp_group in lp_groups:
+                for lp in lp_group:
+                    if lp._hp_mapping is not None:
+                        lp.load_hp_checkpoint_state(os.path.join(checkpoint_dir, self.param_names[lp]),
+                                                    tp_rank,
+                                                    tp_world_size,
+                                                    ep_rank=ep_rank,
+                                                    ep_size=ep_size,
+                                                    load_optimizer_states=False)
+            return
+
         optim_state_path = os.path.join(checkpoint_dir, "optimizer_state.pt")
         assert os.path.isfile(
             optim_state_path), f'{optim_state_path} containing optimizer global state is missing! Cannot proceed.'
         optim_sd = torch.load(optim_state_path, weights_only=False)
 
+        from deepspeed.checkpoint.constants import DS_VERSION, OPTIMIZER_STATE_DICT
+        from deepspeed.checkpoint.universal_checkpoint import (load_universal_optimizer_step,
+                                                               match_universal_param_groups,
+                                                               resolve_universal_optimizer_step,
+                                                               universal_groups_without_moments)
+        target_group_param_names = [[self.param_names[lp] for lp in lp_group] for lp_group in lp_groups]
+        matched_param_groups, group_order = match_universal_param_groups(
+            [set(names) for names in target_group_param_names], optim_sd['param_groups'], optim_sd, checkpoint_dir)
+        # Preload only in-memory ZeRO-3 steps here; ZeRO-1/2 sources store step.pt per parameter and
+        # read owned steps during fragment loading below, so avoid scanning every step.pt on every rank.
+        is_zero3_source = OPTIMIZER_STATE_DICT in optim_sd
+        global_steps = load_universal_optimizer_step(optim_sd, checkpoint_dir, ()) if is_zero3_source else None
+        if is_zero3_source and not optim_sd.get(DS_VERSION):
+            raise ValueError(f"{optim_state_path} was converted from ZeRO-3 by a ds_to_universal that did not record "
+                             f"{DS_VERSION}; convert the source checkpoint again to load it into ZeRO-1/2.")
+        groups_without_moments = universal_groups_without_moments(checkpoint_dir, target_group_param_names,
+                                                                  global_steps)
+
+        # Check all in-memory ZeRO-3 steps before loading any group's fragments.
+        group_steps = [resolve_universal_optimizer_step(global_steps, names) for names in target_group_param_names]
+
+        self.universal_param_group_order = group_order
+        self.universal_saved_param_group_count = len(optim_sd['param_groups'])
         self._load_global_state(optim_sd)
 
-        tp_rank = bwc_tensor_model_parallel_rank(mpu=self.mpu)
-        if self.mpu is None:
-            logger.warning("MPU is not provided, setting tp size to 1 in checkpoint loading.")
-            tp_world_size = 1
-        else:
-            tp_world_size = self.mpu.get_slice_parallel_world_size() if hasattr(self.mpu, "get_slice_parallel_world_size") \
-                else self.mpu.get_tensor_model_parallel_world_size()
-
-        ep_rank, ep_size = _get_universal_checkpoint_ep_info()
-
-        for i, (param_group,
-                loaded_param_group) in enumerate(zip(self.optimizer.param_groups, optim_sd['param_groups'])):
+        for i, (param_group, loaded_param_group) in enumerate(zip(self.optimizer.param_groups, matched_param_groups)):
             # We have an assumption that all params in the same param_group have the same keys
             opt_keys = set()
             steps = []
-
-            lp_groups = getattr(self, lp_groups_name)
             for lp in lp_groups[i]:
                 if lp._hp_mapping is not None:
-                    #print(f"Loading {self.param_names[lp]} {tp_rank=} {tp_world_size=}")
                     step = lp.load_hp_checkpoint_state(os.path.join(checkpoint_dir, self.param_names[lp]),
                                                        tp_rank,
                                                        tp_world_size,
@@ -368,9 +431,44 @@ class ZeROOptimizer(DeepSpeedOptimizer):
                     steps.append(step)
 
             hp_param = param_group['params'][0]
-            assert all(step == steps[0] for step in steps), f"Steps {steps} are not equal"
-            if steps[0] is not None:
-                self.optimizer.state[hp_param]['step'] = steps[0]
+            if i in groups_without_moments:
+                # The source never stepped this group; Adam history this optimizer already has is not its own.
+                self.optimizer.state.pop(hp_param, None)
+            saved_steps = [step for step in steps if step is not None]
+            # Each rank reads the steps of the parameters it owns, yet they share one counter per group across the
+            # data parallel group, so every rank checks the steps of all of them, and all raise or none does.
+            local_steps = [int(step) for step in saved_steps]
+            no_step = -(1 << 62)
+            bounds = torch.tensor([max(local_steps, default=no_step), -min(local_steps, default=-no_step)],
+                                  dtype=torch.long,
+                                  device=get_accelerator().current_device_name())
+            dist.all_reduce(bounds, op=dist.ReduceOp.MAX, group=self.real_dp_process_group[i])
+            largest_step, negated_smallest_step = bounds.tolist()
+            if largest_step != no_step and largest_step != -negated_smallest_step:
+                raise ValueError(
+                    "Cannot restore universal checkpoint: parameters sharing one optimizer step counter have "
+                    f"different saved steps (from {-negated_smallest_step} to {largest_step}).")
+            if is_zero3_source and largest_step != no_step:
+                raise ValueError(f"Universal checkpoint {checkpoint_dir} contains both ZeRO-3 optimizer steps in "
+                                 "optimizer_state.pt and per-parameter step.pt files from a ZeRO-1/2 conversion; "
+                                 "reconvert into a clean directory.")
+
+            if saved_steps:
+                step_to_restore = saved_steps[0]
+            elif opt_keys:
+                # A rank that owns this group's moments but whose source is ZeRO-3 (no per-parameter
+                # step.pt) takes the step the source recorded for the parameters this group owns. A rank
+                # with no fragment for the group has no local optimizer state at all, so it must not be
+                # seeded here: writing only a step would leave an incomplete state entry the optimizer
+                # cannot consume at the next step.
+                step_to_restore = group_steps[i]
+            else:
+                step_to_restore = None
+
+            if step_to_restore is not None:
+                # The optimizer advances step in place, so give each group its own copy of the restored step.
+                self.optimizer.state[hp_param]['step'] = step_to_restore.clone() if torch.is_tensor(
+                    step_to_restore) else step_to_restore
 
             map_to_flat_opt_states(hp_param, lp_groups[i], self.optimizer.state, opt_keys)
 
@@ -378,6 +476,10 @@ class ZeROOptimizer(DeepSpeedOptimizer):
                 if key == 'params':
                     continue
                 param_group[key] = value
+
+            # The restored group settings decide where step belongs, so place it after them.
+            if step_to_restore is not None:
+                place_restored_optimizer_step(self.optimizer.state[hp_param], hp_param, param_group)
 
     def report_ipg_memory_usage(self, tag, param_elems, dtype=None):
         dtypes = self.ipg_buckets.keys() if dtype is None else [dtype]
@@ -391,7 +493,7 @@ class ZeROOptimizer(DeepSpeedOptimizer):
             )
 
     def get_param_comm_dtype(self, param):
-        if is_autocast_initialized():
+        if self.torch_autocast_enabled:
             return get_comm_dtype(param)
         else:
             return self.communication_data_type
