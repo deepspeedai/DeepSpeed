@@ -15,6 +15,7 @@ import deepspeed.utils.groups as groups
 from deepspeed.accelerator import get_accelerator
 from deepspeed.moe.layer import MoE
 from deepspeed.moe.utils import is_moe_param, split_params_into_different_moe_groups_for_optimizer
+from deepspeed.runtime.bf16_optimizer import BF16_Optimizer
 
 from unit.common import DistributedTest
 
@@ -154,6 +155,71 @@ class TestClipGradNorm(DistributedTest):
 
         # Only rank 1's expert has a gradient, of norm 4.0, and both ranks report it.
         assert abs(float(norm) - 4.0) < 1e-4
+
+    @pytest.mark.parametrize("case", ["dp_l2", "dp_inf", "mp_inf", "mp_l2", "all_empty", "default_bf16_inf"])
+    def test_a_rank_with_no_local_grad_in_non_moe_clip_grad_norm(self, case):
+        """A rank with no local gradients must not crash on parameters[0].device or mismatch inf-norm dtype."""
+        rank = dist.get_rank()
+        device = get_accelerator().device_name(rank)
+
+        if case == "all_empty":
+            norm = ds_utils.clip_grad_norm_([], max_norm=1.0)
+            assert abs(float(norm)) < 1e-6
+            return
+
+        if case == "default_bf16_inf":
+            p = torch.nn.Parameter(torch.zeros(4, device=device, dtype=torch.float32))
+            if rank == 1:
+                p.grad = torch.full((4, ), 257.0, device=device, dtype=torch.float32)
+            prev_dtype = torch.get_default_dtype()
+            torch.set_default_dtype(torch.bfloat16)
+            try:
+                norm = ds_utils.clip_grad_norm_([p], max_norm=1e9, norm_type=float('inf'))
+            finally:
+                torch.set_default_dtype(prev_dtype)
+            assert norm.dtype == torch.float32
+            assert abs(float(norm) - 128.5) < 1e-4
+            return
+
+        p = torch.nn.Parameter(torch.zeros(4, device=device))
+        if rank == 1:
+            p.grad = torch.full((4, ), 2.0, device=device)
+
+        if case == "dp_l2":
+            norm = ds_utils.clip_grad_norm_([p], max_norm=1e9)
+            assert abs(float(norm) - 2.0) < 1e-4
+            return
+
+        if case == "dp_inf":
+            norm = ds_utils.clip_grad_norm_([p], max_norm=1e9, norm_type=float('inf'))
+            assert abs(float(norm) - 1.0) < 1e-4
+            return
+
+        class _MinimalMPU:
+
+            def __init__(self, group, mp_rank):
+                self._group = group
+                self._mp_rank = mp_rank
+
+            def get_model_parallel_group(self):
+                return self._group
+
+            def get_model_parallel_rank(self):
+                return self._mp_rank
+
+        mpu = _MinimalMPU(dist.new_group(ranks=[0, 1]), rank)
+        p.model_parallel = True
+
+        if case == "mp_inf":
+            norm = ds_utils.clip_grad_norm_([p], max_norm=1e9, norm_type=float('inf'), mpu=mpu)
+            assert abs(float(norm) - 2.0) < 1e-4
+            return
+
+        norm = ds_utils.clip_grad_norm_([p], max_norm=2.0, mpu=mpu)
+        assert abs(float(norm) - 4.0) < 1e-4
+        if rank == 1:
+            expected_grad = torch.full((4, ), 2.0 * (2.0 / (4.0 + 1e-6)), device=device)
+            torch.testing.assert_close(p.grad, expected_grad, atol=1e-5, rtol=1e-5)
 
     def test_expert_groups_are_visited_in_registry_order(self, monkeypatch):
         """Ranks owning different expert groups must still walk the groups in one order."""
@@ -330,6 +396,164 @@ class TestGlobalNormMoEGroup(DistributedTest):
         else:
             expected = local
         assert norm.item() == pytest.approx(expected)
+
+
+class _NormModelParallelUnit:
+
+    def __init__(self, model_parallel_group, data_parallel_group=None):
+        self.model_parallel_group = model_parallel_group
+        self.data_parallel_group = data_parallel_group
+
+    def get_model_parallel_group(self):
+        return self.model_parallel_group
+
+    def get_model_parallel_rank(self):
+        return dist.get_rank(self.model_parallel_group)
+
+    def get_model_parallel_world_size(self):
+        return dist.get_world_size(self.model_parallel_group)
+
+    def get_data_parallel_group(self):
+        return self.data_parallel_group
+
+    def get_data_parallel_rank(self):
+        return dist.get_rank(self.data_parallel_group)
+
+    def get_data_parallel_world_size(self):
+        return dist.get_world_size(self.data_parallel_group)
+
+
+class TestGlobalNormEmptyInput(DistributedTest):
+    world_size = 2
+
+    @pytest.mark.parametrize("parallelism", ["model", "expert", "none"])
+    @pytest.mark.parametrize("input_case",
+                             ["nonempty", "one_empty", "all_empty", "one_zero_tensor", "all_zero_tensors", "mixed"])
+    def test(self, parallelism, input_case):
+        rank = dist.get_rank()
+        parallel_group = dist.new_group([0, 1])
+        kwargs = {}
+        if parallelism == "model":
+            kwargs["mpu"] = _NormModelParallelUnit(parallel_group)
+        elif parallelism == "expert":
+            kwargs["moe_ep_group"] = parallel_group
+
+        local_values = [3.0, -4.0] if rank == 0 else [12.0]
+        if input_case in ("all_empty", "all_zero_tensors") or (input_case in ("one_empty", "one_zero_tensor")
+                                                               and rank == 1):
+            local_values = []
+        tensors = [torch.tensor(local_values, device=get_accelerator().current_device_name())] if local_values else []
+        if input_case in ("one_zero_tensor", "all_zero_tensors", "mixed"):
+            tensors.insert(0, torch.empty(0, device=get_accelerator().current_device_name()))
+        expected_norms = [0.0, 0.0, 0.0, 0.0]
+        if local_values:
+            expected_norms = [7.0, 5.0, 91.0**(1.0 / 3.0), 4.0] if rank == 0 else [12.0] * 4
+        if parallelism != "none" and input_case not in ("all_empty", "all_zero_tensors"):
+            expected_norms = ([19.0, 13.0, 1819.0**(1.0 / 3.0), 12.0]
+                              if input_case in ("nonempty", "mixed") else [7.0, 5.0, 91.0**(1.0 / 3.0), 4.0])
+
+        for norm_type, expected in zip([1, 2, 3, float("inf")], expected_norms):
+            norm = ds_utils.get_global_norm_of_tensors(tensors, norm_type=norm_type, **kwargs)
+            assert norm.item() == pytest.approx(expected)
+            assert norm.dtype == torch.float32
+            assert norm.ndim == 0
+            assert norm.device == torch.device(get_accelerator().current_device_name())
+            assert not norm.requires_grad
+
+
+class TestInfNormKeepsNaNAcrossRanks(DistributedTest):
+    world_size = 2
+
+    @pytest.mark.parametrize("nan_rank", [0, 1])
+    def test(self, nan_rank):
+        """A NaN on either rank must read as an invalid infinity norm on every rank."""
+        rank = dist.get_rank()
+        device = get_accelerator().current_device_name()
+        mpu = _NormModelParallelUnit(dist.get_world_group())
+        kwargs = dict(norm_type=float("inf"), mpu=mpu)
+
+        values = [1.0, 2.0, float("nan") if rank == nan_rank else 3.0]
+        param = torch.nn.Parameter(torch.tensor(values, device=device))
+        param.grad = param.detach().clone()
+
+        # The three getters report an invalid norm as -1.
+        assert ds_utils.get_weight_norm([param], **kwargs) == -1
+        assert ds_utils.get_flattened_grad_norm([param], **kwargs) == -1
+        assert ds_utils.get_global_norm_of_tensors([param.grad], **kwargs).item() == -1
+        # A NaN in a later parameter must not be lost to Python's max().
+        later_param = torch.nn.Parameter(torch.tensor(values, device=device))
+        later_param.grad = later_param.detach().clone()
+        # The finite parameter stays on the CPU, so accelerator runs also cover mixed devices.
+        finite_param = torch.nn.Parameter(torch.full((3, ), 9.0))
+        finite_param.grad = finite_param.detach().clone()
+        assert ds_utils.get_weight_norm([finite_param, later_param], **kwargs) == -1
+        assert ds_utils.get_flattened_grad_norm([finite_param, later_param], **kwargs) == -1
+
+        # clip_grad_norm_ returns the invalid norm itself, which is now inf on every rank.
+        assert not torch.isfinite(ds_utils.clip_grad_norm_([param], max_norm=1.0, **kwargs)).item()
+
+
+class TestGlobalNormIterable(DistributedTest):
+    world_size = 1
+
+    @pytest.mark.parametrize("input_case", ["nonempty", "empty", "zero_tensor", "mixed"])
+    def test(self, input_case):
+        for device in ["cpu", get_accelerator().current_device_name()]:
+            tensors = [torch.tensor([3.0, -4.0], device=device, requires_grad=True)
+                       ] if input_case in ("nonempty", "mixed") else []
+            if input_case in ("zero_tensor", "mixed"):
+                tensors.insert(0, torch.empty(0, device=device))
+            for norm_type, nonempty_expected in [(1, 7.0), (2, 5.0), (3, 91.0**(1.0 / 3.0)), (float("inf"), 4.0)]:
+                norm = ds_utils.get_global_norm_of_tensors((tensor for tensor in tensors), norm_type=norm_type)
+                assert norm.item() == pytest.approx(nonempty_expected if input_case in ("nonempty", "mixed") else 0.0)
+                expected_device = tensors[0].device if tensors else torch.device(
+                    get_accelerator().current_device_name())
+                assert norm.device == expected_device
+                assert norm.dtype == torch.float32
+                assert norm.ndim == 0
+                assert not norm.requires_grad
+
+
+class TestBF16EmptyNormRank(DistributedTest):
+    world_size = 2
+
+    def test(self):
+        if torch.bfloat16 not in get_accelerator().supported_dtypes():
+            pytest.skip("requires bfloat16 support")
+        model_parallel_group = dist.new_group([0, 1])
+        data_parallel_group = [dist.new_group([rank]) for rank in range(self.world_size)][dist.get_rank()]
+        mpu = _NormModelParallelUnit(model_parallel_group, data_parallel_group)
+        model = torch.nn.Linear(2, 1, bias=False)
+        torch.nn.init.ones_(model.weight)
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+        config = {
+            "train_micro_batch_size_per_gpu": 1,
+            "bf16": {
+                "enabled": True
+            },
+            "data_types": {
+                "grad_accum_dtype": "fp32"
+            },
+            "zero_optimization": {
+                "stage": 1
+            },
+            "zero_allow_untested_optimizer": True,
+            "gradient_clipping": 1.0,
+        }
+        engine, _, _, _ = deepspeed.initialize(model=model, optimizer=optimizer, config=config, mpu=mpu)
+        try:
+            assert isinstance(engine.optimizer, BF16_Optimizer)
+            inputs = torch.tensor([[3.0, 4.0]], device=engine.device, dtype=torch.bfloat16)
+            engine.backward(engine(inputs).sum())
+            # Replicated parameters contribute to the norm only on tensor-parallel rank zero.
+            norm_grads, _ = engine.optimizer.get_grads_for_norm()
+            assert len(norm_grads) == (1 if dist.get_rank() == 0 else 0)
+            engine.step()
+            assert engine.get_global_grad_norm().item() == pytest.approx(5.0)
+            expected = torch.tensor([[0.94, 0.92]], device=engine.device, dtype=torch.bfloat16)
+            torch.testing.assert_close(engine.module.weight, expected, rtol=0, atol=0)
+        finally:
+            engine.destroy()
 
 
 @pytest.mark.parametrize("check_using_norm", [(False), (True)])

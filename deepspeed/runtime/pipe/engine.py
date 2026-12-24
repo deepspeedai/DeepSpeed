@@ -12,7 +12,6 @@ import torch
 from deepspeed import comm as dist
 
 from deepspeed.utils import logger
-from deepspeed.utils.timer import ThroughputTimer
 from deepspeed.runtime.bf16_optimizer import BF16_Optimizer
 
 from ..engine import DeepSpeedEngine, MEMORY_OPT_ALLREDUCE_SIZE
@@ -114,12 +113,6 @@ class PipelineEngine(DeepSpeedEngine):
         self.batch_fn = None
 
         self._force_grad_boundary = False
-
-        self.batch_timer = ThroughputTimer(self._config.timers_config,
-                                           batch_size=self.train_batch_size(),
-                                           logging_fn=self.tput_log,
-                                           monitor_memory=False,
-                                           steps_per_output=self.steps_per_print())
 
         # PipelineEngine needs to handle data loading specially due to only the first
         # and last stages loading inputs/labels. We construct a sampler that uses
@@ -679,10 +672,6 @@ class PipelineEngine(DeepSpeedEngine):
                     *msg,
                     flush=True)
 
-    def tput_log(self, *msg):
-        if self.global_rank == 0 and self.global_steps % self.steps_per_print() == 0:
-            print(*msg)
-
     def _next_batch(self):
         # If using 3D parallelism, only some first-stage ranks may do IO
         batch = None
@@ -696,8 +685,6 @@ class PipelineEngine(DeepSpeedEngine):
         return batch
 
     def _exec_forward_pass(self, buffer_id):
-        self.tput_timer.start()
-
         if isinstance(self.pipe_buffers['inputs'][buffer_id], tuple):
             inputs = tuple(t.clone() for t in self.pipe_buffers['inputs'][buffer_id])
         else:
@@ -796,6 +783,9 @@ class PipelineEngine(DeepSpeedEngine):
         # mechanisms.
         if self.is_last_stage():
             super().backward(self.loss)
+            # Free up the memory from the output of forward()
+            self.pipe_buffers['output_tensors'][buffer_id] = None
+            self.pipe_buffers['outputs'][buffer_id] = None
             return
 
         outputs = self.pipe_buffers['outputs'][buffer_id]

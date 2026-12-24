@@ -11,7 +11,8 @@ from collections import OrderedDict, defaultdict
 from dataclasses import dataclass, field
 from typing import List, Dict, Set
 
-from torch._utils import _flatten_dense_tensors, _unflatten_dense_tensors
+from torch._utils import _unflatten_dense_tensors
+from deepspeed.runtime.utils import flatten_dense_tensors as _flatten_dense_tensors, set_tensor_data
 from deepspeed.runtime.zenflow import zenflow_utils
 
 import gc
@@ -21,11 +22,12 @@ from deepspeed.runtime.zero.offload_states import (offload_optimizer_states, rel
                                                    unpin_offloaded_optimizer_states)
 from deepspeed.runtime.base_optimizer import ZeROOptimizer
 from deepspeed.runtime.fp16.loss_scaler import CreateLossScaler
-from deepspeed.runtime.torch_autocast import get_autocast_dtype, get_all_comm_dtypes, is_autocast_initialized, sort_dtypes
+from deepspeed.runtime.torch_autocast import get_all_comm_dtypes, sort_dtypes
 from deepspeed.runtime.utils import (empty_cache, see_memory_usage, has_inf_or_nan, inf, is_model_parallel_parameter,
                                      align_dense_tensors, all_gather_dp_groups, mask_nan_or_inf_with_val_inplace,
                                      combine_grad_norm_groups, count_used_parameters_in_backward, is_invalid_grad_norm,
-                                     is_optimized_parameter)
+                                     is_optimized_parameter, get_tp_replicated_flat_range, iter_tp_replicated_slices,
+                                     nonfinite_sentinel_for_slices, validate_muon_tp_replicated_param)
 from deepspeed.runtime.zero.config import ZeroStageEnum
 from deepspeed.runtime.zero.utils import ZeRORuntimeException, get_norm_dtype
 from deepspeed.runtime.zero.offload_config import OffloadDeviceEnum, OffloadStateTypeEnum
@@ -123,7 +125,7 @@ class IPGBucket:
     has_moe_params: bool = False
     ready_events: dict = field(default_factory=dict)
     reuse_events: dict = field(default_factory=dict)
-    # Streams that issued copies into buffer[index] for the current bucket fill.
+    # Streams that produced the gradients of the current bucket fill, oversized ones included.
     # average_tensor must wait on all of them before reducing the bucket, since the
     # copies can be produced on multiple streams (e.g. under torch.compile gradient
     # hooks run on different autograd streams), not just the current one (#8061).
@@ -206,7 +208,9 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
                  elastic_checkpoint=False,
                  check_grad_overflow=True,
                  compute_grad_norm=True,
-                 retain_gpu_grad_partition_until_step=False):
+                 retain_gpu_grad_partition_until_step=False,
+                 torch_autocast_enabled=False,
+                 torch_autocast_dtype=None):
 
         super().__init__()
 
@@ -320,6 +324,11 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
         self.overflow = False
         self.clip_grad = clip_grad
         self.communication_data_type = communication_data_type
+        # Per-engine torch_autocast settings: engines sharing a process may differ, so the
+        # optimizer must not rely on process-wide state to decide about loss scaling and
+        # gradient communication dtypes.
+        self.torch_autocast_enabled = torch_autocast_enabled
+        self.torch_autocast_dtype = torch_autocast_dtype
         self.gradient_predivide_factor = gradient_predivide_factor
         self.postscale_gradients = postscale_gradients
         self.gradient_average = gradient_average
@@ -459,7 +468,7 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
                 # move all the parameters to cpu to free up accelerator memory for creating flat buffer
                 for param in self.bit16_groups[i]:
                     param.cpu_data = param.data.cpu()
-                    param.data = torch.empty(1).to(param.device)
+                    set_tensor_data(param, torch.empty(1, dtype=param.dtype, device=param.device))
 
                 empty_cache()
                 see_memory_usage(f"After moving param group {i} to CPU", force=False)
@@ -608,9 +617,9 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
         self.is_param_in_current_partition = {}
 
         self.torch_autocast_gradscaler = None
-        if is_autocast_initialized():
+        if self.torch_autocast_enabled:
             comm_dtypes = get_all_comm_dtypes([p for params in self.bit16_groups for p in params])
-            if get_autocast_dtype() == torch.float16:
+            if self.torch_autocast_dtype == torch.float16:
                 self.torch_autocast_gradscaler = torch.amp.GradScaler(device=get_accelerator().device_name())
         else:
             comm_dtypes = {self.communication_data_type}
@@ -659,12 +668,6 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
             self._offload_unpublished_param_ids = set()
             # Compact partitions freed at a boundary; the host gradient holds their running sum.
             self._host_owned_compact_partitions = set()
-            self.temp_grad_buffer_for_cpu_offload = torch.zeros(largest_param_numel,
-                                                                device=self.device,
-                                                                dtype=self.dtype)
-            if self.cpu_offload_pin_memory:
-                self.temp_grad_buffer_for_cpu_offload = get_accelerator().pin_memory(
-                    self.temp_grad_buffer_for_cpu_offload)
             self.temp_grad_buffer_for_gpu_offload = torch.zeros(largest_param_numel,
                                                                 device=get_accelerator().current_device_name(),
                                                                 dtype=self.dtype)
@@ -799,9 +802,6 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
         for buffer in self.accumulated_grads_in_cpu:
             if buffer is not None:
                 accelerator.unpin_memory(buffer)
-        temp_grad_buffer = getattr(self, 'temp_grad_buffer_for_cpu_offload', None)
-        if temp_grad_buffer is not None:
-            accelerator.unpin_memory(temp_grad_buffer)
 
     def _enable_universal_checkpoint(self):
         self._universal_checkpoint_info = None
@@ -870,6 +870,14 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
                                                     self.optimizer.state)
             self._hp_optimizer_states_linked = True
 
+    def _relink_hp_params_optimizer_state(self):
+        """Link the optimizer state into the params' fragments again: reload_states() moves the state to new tensors,
+        and _link_all_hp_params() rebuilds the fragments without it. Before the first step the state is empty (with
+        elastic checkpointing, state_dict() adds an empty one per group), and step() links it."""
+        self._hp_optimizer_states_linked = False
+        if any(self.optimizer.state.values()):
+            self._lazy_init_hp_params_optimizer_state()
+
     def is_moe_group(self, group):
         return 'moe' in group and group['moe']
 
@@ -905,12 +913,12 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
         for p, meta, offset in zip(self.round_robin_bit16_groups[group_index],
                                    self.round_robin_bit16_meta[group_index],
                                    self.round_robin_bit16_offsets[group_index]):
-            p.data = flat_group.narrow(0, offset, meta.numel()).view(meta.shape).data
+            set_tensor_data(p, flat_group.narrow(0, offset, meta.numel()).view(meta.shape))
 
         # set model fp16 weight to slices of reordered flattened buffer
         for param_index, param in enumerate(self.bit16_groups[group_index]):
             new_index = self.round_robin_bit16_indices[group_index][param_index]
-            param.data = self.round_robin_bit16_groups[group_index][new_index].data
+            set_tensor_data(param, self.round_robin_bit16_groups[group_index][new_index].detach())
 
     def _round_robin_reorder(self, tensor_list, num_partitions):
 
@@ -1379,9 +1387,9 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
                 param_id = self.get_param_id(param)
                 if param_id not in self._offload_accumulated_param_ids:
                     continue
-                [_, _, dest_offset, num_elements] = self.grad_position[param_id]
+                [_, source_offset, dest_offset, num_elements] = self.grad_position[param_id]
                 source = self._get_compact_grad_partition_slice(group_idx, partition_id, param_id, num_elements)
-                self.norm_for_param_grads[param_id] = source.data.to(get_norm_dtype()).norm(2)
+                self.norm_for_param_grads[param_id] = self._param_norm2(source.data, param, flat_offset=source_offset)
                 # Check the value the optimizer will read: an fp32 sum can pass here and become inf in an
                 # fp16 host gradient.
                 host_value = source.to(host_grad.dtype)
@@ -1508,11 +1516,16 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
     ############### Independent Partition Gradient ########################
     def _record_gradient_stream(self, tensor, stream):
         accelerator = get_accelerator()
-        if self._offload_gradient_safety_enabled and not accelerator.resolves_data_dependency():
+        if self._gradient_stream_safety_enabled() and not accelerator.resolves_data_dependency():
             tensor.record_stream(stream)
 
+    def _gradient_stream_safety_enabled(self):
+        # Hooks may produce gradients and fill the bucket on several streams. overlap_comm without offload
+        # orders the bucket reads with copy_streams instead, and ZenFlow orders its own reduction.
+        return self._offload_gradient_safety_enabled or not (self.overlap_comm or self.zenflow)
+
     def _record_bucket_producer(self, bucket):
-        if self._offload_gradient_safety_enabled and not get_accelerator().resolves_data_dependency():
+        if self._gradient_stream_safety_enabled() and not get_accelerator().resolves_data_dependency():
             stream = get_accelerator().current_stream()
             event = get_accelerator().Event()
             event.record(stream)
@@ -1524,6 +1537,10 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
             return
 
         grad_reduc = self.get_gradient_for_reduction(param)
+        if grad_reduc is None:
+            # The hook also fires when the backward delivered no gradient for a parameter in the graph, as when
+            # AutoEP stages an expert weight gradient for a later backward. There is nothing to reduce yet.
+            return
         comm_dtype = self.get_param_comm_dtype(param)
         bucket = self.ipg_buckets[comm_dtype]
         if bucket.elements + param.numel() > self.reduce_bucket_size:
@@ -1551,12 +1568,12 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
                 if self._offload_gradient_safety_enabled:
                     # Unlike contiguous(), clone guarantees independent storage.
                     grad_reduc.data = grad_reduc.detach().clone(memory_format=torch.contiguous_format)
-                # Oversized gradients bypass the contiguous buffer. Event tracking
-                # below covers them too; legacy copy_streams only covers buckets.
+                # Oversized gradients bypass the contiguous buffer. Producer tracking
+                # below covers them too.
                 self.extra_large_param_to_reduce[comm_dtype] = param
             else:
                 # keeping the gradients contiguous to prevent memory fragmentation, and avoid flattening
-                if self._offload_gradient_safety_enabled and bucket.index in bucket.reuse_events:
+                if self._gradient_stream_safety_enabled() and bucket.index in bucket.reuse_events:
                     # Every producer must wait, not only the first writer to this buffer.
                     get_accelerator().current_stream().wait_event(bucket.reuse_events[bucket.index])
                 new_grad_tensor = bucket.buffer[bucket.index].narrow(0, bucket.elements, param.numel())
@@ -1566,10 +1583,10 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
                 grad_reduc.data = new_grad_tensor.data.view_as(grad_reduc) if (
                     not self.zenflow or grad_reduc.dim() == 1) else new_grad_tensor.data.view_as(
                         grad_reduc.transpose(0, 1))
-                # Record the stream this copy ran on so average_tensor can wait on
-                # every producer of the bucket, not just the current stream (#8061).
-                if self.overlap_comm and not get_accelerator().resolves_data_dependency():
-                    bucket.copy_streams.add(get_accelerator().current_stream())
+            # Record the stream that produced this gradient so average_tensor can wait on
+            # every producer of the bucket, not just the current stream (#8061).
+            if self.overlap_comm and not get_accelerator().resolves_data_dependency():
+                bucket.copy_streams.add(get_accelerator().current_stream())
 
         self._record_bucket_producer(bucket)
         bucket.elements += param.numel()
@@ -1608,9 +1625,9 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
 
             dist.all_reduce(tensor_to_allreduce, group=self.dp_process_group)
 
-            if self.gradient_predivide_factor != dp_world_size:
-                tensor_to_allreduce.mul_(self.gradient_predivide_factor /
-                                         (dp_world_size / float(self.sequence_parallel_size)))
+            averaging_size = dp_world_size / float(self.sequence_parallel_size)
+            if self.gradient_predivide_factor != averaging_size:
+                tensor_to_allreduce.mul_(self.gradient_predivide_factor / averaging_size)
         else:
             tensor_to_allreduce.div_(dp_world_size / float(self.sequence_parallel_size))
             dist.all_reduce(tensor_to_allreduce, group=self.dp_process_group)
@@ -1697,7 +1714,7 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
     def average_tensor(self, tensor: torch.Tensor, communication_data_type: torch.dtype):
         # Imported here because importing Muon compiles its kernels, which slows down import deepspeed.
         from deepspeed.runtime.zero.muon.muon_optimizer import MuonWithAuxAdam
-        if self._offload_gradient_safety_enabled:
+        if self._gradient_stream_safety_enabled():
             stream = self.reduction_stream if self.overlap_comm else get_accelerator().current_stream()
             for event in self.ipg_buckets[communication_data_type].ready_events.values():
                 stream.wait_event(event)
@@ -1966,7 +1983,9 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
         start = source_offset
         accumulated_grad = accumulated_grad.view(-1).narrow(0, start, num_elements)
 
-        self.norm_for_param_grads[param_id] = accumulated_grad.data.to(get_norm_dtype()).norm(2)
+        self.norm_for_param_grads[param_id] = self._param_norm2(accumulated_grad.data,
+                                                                param,
+                                                                flat_offset=source_offset)
 
     def async_inplace_copy_grad_to_fp32_buffer_from_gpu(self, param):
         param_id = self.get_param_id(param)
@@ -2184,6 +2203,7 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
 
                 for param, grad, param_momentum in zip(batch, full_grad, full_momentum):
                     param_id = self.get_param_id(param)
+                    validate_muon_tp_replicated_param(param)
                     update = muon_update(grad,
                                          param_momentum,
                                          optimizer_group["momentum"],
@@ -2201,7 +2221,9 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
                         # Rescale so downstream unscale_and_clip_grads cancels it.
                         scaled_local_update = local_update * loss_scale if loss_scale != 1.0 else local_update
                         local_grad.narrow(0, dest_offset, num_elements).copy_(scaled_local_update.to(local_grad.dtype))
-                        self.norm_for_param_grads[param_id] = scaled_local_update.to(get_norm_dtype()).norm(2)
+                        self.norm_for_param_grads[param_id] = self._param_norm2(scaled_local_update,
+                                                                                param,
+                                                                                flat_offset=source_offset)
                         momentum_update = param_momentum.view(-1).narrow(0, source_offset, num_elements)
                         momentum.narrow(0, dest_offset, num_elements).copy_(momentum_update.to(momentum.dtype))
                         del local_update, scaled_local_update, momentum_update
@@ -2280,6 +2302,7 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
         self.grads_in_partition_offset += param.numel()
 
     def reduce_ipg_grads(self, comm_dtype=None):
+        stream = self.reduction_stream if self.overlap_comm else get_accelerator().current_stream()
         dtypes = sort_dtypes(self.ipg_buckets.keys())
         if comm_dtype is not None:
             dtypes = [comm_dtype]
@@ -2300,11 +2323,21 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
                     extra_large_grad_reduc.data = extra_large_grad_reduc_for_average.data.view_as(extra_large_grad_reduc) if (not self.zenflow or self.extra_large_param_to_reduce[comm_dtype].dim() == 1) \
                         else extra_large_grad_reduc_for_average.data.view_as(extra_large_grad_reduc.transpose(0, 1))
 
+                    # Oversized gradients bypass the contiguous IPG buffer, so the
+                    # reduction reads the parameter's own storage, which non-owner
+                    # ranks release right after the reduction is enqueued.
+                    if self.overlap_comm and not get_accelerator().resolves_data_dependency():
+                        extra_large_grad_reduc_for_average.record_stream(self.reduction_stream)
                     self.average_tensor(extra_large_grad_reduc_for_average, comm_dtype)
                     del self.extra_large_param_to_reduce[comm_dtype]
                 else:
                     self.average_tensor(bucket.buffer[bucket.index].narrow(0, 0, bucket.elements), comm_dtype)
             else:
+                # The fallback reads the gradients themselves, which a non-owner frees right after this flush.
+                for event in bucket.ready_events.values():
+                    stream.wait_event(event)
+                for grad in bucket.grads:
+                    self._record_gradient_stream(grad, stream)
                 if any(self._use_compact_grad_partition_buffer(group_idx) for group_idx, _, _ in bucket.params):
                     self._buffered_reduce_fallback_preserving_fp32(bucket.grads,
                                                                    bucket.params,
@@ -2312,16 +2345,6 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
                                                                    elements_per_buffer=bucket.elements)
                 else:
                     self.buffered_reduce_fallback(None, bucket.grads, comm_dtype, elements_per_buffer=bucket.elements)
-
-        if self.overlap_comm:
-            stream = self.reduction_stream
-        elif self.cpu_offload:
-            # TODO: copy_grad_stream is disabled because of race with reduce. This hurts perf and should be fixed.
-            #            get_accelerator().synchronize()
-            #            stream = self.copy_grad_stream
-            stream = get_accelerator().current_stream()
-        else:
-            stream = get_accelerator().current_stream()
 
         with get_accelerator().stream(stream):
             for comm_dtype in dtypes:
@@ -2350,7 +2373,7 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
                         if self.contiguous_gradients and self.is_param_in_current_partition[param_id]:
                             self.copy_grads_in_partition(param, group_idx)
                 # Empty and oversized reductions do not consume the contiguous buffer.
-                if (self._offload_gradient_safety_enabled and 0 < bucket.elements <= self.reduce_bucket_size
+                if (self._gradient_stream_safety_enabled() and 0 < bucket.elements <= self.reduce_bucket_size
                         and not get_accelerator().resolves_data_dependency()):
                     event = get_accelerator().Event()
                     event.record(stream)
@@ -2721,7 +2744,37 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
         if pg_utils.is_parallel(self.model_parallel_group):
             dist.all_reduce(tensor=tensor, op=op, group=self.model_parallel_group)
 
-    def get_grad_norm_direct(self, gradients, params, norm_type=2, process_group=None, expert_parallel_group=None):
+    def _zenflow_transposed_shape(self, param):
+        if self.zenflow and param.ndim > 1:
+            return tuple(reversed(param.shape))
+        return None
+
+    def _param_norm2(self, tensor, param, flat_offset=0):
+        norm_dtype = get_norm_dtype()
+        chunk_norms = []
+        for included, excluded in iter_tp_replicated_slices(tensor,
+                                                            param,
+                                                            self.model_parallel_rank,
+                                                            flat_offset=flat_offset,
+                                                            transposed_shape=self._zenflow_transposed_shape(param)):
+            for sub in included:
+                chunk_norms.append(sub.to(norm_dtype).norm(2))
+            sentinel = nonfinite_sentinel_for_slices(excluded, dtype=norm_dtype, device=tensor.device)
+            if sentinel is not None:
+                chunk_norms.append(sentinel.squeeze(0))
+        if not chunk_norms:
+            return torch.zeros((), dtype=norm_dtype, device=tensor.device)
+        if len(chunk_norms) == 1:
+            return chunk_norms[0]
+        return torch.linalg.vector_norm(torch.stack(chunk_norms), ord=2)
+
+    def get_grad_norm_direct(self,
+                             gradients,
+                             params,
+                             norm_type=2,
+                             process_group=None,
+                             expert_parallel_group=None,
+                             group_idx=None):
         """Clips gradient norm of an iterable of parameters.
 
         This is adapted from torch.nn.utils.clip_grad.clip_grad_norm_ and
@@ -2740,6 +2793,7 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
         norm_type = float(norm_type)
         if process_group is None:
             process_group = self.dp_process_group
+        partition_id = dist.get_rank(group=self.real_dp_process_group[group_idx]) if group_idx is not None else None
         all_norms = []
         if norm_type == inf:
             for g in gradients:
@@ -2760,9 +2814,34 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
                     continue
                 if expert_parallel_group is not None or is_model_parallel_parameter(
                         p) or self.model_parallel_rank == 0:
-                    all_norms.append(
-                        torch.linalg.vector_norm(g.data.to(get_norm_dtype()).detach(),
-                                                 ord=norm_type).to(get_accelerator().current_device_name()))
+                    flat_offset = 0
+                    if (expert_parallel_group is None and self.model_parallel_rank > 0
+                            and get_tp_replicated_flat_range(p) is not None):
+                        if group_idx is not None:
+                            flat_offset = int(self.grad_start_offset[group_idx][partition_id][self.get_param_id(p)])
+                        elif hasattr(self, "grad_start_offset"):
+                            resolved_group_idx = self._get_param_group_idx(p)
+                            resolved_partition_id = dist.get_rank(group=self.real_dp_process_group[resolved_group_idx])
+                            flat_offset = int(self.grad_start_offset[resolved_group_idx][resolved_partition_id][
+                                self.get_param_id(p)])
+                    if expert_parallel_group is not None:
+                        slice_iter = (([g.data.detach()], []), )
+                    else:
+                        slice_iter = iter_tp_replicated_slices(g.data.detach(),
+                                                               p,
+                                                               self.model_parallel_rank,
+                                                               flat_offset=flat_offset,
+                                                               transposed_shape=self._zenflow_transposed_shape(p))
+                    for norm_slices, excluded_slices in slice_iter:
+                        for sub in norm_slices:
+                            all_norms.append(
+                                torch.linalg.vector_norm(sub.to(get_norm_dtype()),
+                                                         ord=norm_type).to(get_accelerator().current_device_name()))
+                        sentinel = nonfinite_sentinel_for_slices(excluded_slices,
+                                                                 dtype=get_norm_dtype(),
+                                                                 device=get_accelerator().current_device_name())
+                        if sentinel is not None:
+                            all_norms.append(sentinel.squeeze(0))
             if len(all_norms) > 0:
                 # vector_norm above already gives each ||g||_norm_type, and the 1/norm_type
                 # root is taken below, so the exponent here has to be norm_type too.
@@ -2836,13 +2915,15 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
             grad_accum = self.all_grad_tensors[param_group_idx][i]
             if getattr(tensor, 'use_muon', False) and 'muon' in self.optimizer.__class__.__name__.lower():
                 assert tensor.ndim > 1, f"if use muon, then tensor dim > 1, got {tensor.size()}"
+                validate_muon_tp_replicated_param(tensor)
                 buffer = torch.narrow(staged_momentum, 0, buffer_idx, tensor.numel()).view(tensor.size())
                 ns_method = self.optimizer.param_groups[param_group_idx].get('ns_method', 'gram')
                 grad_accum = muon_update(grad_accum,
                                          buffer,
                                          self.optimizer.param_groups[param_group_idx]['momentum'],
                                          ns_method=ns_method,
-                                         is_expert_group=getattr(tensor, 'is_expert_group', False))
+                                         is_expert_group=getattr(tensor, 'is_expert_group', False),
+                                         num_heads=getattr(tensor, 'muon_num_heads', None))
             tensor = grad_accum
             buffer_idx += tensor.numel()
             param_id = self.get_param_id(tensor_list[i])
@@ -2945,6 +3026,7 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
             grad_accum = self.all_grad_tensors[param_group_idx][i]
             if getattr(tensor, 'use_muon', False) and 'muon' in self.optimizer.__class__.__name__.lower():
                 assert tensor.ndim > 1, f"if use muon, then tensor dim > 1, got {tensor.size()}"
+                validate_muon_tp_replicated_param(tensor)
                 buffer = torch.narrow(staged_momentum, 0, buffer_idx, tensor.numel()).view(tensor.size())
                 ns_method = self.optimizer.param_groups[param_group_idx].get('ns_method', 'gram')
                 grad_accum = muon_update(grad_accum,
@@ -3051,7 +3133,8 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
                 norm = self.get_grad_norm_direct(self.averaged_gradients[i],
                                                  self.params_in_partition[i],
                                                  process_group=partition_group,
-                                                 expert_parallel_group=expert_group)
+                                                 expert_parallel_group=expert_group,
+                                                 group_idx=i)
                 if self._muon_update_lacks_loss_scale(i):
                     # Leave the -1 an invalid norm is masked to as it is.
                     norm = torch.where(norm >= 0, norm * self.loss_scale, norm)
@@ -3281,7 +3364,7 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
         for i, (bit16_partitions, fp32_partition) in enumerate(
                 zip(self.parallel_partitioned_bit16_groups, self.single_partition_of_fp32_groups)):
             partition_id = dist.get_rank(group=self.real_dp_process_group[i])
-            bit16_partitions[partition_id].data.copy_(fp32_partition.data)
+            bit16_partitions[partition_id].copy_(fp32_partition)
 
         all_gather_dp_groups(groups_flat=self.bit16_groups_flat,
                              partitioned_param_groups=self.parallel_partitioned_bit16_groups,
@@ -3384,6 +3467,13 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
                                             dtype=self._gradient_reduction_buffer_dtype(),
                                             device=get_accelerator().current_device_name())
                         bucket.buffer.append(buf_1)
+
+                if self._gradient_stream_safety_enabled() and not get_accelerator().resolves_data_dependency():
+                    # The allocator may reuse a block that still has work queued on this stream: order first writes.
+                    allocated = get_accelerator().Event()
+                    allocated.record(get_accelerator().current_stream())
+                    for bucket in self.ipg_buckets.values():
+                        bucket.reuse_events = dict.fromkeys(range(len(bucket.buffer)), allocated)
 
             self.ready_for_gradients = True
 
@@ -3909,6 +3999,7 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
 
         if load_optimizer_states:
             self._link_all_hp_params()
+            self._relink_hp_params_optimizer_state()
 
     def _clear_hp_buffer_references(self):
         """
@@ -4001,7 +4092,7 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
             self._clear_lp_params_references()
             for group in self.bit16_groups:
                 for param in group:
-                    param.data = torch.empty(0, dtype=param.dtype, device=param.device)
+                    set_tensor_data(param, torch.empty(0, dtype=param.dtype, device=param.device))
             for group_partitions in self.parallel_partitioned_bit16_groups:
                 group_partitions.clear()
 
@@ -4038,6 +4129,12 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
 
         # Offload Optimizer States
         if needs_offload(OffloadStateTypeEnum.optim_states):
+            # The params' optimizer-state fragments are views of the device tensors and would keep them alive.
+            for group in self.bit16_groups:
+                for param in group:
+                    mapping = getattr(param, '_hp_mapping', None)
+                    if mapping is not None and mapping.optim_fragment is not None:
+                        mapping.optim_fragment.clear()
             offload_optimizer_states(self.optimizer, device, pin_memory=pin_memory, non_blocking=non_blocking)
             self.offloaded_states.add(OffloadStateTypeEnum.optim_states)
 
@@ -4063,6 +4160,11 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
         # unlike the torch pinned allocator, so hold them until after the
         # synchronize at the end of this method.
         pending_host_buffers = []
+        # Reloading these states replaces or rebuilds what the params' optimizer-state fragments point to.
+        relink_states = {
+            OffloadStateTypeEnum.hp_params, OffloadStateTypeEnum.lp_params, OffloadStateTypeEnum.optim_states
+        }
+        relink_optimizer_state = bool(relink_states & self.offloaded_states)
 
         # Reload FP32 Master Parameters (HP Params)
         if OffloadStateTypeEnum.hp_params in self.offloaded_states:
@@ -4113,6 +4215,9 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
         if OffloadStateTypeEnum.optim_states in self.offloaded_states:
             pending_host_buffers.append(reload_optimizer_states(self.optimizer, device, non_blocking=non_blocking))
             self.offloaded_states.remove(OffloadStateTypeEnum.optim_states)
+
+        if relink_optimizer_state:
+            self._relink_hp_params_optimizer_state()
 
         if non_blocking:
             get_accelerator().synchronize()
