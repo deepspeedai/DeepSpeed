@@ -21,6 +21,8 @@ GROUP_PADDINGS = 'group_paddings'
 PARAM_ALIGNMENT_PADDINGS = 'param_alignment_paddings'
 PARTITION_COUNT = 'partition_count'
 ZERO_STAGE = 'zero_stage'
+ZERO3_SUB_GROUP_PARAMS = 'zero3_sub_group_params'
+PARAM_GROUP_PARAM_NAMES = 'param_group_param_names'
 CLIP_GRAD = 'clip_grad'
 FP32_WEIGHT_KEY = "fp32"
 LOSS_SCALER = 'loss_scaler'
@@ -59,7 +61,7 @@ DS_VERSION = 'ds_version'
 UNIVERSAL_CHECKPOINT_INFO = 'universal_checkpoint_info'
 UNIVERSAL_CHECKPOINT_VERSION_KEY = 'universal_checkpoint_version'
 # Reserve version 0.1  for the hardcoded logic used in BLOOM-176B training
-UNIVERSAL_CHECKPOINT_VERSION_VALUE = 0.4
+UNIVERSAL_CHECKPOINT_VERSION_VALUE = 0.5
 # Attribute name used to store AutoTP universal-checkpoint metadata on torch Parameters.
 DS_AUTOTP_UC_META = "ds_autotp_universal_checkpoint_meta"
 AUTOTP_UNSUPPORTED_PARAMETER_PATTERNS = "autotp_unsupported_parameter_patterns"
@@ -113,6 +115,12 @@ AUTOEP_EXPERT_KEY_PREFIX = 'expert_key_prefix'
 AUTOEP_NUM_EXPERTS = 'num_experts'
 AUTOEP_NUM_LOCAL_EXPERTS = 'num_local_experts'
 AUTOEP_EP_SIZE = 'ep_size'
+AUTOEP_EXPERT_PLACEMENT = 'expert_placement'
+AUTOEP_AFFINE_MAPS = 'affine_maps'
+DS_AUTOEP_UC_META = 'ds_autoep_uc_meta'
+AUTOEP_PARAM_LOGICAL_SHAPE = 'logical_shape'
+AUTOEP_PARAM_EP_RANK = 'ep_rank'
+AUTOEP_PARAM_LOCAL_EXPERTS = 'local_experts'
 AUTOEP_ZERO12_REQUIRED_FIELDS = (
     AUTOEP_EXPERT_KEY_PREFIX,
     AUTOEP_NUM_EXPERTS,
@@ -123,6 +131,13 @@ AUTOEP_ZERO3_EXPERT_STATE_FORMAT_KEY = 'checkpoint_format'
 AUTOEP_ZERO3_PARTITIONED_EXPERT_STATE_FORMAT = 'zero3_partitioned'
 AUTOEP_ZERO3_EXPERT_STATE_FORMAT_VERSION_KEY = 'checkpoint_format_version'
 AUTOEP_ZERO3_EXPERT_STATE_FORMAT_VERSION = 1
+AUTOEP_PLACEMENT_VERSION_KEY = 'version'
+AUTOEP_PLACEMENT_VERSION = 1
+AUTOEP_PLACEMENT_NUM_EXPERTS = 'num_experts'
+AUTOEP_PLACEMENT_EP_SIZE = 'ep_size'
+AUTOEP_PLACEMENT_RANKS = 'ranks'
+AUTOEP_PLACEMENT_RANK = 'rank'
+AUTOEP_PLACEMENT_EXPERTS = 'experts'
 
 #########################################
 # Universal Checkpoint EP keys

@@ -247,13 +247,10 @@ class HPU_Accelerator(DeepSpeedAccelerator):
             return False
 
     def op_builder_dir(self):
-        try:
-            # is op_builder from deepspeed or a 3p version? this should only succeed if it's deepspeed
-            # if successful this also means we're doing a local install and not JIT compile path
-            from op_builder import __deepspeed__  # noqa: F401 # type: ignore
-            return "op_builder.hpu"
-        except ImportError:
+        # Use deepspeed.ops.op_builder at runtime to avoid split caches; setup.py uses top-level op_builder.
+        if __name__.startswith("deepspeed."):
             return "deepspeed.ops.op_builder.hpu"
+        return "op_builder.hpu"
 
     # dict that holds class name <--> class type mapping i.e.
     # 'AsyncIOBuilder': <class 'op_builder.async_io.AsyncIOBuilder'>
@@ -279,7 +276,7 @@ class HPU_Accelerator(DeepSpeedAccelerator):
                     for member_name in module.__dir__():
                         if member_name.endswith(
                                 'Builder'
-                        ) and member_name != "OpBuilder" and member_name != "CPUOpBuilder" and member_name != "TorchCPUOpBuilder":  # avoid abstract classes
+                        ) and member_name != "OpBuilder" and member_name != "CPUOpBuilder":  # avoid abstract classes
                             if not member_name in self.class_dict:
                                 self.class_dict[member_name] = getattr(module, member_name)
             # end initialize for create_op_builder()

@@ -8,14 +8,10 @@
 
 # top-level repo folders
 /.github/ @loadams
-/azure/ @loadams
-/benchmarks/ @guanhuawang @tjruwase
 /bin/ @loadams
 /csrc/ @tjruwase
 /deepspeed/ @loadams @tjruwase
-/docker/ @loadams @guanhuawang
 /docs/ @loadams @tjruwase
-/examples/ @jomayeri @tohtana
 /op_builder/ @loadams @tjruwase @jomayeri
 /release/ @loadams @jomayeri
 /requirements/ @loadams
@@ -27,7 +23,6 @@
 /deepspeed/checkpoint/ @tjruwase
 /deepspeed/comm/ @guanhuawang
 
-/deepspeed/elasticity/ @tjruwase
 /deepspeed/launcher/ @loadams
 /deepspeed/module_inject/ @hwchen2017 @loadams
 /deepspeed/moe/ @tohtana
@@ -48,7 +43,6 @@
 /deepspeed/runtime/activation_checkpointing/ @tjruwase
 /deepspeed/runtime/checkpoint_engine/ @tjruwase
 /deepspeed/runtime/comm/ @guanhuawang
-/deepspeed/runtime/compression/ @tjruwase
 /deepspeed/runtime/data_pipeline/ @tjruwase
 /deepspeed/runtime/domino/ @guanhuawang @hwchen2017
 /deepspeed/runtime/fp16/ @tjruwase @tohtana

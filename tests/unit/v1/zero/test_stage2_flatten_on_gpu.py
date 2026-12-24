@@ -3,8 +3,8 @@
 
 # DeepSpeed Team
 """
-Test that ZeRO Stage 1 and 2 use the GPU flatten path when VRAM is sufficient.
-Parametrized over zero_stage (1, 2) and dtype (fp32, fp16, bf16).
+Test that ZeRO stages 1, 2 and 3 flatten their parameters on the accelerator when it has room for the flat buffer,
+and through host memory otherwise.
 """
 
 import glob
@@ -18,6 +18,7 @@ from deepspeed.accelerator import get_accelerator
 from deepspeed.checkpoint.constants import (BASE_OPTIMIZER_STATE, BASE_OPTIMIZER_STATE_STEP, GROUP_PADDINGS,
                                             SINGLE_PARTITION_OF_FP32_GROUPS)
 from deepspeed.checkpoint.constants import OPTIMIZER_STATE_DICT, PARAM_ALIGNMENT_PADDINGS
+from deepspeed.runtime.zero.utils import defragment
 from deepspeed.utils import safe_get_full_grad, safe_set_full_grad, set_log_level_from_string
 from deepspeed.utils.zero_to_fp32 import get_fp32_state_dict_from_zero_checkpoint
 from unit.common import DistributedTest
@@ -166,15 +167,15 @@ class TestStage12ParamAlignment(DistributedTest):
         engine.save_checkpoint(checkpoint_dir, tag="padded-layout")
         expected = {name: param.detach().clone() for name, param in engine.module.named_parameters()}
 
-        for load_kwargs in ({"load_module_only": True}, {"load_optimizer_states": False}):
-            loaded = _init_alignment_engine(zero_stage, parameter_alignment=False)
-            loaded.load_checkpoint(checkpoint_dir, tag="padded-layout", **load_kwargs)
-            for name, param in loaded.module.named_parameters():
-                assert torch.equal(param, expected[name])
+        module_only = _init_alignment_engine(zero_stage, parameter_alignment=False)
+        module_only.load_checkpoint(checkpoint_dir, tag="padded-layout", load_module_only=True)
+        for name, param in module_only.module.named_parameters():
+            assert torch.equal(param, expected[name])
 
-        loaded = _init_alignment_engine(zero_stage, parameter_alignment=False)
-        with pytest.raises(RuntimeError, match="parameter-alignment layout"):
-            loaded.load_checkpoint(checkpoint_dir, tag="padded-layout")
+        for load_kwargs in ({"load_optimizer_states": False}, {}):
+            loaded = _init_alignment_engine(zero_stage, parameter_alignment=False)
+            with pytest.raises(RuntimeError, match="parameter-alignment layout"):
+                loaded.load_checkpoint(checkpoint_dir, tag="padded-layout", **load_kwargs)
 
     @pytest.mark.parametrize("load_parameter_alignment", [False, True], ids=["unpadded", "aligned"])
     def test_legacy_unpadded_checkpoint_migrates_across_layouts(self, tmpdir, zero_stage, load_parameter_alignment):
@@ -474,3 +475,154 @@ class TestStage2FlattenOnGPU(DistributedTest):
             loss = engine(batch[0], batch[1])
             engine.backward(loss)
             engine.step()
+
+
+def _uneven_tensors(device):
+    # Uneven sizes and distinct values, so an element copied to the wrong offset shows up.
+    sizes = (5, 1, 17, 64)
+    return [torch.arange(numel, dtype=torch.float32, device=device) + 1000 * i for i, numel in enumerate(sizes)]
+
+
+@pytest.mark.parametrize("room_on_device", [True, False], ids=["device", "host"])
+class TestDefragment(DistributedTest):
+    """defragment flattens ZeRO-3's parameter partitions, on the accelerator when it has room for the buffer."""
+
+    # A process of its own: a child that --forked forks from a pytest process that has initialized CUDA cannot use it.
+    world_size = 1
+
+    def test_concatenates_the_tensors_into_a_buffer_they_view(self, monkeypatch, room_on_device):
+        if not room_on_device:
+            monkeypatch.setattr(get_accelerator(), "available_memory", lambda *args, **kwargs: 0)
+        device = get_accelerator().current_device_name()
+        tensors = _uneven_tensors(device)
+        expected = torch.cat([tensor.clone() for tensor in tensors])
+
+        flat = defragment(tensors)
+
+        assert flat.device == torch.device(device)
+        assert torch.equal(flat, expected)
+        # ZeRO-3 keeps training through the tensors, so they must now be views of the buffer.
+        flat.neg_()
+        assert torch.equal(torch.cat(tensors), -expected)
+
+    def test_holds_a_second_copy_on_the_device_only_when_it_fits(self, monkeypatch, room_on_device):
+        accelerator = get_accelerator()
+        if accelerator.device_name() == "cpu":
+            pytest.skip("On a CPU accelerator the device is the host")
+        if not room_on_device:
+            monkeypatch.setattr(accelerator, "available_memory", lambda *args, **kwargs: 0)
+        tensors = [torch.ones(numel, device=accelerator.current_device_name()) for numel in (1 << 20, 3 << 20)]
+        tensor_bytes = sum(tensor.numel() * tensor.element_size() for tensor in tensors)
+        accelerator.synchronize()
+        accelerator.reset_peak_memory_stats()
+        before = accelerator.memory_allocated()
+
+        defragment(tensors)
+
+        extra = accelerator.max_memory_allocated() - before
+        # Flattening on the device holds the tensors and the buffer at once. The host path frees the tensors before
+        # the buffer comes back, which is what lets it run when the device has no room for a second copy.
+        if room_on_device:
+            assert extra >= tensor_bytes
+        else:
+            assert extra < tensor_bytes
+
+
+class TestDefragmentAllocationFailure(DistributedTest):
+    """defragment falls back to the host when the accelerator cannot allocate the buffer after all."""
+
+    world_size = 1
+
+    def _fail_first_allocation(self, monkeypatch, message):
+        # Some accelerators report the device's total memory less this process's own allocations, so
+        # available_memory() can promise room the device does not have. The buffer is the first tensor defragment
+        # allocates; fail that one allocation the way the allocator does, and let every later one through.
+        monkeypatch.setattr(get_accelerator(), "available_memory", lambda *args, **kwargs: 1 << 62)
+        allocate = torch.empty
+        failed = []
+
+        def empty(*args, **kwargs):
+            if not failed:
+                failed.append(args)
+                raise RuntimeError(message)
+            return allocate(*args, **kwargs)
+
+        monkeypatch.setattr(torch, "empty", empty)
+        return failed
+
+    def test_flattens_through_the_host_when_the_device_buffer_runs_out_of_memory(self, monkeypatch):
+        device = get_accelerator().current_device_name()
+        tensors = _uneven_tensors(device)
+        expected = torch.cat([tensor.clone() for tensor in tensors])
+        failed = self._fail_first_allocation(monkeypatch, "Tried to allocate 1.00 GiB: out of memory")
+
+        flat = defragment(tensors)
+
+        assert failed
+        assert flat.device == torch.device(device)
+        assert torch.equal(flat, expected)
+        flat.neg_()
+        assert torch.equal(torch.cat(tensors), -expected)
+
+    def test_raises_an_allocation_error_other_than_out_of_memory(self, monkeypatch):
+        tensors = _uneven_tensors(get_accelerator().current_device_name())
+        self._fail_first_allocation(monkeypatch, "device-side assert triggered")
+
+        with pytest.raises(RuntimeError, match="device-side assert"):
+            defragment(tensors)
+
+
+@pytest.mark.parametrize("dtype", ["fp32", "fp16", "bf16"], ids=["fp32", "fp16", "bf16"])
+@pytest.mark.parametrize("offload_optimizer", [False, True], ids=["no-offload", "optimizer-offload"])
+class TestStage3FlattenOnAccelerator(DistributedTest):
+    """ZeRO-3 trains the same whether its parameter partitions were flattened on the accelerator or through the
+    host."""
+
+    world_size = 2
+
+    def test_training_matches_the_host_flatten(self, monkeypatch, dtype, offload_optimizer):
+        if not get_accelerator().is_available():
+            pytest.skip("Accelerator not available")
+        config_dict = {
+            "train_micro_batch_size_per_gpu": 2,
+            "gradient_accumulation_steps": 1,
+            "zero_optimization": {
+                "stage": 3
+            },
+        }
+        if offload_optimizer:
+            config_dict["zero_optimization"]["offload_optimizer"] = {"device": "cpu", "pin_memory": False}
+            config_dict["zero_allow_untested_optimizer"] = True
+            config_dict["zero_force_ds_cpu_optimizer"] = False
+        _apply_dtype_to_config(config_dict, dtype)
+        hidden_dim = 64
+
+        def build():
+            torch.manual_seed(0)
+            model = SimpleModel(hidden_dim=hidden_dim, nlayers=2)
+            optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
+            engine, _, _, _ = deepspeed.initialize(config=config_dict,
+                                                   model=model,
+                                                   optimizer=optimizer,
+                                                   model_parameters=model.parameters())
+            return engine
+
+        flattened_on_device = build()
+        monkeypatch.setattr(get_accelerator(), "available_memory", lambda *args, **kwargs: 0)
+        flattened_through_host = build()
+        monkeypatch.undo()
+
+        data_loader = random_dataloader(model=flattened_on_device,
+                                        total_samples=8,
+                                        hidden_dim=hidden_dim,
+                                        device=flattened_on_device.device,
+                                        dtype=_DTYPE_MAP[dtype])
+        for batch in data_loader:
+            for engine in (flattened_on_device, flattened_through_host):
+                loss = engine(batch[0], batch[1])
+                engine.backward(loss)
+                engine.step()
+
+        for ours, reference in zip(flattened_on_device.module.parameters(),
+                                   flattened_through_host.module.parameters()):
+            assert torch.equal(ours.ds_tensor, reference.ds_tensor)

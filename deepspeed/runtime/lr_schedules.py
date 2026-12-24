@@ -905,6 +905,8 @@ class WarmupCosineLR(object):
         # Initialize lrs in optimizer groups
         if last_batch_iteration == -1:
             self._last_lr = update_lr(self.optimizer.param_groups, self.get_lr())
+        else:
+            self._last_lr = [group['lr'] for group in self.optimizer.param_groups]
 
     def get_lr_ratio(self):
         if self.last_batch_iteration < 0:
@@ -956,3 +958,4 @@ class WarmupCosineLR(object):
 
     def load_state_dict(self, sd):
         self.last_batch_iteration = sd['last_batch_iteration']
+        self._last_lr = self.get_lr() if self.last_batch_iteration >= 0 else [0.0 for _ in self.org_lrs]

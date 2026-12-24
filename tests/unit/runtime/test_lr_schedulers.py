@@ -11,6 +11,7 @@ import deepspeed
 import pytest
 from unit.common import DistributedTest
 from unit.simple_model import SimpleModel, random_dataloader
+from deepspeed.accelerator import get_accelerator
 from deepspeed.runtime.lr_schedules import LR_RANGE_TEST, LR_RANGE_TEST_MIN_LR, LR_RANGE_TEST_STEP_RATE, LR_RANGE_TEST_STEP_SIZE, LR_RANGE_TEST_STAIRCASE
 from deepspeed.runtime.lr_schedules import WARMUP_LR, WARMUP_MIN_LR, WARMUP_MAX_LR, WARMUP_NUM_STEPS, WARMUP_TYPE, WARMUP_LOG_RATE, WARMUP_LINEAR_RATE
 from deepspeed.runtime.lr_schedules import ONE_CYCLE, CYCLE_MIN_LR, CYCLE_MAX_LR, CYCLE_FIRST_STEP_SIZE, DECAY_LR_RATE, DECAY_STEP_SIZE
@@ -258,6 +259,57 @@ class TestSchedulerOptimizerParity(DistributedTest):
             model.backward(loss)
             model.step()
             assert lr_scheduler.get_lr() == model.get_lr()
+
+
+@pytest.mark.parametrize("zero_stage", [2, 3])
+class TestTorchSchedulerFromConfig(DistributedTest):
+    """A torch.optim.lr_scheduler class named in the config schedules the learning rate of the optimizer the engine
+    steps, as it does on a plain torch optimizer. With bf16 or ZeRO, that optimizer is a DeepSpeed wrapper."""
+    world_size = 1
+
+    def test(self, zero_stage):
+        config_dict = {
+            "train_batch_size": 2,
+            "optimizer": {
+                "type": "Adam",
+                "params": {
+                    "lr": 0.1
+                },
+            },
+            "scheduler": {
+                "type": "StepLR",
+                "params": {
+                    "step_size": 2,
+                    "gamma": 0.5
+                }
+            },
+            "zero_optimization": {
+                "stage": zero_stage
+            },
+        }
+        dtype = torch.float
+        if get_accelerator().is_bf16_supported():
+            config_dict["bf16"] = {"enabled": True}
+            dtype = torch.bfloat16
+        hidden_dim = 10
+
+        model = SimpleModel(hidden_dim, empty_grad=False)
+        model, _, _, _ = deepspeed.initialize(config=config_dict, model=model, model_parameters=model.parameters())
+        reference_optimizer = torch.optim.SGD([torch.nn.Parameter(torch.zeros(1))], lr=0.1)
+        reference = torch.optim.lr_scheduler.StepLR(reference_optimizer, step_size=2, gamma=0.5)
+        data_loader = random_dataloader(model=model,
+                                        total_samples=10,
+                                        hidden_dim=hidden_dim,
+                                        device=model.device,
+                                        dtype=dtype)
+        for batch in data_loader:
+            loss = model(batch[0], batch[1])
+            model.backward(loss)
+            model.step()
+            reference_optimizer.step()
+            reference.step()
+            expected_lr = reference.get_last_lr()[0]
+            assert model.get_lr() == [expected_lr] * len(model.get_lr())
 
 
 @pytest.mark.parametrize("min_lr, step_rate, step_size, staircase",
@@ -1008,3 +1060,85 @@ def test_get_last_lr_returns_tensor_snapshot(scheduler_cls, kwargs):
     parameter.sum().backward()
     optimizer.step()
     torch.testing.assert_close(parameter, torch.ones(1) - current)
+
+
+def test_warmup_cosine_lr_initializes_last_lr_on_resume():
+    param = torch.nn.Parameter(torch.zeros(2))
+    opt = torch.optim.SGD([param], lr=0.1)
+    sched = WarmupCosineLR(opt, total_num_steps=10, warmup_num_steps=4, last_batch_iteration=2)
+    assert sched.get_last_lr() == [0.1]
+
+
+def test_warmup_cosine_lr_load_state_dict_restores_lr():
+    p1 = torch.nn.Parameter(torch.zeros(2))
+    opt1 = torch.optim.SGD([p1], lr=0.1)
+    sched1 = WarmupCosineLR(opt1, total_num_steps=10, warmup_num_steps=4)
+    for _ in range(5):
+        sched1.step()
+    sd = sched1.state_dict()
+
+    p2 = torch.nn.Parameter(torch.zeros(2))
+    opt2 = torch.optim.SGD([p2], lr=0.1)
+    sched2 = WarmupCosineLR(opt2, total_num_steps=10, warmup_num_steps=4)
+    sched2.load_state_dict(sd)
+    assert sched2.get_last_lr() == sched1.get_last_lr()
+
+
+def test_warmup_cosine_lr_load_state_dict_preserves_optimizer_lr():
+    p1 = torch.nn.Parameter(torch.zeros(2))
+    opt1 = torch.optim.SGD([p1], lr=0.1)
+    sched1 = WarmupCosineLR(opt1, total_num_steps=10, warmup_num_steps=4)
+    for _ in range(5):
+        sched1.step()
+    sd = sched1.state_dict()
+
+    # Simulate optimizer state already restored with a custom/updated LR before scheduler load_state_dict
+    p2 = torch.nn.Parameter(torch.zeros(2))
+    opt2 = torch.optim.SGD([p2], lr=0.1)
+    sched2 = WarmupCosineLR(opt2, total_num_steps=10, warmup_num_steps=4)
+    opt2.param_groups[0]['lr'] = 0.042
+    sched2.load_state_dict(sd)
+    assert opt2.param_groups[0]['lr'] == 0.042
+    assert sched2.get_last_lr() == sched1.get_last_lr()
+
+
+def test_warmup_cosine_lr_load_state_dict_resets_unstarted_lr():
+    p = torch.nn.Parameter(torch.zeros(2))
+    opt = torch.optim.SGD([p], lr=0.1)
+    sched = WarmupCosineLR(opt, total_num_steps=10, warmup_num_steps=4)
+    unstarted_sd = sched.state_dict()
+
+    for _ in range(2):
+        sched.step()
+    assert sched.get_last_lr() != [0.0]
+
+    sched.load_state_dict(unstarted_sd)
+    assert sched.get_last_lr() == [0.0]
+
+
+def test_warmup_cosine_lr_optimizer_and_scheduler_checkpoint_roundtrip():
+    p1 = torch.nn.Parameter(torch.zeros(2))
+    opt1 = torch.optim.SGD([p1], lr=0.1)
+    sched1 = WarmupCosineLR(opt1, total_num_steps=10, warmup_num_steps=4)
+    for _ in range(5):
+        sched1.step()
+    opt_sd = opt1.state_dict()
+    sched_sd = sched1.state_dict()
+    restored_expected_lr = list(sched1.get_last_lr())
+
+    # Advance uninterrupted reference one more step
+    sched1.step()
+    next_expected_lr = list(sched1.get_last_lr())
+
+    # Restore optimizer first, then scheduler (matching DeepSpeed checkpoint load order)
+    p2 = torch.nn.Parameter(torch.zeros(2))
+    opt2 = torch.optim.SGD([p2], lr=0.1)
+    sched2 = WarmupCosineLR(opt2, total_num_steps=10, warmup_num_steps=4)
+    opt2.load_state_dict(opt_sd)
+    sched2.load_state_dict(sched_sd)
+    assert sched2.get_last_lr() == restored_expected_lr
+    assert [group['lr'] for group in opt2.param_groups] == restored_expected_lr
+
+    sched2.step()
+    assert sched2.get_last_lr() == next_expected_lr
+    assert [group['lr'] for group in opt2.param_groups] == next_expected_lr

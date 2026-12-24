@@ -7,13 +7,17 @@ import os
 import time
 import importlib
 
-try:
-    # is op_builder from deepspeed or a 3p version? this should only succeed if it's deepspeed
-    # if successful this also means we're doing a local install and not JIT compile path
-    from op_builder import __deepspeed__  # noqa: F401 # type: ignore
-    from op_builder.builder import OpBuilder
-except ImportError:
-    from deepspeed.ops.op_builder.builder import OpBuilder
+from ..builder import OpBuilder
+
+
+def cpp_standard():
+    import torch
+    torch_major, torch_minor = map(int, torch.__version__.split('.')[0:2])
+    # PyTorch headers require C++17 on 2.x and C++20 from 2.12 on; a later -std flag overrides
+    # the one torch adds.
+    if (torch_major, torch_minor) >= (2, 12):
+        return '-std=c++20'
+    return '-std=c++17'
 
 
 class SYCLOpBuilder(OpBuilder):
@@ -32,10 +36,7 @@ class SYCLOpBuilder(OpBuilder):
         return sycl_ext
 
     def version_dependent_macros(self):
-        try:
-            from op_builder.builder import TORCH_MAJOR, TORCH_MINOR
-        except ImportError:
-            from deepspeed.ops.op_builder.builder import TORCH_MAJOR, TORCH_MINOR
+        from ..builder import TORCH_MAJOR, TORCH_MINOR
         # Fix from apex that might be relevant for us as well, related to https://github.com/NVIDIA/apex/issues/456
         version_ge_1_1 = []
         if (TORCH_MAJOR > 1) or (TORCH_MAJOR == 1 and TORCH_MINOR > 0):
@@ -75,7 +76,7 @@ class SYCLOpBuilder(OpBuilder):
             '-g',
             '-gdwarf-4',
             '-O3',
-            '-std=c++17',
+            cpp_standard(),
             '-fPIC',
             '-DMKL_ILP64',
             '-fno-strict-aliasing',

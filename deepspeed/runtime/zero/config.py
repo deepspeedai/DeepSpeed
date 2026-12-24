@@ -4,13 +4,14 @@
 # DeepSpeed Team
 
 import sys
-from typing import Optional, Dict, Any
+from typing import Optional
 from enum import Enum
 from pydantic import Field, model_validator
 from deepspeed.runtime.config_utils import get_scalar_param, pp_int, DeepSpeedConfigModel
 from deepspeed.utils import logger
 from .offload_config import DeepSpeedZeroOffloadParamConfig, DeepSpeedZeroOffloadOptimizerConfig, OffloadDeviceEnum
 from deepspeed.runtime.zenflow.zenflow_config import ZenFlowConfig
+from deepspeed.runtime.reflow.reflow_config import ReflowConfig
 from .leaf_module_config import DeepSpeedZeroLeafModuleConfig
 
 # ZeRO optimization. By default, this optimization is not enabled.
@@ -36,7 +37,7 @@ ZeRO optimization should be enabled as:
     "cpu_offload": [true|false] (deprecated),
     "cpu_offload_param" : [true|false] (deprecated),
     "cpu_offload_use_pin_memory": [true|false] (deprecated),
-    "sub_group_size" : 1000000000000,
+    "sub_group_size" : 1000000000,
     "offload_param": {...},
     "offload_optimizer": {...},
     "ignore_unused_parameters": [true|false],
@@ -48,7 +49,6 @@ ZeRO optimization should be enabled as:
     "zero_quantized_gradients": [true|false],
     "memory_efficient_linear": [true|false],
     "override_module_apply": [true|false],
-    "zeropp_loco_param": {...},
     "log_trace_cache_warnings" : [true|false],
     "enable_sanity_checks": [true|false],
     }
@@ -148,12 +148,22 @@ class DeepSpeedZeroConfig(DeepSpeedConfigModel):
     and callers do not use ``get_global_grad_norm()``.
     """
 
-    load_from_fp32_weights: bool = True
+    retain_gpu_grad_partition_until_step: bool = False
     """
-    Boolean indicating whether to initialize fp32 master weights from fp32
-    copies in checkpoint (no precision loss) or from model's fp16 copies (with
-    precision loss). This can be used to initialize optimizer state even when
-    checkpoint is missing optimizer state.
+    With ZeRO-2 CPU optimizer offload and fp32 gradient accumulation on a 16-bit model, the fp32
+    gradient partition is freed from GPU memory after each request boundary and restored from the host
+    gradient for the next backward. This is the default and keeps GPU memory use between requests low.
+    Set to ``true`` to keep the partition in GPU memory until ``step()``: GPU memory use between
+    requests rises by one fp32 partition per rank, and the per-request host copy and restore are avoided.
+    Has no effect on configurations that do not use the compact gradient partition.
+    """
+
+    load_from_fp32_weights: bool = Field(True, json_schema_extra={"deprecated": True})
+    """
+    Deprecated and ignored by ``DeepSpeedEngine.load_checkpoint``. Full ZeRO
+    checkpoint loads always restore saved fp32 master weights. Module-only loads
+    rebuild ZeRO-1/2 fp32 master weights from the loaded model weights, while
+    ZeRO-3 still reads fp32 weights.
     """
 
     elastic_checkpoint: bool = False
@@ -179,6 +189,14 @@ class DeepSpeedZeroConfig(DeepSpeedConfigModel):
 
     zenflow: Optional[ZenFlowConfig] = None
     """Enable ZenFlow"""
+
+    reflow: Optional[ReflowConfig] = None
+    """
+    Enable Reflow, the asynchronous CPU-offload optimizer for ZeRO stage 3: the CPU optimizer runs
+    per gradient bucket during backward and commits its state in the background, overlapping GPU
+    compute instead of running as a phase after backward. Requires optimizer offload to CPU.
+    Expects a dictionary containing values for :any:`ReflowConfig`.
+    """
 
     sub_group_size: int = Field(pp_int(1e9), ge=0)
     """
@@ -343,16 +361,6 @@ class DeepSpeedZeroConfig(DeepSpeedConfigModel):
     Boolean indicating whether to use quantized zero gradients
     for efficient all_2_all_reduce comm
     """
-    zeropp_loco_param: Optional[Dict[str, Any]] = None
-    """
-    This dictionary contains parameters for using LoCo-Zero++, with two key parameters:
-    - `err_beta`: A coefficient for the moving average of quantization errors before and after gradient computation.
-    It ranges between 0 and 1, with a default value of 0.8.
-    - `reset_T`: The number of steps after which the moving-average error buffer is cleared. The default value is 1024.
-    These parameters can be adjusted based on performance needs. Example configuration in ds config:
-    "zeropp_loco_param": { "err_beta": 0.8, "reset_T": 1024 }.
-    See LoCo paper for more details: (https://arxiv.org/abs/2407.04480).
-    """
 
     memory_efficient_linear: bool = True
     """
@@ -416,4 +424,25 @@ class DeepSpeedZeroConfig(DeepSpeedConfigModel):
             logger.warning(
                 "ZeRO-3 elastic checkpointing is deprecated and no longer supported. Use Universal Checkpointing instead."
             )
+        return self
+
+    @model_validator(mode="after")
+    def reflow_compat_check(self):
+        # Reflow is its own ZeRO-3 optimizer path; reject what it cannot wrap here, so the user gets a
+        # clear config error instead of a downstream failure at optimizer build time.
+        if self.reflow is None:
+            return self
+        if self.stage != ZeroStageEnum.weights:
+            raise ValueError(f"Reflow requires ZeRO stage 3, got stage {int(self.stage)}.")
+        offload_config = self.offload_optimizer
+        if offload_config is None or offload_config.device not in (OffloadDeviceEnum.cpu, OffloadDeviceEnum.nvme):
+            # Reflow runs the optimizer on CPU. device='cpu' keeps its state in CPU memory; device='nvme'
+            # additionally swaps that state per subgroup around the CPU step.
+            raise ValueError("Reflow requires optimizer offload with device 'cpu' or 'nvme'.")
+        if offload_config.ratio != 1.0:
+            raise ValueError("Reflow does not support partial optimizer offload; offload_optimizer.ratio must be 1.0.")
+        if self.zenflow is not None:
+            raise ValueError("Reflow is not compatible with ZenFlow; enable only one of them.")
+        if offload_config.super_offload:
+            raise ValueError("Reflow is not compatible with super_offload; enable only one of them.")
         return self

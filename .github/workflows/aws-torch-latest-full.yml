@@ -28,6 +28,7 @@ on:
           - '2.8.0-cu126'
           - '2.9.1-cu126'
           - '2.10.0-cu126'
+          - '2.10.0-cu130'
           - '2.11.0-cu126'
       # Used only when a manual workflow_dispatch explicitly selects
       # transformers_source=pypi. Scheduled nightlies and default manual runs
@@ -94,10 +95,13 @@ jobs:
       !cancelled() &&
       (github.event_name == 'workflow_dispatch' || needs.check-changes.outputs.has_changes == 'true')
     runs-on: [self-hosted, gpu-ci, gpu-l40s, l40s-4gpu, aws]
-    timeout-minutes: 180
+    # The full unit suite took about 3h54m of pytest on 4x H200, before environment setup,
+    # and this job runs that suite on L40S. 360 minutes is the longest a GitHub job can run.
+    timeout-minutes: 360
 
     container:
-      image: nvidia/cuda:12.6.3-devel-ubuntu22.04
+      # The toolkit that builds the DeepSpeed ops must match the CUDA of the torch preset.
+      image: ${{ endsWith(github.event.inputs.torch_preset || '', '-cu130') && 'nvidia/cuda:13.0.3-devel-ubuntu22.04' || 'nvidia/cuda:12.6.3-devel-ubuntu22.04' }}
       # Mount /mnt/aio for async I/O tests (O_DIRECT requires native filesystem, not overlayfs)
       options: --gpus all --shm-size "32G" -v /mnt/aio:/mnt/aio
 
@@ -117,6 +121,12 @@ jobs:
           apt-get update && apt-get install -y git git-lfs libaio-dev pdsh python3 python3-pip
           git lfs install
           ln -sf /usr/bin/python3 /usr/bin/python
+
+      - name: Install Python
+        run: |
+          pip3 install uv==0.12.7
+          uv venv --python 3.12.12 --seed /opt/python312
+          echo "/opt/python312/bin" >> "$GITHUB_PATH"
 
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -191,6 +201,14 @@ jobs:
               torch_test_version='2.10'
               cuda_test_version='12.6'
               pytorch_index_url='https://download.pytorch.org/whl/cu126'
+              ;;
+            '2.10.0-cu130')
+              torch_install_version='2.10.0'
+              torchvision_install_version='0.25.0'
+              torchaudio_install_version='2.10.0'
+              torch_test_version='2.10'
+              cuda_test_version='13.0'
+              pytorch_index_url='https://download.pytorch.org/whl/cu130'
               ;;
             '2.11.0-cu126')
               torch_install_version='2.11.0'
@@ -307,6 +325,24 @@ jobs:
           python -c "import torch; print(f'CUDA available: {torch.cuda.is_available()}')"
           python -c "import torch; print(f'CUDA devices: {torch.cuda.device_count()}')"
           python -c "import torch; print(f'BF16 support: {torch.cuda.is_bf16_supported()}')"
+          python - <<'PY'
+          import comet_ml
+          import mup
+          import pytest
+          import qtorch
+          import torchvision
+          import transformers
+
+          pytest_version = tuple(int(part) for part in pytest.__version__.split(".")[:2])
+          if pytest_version >= (8, 4):
+              raise SystemExit(f"pytest {pytest.__version__} must be < 8.4.0")
+          print(
+              f"pytest={pytest.__version__} torchvision={torchvision.__version__} "
+              f"transformers={transformers.__version__} mup={mup.__name__} "
+              f"qtorch={qtorch.__name__} comet_ml={comet_ml.__version__}"
+          )
+          PY
+          pip check
           echo ""
           echo "=== CUTLASS ==="
           echo "CUTLASS_PATH: $CUTLASS_PATH"
@@ -339,7 +375,7 @@ jobs:
           # Initialize CUDA before install so setup.py can detect NCCL version
           python -c "import torch; torch.cuda.init(); print(f'NCCL version: {torch.cuda.nccl.version()}')"
           # Use --no-build-isolation so setup.py can access pre-installed PyTorch
-          pip install --no-build-isolation .[dev,1bit,autotuning,deepcompile]
+          pip install --no-build-isolation .[dev,autotuning,deepcompile]
           ds_report
 
       - name: Reinstall selected Transformers
@@ -398,7 +434,7 @@ jobs:
           # - launcher user_args: pdsh requires SSH server
           # - zenflow: Stage 3 tests have pre-existing bugs + CUDA/fork issues
           rm -rf /mnt/aio/pytest
-          pytest --instafail --timeout 600 --forked -n 8 --basetemp=/mnt/aio/pytest unit/ \
+          pytest --instafail --timeout 600 -n "$GPU_COUNT" --basetemp=/mnt/aio/pytest unit/ \
             --ignore=unit/runtime/zero/test_nvme_checkpointing.py \
             --ignore=unit/v1/nvme/test_gds.py \
             --ignore=unit/launcher/test_user_args.py \

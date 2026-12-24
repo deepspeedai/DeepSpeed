@@ -62,6 +62,15 @@ class SUPA_Accelerator(DeepSpeedAccelerator):
     def random(self):
         return torch.random
 
+    def register_host_memory(self, address, num_bytes):
+        result = int(torch.supa.supart().supaHostRegister(address, num_bytes, 0))
+        torch.supa.check_error(result)
+        return True
+
+    def unregister_host_memory(self, address):
+        result = int(torch.supa.supart().supaHostUnregister(address))
+        torch.supa.check_error(result)
+
     def set_rng_state(self, new_state, device_index=None):
         if device_index is None:
             return torch.supa.set_rng_state(new_state)
@@ -219,12 +228,10 @@ class SUPA_Accelerator(DeepSpeedAccelerator):
         return device_str.startswith('supa:')
 
     def op_builder_dir(self):
-        try:
-            # Local install: op_builder is a top-level package
-            from op_builder import __deepspeed__  # noqa: F401 # type: ignore
-            return "op_builder.supa"
-        except ImportError:
+        # Use deepspeed.ops.op_builder at runtime to avoid split caches; setup.py uses top-level op_builder.
+        if __name__.startswith("deepspeed."):
             return "deepspeed.ops.op_builder.supa"
+        return "op_builder.supa"
 
     # dict that holds class name <--> class type mapping i.e.
     # 'FusedAdamBuilder': <class 'op_builder.supa.fused_adam.FusedAdamBuilder'>
@@ -245,7 +252,7 @@ class SUPA_Accelerator(DeepSpeedAccelerator):
             module = importlib.import_module("{}.{}".format(op_builder_dir, module_name))
             for member_name in module.__dir__():
                 if (member_name.endswith('Builder')
-                        and member_name not in ('OpBuilder', 'CUDAOpBuilder', 'TorchCPUOpBuilder', 'SUPAOpBuilder')):
+                        and member_name not in ('OpBuilder', 'CUDAOpBuilder', 'SUPAOpBuilder')):
                     if member_name not in self.class_dict:
                         self.class_dict[member_name] = getattr(module, member_name)
 
