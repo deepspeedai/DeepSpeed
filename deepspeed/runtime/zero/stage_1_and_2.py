@@ -2019,7 +2019,6 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
         if src_tensor.dtype != self.master_weights_and_grads_dtype:
             src_tensor = src_tensor.to(self.master_weights_and_grads_dtype)
 
-        self._wait_for_offload_copies_on_stream()
         dest_tensor.copy_(src_tensor, non_blocking=True)
         self._record_gradient_stream(grad_accum, get_accelerator().current_stream())
         self._record_offload_copy()

@@ -562,14 +562,14 @@ def test_cpu_offload_orders_successive_writes_across_streams(monkeypatch):
     original_copy = torch.Tensor.copy_
 
     def copy_after_wait(destination, source, **kwargs):
-        assert event in second.waited
+        assert second.waited == [event]
         return original_copy(destination, source, **kwargs)
 
     monkeypatch.setattr(zero, "get_accelerator", lambda: fake_accelerator(second))
     monkeypatch.setattr(torch.Tensor, "copy_", copy_after_wait)
     param.grad = torch.full_like(param, 3)
     opt.update_offload_overflow_tracker_for_param_grad(param)
-    assert event in second.waited
+    assert second.waited == [event]
     opt.async_inplace_copy_grad_to_fp32_buffer_from_gpu(param)
     assert torch.equal(master.grad, torch.full_like(master, 3))
     assert opt._pending_offload_events[first] is event
