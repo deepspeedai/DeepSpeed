@@ -246,6 +246,15 @@ class TestB2Transfer(DistributedTest):
             execute_transfers(requests, endpoints, torch.float32)
 
 
+def _two_row_halves_to_one_target():
+    """Row halves on locations 0 (process 0) and 1 (process 1) into one whole copy on process 1.
+
+    Location 0's 8 elements cross from process 0 to process 1; location 1's 8 are a local copy on process 1.
+    """
+    plan = plan_transfer(replicated_map((4, 4), 1), contiguous_split_map((4, 4), [2, 2], 0))
+    return plan, TransferEndpoints(source={0: 0, 1: 1}, target={0: 1}), StagingBudget(1 << 20)
+
+
 class TestB2Schedule(DistributedTest):
     world_size = 2
 
@@ -314,6 +323,107 @@ class TestB2Schedule(DistributedTest):
         for side in (registered[1].sends, registered[1].receives):
             assert all(r.direct for r in side.values() for r in r)
         assert registered[1].send_arena_elements == {} and registered[1].receive_arena_elements == {}
+
+    def test_schedule_reports_the_window_copies_each_process_makes(self):
+        plan, endpoints, budget = _two_row_halves_to_one_target()
+        pulled = schedule_transfers([plan], endpoints, budget, 4, window_locations=[({0}, set())])
+        # Process 1 pulls location 0's 8 elements through the window, so no message is left.
+        assert pulled[1].window_reads == {0: 8} and pulled[1].window_writes == {} and pulled[1].window_copy_chunks == 1
+        assert pulled[0].window_reads == {} and pulled[0].window_writes == {} and pulled[0].window_copy_chunks == 0
+        assert pulled[0].sends == {} and pulled[1].receives == {}
+        assert (pulled[1].local_copy_chunks, pulled[1].local_copy_elements) == (1, 8)
+        pushed = schedule_transfers([plan], endpoints, budget, 4, window_locations=[(set(), {0})])
+        assert pushed[0].window_writes == {1: 8} and pushed[1].window_reads == {}
+
+    def test_schedule_lists_contiguous_window_copies_in_the_order_the_process_reaches_its_peers(self):
+        # Process 1 pushes 1, 2 and 3 of a parameter's 6 rows to processes 0, 2 and 3. Rotated by its rank, it starts
+        # at the second of its peers, so that the copiers do not all write to one peer at a time.
+        whole = replicated_map((6, 8), 1)
+        rows = plan_transfer(contiguous_split_map((6, 8), [1, 2, 3], 0), whole)
+        columns = plan_transfer(contiguous_split_map((6, 8), [2, 2, 4], 1), whole)
+        endpoints = TransferEndpoints(source={0: 1}, target={0: 0, 1: 2, 2: 3})
+        pushed = [(set(), {0, 1, 2})]
+        budget = StagingBudget(1 << 20)
+        copier = schedule_transfers([rows], endpoints, budget, 4, window_locations=pushed)[1]
+        assert list(copier.window_contiguous.items()) == [((1, 2), 16), ((1, 3), 24), ((1, 0), 8)]
+        # Column blocks are strided in the source, so they count as window copies only.
+        both = schedule_transfers([rows, columns], endpoints, budget, 4, window_locations=2 * pushed)[1]
+        assert both.window_contiguous == copier.window_contiguous
+        assert both.window_writes == {0: 8 + 12, 2: 16 + 12, 3: 24 + 24}
+        # So do column blocks that are contiguous in the source and strided in the target.
+        joined = plan_transfer(whole, contiguous_split_map((6, 8), [4, 4], 1))
+        join = schedule_transfers([joined],
+                                  TransferEndpoints({
+                                      0: 1,
+                                      1: 1
+                                  }, {0: 0}),
+                                  budget,
+                                  4,
+                                  window_locations=[(set(), {0})])[1]
+        assert join.window_writes == {0: 48} and join.window_contiguous == {}
+        # A process that makes no window copy lists none.
+        others = schedule_transfers([rows], endpoints, budget, 4, window_locations=pushed)
+        assert all(others[process].window_contiguous == {} for process in (0, 2, 3))
+        # Processes 1 and 2 swap two rows for one. Process 2 reads its two from process 1's window and writes the one
+        # into it, so it lists that peer in both directions.
+        swapped = contiguous_split_map((3, 8), [2, 1], 0)
+        endpoints = TransferEndpoints(source={0: 1, 1: 2}, target={0: 2, 1: 1})
+        plan = plan_transfer(swapped, swapped)
+        swap = schedule_transfers([plan], endpoints, budget, 4, window_locations=[({0}, {1})])
+        assert swap[2].window_contiguous == {(1, 2): 16, (2, 1): 8} and swap[1].window_contiguous == {}
+
+    def test_the_window_direction_decides_who_copies_when_both_sides_are_in_a_window(self):
+        plan, endpoints, budget = _two_row_halves_to_one_target()
+        both = [({0}, {0})]
+        assert schedule_transfers([plan], endpoints, budget, 4, window_locations=both)[1].window_reads == {0: 8}
+        pushed = schedule_transfers([plan], endpoints, budget, 4, window_locations=both, window_direction='push')
+        assert pushed[0].window_writes == {1: 8} and pushed[1].window_reads == {}
+
+    def test_a_window_location_on_the_target_process_stays_a_local_copy(self):
+        plan, endpoints, budget = _two_row_halves_to_one_target()
+        local = schedule_transfers([plan], endpoints, budget, 4, window_locations=[({1}, set())])
+        assert all(schedule.window_copy_chunks == 0 for schedule in local.values())
+        assert [r.elements for r in local[0].sends[1]] == [8] and local[1].local_copy_chunks == 1
+
+    def test_schedule_reports_what_a_process_puts_to_another_host(self):
+        # Location 0's 8 elements lie in one run on both sides, so process 0 puts them, whatever the staging chunk.
+        plan, endpoints, _ = _two_row_halves_to_one_target()
+        window = dict(window_locations=[({0, 1}, {0})], window_hosts=(0, 1), window_puts=True)
+        for staged_bytes in (1 << 20, 8):
+            schedules = schedule_transfers([plan], endpoints, StagingBudget(staged_bytes), 4, **window)
+            assert schedules[0].window_puts == {1: 8} and schedules[0].window_put_runs == 1
+            assert schedules[0].window_packs == schedules[1].window_unpacks == 0
+            assert schedules[1].window_puts == {} and schedules[1].window_put_runs == 0
+            # A put is neither a message nor a copy that a process makes in place.
+            assert schedules[0].sends == {} and schedules[0].window_writes == {}
+            assert all(schedule.window_copy_chunks == 0 for schedule in schedules.values())
+
+    def test_schedule_reports_packed_operations_as_one_put_with_their_copies(self):
+        # Two parameters, each a column half that process 0 cannot put as it lies: 2 packs there, one put of all 16
+        # elements, and 2 unpacks on process 1.
+        plan = plan_transfer(replicated_map((4, 4), 1), contiguous_split_map((4, 4), [2, 2], 1))
+        endpoints = TransferEndpoints(source={0: 0, 1: 1}, target={0: 1})
+        window = dict(window_locations=[({0, 1}, {0})] * 2, window_hosts=(0, 1), window_puts=True)
+        packed = schedule_transfers([plan, plan],
+                                    endpoints,
+                                    StagingBudget(1 << 20),
+                                    4,
+                                    window_pack_bytes=512,
+                                    **window)
+        assert packed[0].window_puts == {1: 16} and packed[0].window_put_runs == 1
+        assert (packed[0].window_packs, packed[0].window_unpacks) == (2, 0)
+        assert (packed[1].window_packs, packed[1].window_unpacks) == (0, 2)
+        assert packed[0].sends == {}
+        # Without a reserve they stay messages.
+        staged = schedule_transfers([plan, plan], endpoints, StagingBudget(1 << 20), 4, **window)
+        assert staged[0].window_puts == {} and staged[0].window_packs == 0 and staged[0].sends[1][0].elements == 16
+
+    def test_an_unknown_window_direction_is_refused(self):
+        plan, endpoints, budget = _two_row_halves_to_one_target()
+        with pytest.raises(AffineTransferExecutionError, match="window direction must be 'pull' or 'push'"):
+            schedule_transfers([plan], endpoints, budget, 4, window_locations=[({0}, set())], window_direction='up')
+        with pytest.raises(AffineTransferExecutionError, match='one pair of location sets per plan'):
+            schedule_transfers([plan], endpoints, budget, 4, window_locations=[])
 
 
 def _refill(requests, offset):
@@ -693,7 +803,12 @@ class TestWindowTransfer(DistributedTest):
         endpoints, request, source, target, windowed = _window_batch(window, placement, dtype)
         budget = StagingBudget()
         prepared = prepare_transfers([request], endpoints, dtype, budget, copier=copier, window=window)
-        schedule = schedule_transfers([request.plan], endpoints, budget, 2, rank, [windowed])[rank]
+        schedule = schedule_transfers([request.plan],
+                                      endpoints,
+                                      budget,
+                                      2,
+                                      rank, [windowed],
+                                      window_direction=window.direction)[rank]
 
         full = _full(16, 16, dtype)
         # Each run must see the sources as rewritten in place since prepare or the previous run, unchecked runs
@@ -712,6 +827,9 @@ class TestWindowTransfer(DistributedTest):
 
         assert schedule.rounds == stats.rounds
         assert sum(r.elements for rounds in schedule.sends.values() for r in rounds) * 2 == stats.sent_bytes
+        # The schedule names the copies this process makes through the window, as the run counts them.
+        windowed_elements = sum(schedule.window_reads.values()) + sum(schedule.window_writes.values())
+        assert windowed_elements * 2 == stats.mapped_bytes
         # Processes 0 and 1 hold the source rows; a target block is local only where its process holds them,
         # which is 1/world_size of the matrix in total.
         remote = full.numel() * (world_size - 1) // world_size * full.element_size()
@@ -986,6 +1104,19 @@ class TestWindowAcrossHosts(DistributedTest):
         with mock.patch.object(TransferWindow, 'AUTO_PUT_BYTES', 4 * 16 * 2):
             assert execute_transfers([packed], shifted, dtype, budget, window=window) == stats[1]
             assert execute_transfers([strided], endpoints, dtype, budget, window=window) == stats[0]
+            # The schedule names what this process puts and copies through the window, as the run counts it.
+            for request, bound, ran in ((strided, endpoints, stats[0]), (packed, shifted, stats[1])):
+                schedule = schedule_transfers([request.plan],
+                                              bound,
+                                              budget,
+                                              2,
+                                              rank, [(set(bound.source), set(bound.target))],
+                                              window_direction=window.direction,
+                                              window_hosts=window.hosts,
+                                              window_puts=window.puts,
+                                              window_pack_bytes=window.pack_bytes)[rank]
+                through_window = (schedule.window_reads, schedule.window_writes, schedule.window_puts)
+                assert sum(sum(peers.values()) for peers in through_window) * 2 == ran.mapped_bytes
         _assert_matches(row_targets, rows, values)
         _assert_matches(strided.target_buffers, target, values)
         packs = puts == 'pack'
