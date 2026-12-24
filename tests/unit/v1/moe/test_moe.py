@@ -526,6 +526,37 @@ def test_top1gating_preserves_tensor_parallel_capacity():
     assert dispatch_mask.shape[-1] == 6
 
 
+def test_top1gating_used_token_aux_loss_and_grad():
+    torch.manual_seed(0)
+    valid_logits = torch.randn(8, 4, requires_grad=True)
+    pad_logits = torch.randn(8, 4)
+    full_logits = torch.cat([valid_logits.detach(), pad_logits], dim=0).requires_grad_(True)
+    used_token = torch.cat([torch.ones(8, dtype=torch.long), torch.zeros(8, dtype=torch.long)])
+
+    l_aux_ref = top1gating(valid_logits, capacity_factor=1.0, min_capacity=0, use_rts=False)[0]
+    (grad_ref, ) = torch.autograd.grad(l_aux_ref, valid_logits)
+
+    l_aux_masked = top1gating(full_logits, capacity_factor=1.0, min_capacity=0, used_token=used_token,
+                              use_rts=False)[0]
+    (grad_masked, ) = torch.autograd.grad(l_aux_masked, full_logits)
+
+    assert torch.allclose(l_aux_masked, l_aux_ref, atol=1e-6)
+    assert torch.allclose(grad_masked[:8], grad_ref, atol=1e-6)
+    assert torch.equal(grad_masked[8:], torch.zeros_like(grad_masked[8:]))
+
+    # All-padded batch should yield a finite zero auxiliary loss and zero gradients.
+    all_pad_logits = torch.randn(4, 4, requires_grad=True)
+    all_pad_mask = torch.zeros(4, dtype=torch.long)
+    l_aux_zero = top1gating(all_pad_logits,
+                            capacity_factor=1.0,
+                            min_capacity=0,
+                            used_token=all_pad_mask,
+                            use_rts=False)[0]
+    (grad_zero, ) = torch.autograd.grad(l_aux_zero, all_pad_logits)
+    assert l_aux_zero.item() == 0.0
+    assert torch.equal(grad_zero, torch.zeros_like(all_pad_logits))
+
+
 @pytest.mark.parametrize("gate_fn, gate_kwargs", [(top1gating, dict(use_rts=False)),
                                                   (top2gating, dict(top2_2nd_expert_sampling=False))])
 def test_traced_gating_capacity_follows_token_count(gate_fn, gate_kwargs):
