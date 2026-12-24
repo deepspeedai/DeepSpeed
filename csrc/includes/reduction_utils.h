@@ -727,10 +727,12 @@ DS_D_INLINE void _block(cg::thread_block& tb,
             _warp<T, Ops..., total_warps>(warp_arg, data);
 #endif
 
+            if (warp_arg.thread_rank() < running_warps) {
 #pragma unroll
-            for (int i = 0; i < elems; i++) {
-                mem_access::store_shared<bytes>(reduce_buffer + elems * warp_arg.thread_rank() + i,
-                                                data + i);
+                for (int i = 0; i < elems; i++) {
+                    mem_access::store_shared<bytes>(
+                        reduce_buffer + elems * warp_arg.thread_rank() + i, data + i);
+                }
             }
         }
 
