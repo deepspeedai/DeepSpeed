@@ -542,7 +542,7 @@ class PartitionedParameterCoordinator:
 
         free_data = not z3_leaf_module(submodule) or not self.fast_sharding_for_leaf_module
         if not free_data:
-            # wait for the computation to finish and launch as early as possible.
+            compute_stream = None if get_accelerator().is_synchronized_device() else get_accelerator().current_stream()
             empty_buffer = torch.empty(1, device=torch.device(get_accelerator().current_device_name()))
 
         module_params = set(iter_params(submodule, recurse=z3_leaf_module(submodule)))
@@ -557,9 +557,11 @@ class PartitionedParameterCoordinator:
             param.ds_active_sub_modules.discard(submodule.ds_id)
             if param.ds_id in params_to_release and not param.is_external_param:
                 self.__release_param(param, free_data)
-            if not free_data:
-                if param.ds_id in params_to_release and not param.is_external_param:
-                    # empty buffer ensures that all computations are complete
+                if not free_data:
+                    # Fast leaf sharding bypasses free_param. The fetch stream must not reuse
+                    # the storage while kernels on the compute stream still read it.
+                    if compute_stream is not None:
+                        param.data.record_stream(compute_stream)
                     param.data = empty_buffer
 
     @instrument_w_nvtx
