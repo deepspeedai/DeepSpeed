@@ -704,8 +704,7 @@ class DeepSpeedEngine(Module):
         self.tput_timer = ThroughputTimer(self._config.timers_config,
                                           batch_size=self.train_batch_size(),
                                           steps_per_output=self.steps_per_print(),
-                                          monitor_memory=False,
-                                          sync_current_stream=reflow_engine.reflow_enabled(self))
+                                          monitor_memory=False)
 
         log_dist(f"DeepSpeed Flops Profiler Enabled: {self.flops_profiler_enabled()}", ranks=[0])
 
@@ -3241,9 +3240,6 @@ class DeepSpeedEngine(Module):
         if self.module.training and self.random_ltd_enabled():
             self.random_ltd_scheduler.update_seq(self.global_steps)
 
-        if self.training_dataloader is None:
-            self.tput_timer.start()
-
         self._start_timers(self.engine_timers.forward_timers)
 
         if self.zero_optimization_partition_weights():
@@ -3988,7 +3984,7 @@ class DeepSpeedEngine(Module):
         if self.zenflow:
             self._zenflow_step(lr_kwargs)
 
-        self.tput_timer.stop(global_step=self.is_gradient_accumulation_boundary(), report_speed=report_progress)
+        self.tput_timer.step(global_step=self.is_gradient_accumulation_boundary(), report_speed=report_progress)
 
         self._stop_timers(self.engine_timers.step_timers)
 

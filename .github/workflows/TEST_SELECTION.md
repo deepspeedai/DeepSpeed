@@ -29,8 +29,8 @@ workflows from one config — see [Adding a workflow](#add-a-new-workflow).
   the exact candidate SHA inside a no-secret Modal Sandbox. If the fixed
   `L40S:2` Sandbox cannot start within its acquisition window, the controller
   tries a fixed, ordered pool of AWS `g7.12xlarge` Spot locations. The backend
-  runs only for opted-in merge queue entries, the nightly scheduled full run,
-  and manual runs — a plain PR event never spends GPU quota.
+  runs only for merge queue entries without the `skip-gpu-test` label, the nightly
+  scheduled full run, and manual runs — a plain PR event never spends GPU quota.
 - A manual `infrastructure_smoke` dispatch skips selection and pytest entirely.
   It starts one short OCI `L40S:2` Sandbox check and three independent regional
   AWS jobs in parallel. Each AWS job directly selects one region, launches a
@@ -45,8 +45,8 @@ workflows from one config — see [Adding a workflow](#add-a-new-workflow).
   python ci/tests_fetcher.py --base origin/master            # what would CI run?
   python ci/tests_fetcher.py --base origin/master --explain  # ...and why?
   ```
-- Force full test selection with `[test all]` (or `[no filter]`). Queue GPU
-  execution also requires the exact `needs-gpu-test` label.
+- Force full test selection with `[test all]` (or `[no filter]`). The exact
+  `skip-gpu-test` label still skips queue GPU execution.
 
 
 ## Why
@@ -199,9 +199,9 @@ Required check.
 - **`all`** → an eligible `deploy` runs the whole scope (`tests/unit/v1`).
 
 Independent of `mode`, `deploy` is skipped on `pull_request_target` runs and on
-merge-group runs whose entry PR lacks the exact `needs-gpu-test` label. The
+merge-group runs whose entry PR has the exact `skip-gpu-test` label. The
 `collect-tests` summary still previews the selected scope. The backend executes
-for opted-in `merge_group` entries (the merged tree, gating the merge),
+for all other `merge_group` entries (the merged tree, gating the merge),
 `schedule`, and `workflow_dispatch`. On `merge_group` the candidate is the
 merge-group commit in the base repository, diffed against the queue's base SHA,
 so the selection covers exactly what the entry would introduce. There is
@@ -357,8 +357,8 @@ deepspeed/shared.py impacts:
 ### Escape hatches
 
 - **Force full test selection:** include `[test all]` (or `[no filter]`)
-  anywhere in a commit message on the branch. Queue GPU execution still needs
-  the exact `needs-gpu-test` label.
+  anywhere in a commit message on the branch. The exact `skip-gpu-test` label
+  still skips queue GPU execution.
 - **Touch an infra file:** changing a non-documentation file that matches a run-all
   glob runs everything.
 - **Found a missed test?** It's likely a runtime/dynamic dependency the static
@@ -549,8 +549,8 @@ aren't committed (the fetcher diffs *committed* history, `merge-base..HEAD`).
 
 **A relevant test wasn't selected.**
 Likely a runtime/dynamic dependency. Confirm with `--explain`, then add a
-`DYNAMIC_EDGES` entry. As a stop-gap, use `[test all]`; the entry still needs
-the exact `needs-gpu-test` label to execute that selection on the merge queue.
+`DYNAMIC_EDGES` entry. As a stop-gap, use `[test all]` and make sure the PR does
+not have the `skip-gpu-test` label, which skips that selection on the merge queue.
 
 **Everything runs even for a tiny change.**
 You touched a run-all glob (CI/build/shared fixture/core runtime), or a hub module
