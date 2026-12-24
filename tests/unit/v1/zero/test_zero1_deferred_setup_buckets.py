@@ -90,6 +90,11 @@ class TestPipeZero1BucketSetup(DistributedTest):
 
     def test_single_bucket_allocated_at_reduce(self):
         config, dtype = _zero_config(overlap_comm=False, gas=2, pipeline=True)
+        if dtype == torch.float16:
+            config["data_types"] = {"grad_accum_dtype": "fp32"}
+            expected_buf_dtype = torch.float32
+        else:
+            expected_buf_dtype = dtype
         torch.manual_seed(42)
         model = PipelineModule(layers=[nn.Linear(8, 8), nn.Linear(8, 8)], num_stages=2, loss_fn=nn.MSELoss())
         engine, _, _, _ = deepspeed.initialize(config=config, model=model, model_parameters=model.parameters())
@@ -124,6 +129,6 @@ class TestPipeZero1BucketSetup(DistributedTest):
         ready, buf_lens, buf_dtypes = epilogue_snapshots[0]
         assert ready is True
         assert buf_lens == [1]
-        assert all(buf_dtype == engine.optimizer._gradient_reduction_buffer_dtype() for buf_dtype in buf_dtypes)
+        assert all(buf_dtype == expected_buf_dtype for buf_dtype in buf_dtypes)
         assert engine.optimizer.ready_for_gradients is False
         assert all(len(b.buffer) == 0 for b in engine.optimizer.ipg_buckets.values())
