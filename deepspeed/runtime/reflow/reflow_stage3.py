@@ -861,7 +861,7 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
                     norm_input = norm_staging[:grad_numel]
                     norm_input.copy_(grad_buffer.view(-1))
                     grad_buffer = norm_input
-                self.norm_for_param_grads[param_id] = self._constant_buffered_norm2(grad_buffer)
+                self.norm_for_param_grads[param_id] = self._param_partition_norm2(param, grad_buffer)
 
             if not is_sync_device:
                 if param.grad is not None:
@@ -1108,7 +1108,8 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
                 # A local gradient setter can leave a norm from an earlier micro-step.
                 self._wait_for_accum_gradient(param_id)
                 grad_for_norm = grad_buffer.to(get_accelerator().current_device_name(), non_blocking=True)
-                self.norm_for_param_grads[param_id] = self._constant_buffered_norm2(grad_for_norm)
+                self.norm_for_param_grads[param_id] = self._param_partition_norm2(self.param_dict[param_id],
+                                                                                  grad_for_norm)
             self._pending_grad_ready = True
             if not self._swappable_optimizer_subgroup(sub_group_id):
                 # Checkpointed gradients with a final norm have no backward or norm computation left
@@ -1904,7 +1905,8 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
 
     def _write_gradient_partition(self, param_id, gradient, rounded):
         # Compute the norm from the rounded values that Ready and Persist will actually read.
-        norm = self._constant_buffered_norm2(rounded.to(get_accelerator().current_device_name()))
+        rounded_device = rounded.to(get_accelerator().current_device_name())
+        norm = self._param_partition_norm2(self.param_dict[param_id], rounded_device)
         gradient[:rounded.numel()].copy_(rounded)
         if rounded.numel() < gradient.numel():
             gradient[rounded.numel():].zero_()

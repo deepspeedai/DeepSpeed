@@ -25,9 +25,11 @@ from deepspeed.runtime.fp16.loss_scaler import CreateLossScaler
 from deepspeed.module_inject.auto_ep_folding import apply_folding_correction_to_grad_buffer
 from deepspeed.runtime.torch_autocast import get_all_comm_dtypes, sort_dtypes
 from deepspeed.runtime.comm.coalesced_collectives import reduce_scatter_coalesced, all_to_all_quant_reduce
-from deepspeed.runtime.utils import (combine_grad_norm_groups, count_used_parameters_in_backward, has_inf_or_nan, inf,
-                                     is_invalid_grad_norm, is_model_parallel_parameter, is_optimized_parameter,
-                                     mask_nan_or_inf_with_val_inplace)
+from deepspeed.runtime.utils import (combine_grad_norm_groups, count_used_parameters_in_backward,
+                                     get_tp_replicated_flat_range, has_inf_or_nan, inf, is_invalid_grad_norm,
+                                     is_model_parallel_parameter, is_optimized_parameter, iter_tp_replicated_slices,
+                                     mask_nan_or_inf_with_val_inplace, nonfinite_sentinel_for_slices,
+                                     validate_muon_tp_replicated_param)
 from deepspeed.runtime.zero.partition_parameters import *
 from deepspeed.runtime.zero.weight_quantizer import get_weight_quantizer
 from deepspeed.runtime.zero.config import ZeroStageEnum
@@ -1574,7 +1576,7 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
     def _offload_grad_partition_at_boundary(self, param, grad_buffer, offload_fp32_gradients, offload_fp32_offsets):
         # Boundary-only: record grad norm and copy/swap into optimizer FP32 or NVMe buffers.
         i, dest_offset, _ = self.grad_position[self.get_param_id(param)]
-        self.norm_for_param_grads[self.get_param_id(param)] = self._constant_buffered_norm2(grad_buffer)
+        self.norm_for_param_grads[self.get_param_id(param)] = self._param_partition_norm2(param, grad_buffer)
         self._offload_copied_param_ids.add(param.ds_id)
 
         if self._swappable_optimizer_subgroup(i):
@@ -1682,10 +1684,14 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
         """
         # As in partition_grads: a param whose partition on this rank is only padding has no gradient here.
         if param.partition_numel() * self._get_param_partition_rank(param) >= param.ds_numel:
+            if self.offload_optimizer:
+                self.norm_for_param_grads[self.get_param_id(param)] = torch.zeros((),
+                                                                                  dtype=get_norm_dtype(),
+                                                                                  device=value.device)
             return
         if self.offload_optimizer:
             self._offload_grad_set_param_ids.add(param.ds_id)
-            self.norm_for_param_grads[self.get_param_id(param)] = self._constant_buffered_norm2(value)
+            self.norm_for_param_grads[self.get_param_id(param)] = self._param_partition_norm2(param, value)
         else:
             self._offload_boundary_param_ids.add(param.ds_id)
 
@@ -1948,6 +1954,9 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
         grads = [grad for _, _, grad in group_items]
         if not params:
             return
+        for param in params:
+            if getattr(param, "use_muon", False):
+                validate_muon_tp_replicated_param(param)
 
         momentum_buffer = []
         if self._swappable_optimizer_subgroup(i) and not self.save_muon_momentum_buffer_in_memory:
@@ -2210,11 +2219,49 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
                 norm += part.data.to(get_norm_dtype()).norm(2)**2.0
         return norm**0.5
 
+    def _zenflow_transposed_shape(self, param):
+        if self.zenflow and len(param.ds_shape) > 1:
+            return tuple(param.ds_shape)
+        return None
+
+    def _valid_param_grad_partition(self, param, grad_partition):
+        flat_offset = param.partition_numel() * self._get_param_partition_rank(param)
+        valid_numel = min(grad_partition.numel(), max(0, param.ds_numel - flat_offset))
+        if valid_numel <= 0:
+            return None, flat_offset
+        if valid_numel < grad_partition.numel():
+            return grad_partition.reshape(-1).narrow(0, 0, valid_numel), flat_offset
+        return grad_partition, flat_offset
+
+    def _param_partition_norm2(self, param, grad_partition, counts_every_rank=None):
+        valid_grad, flat_offset = self._valid_param_grad_partition(param, grad_partition)
+        if valid_grad is None:
+            return torch.zeros((), dtype=get_norm_dtype(), device=grad_partition.device)
+        if counts_every_rank is None:
+            counts_every_rank = self._grad_norm_counts_every_rank([param], self._get_param_partition_group(param))
+        if counts_every_rank or get_tp_replicated_flat_range(param) is None or self.model_parallel_rank == 0:
+            return self._constant_buffered_norm2(valid_grad)
+        norm_dtype = get_norm_dtype()
+        chunk_norms = []
+        for included, excluded in iter_tp_replicated_slices(valid_grad,
+                                                            param,
+                                                            self.model_parallel_rank,
+                                                            flat_offset=flat_offset,
+                                                            transposed_shape=self._zenflow_transposed_shape(param)):
+            for sub in included:
+                chunk_norms.append(self._constant_buffered_norm2(sub))
+            sentinel = nonfinite_sentinel_for_slices(excluded, dtype=norm_dtype, device=grad_partition.device)
+            if sentinel is not None:
+                chunk_norms.append(sentinel.squeeze(0))
+        if not chunk_norms:
+            return torch.zeros((), dtype=norm_dtype, device=grad_partition.device)
+        if len(chunk_norms) == 1:
+            return chunk_norms[0]
+        return torch.linalg.vector_norm(torch.stack(chunk_norms), ord=2)
+
     def set_norm_for_param_grad_in_gpu(self, param):
         param_id = self.get_param_id(param)
-        #self.norm_for_param_grads[param_id] = param.grad.data.double().norm(2)
-        #Using a more memory efficient version
-        self.norm_for_param_grads[param_id] = self._constant_buffered_norm2(param.grad)
+        self.norm_for_param_grads[param_id] = self._param_partition_norm2(param, param.grad)
 
     def _local_grad_norm_squared(self, params, counts_every_rank):
         total = 0.0
@@ -2696,8 +2743,18 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
         process_group = self._get_param_partition_group(params[0])
         norm_type = float(norm_type)
         if norm_type == inf:
-            total_norm = max(g.data.abs().max() for g in gradients)
-            total_norm_cuda = get_accelerator().FloatTensor([float(total_norm)])
+            device = get_accelerator().current_device_name()
+            local_maxes = []
+            for g, p in zip(gradients, params):
+                valid_grad, _ = self._valid_param_grad_partition(p, g)
+                if valid_grad is not None:
+                    local_maxes.append(valid_grad.data.abs().max().to(device=device, dtype=torch.float32))
+            if local_maxes:
+                local_max = torch.stack(local_maxes).max()
+                total_norm_cuda = torch.where(torch.isnan(local_max), torch.full_like(local_max, float('inf')),
+                                              local_max).reshape(1)
+            else:
+                total_norm_cuda = torch.zeros((1, ), dtype=torch.float32, device=device)
             dist.all_reduce(total_norm_cuda, op=dist.ReduceOp.MAX, group=process_group)
 
             # Take max across all GPUs.
@@ -2711,8 +2768,27 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
             grad_norms = []
             for g, p in zip(gradients, params):
                 if counts_every_rank or is_model_parallel_parameter(p) or (self.model_parallel_rank == 0):
-                    grad_norms.append(
-                        g.to(get_accelerator().device_name(), non_blocking=True).to(get_norm_dtype()).norm(norm_type))
+                    valid_grad, flat_offset = self._valid_param_grad_partition(p, g)
+                    if valid_grad is None:
+                        continue
+                    if counts_every_rank:
+                        slice_iter = (([valid_grad], []), )
+                    else:
+                        slice_iter = iter_tp_replicated_slices(valid_grad,
+                                                               p,
+                                                               self.model_parallel_rank,
+                                                               flat_offset=flat_offset,
+                                                               transposed_shape=self._zenflow_transposed_shape(p))
+                    for included, excluded in slice_iter:
+                        for sub in included:
+                            grad_norms.append(
+                                sub.to(get_accelerator().device_name(),
+                                       non_blocking=True).to(get_norm_dtype()).norm(norm_type))
+                        sentinel = nonfinite_sentinel_for_slices(excluded,
+                                                                 dtype=get_norm_dtype(),
+                                                                 device=get_accelerator().device_name())
+                        if sentinel is not None:
+                            grad_norms.append(sentinel.squeeze(0))
 
             # Sum across all model parallel GPUs.
             if len(grad_norms) == 0:
@@ -2913,6 +2989,7 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
             optimizer_group = self.optimizer.param_groups[self.sub_group_to_group_id[sub_group_id]]
 
             for param, full_grad, full_momentum in zip(muon_params, full_grads, full_momentums):
+                validate_muon_tp_replicated_param(param)
                 update = muon_update(full_grad,
                                      full_momentum,
                                      beta=optimizer_group["momentum"],
@@ -2935,7 +3012,8 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
                 if real_numel > 0:
                     local_momentum[:real_numel].copy_(full_momentum.view(-1).narrow(0, start, real_numel))
                 momentum.narrow(0, dest_offset, partition_numel).copy_(local_momentum.to(momentum.dtype))
-                self.norm_for_param_grads[self.get_param_id(param)] = scaled_local_update.to(get_norm_dtype()).norm(2)
+                self.norm_for_param_grads[self.get_param_id(param)] = self._param_partition_norm2(
+                    param, scaled_local_update)
 
             if self.save_muon_momentum_buffer_in_memory and fp32_param in self.optimizer.state:
                 self.optimizer.state[fp32_param]["momentum_buffer"] = momentum
@@ -3608,9 +3686,6 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
         #     fp32_grad = self.fp32_partitioned_groups_flat[group_idx].grad.narrow(0, dest_offset, num_elements)
         # else:
         #     fp32_grad = self.__param_id_to_grad_partition[param.ds_id]
-        if self.offload_optimizer:
-            self.norm_for_param_grads[self.get_param_id(param)] = self._constant_buffered_norm2(value)
-
         fp32_grad, group_idx = self._get_fp32_grad_state_partition(param=param, release_swap_buffers=False)
         fp32_grad.data.copy_(value.flatten().data)
         self._record_grad_set(param, value)
