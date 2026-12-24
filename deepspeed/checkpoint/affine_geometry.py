@@ -138,6 +138,12 @@ class LogicalBox:
     def upper(self) -> Tuple[int, ...]:
         return tuple(low + size for low, size in zip(self.origin, self.extent))
 
+    def interval(self, axis: Optional[int]) -> Tuple[int, int]:
+        """Half-open projection on the sweep axis. A scalar occupies one point."""
+        if axis is None:
+            return 0, 1
+        return self.origin[axis], self.origin[axis] + self.extent[axis]
+
     def intersection(self, other: 'LogicalBox') -> 'LogicalBox':
         low = tuple(max(a, b) for a, b in zip(self.origin, other.origin))
         high = tuple(min(a, b) for a, b in zip(self.upper(), other.upper()))
