@@ -48,7 +48,7 @@ def get_all_parameters(sub_module, recurse=False):
 
 @compiler.enable(min_version="2.7.0")
 def iter_params(module: Module, recurse=False) -> Iterable[Parameter]:
-    return map(lambda pair: pair[1], get_all_parameters(module, recurse))
+    return (param for _, param in get_all_parameters(module, recurse) if is_zero_param(param))
 
 
 class ZeRoTraceMode(Enum):

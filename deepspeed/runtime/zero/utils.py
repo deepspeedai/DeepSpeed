@@ -247,6 +247,11 @@ def is_zero_param(parameter):
     return hasattr(parameter, 'ds_id')
 
 
+def zero_parameters(module, recurse=True):
+    """Iterate only parameters that participate in ZeRO-3 partitioning."""
+    return (param for param in module.parameters(recurse=recurse) if is_zero_param(param))
+
+
 def apply_to_tensors_only(function, value, warning_msg_fn=None):
     """
     Apply `function` to every Tensor in `value`.
