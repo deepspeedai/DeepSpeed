@@ -306,10 +306,12 @@ class TestAffineWeightSync(DistributedTest):
             engine.backward(engine(x, y))
             engine.step()
         engine.empty_partition_cache()
-        before = {name: zero_param_storage_shard(param).data_ptr() for name, param in params.items()}
+        # Held past the reload: once freed, their memory could be given back to it, at the same addresses.
+        before = {name: zero_param_storage_shard(param) for name, param in params.items()}
         engine.offload_states(pin_memory=get_accelerator().device_name() != 'cpu')
         engine.reload_states()
-        moved = any(zero_param_storage_shard(param).data_ptr() != before[name] for name, param in params.items())
+        moved = any(
+            zero_param_storage_shard(param).data_ptr() != before[name].data_ptr() for name, param in params.items())
         if get_accelerator().device_name() != 'cpu':
             # Otherwise this test would not cover a move.
             assert moved
