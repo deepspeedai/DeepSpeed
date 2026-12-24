@@ -18,14 +18,6 @@ from deepspeed.sequence.linear_cross_entropy import _accumulate_matmul, _autocas
 
 
 def _divide_by_temperature(values, temperature):
-    # Split extreme divisors into representable powers of two and a residual. This keeps
-    # FP32 tiles on device even when the Python scalar would round to zero or infinity.
-    while temperature < 2.0**-126:
-        values.mul_(2.0**126)
-        temperature *= 2.0**126
-    while temperature > 2.0**126:
-        values.mul_(2.0**-126)
-        temperature *= 2.0**-126
     return values if temperature == 1.0 else values.div_(temperature)
 
 
