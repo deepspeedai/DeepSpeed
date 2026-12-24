@@ -746,8 +746,7 @@ authoritative for a rollout engine, but on a training engine they are derived fr
 master weights, which the next step casts back over them.
 
 **10.7 Not described.** Offload tiers, MiCS / hpZ, expert tensor parallelism, quantized
-ZeRO-3 storage, non-elementwise transforms, derived copies, and AutoEP expert optimizer
-states.
+ZeRO-3 storage, non-elementwise transforms, and derived copies.
 
 **10.8 One parameter in several layouts.** A parameter can be held in two layouts at once, such
 as a trainer's ZeRO-3 partitions and a rollout replica's tensor-parallel shard that is still
