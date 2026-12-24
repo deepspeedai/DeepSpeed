@@ -599,10 +599,17 @@ The fp32 master partitions and the optimizer's moments move on the IR: both
 layouts are ``zero_storage_affine_map`` storage maps, which follow from the
 parameter sizes and the ranks alone, so every rank plans the move with
 ``plan_transfers`` without communication, and the move is one
-``execute_transfers`` batch. An object keeps the plans it made, so moving back
-to a layout reuses them. The engine keeps its tensor objects, so its optimizer
-state, hooks and parameter coordinator stay valid; the low-precision partitions
-are refreshed from the fp32 master, and the global batch is kept. The scope is
-ZeRO-3 with every parameter trained, no offload, hpZ, MiCS, Muon or sequence
-parallelism, and only ranks that held the engine when it was built.
+``prepare_transfers`` batch. The new partitions are allocated and the batch is
+agreed on before the engine changes, so a move that is refused raises on every
+rank and leaves the engine as it was. An object keeps the plans it made, so
+moving back to a layout reuses them. The engine keeps its tensor objects, so its
+optimizer state, hooks and parameter coordinator stay valid; the low-precision
+partitions are refreshed from the fp32 master, and the global batch is kept.
+
+The scope is ZeRO-3 with every parameter trained, over data parallelism alone,
+and only ranks that held the engine when it was built; offload, hpZ, MiCS, Muon,
+ZenFlow, quantized weights or gradients and fp16 ``torch_autocast`` are refused.
+Module buffers and the data loader's sampler are left to the caller. A rank that
+left must not use its engine until it comes back: its partitions have no memory
+behind them, and its collectives would wait for the group it left.
 Maintenance contact: ``@LiRunGuo``.

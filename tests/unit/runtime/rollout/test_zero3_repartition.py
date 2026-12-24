@@ -18,7 +18,10 @@ four ranks alike, and Adam amplifies that to 1e-3 after five steps.
 Attention is eager, for deterministic backward passes.
 """
 
+import contextlib
 import copy
+import os
+from unittest import mock
 
 import pytest
 import torch
@@ -26,6 +29,7 @@ import torch
 import deepspeed
 import deepspeed.comm as dist
 from deepspeed.accelerator import get_accelerator
+from deepspeed.checkpoint.affine_transfer_executor import StagingBudget
 from deepspeed.runtime.rollout.zero3_repartition import TrainerMPU, Zero3Repartition
 from deepspeed.utils import safe_get_full_fp32_param, safe_get_full_optimizer_state
 from unit.common import DistributedTest
@@ -120,6 +124,70 @@ class ShiftedQwen3(torch.nn.Module):
         return logits * self.scale_shift[0] + self.scale_shift[1] if shift else logits
 
 
+class IntegerGradients(torch.nn.Module):
+    """One parameter per block, whose gradient is the block's slice of the input. With small integers as input, sums and
+    averages over ranks and micro-batches are exact in any order, so ranks may train on different data and layouts
+    still agree. Over four ranks the sizes leave ragged ends, padding and ranks without data."""
+    SIZES = (5, 64, 1, 7, 130)
+
+    class Block(torch.nn.Module):
+
+        def __init__(self, numel):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.linspace(-1, 1, numel))
+
+        def forward(self, x):
+            return (self.weight * x).sum()
+
+    def __init__(self):
+        super().__init__()
+        self.blocks = torch.nn.ModuleList(self.Block(numel) for numel in self.SIZES)
+
+    def forward(self, x, backwards=False):
+        calls = list(zip(self.blocks, x.split(self.SIZES)))
+        return sum(block(part) for block, part in (reversed(calls) if backwards else calls))
+
+    @classmethod
+    def micro_batches(cls, step):
+        """The step's four micro-batches, all different."""
+        generator = torch.Generator().manual_seed(700 + step)
+        x = torch.randint(-31, 32, (4, sum(cls.SIZES)), generator=generator)
+        return x.float().to(get_accelerator().current_device_name())
+
+
+class TwoLanes(TrainerMPU):
+    """Four ranks as two tensor-parallel lanes of two data-parallel ranks, [0, 1] and [2, 3]."""
+
+    def __init__(self):
+        lanes = [TrainerMPU([0, 1]), TrainerMPU([2, 3])]
+        tensor_groups = [dist.new_group([0, 2]), dist.new_group([1, 3])]
+        lane, index = divmod(dist.get_rank(), 2)
+        self.ranks, self._dp = lanes[lane].ranks, lanes[lane].get_data_parallel_group()
+        self._mp, self._lane = tensor_groups[index], lane
+
+    def get_model_parallel_world_size(self):
+        return 2
+
+    def get_model_parallel_rank(self):
+        return self._lane
+
+    get_tensor_model_parallel_world_size = get_model_parallel_world_size
+    get_tensor_model_parallel_rank = get_model_parallel_rank
+
+
+def raised(fn):
+    """What ``fn`` raised on every rank ('' where it returned). A rank that raised alone would leave the others in the
+    next collective, so the ranks compare notes here."""
+    try:
+        fn()
+        mine = ""
+    except Exception as err:
+        mine = f"{type(err).__name__}: {err}"
+    everyone = [None] * dist.get_world_size()
+    dist.all_gather_object(everyone, mine)
+    return everyone
+
+
 def scaler_state(engine):
     """What a loss scaler carries from step to step (fp16's dynamic scaler; a static one has only its scale)."""
     scaler = engine.optimizer.loss_scaler
@@ -150,6 +218,11 @@ class TestZero3Repartition(DistributedTest):
             config["bf16"] = {"enabled": True}
         # Each engine its own mpu, all made by every rank in the same order.
         b4, b2, b23, c_mpu = (TrainerMPU(ranks) for ranks in ([0, 1, 2, 3], [0, 1], [2, 3], [0, 1, 2, 3]))
+        # Every rank first builds a model of another size of its own, so ZeRO-3 numbers the modules and parameters of
+        # the engines below differently on every rank; the members' fetch traces must still compare equal.
+        own_mpu = [TrainerMPU([r]) for r in range(4)][rank]
+        other = torch.nn.Sequential(*(torch.nn.Linear(4, 4) for _ in range(1 + rank)))
+        deepspeed.initialize(model=other, model_parameters=other.parameters(), config=CONFIG, mpu=own_mpu)[0].destroy()
 
         def build(cfg, mpu):
             model = tiny_qwen3()
@@ -463,10 +536,11 @@ class TestZero3Repartition(DistributedTest):
         check_against_plain("back on four ranks", [0, 1, 2, 3])
 
     def test_dynamic_loss_scale_follows_the_engine(self):
-        # fp16's dynamic loss scaler changes at optimizer steps: with a window of two clean steps its scale doubles
-        # while ranks 2 and 3 sit out. After the grow every rank must scale by the staying ranks' scale and count from
-        # their iteration, as the engine that stays on four ranks does; a rank that kept its own would scale its loss
-        # and unscale its partition by another factor than the ranks it reduces with.
+        # fp16's dynamic loss scaler changes at optimizer steps: here a step overflows while ranks 2 and 3 sit out,
+        # which halves the scale. After the grow every rank must scale by the staying ranks' scale and count from their
+        # iteration, as the engine that stays on four ranks does; a rank that kept its own would scale its loss and
+        # unscale its partition by another factor than the ranks it reduces with. The skipped step must reach the ranks
+        # that sat out as well.
         if not get_accelerator().is_fp16_supported():
             pytest.skip("fp16 is not supported")
         device = torch.device(get_accelerator().current_device_name())
@@ -488,28 +562,31 @@ class TestZero3Repartition(DistributedTest):
                 deepspeed.initialize(model=model, model_parameters=model.parameters(), config=config, mpu=mpu)[0])
         engine, plain = engines
 
-        def train(step, ranks):
+        def train(step, ranks, factor=1.0):
             batch = torch.randint(1, 101, (4, 6), generator=torch.Generator().manual_seed(500 + step)).to(device)
             for e, members in ((engine, ranks), (plain, [0, 1, 2, 3])):
                 if rank in members:
                     for _ in range(4 // len(members)):
-                        e.backward(e(input_ids=batch).logits.float().mean())
+                        e.backward(e(input_ids=batch).logits.float().mean() * factor)
                         e.step()
                 dist.barrier()
 
         def check_scalers(where):
-            expected = scaler_state(plain)
+            expected, got = ((scaler_state(e), e.skipped_steps, e.was_step_applied()) for e in (plain, engine))
             everyone = [None] * dist.get_world_size()
-            dist.all_gather_object(everyone, scaler_state(engine))
+            dist.all_gather_object(everyone, got)
             assert all(got == expected for got in everyone), f"{where}: {everyone}, expected {expected}"
 
         to_two, to_four = Zero3Repartition(engine, b2), Zero3Repartition(engine, b4)
         for step in range(3):
             train(step, [0, 1, 2, 3])
+        left_with = scaler_state(plain)
         to_two.execute()
-        for step in range(3, 5):
-            train(step, [0, 1])
-        assert scaler_state(plain)[0] > 2**8, "the scale never changed, so the test would not see a stale one"
+        train(3, [0, 1])
+        train(4, [0, 1], factor=float("inf"))
+        assert plain.skipped_steps == 1 and not plain.was_step_applied(), "the step did not overflow"
+        assert scaler_state(
+            plain)[0] != left_with[0], "the scale is what it was, so the test would not see a stale one"
         to_four.execute()
         check_scalers("after the grow")
         train(5, [0, 1, 2, 3])
@@ -551,3 +628,215 @@ class TestZero3Repartition(DistributedTest):
         assert all(torch.equal(after[k], before[k]) for k in before), "the refused move changed the state"
         assert engine.dp_world_size == 4
         step(601)
+
+    @pytest.mark.parametrize("mode",
+                             ["torch_autocast", "quantized_gradients", "quantized_weights", "zenflow", "lanes"])
+    def test_unsupported_modes_are_refused_on_every_rank(self, mode):
+        # Each keeps state or groups that the move does not carry or remake (see _check): refused before anything moves.
+        config = copy.deepcopy(CONFIG)
+        zero = config["zero_optimization"]
+        expected = mode.replace("_", " ")
+        if mode == "torch_autocast":
+            config["torch_autocast"] = {"enabled": True, "dtype": "fp16"}
+            expected = "fp16 torch_autocast"
+        elif mode == "quantized_gradients":
+            zero["zero_quantized_gradients"] = True
+        elif mode == "quantized_weights":
+            if get_accelerator().device_name() == "cpu":
+                pytest.skip("the quantizer is not implemented on CPU")
+            zero["zero_quantized_nontrainable_weights"] = True
+        elif mode == "zenflow":
+            zero["zenflow"] = {
+                "topk_ratio": 0.3,
+                "select_strategy": "step",
+                "select_interval": 6,
+                "update_interval": 3,
+                "full_warm_up_rounds": 0,
+                "overlap_step": False
+            }
+            expected = "ZenFlow"
+        elif mode == "lanes":
+            expected = "tensor parallelism"
+        half = TrainerMPU([0, 1])
+        mpu = TwoLanes() if mode == "lanes" else TrainerMPU([0, 1, 2, 3])
+        model = torch.nn.Linear(8, 8)
+        engine = deepspeed.initialize(model=model, model_parameters=model.parameters(), config=config, mpu=mpu)[0]
+        errors = raised(Zero3Repartition(engine, half).execute)
+        assert all(expected in e for e in errors), errors
+
+    def test_only_a_settled_engine_with_every_parameter_trained_moves(self):
+        # A move between a backward and its step would drop the gradient: ZeRO-3 counts a micro-step only at the next
+        # forward, so without accumulation nothing but the finished backward shows it. A parameter frozen after
+        # deepspeed.initialize is still in the optimizer's groups but has no shard to move, and would come out zeroed.
+        engine_mpu, half = TrainerMPU([0, 1, 2, 3]), TrainerMPU([0, 1])
+        model = IntegerGradients()
+        engine = deepspeed.initialize(model=model, model_parameters=model.parameters(), config=CONFIG,
+                                      mpu=engine_mpu)[0]
+        to_two = Zero3Repartition(engine, half)
+        engine.backward(engine(engine.module.micro_batches(0)[dist.get_rank()]))
+        errors = raised(to_two.execute)
+        assert all("gradients are pending" in e for e in errors), errors
+        engine.step()
+
+        frozen = engine.module.blocks[1].weight
+        before = full_state(engine)
+        frozen.requires_grad_(False)
+        errors = raised(to_two.execute)
+        assert all("parameters are all trained" in e for e in errors), errors
+        frozen.requires_grad_(True)
+        after = full_state(engine)
+        assert all(torch.equal(after[k], before[k]) for k in before), "a refused move changed the state"
+        assert not any(raised(to_two.execute))
+
+    def test_a_refused_transfer_leaves_the_engine_as_it_was(self):
+        # What only the transfer can refuse (a staging budget below one element), or fails on one rank alone (an
+        # allocation), must be refused on every rank before the engine changes: it keeps its state and layout, a rank
+        # outside the layout does not count as a member, and the same move works afterwards.
+        rank = dist.get_rank()
+        b4, b2, c_mpu = (TrainerMPU(ranks) for ranks in ([0, 1, 2, 3], [0, 1], [0, 1, 2, 3]))
+        engines = []
+        for mpu in (b4, c_mpu):
+            model = IntegerGradients()
+            engines.append(
+                deepspeed.initialize(model=model, model_parameters=model.parameters(), config=CONFIG, mpu=mpu)[0])
+        engine, plain = engines
+
+        def train(step, ranks):
+            x = IntegerGradients.micro_batches(step)
+            for e, members in ((engine, ranks), (plain, [0, 1, 2, 3])):
+                if rank in members:
+                    for k in range(members.index(rank), 4, len(members)):
+                        e.backward(e(x[k]))
+                        e.step()
+                dist.barrier()
+
+        zeros = torch.zeros
+
+        def no_fp32_memory(*args, **kwargs):
+            if kwargs.get("dtype") == torch.float32:
+                raise RuntimeError("out of memory")
+            return zeros(*args, **kwargs)
+
+        def refused(mpu, members):
+            before = full_state(engine) if rank in members else {}
+            errors = raised(Zero3Repartition(engine, mpu, budget=StagingBudget(bytes_per_peer=1)).execute)
+            assert all("AffineTransferExecutionError" in e for e in errors), errors
+            # Rank 1, which is in both layouts, has no room for its new partitions.
+            out_of_memory = mock.patch.object(torch, "zeros", side_effect=no_fp32_memory)
+            with out_of_memory if rank == 1 else contextlib.nullcontext():
+                errors = raised(Zero3Repartition(engine, mpu).execute)
+            assert all("AffineTransferExecutionError" in e for e in errors), errors
+            changed = []
+            if rank in members:
+                after = full_state(engine)
+                changed = [k for k in before if not torch.equal(after[k], before[k])]
+            found = [None] * dist.get_world_size()
+            dist.all_gather_object(found, (changed, Zero3Repartition.holds_state(engine), engine.dp_world_size))
+            expected = [([], True, len(members)) if r in members else ([], False, 4) for r in range(4)]
+            assert found == expected, found
+
+        train(0, [0, 1, 2, 3])
+        refused(b2, [0, 1, 2, 3])
+        Zero3Repartition(engine, b2).execute()
+        train(1, [0, 1])
+        refused(b4, [0, 1])
+        Zero3Repartition(engine, b4).execute()
+        train(2, [0, 1, 2, 3])
+        got, expected = full_state(engine), full_state(plain)
+        for k in expected:
+            torch.testing.assert_close(got[k], expected[k], rtol=1e-6, atol=1e-7, msg=lambda m: f"{k}: {m}")
+
+    def test_ranks_without_an_engine(self):
+        # The engine is built on ranks 0 and 1 only; ranks 2 and 3 pass None and take part in every move. An engine that
+        # cannot move (here an offloaded optimizer) must raise on them too, not leave them waiting.
+        rank = dist.get_rank()
+        both, one = TrainerMPU([0, 1]), TrainerMPU([1])
+
+        def build(config):
+            if rank not in both.ranks:
+                return None
+            model = IntegerGradients()
+            return deepspeed.initialize(model=model, model_parameters=model.parameters(), config=config, mpu=both)[0]
+
+        offloaded = copy.deepcopy(CONFIG)
+        offloaded["zero_optimization"]["offload_optimizer"] = {"device": "cpu"}
+        errors = raised(Zero3Repartition(build(offloaded), one).execute)
+        assert all("offloaded optimizer state" in e for e in errors), errors
+
+        engine = build(CONFIG)
+        x = IntegerGradients.micro_batches(0)
+
+        def train(ranks):
+            if rank in ranks:
+                for k in range(ranks.index(rank), 2, len(ranks)):
+                    engine.backward(engine(x[k]))
+                    engine.step()
+
+        train([0, 1])
+        before = full_state(engine) if rank in (0, 1) else None
+        assert not any(raised(Zero3Repartition(engine, one).execute))
+        changed = []
+        if rank == 1:
+            after = full_state(engine)
+            changed = [k for k in before if not torch.equal(after[k], before[k])]
+        assert not any(raised(lambda: train([1])))
+        assert not any(raised(Zero3Repartition(engine, both).execute))
+        assert not any(raised(lambda: train([0, 1])))
+        assert not changed, changed
+
+    def test_different_data_on_every_rank(self):
+        # Every micro-batch of a step is different, so a partition that is reduced, updated or moved at a wrong offset
+        # shows, which equal gradients on every rank would hide. While ranks 2 and 3 sit out, the model also calls its
+        # blocks in the opposite order: ranks 0 and 1 then hold another complete fetch trace than ranks 2 and 3, and
+        # every member must start over after the grow, or the first step that leaves one of the traces hangs.
+        rank = dist.get_rank()
+        b4, b2, c_mpu = (TrainerMPU(ranks) for ranks in ([0, 1, 2, 3], [0, 1], [0, 1, 2, 3]))
+        engines = []
+        for mpu in (b4, c_mpu):
+            model = IntegerGradients()
+            engines.append(
+                deepspeed.initialize(model=model, model_parameters=model.parameters(), config=CONFIG, mpu=mpu)[0])
+        engine, plain = engines
+        to_two, to_four = Zero3Repartition(engine, b2), Zero3Repartition(engine, b4)
+        steps = 0
+
+        def train(count, ranks, backwards=False):
+            nonlocal steps
+            for _ in range(count):
+                x = IntegerGradients.micro_batches(steps)
+                steps += 1
+                for e, members in ((engine, ranks), (plain, [0, 1, 2, 3])):
+                    if rank in members:
+                        for k in range(members.index(rank), 4, len(members)):
+                            e.backward(e(x[k], backwards=backwards))
+                            e.step()
+                    dist.barrier()
+
+        def check_against_plain(where, ranks):
+            expected = full_state(plain)
+            got = full_state(engine) if rank in ranks else expected
+            # Not bit for bit: Adam's update of a ragged partition's last elements may differ by an ulp (see
+            # ScaledQwen3).
+            bad = [k for k in expected if not torch.allclose(got[k], expected[k], rtol=1e-6, atol=1e-7)]
+            everyone = [None] * dist.get_world_size()
+            dist.all_gather_object(everyone, bad)
+            assert not any(everyone), f"{where}: {everyone}"
+
+        train(2, [0, 1, 2, 3])
+        check_against_plain("on four ranks", [0, 1, 2, 3])
+        to_two.execute()
+        train(3, [0, 1], backwards=True)
+        check_against_plain("on two ranks", [0, 1])
+        to_four.execute()
+        assert to_four.trace_restarted, "ranks with another fetch trace joined, and nobody restarted"
+        train(3, [0, 1, 2, 3])
+        check_against_plain("back on four ranks", [0, 1, 2, 3])
+
+    def test_trainer_mpu_serves_the_checkpoint_writer(self):
+        # checkpoint.writer asks the mpu for its pipeline and tensor ranks when the engine is built.
+        config = {**CONFIG, "checkpoint": {"writer": {"type": "python", "decoupled": False}}}
+        os.environ.update(CROSS_SIZE="1", CROSS_RANK="0")  # the node count and rank, as DeepSpeed's launcher sets them
+        model = torch.nn.Linear(8, 8)
+        mpu = TrainerMPU([0, 1, 2, 3])
+        engine = deepspeed.initialize(model=model, model_parameters=model.parameters(), config=config, mpu=mpu)[0]
+        assert engine.checkpoint_engine.name == "FastCheckpointEngine"
