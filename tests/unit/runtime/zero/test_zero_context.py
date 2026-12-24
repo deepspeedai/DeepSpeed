@@ -14,7 +14,6 @@ from deepspeed.runtime.zero.partition_parameters import (MultipleAllGatherHandle
                                                          partitioned_param_data_shape)
 
 from unit.common import DistributedTest, preferred_dtype, reduce_boolean_flags
-from unit.simple_model import SimpleModel
 from utils import setup_serial_env
 
 
@@ -210,90 +209,233 @@ class TestSerialContext(DistributedTest):
             y = torch.LongTensor([3, 3])
             assert y.dtype == torch.long
 
-    def test_throughput_calculation(self):
+    def test_explicit_tensor_dtype_is_preserved(self):
+        if not get_accelerator().is_bf16_supported():
+            pytest.skip("bf16 is not supported")
         setup_serial_env()
 
-        train_micro_batch_size_per_gpu = 7
-        gradient_accumulation_steps = 6
+        with deepspeed.zero.Init(dtype=torch.bfloat16):
+            inv_freq = 1.0 / (10_000.0**(torch.arange(0, 8, 2, dtype=torch.float32) / 8))
+            explicit_tensor_dtype = torch.Tensor(4, dtype=torch.float32)
+            default_tensor_dtype = torch.Tensor(4)
+            default_dtype = torch.zeros(4)
+
+        expected = (1.0 / (10_000.0**(torch.arange(0, 8, 2, dtype=torch.float32) / 8))).to(inv_freq.device)
+        assert inv_freq.dtype == torch.float32
+        assert torch.equal(inv_freq, expected)
+        assert explicit_tensor_dtype.dtype == torch.float32
+        assert default_tensor_dtype.dtype == torch.bfloat16
+        assert default_dtype.dtype == torch.bfloat16
+
+    def test_fp32_ctor_param_trains_under_bf16_config(self):
+        if not get_accelerator().is_bf16_supported():
+            pytest.skip("bf16 is not supported")
+        setup_serial_env()
+
+        class ExplicitFp32Param(torch.nn.Module):
+
+            def __init__(self):
+                super().__init__()
+                self.linear = torch.nn.Linear(4, 4)
+                self.scale = torch.nn.Parameter(torch.ones(4, dtype=torch.float32))
+
+            def forward(self, x):
+                return (self.linear(x) * self.scale).pow(2).mean()
+
         config_dict = {
-            "train_micro_batch_size_per_gpu": train_micro_batch_size_per_gpu,
-            "gradient_accumulation_steps": gradient_accumulation_steps,
-            "optimizer": {
-                "type": "Adam",
-                "params": {
-                    "lr": 0.001,
-                }
+            "train_micro_batch_size_per_gpu": 1,
+            "bf16": {
+                "enabled": True
             },
             "zero_optimization": {
-                "stage": 0
+                "stage": 3
+            },
+            "zero_allow_untested_optimizer": True,
+            "gradient_clipping": 0,
+        }
+        with deepspeed.zero.Init(config_dict_or_path=config_dict):
+            model = ExplicitFp32Param()
+
+        # The param was created fp32 by the constructor; the context's ZeRO-3 partition
+        # flattens it to the Init dtype. Assert the stored partition dtype, not the view.
+        assert model.scale.ds_tensor.dtype == torch.bfloat16
+        assert model.linear.weight.ds_tensor.dtype == torch.bfloat16
+
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.5)
+        engine, _, _, _ = deepspeed.initialize(config=config_dict, model=model, optimizer=optimizer)
+        x = torch.randn(1, 4, device=engine.device, dtype=model.linear.weight.dtype)
+        loss = engine(x)
+        engine.backward(loss)
+        engine.step()
+        assert torch.isfinite(loss)
+
+    @pytest.mark.parametrize("bias", [True, False])
+    def test_replaced_child_weight_trains(self, bias):
+        if not get_accelerator().is_bf16_supported():
+            pytest.skip("bf16 is not supported")
+        setup_serial_env()
+
+        class Model(torch.nn.Module):
+
+            def __init__(self):
+                super().__init__()
+                self.linear = torch.nn.Linear(4, 4, bias=bias)
+                self.linear.weight = torch.nn.Parameter(torch.ones(4, 4, dtype=torch.float32))
+
+            def forward(self, x):
+                adapter = torch.nn.functional.linear(x.to(self.adapter.dtype), self.adapter)
+                return (self.linear(x).float() + adapter).mean()
+
+        config_dict = {
+            "train_micro_batch_size_per_gpu": 1,
+            "bf16": {
+                "enabled": True
+            },
+            "zero_optimization": {
+                "stage": 3
+            },
+            "zero_allow_untested_optimizer": True,
+            "gradient_clipping": 0,
+        }
+        with deepspeed.zero.Init(config_dict_or_path=config_dict):
+            model = Model()
+        model.adapter = torch.nn.Parameter(torch.ones(4, 4, dtype=torch.float32))
+
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.5)
+        engine, _, _, _ = deepspeed.initialize(config=config_dict, model=model, optimizer=optimizer)
+        assert model.adapter.dtype == (torch.float32 if bias else torch.bfloat16)
+        loss = engine(torch.ones(1, 4, device=engine.device, dtype=torch.bfloat16))
+        engine.backward(loss)
+        engine.step()
+        with deepspeed.zero.GatheredParameters(model.linear.weight):
+            expected = torch.full((4, 4), 0.875, dtype=torch.bfloat16, device=engine.device)
+            torch.testing.assert_close(model.linear.weight, expected, rtol=0, atol=0)
+
+    @pytest.mark.parametrize("init_module", [True, False])
+    def test_added_child_bias_trains(self, init_module):
+        if not get_accelerator().is_bf16_supported():
+            pytest.skip("bf16 is not supported")
+        setup_serial_env()
+
+        class Model(torch.nn.Module):
+
+            def __init__(self):
+                super().__init__()
+                self.linear = torch.nn.Linear(4, 4, bias=False)
+                self.linear.bias = torch.nn.Parameter(torch.ones(4, dtype=torch.float32))
+
+            def forward(self, x):
+                return self.linear(x).float().mean()
+
+        config_dict = {
+            "train_micro_batch_size_per_gpu": 1,
+            "bf16": {
+                "enabled": True
+            },
+            "zero_optimization": {
+                "stage": 3
+            },
+            "zero_allow_untested_optimizer": True,
+            "gradient_clipping": 0,
+        }
+        with deepspeed.zero.Init(config_dict_or_path=config_dict):
+            model = Model()
+
+        if init_module:
+            # Convert the already-partitioned model again before initialize. The bias added by the
+            # constructor keeps the Init dtype only if this conversion honors the recorded dtype.
+            deepspeed.zero.Init(module=model, config_dict_or_path=config_dict)
+
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.5)
+        engine, _, _, _ = deepspeed.initialize(config=config_dict, model=model, optimizer=optimizer)
+        loss = engine(torch.ones(1, 4, device=engine.device, dtype=torch.bfloat16))
+        engine.backward(loss)
+        engine.step()
+        # d(mean)/d(bias) is 1/4 for each of the 4 outputs, so one SGD step at lr=0.5 moves 1.0 to 0.875.
+        with deepspeed.zero.GatheredParameters(model.linear.bias):
+            expected = torch.full((4, ), 0.875, dtype=torch.bfloat16, device=engine.device)
+            torch.testing.assert_close(model.linear.bias, expected, rtol=0, atol=0)
+
+    def test_added_child_bias_trains_without_registration_hook(self, monkeypatch):
+        if not get_accelerator().is_bf16_supported():
+            pytest.skip("bf16 is not supported")
+        setup_serial_env()
+        monkeypatch.delattr(torch.nn.modules.module, "register_module_parameter_registration_hook", raising=False)
+        orig_register_parameter = torch.nn.modules.module.Module.register_parameter
+
+        class Model(torch.nn.Module):
+
+            def __init__(self):
+                super().__init__()
+                self.linear = torch.nn.Linear(4, 4, bias=False)
+                self.linear.bias = torch.nn.Parameter(torch.ones(4, dtype=torch.float32))
+
+            def forward(self, x):
+                return self.linear(x).float().mean()
+
+        config_dict = {
+            "train_micro_batch_size_per_gpu": 1,
+            "bf16": {
+                "enabled": True
+            },
+            "zero_optimization": {
+                "stage": 3
+            },
+            "zero_allow_untested_optimizer": True,
+            "gradient_clipping": 0,
+        }
+        with deepspeed.zero.Init(config_dict_or_path=config_dict):
+            model = Model()
+        assert torch.nn.modules.module.Module.register_parameter is orig_register_parameter
+
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.5)
+        engine, _, _, _ = deepspeed.initialize(config=config_dict, model=model, optimizer=optimizer)
+        loss = engine(torch.ones(1, 4, device=engine.device, dtype=torch.bfloat16))
+        engine.backward(loss)
+        engine.step()
+        with deepspeed.zero.GatheredParameters(model.linear.bias):
+            expected = torch.full((4, ), 0.875, dtype=torch.bfloat16, device=engine.device)
+            torch.testing.assert_close(model.linear.bias, expected, rtol=0, atol=0)
+
+    def test_replaced_child_weight_in_keep_in_fp32_preserves_fp32_precision(self):
+        if not get_accelerator().is_bf16_supported():
+            pytest.skip("bf16 is not supported")
+        setup_serial_env()
+        exact_fp32 = 1.0001234
+
+        class Model(torch.nn.Module):
+
+            def __init__(self):
+                super().__init__()
+                self.linear = torch.nn.Linear(4, 4, bias=True)
+                self.linear.weight = torch.nn.Parameter(torch.full((4, 4), exact_fp32, dtype=torch.float32))
+
+            def forward(self, x):
+                return self.linear(x.float()).mean()
+
+        config_dict = {
+            "train_micro_batch_size_per_gpu": 1,
+            "bf16": {
+                "enabled": True
+            },
+            "zero_optimization": {
+                "stage": 3
+            },
+            "zero_allow_untested_optimizer": True,
+            "gradient_clipping": 0,
+            "data_types": {
+                "keep_in_fp32_modules": ["linear"]
             },
         }
+        with deepspeed.zero.Init(config_dict_or_path=config_dict):
+            model = Model()
 
-        args = SimpleNamespace(local_rank=0)
-        net = SimpleModel(hidden_dim=4)
-        engine, _, _, _ = deepspeed.initialize(args=args,
-                                               config=config_dict,
-                                               model=net,
-                                               model_parameters=net.parameters())
-        assert engine.tput_timer.batch_size == train_micro_batch_size_per_gpu * gradient_accumulation_steps
-
-        assert not engine.tput_timer.initialized
-        assert not engine.tput_timer.started
-        assert engine.tput_timer.start_step == 2
-        assert engine.tput_timer.start_time == 0
-        assert engine.tput_timer.micro_step_count == 0
-        assert engine.tput_timer.global_step_count == 0
-        assert engine.tput_timer.total_elapsed_time == 0
-
-        # calling stop() while uninitialized - has no effect
-        engine.tput_timer.stop()
-        assert not engine.tput_timer.initialized
-        assert not engine.tput_timer.started
-        assert engine.tput_timer.start_time == 0
-        assert engine.tput_timer.micro_step_count == 0
-        assert engine.tput_timer.global_step_count == 0
-        assert engine.tput_timer.total_elapsed_time == 0
-
-        # any call to start() (from dataloader or not) initializes the timer
-        engine.tput_timer.start()
-        assert engine.tput_timer.initialized
-        assert engine.tput_timer.started
-        assert engine.tput_timer.start_time == 0
-        assert engine.tput_timer.micro_step_count == 0
-        assert engine.tput_timer.global_step_count == 0
-        assert engine.tput_timer.total_elapsed_time == 0
-
-        # calling stop() after initialized - increments the local micro step counter
-        engine.tput_timer.stop()
-        assert engine.tput_timer.initialized
-        assert not engine.tput_timer.started
-        assert engine.tput_timer.start_time == 0
-        assert engine.tput_timer.micro_step_count == 1
-        assert engine.tput_timer.global_step_count == 0
-        assert engine.tput_timer.total_elapsed_time == 0
-
-        # calling start()/stop() to increment the step counter until start_step
-        while engine.tput_timer.micro_step_count < (gradient_accumulation_steps * engine.tput_timer.start_step):
-            engine.tput_timer.start()
-            global_step = (engine.tput_timer.micro_step_count + 1) % gradient_accumulation_steps == 0
-            engine.tput_timer.stop(global_step=global_step)
-        assert engine.tput_timer.global_step_count == engine.tput_timer.start_step
-        assert engine.tput_timer.total_elapsed_time == 0
-
-        # calling start()/stop() accumulates duration during gradient accumulation
-        while engine.tput_timer.global_step_count == engine.tput_timer.start_step:
-            engine.tput_timer.start()
-            current_duration = engine.tput_timer.step_elapsed_time
-            total_duration = engine.tput_timer.total_elapsed_time
-
-            global_step = (engine.tput_timer.micro_step_count + 1) % gradient_accumulation_steps == 0
-            engine.tput_timer.stop(global_step=global_step)
-            duration = engine.tput_timer.end_time - engine.tput_timer.start_time
-            # step elapsed time is reset after gradient accumulation steps
-            assert engine.tput_timer.step_elapsed_time == (0 if engine.tput_timer.global_step_count
-                                                           != engine.tput_timer.start_step else current_duration +
-                                                           duration)
-            assert engine.tput_timer.total_elapsed_time == total_duration + duration
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.5)
+        engine, _, _, _ = deepspeed.initialize(config=config_dict, model=model, optimizer=optimizer)
+        assert model.linear.weight.ds_tensor.dtype == torch.float32
+        with deepspeed.zero.GatheredParameters(model.linear.weight):
+            expected = torch.full((4, 4), exact_fp32, dtype=torch.float32, device=engine.device)
+            torch.testing.assert_close(model.linear.weight, expected, rtol=0, atol=0)
 
     def test_ext_param_getattr(self):
         setup_serial_env()

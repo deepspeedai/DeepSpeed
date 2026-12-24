@@ -316,14 +316,16 @@ int open_file(const char* filename, const bool read_op)
     return fd;
 }
 
-int64_t get_io_memory_alignment(const int fd)
+int64_t get_io_memory_alignment(const int fd, const bool page_locked)
 {
     const auto flags = fcntl(fd, F_GETFL);
     if (flags == -1 || !(flags & O_DIRECT)) { return 1; }
 
     // Linux 6.1+ reports the alignment of each file: often 4 bytes on NVMe, 512 on md RAID and LVM.
-    // Older kernels need the logical block size, assumed to be 512 as elsewhere in DeepNVMe.
-    int64_t alignment = 512;
+    // Older kernels need the logical block size (512 or 4096), which is not queried here: assume
+    // 512 as elsewhere in DeepNVMe for page-locked buffers, which are allocated with that in mind,
+    // and 4096 for pageable ones, which would otherwise fail on drives with 4 KiB sectors.
+    int64_t alignment = page_locked ? 512 : 4096;
 #if defined(STATX_DIOALIGN)
     struct statx stx;
     if (statx(fd, "", AT_EMPTY_PATH, STATX_DIOALIGN, &stx) == 0 &&
