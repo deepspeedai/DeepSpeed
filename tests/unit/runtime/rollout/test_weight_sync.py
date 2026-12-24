@@ -214,7 +214,9 @@ class TestWeightSync(DistributedTest):
         _train_step(engine, dtype)
 
         engine.empty_partition_cache()
-        before = [zero_param_storage_shard(param).data_ptr() for param in engine.module.parameters()]
+        # Held past the reload, which could otherwise get the freed memory back, at the same addresses.
+        shards = [zero_param_storage_shard(param) for param in engine.module.parameters()]
+        before = [shard.data_ptr() for shard in shards]
         if release:
             sync.release()
         # The weights alone: moving the optimizer states needs DeepSpeed's FusedAdam.
