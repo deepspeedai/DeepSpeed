@@ -2816,6 +2816,12 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
             else:
                 dist.all_reduce(total_norm, op=dist.ReduceOp.MAX, group=expert_parallel_group)
         else:
+            norm_dtype = get_norm_dtype()
+            norm_device = get_accelerator().current_device_name()
+            norm_tensors = []
+            norm_indices = []
+            # ZenFlow can generate masked chunks; keep those streaming rather than retaining a full gradient.
+            use_foreach = norm_type == 2.0 and not self.zenflow
             param_gradients = (g for g in gradients if not getattr(g, "_zero_padding", False))
             for g, p in zip(param_gradients, params):
                 # Pipeline parallelism may replicate parameters. Avoid multi-counting.
@@ -2843,16 +2849,32 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
                                                                transposed_shape=self._zenflow_transposed_shape(p))
                     for norm_slices, excluded_slices in slice_iter:
                         for sub in norm_slices:
-                            all_norms.append(
-                                torch.linalg.vector_norm(sub.to(get_norm_dtype()),
-                                                         ord=norm_type).to(get_accelerator().current_device_name()))
-                        sentinel = nonfinite_sentinel_for_slices(excluded_slices,
-                                                                 dtype=get_norm_dtype(),
-                                                                 device=get_accelerator().current_device_name())
+                            if use_foreach and sub.numel() > 0:
+                                norm_indices.append(len(all_norms))
+                                norm_tensors.append(sub)
+                                all_norms.append(None)
+                            else:
+                                all_norms.append(
+                                    torch.linalg.vector_norm(sub.to(norm_dtype), ord=norm_type).to(norm_device))
+                        sentinel = nonfinite_sentinel_for_slices(excluded_slices, dtype=norm_dtype, device=norm_device)
                         if sentinel is not None:
                             all_norms.append(sentinel.squeeze(0))
+            if norm_tensors:
+                norms = None
+                try:
+                    norms = torch._foreach_norm(norm_tensors, 2.0, dtype=norm_dtype)
+                except (TypeError, NotImplementedError):
+                    # Older PyTorch lacks dtype=; some accelerators do not implement foreach norms.
+                    pass
+                except RuntimeError as error:
+                    if "Could not run" not in str(error) and "not implemented" not in str(error).lower():
+                        raise
+                if norms is None:
+                    norms = (torch.linalg.vector_norm(sub.to(norm_dtype), ord=norm_type) for sub in norm_tensors)
+                for index, norm in zip(norm_indices, norms):
+                    all_norms[index] = norm.to(norm_device)
             if len(all_norms) > 0:
-                # vector_norm above already gives each ||g||_norm_type, and the 1/norm_type
+                # Each entry already gives ||g||_norm_type, and the 1/norm_type
                 # root is taken below, so the exponent here has to be norm_type too.
                 total_norm = torch.stack(all_norms).pow(norm_type).sum().float()
             else:
