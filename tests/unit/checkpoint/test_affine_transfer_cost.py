@@ -12,10 +12,10 @@ the model is given, not by calling the code under test. The GH200 case uses the 
 import pytest
 
 from deepspeed.checkpoint.affine import contiguous_split_map, replicated_map
-from deepspeed.checkpoint.affine_replica_policy import local_first_least_loaded
+from deepspeed.checkpoint.affine_replica_policy import first_holder, least_time, local_first_least_loaded
 from deepspeed.checkpoint.affine_transfer import AffineTransferError, plan_transfer, plan_transfers
-from deepspeed.checkpoint.affine_transfer_cost import (TransferCostModel, TransferStage, cheapest, estimate_seconds,
-                                                       node_route)
+from deepspeed.checkpoint.affine_transfer_cost import (TransferCostModel, TransferStage, cheapest, cheapest_plans,
+                                                       estimate_seconds, node_route)
 from deepspeed.checkpoint.affine_transfer_executor import StagingBudget, TransferEndpoints
 
 GiB = 1 << 30
@@ -134,3 +134,83 @@ def test_inputs_it_cannot_price_are_refused():
         node_route({}, intra_node=('nvlink', ))
     with pytest.raises(AffineTransferError, match='no candidate'):
         cheapest({}, TransferCostModel(node_route({}), {}))
+
+
+def _rows_on_three_holders():
+    # 8 rows of 1,024 float32 (32 KiB) held on processes 0, 1 and 2, needed whole by process 3, where
+    # each GPU pair has its own 100 GB/s link.
+    pairs = {'w': (replicated_map((8, 1024), 1), replicated_map((8, 1024), 3))}
+    route = node_route({process: 0 for process in range(4)}, intra_node=('device_pair', ))
+    return pairs, TransferCostModel(route, {'device_pair': 100e9})
+
+
+def test_cheapest_plans_returns_the_cheapest_candidates_own_plans():
+    pairs, model = _rows_on_three_holders()
+    policies = {'first': first_holder, 'least_time': least_time(model, min_split_bytes=4096)}
+    kwargs = dict(source_processes={0: 0, 1: 1, 2: 2}, target_processes={0: 3}, min_split_bytes=4096)
+    plans, choice = cheapest_plans(pairs, model, policies, element_size=4, **kwargs)
+    # One read takes all 32 KiB over one link; the split's largest part, 3 rows, takes 12 KiB over its own.
+    assert choice.seconds == {'first': pytest.approx(32768 / 100e9), 'least_time': pytest.approx(12288 / 100e9)}
+    assert choice.name == 'least_time'
+    assert plans == plan_transfers(pairs, element_size={'w': 4}, replica_policy=policies['least_time'], **kwargs)
+
+
+def _two_messages_to_one_peer():
+    # 5 and 3 float32 from process 0 to process 1, 4 elements per message. In the order a, b the
+    # chunks pack as [a 4], [a 1 + b 3]: two rounds. In the order b, a: [b 3], [a 4], [a 1]: three.
+    pairs = {
+        'a': (replicated_map((5, ), 1), replicated_map((5, ), 1)),
+        'b': (replicated_map((3, ), 1), replicated_map((3, ), 1))
+    }
+    model = TransferCostModel(node_route({
+        0: 0,
+        1: 0
+    }), {
+        'device_send': 16.0,
+        'device_receive': 16.0
+    },
+                              seconds_per_round=1.0)
+    return pairs, model
+
+
+def test_cheapest_plans_prices_the_order_the_executor_runs():
+    pairs, model = _two_messages_to_one_peer()
+    kwargs = dict(source_processes={0: 0}, target_processes={0: 1}, element_size=4, budget=StagingBudget(16))
+    _, in_order = cheapest_plans(pairs, model, {'local': local_first_least_loaded}, **kwargs)
+    _, reversed_order = cheapest_plans(pairs, model, {'local': local_first_least_loaded}, order=['b', 'a'], **kwargs)
+    # 16 + 16 bytes at 16 B/s over two rounds of 1 s; 12 + 16 + 4 bytes over three.
+    assert in_order.seconds == {'local': pytest.approx(2 * 1.0 + 32 / 16)}
+    assert reversed_order.seconds == {'local': pytest.approx(3 * 1.0 + 32 / 16)}
+
+
+@pytest.mark.parametrize('order', [['a'], ['a', 'b', 'c'], ['a', 'b', 'b'], ['a', 'a']])
+def test_cheapest_plans_refuses_an_order_that_is_not_a_permutation(order):
+    pairs, model = _two_messages_to_one_peer()
+    with pytest.raises(AffineTransferError):
+        cheapest_plans(pairs,
+                       model, {'local': local_first_least_loaded},
+                       source_processes={0: 0},
+                       target_processes={0: 1},
+                       element_size=4,
+                       order=order)
+
+
+@pytest.mark.parametrize('element_size', [{'w': 4}, 0, -4, True, 4.0])
+def test_cheapest_plans_needs_one_element_size(element_size):
+    pairs, model = _rows_on_three_holders()
+    with pytest.raises(AffineTransferError):
+        cheapest_plans(pairs,
+                       model, {'first': first_holder},
+                       source_processes={
+                           0: 0,
+                           1: 1,
+                           2: 2
+                       },
+                       target_processes={0: 3},
+                       element_size=element_size)
+
+
+def test_cheapest_plans_needs_a_policy():
+    pairs, model = _rows_on_three_holders()
+    with pytest.raises(AffineTransferError):
+        cheapest_plans(pairs, model, {}, source_processes={0: 0, 1: 1, 2: 2}, target_processes={0: 3}, element_size=4)

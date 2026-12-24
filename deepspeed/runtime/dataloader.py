@@ -113,8 +113,6 @@ class DeepSpeedDataLoader(object):
         return self.len
 
     def __next__(self):
-        if self.tput_timer:
-            self.tput_timer.start()
         if self.curriculum_learning_enabled:
             data = next(self.data_iterator)
             if self.post_process_func is not None:

@@ -3,10 +3,10 @@
 
 # DeepSpeed Team
 
-import copy
 import os
 import re
 import stat
+import sys
 import torch
 import hashlib
 import logging
@@ -29,7 +29,9 @@ from typing import Callable, Dict, Union, Iterable, Container, List, Optional
 import deepspeed
 
 from deepspeed import comm as dist
-from deepspeed.runtime.utils import see_memory_usage, DummyOptim, register_output_backward_hooks, check_internal_apis_for_count_used_parameters, view_as_uint8
+from deepspeed.runtime.utils import (see_memory_usage, DummyOptim, register_output_backward_hooks,
+                                     check_internal_apis_for_count_used_parameters, view_as_uint8,
+                                     get_tp_replicated_flat_range, validate_muon_tp_replicated_param)
 from .zero.offload_config import OffloadDeviceEnum, OffloadStateTypeEnum
 from deepspeed.runtime.base_optimizer import ZeROOptimizer
 from deepspeed.runtime.zero.stage_1_and_2 import DeepSpeedZeroOptimizer
@@ -97,7 +99,7 @@ from deepspeed.checkpoint.autoep_zero3_metadata import (
 )
 from deepspeed.checkpoint.affine import AFFINE_MAP_FORMAT_VERSION
 from deepspeed.checkpoint.autoep_affine import autoep_experts_for_rank
-from deepspeed.checkpoint.utils import clone_tensors_for_torch_save
+from deepspeed.checkpoint.utils import clone_tensors_for_torch_save, copy_state_except, detach_tensors
 from deepspeed.checkpoint.ds_to_universal import dp_index_to_str
 from deepspeed.runtime.sparse_tensor import SparseTensor
 
@@ -629,8 +631,12 @@ class DeepSpeedEngine(Module):
         self._do_args_sanity_check(args)
         self._configure_with_arguments(args, mpu)
         self.pipeline_parallelism = isinstance(model, PipelineModule)
-        self._pipeline_checkpoint_groups = None
         self._do_sanity_check()
+        from .quantization.quantizer import create_training_quantizer
+
+        training_quantizer = create_training_quantizer(self._config.quantization_config)
+        if training_quantizer is not None:
+            training_quantizer.validate_environment(self, model)
         if self.log_level() is not None:
             set_log_level_from_string(self.log_level())
         eager_model_parameters = _model_parameters_need_remap(model_parameters)
@@ -655,7 +661,8 @@ class DeepSpeedEngine(Module):
             self._replicated_kv_reducers = [
                 p._ds_replicated_kv_reducer for p in model.parameters() if hasattr(p, "_ds_replicated_kv_reducer")
             ]
-        self._configure_quantization(model)
+        if training_quantizer is not None and not training_quantizer.convert_after_device_placement:
+            training_quantizer.convert(self, model)
         see_memory_usage("DeepSpeed Engine: After args sanity test", force=self.memory_breakdown())
         self._set_distributed_vars(args)
 
@@ -673,6 +680,12 @@ class DeepSpeedEngine(Module):
 
         # Configure distributed model
         self._configure_distributed_model(model)
+        if training_quantizer is not None and training_quantizer.convert_after_device_placement:
+            quantization_sources = training_quantizer.convert(self, self.module)
+            _remap_client_optimizer_after_module_replacement(self.client_optimizer, model, quantization_sources)
+            if eager_model_parameters:
+                _remap_model_parameters_after_module_replacement(model_parameters, model, quantization_sources)
+            del quantization_sources
 
         # These hooks should be disabled later if DeepCompile is not active.
         self.module_forward_pre_hook = self._create_module_forward_pre_hook()
@@ -691,8 +704,7 @@ class DeepSpeedEngine(Module):
         self.tput_timer = ThroughputTimer(self._config.timers_config,
                                           batch_size=self.train_batch_size(),
                                           steps_per_output=self.steps_per_print(),
-                                          monitor_memory=False,
-                                          sync_current_stream=reflow_engine.reflow_enabled(self))
+                                          monitor_memory=False)
 
         log_dist(f"DeepSpeed Flops Profiler Enabled: {self.flops_profiler_enabled()}", ranks=[0])
 
@@ -737,11 +749,13 @@ class DeepSpeedEngine(Module):
             self._configure_optimizer(optimizer, model_parameters)
             self._configure_lr_scheduler()
             self._report_progress(0)
-        elif self.zero_optimization():
-            # no optim selected but zero is enabled
-            self.optimizer = self._configure_zero_optimizer(optimizer=None)
-        elif self.bfloat16_enabled():
-            self.optimizer = self._configure_bf16_optimizer(optimizer=None)
+        else:
+            self._validate_muon_tp_replicated_groups(None)
+            if self.zero_optimization():
+                # no optim selected but zero is enabled
+                self.optimizer = self._configure_zero_optimizer(optimizer=None)
+            elif self.bfloat16_enabled():
+                self.optimizer = self._configure_bf16_optimizer(optimizer=None)
 
         self._optimized_linear_offload_setup()
 
@@ -989,19 +1003,6 @@ class DeepSpeedEngine(Module):
             from deepspeed import set_optimizer_flags
             set_optimizer_flags(self._config, model)
         return replacement_sources
-
-    def _configure_quantization(self, model):
-        recipe = self._config.quantization_config.subchannel
-        if not recipe.enabled:
-            return
-        # Runs after AutoEP has created the grouped experts and before ZeRO wraps the parameters.
-        if self.pipeline_parallelism:
-            raise ValueError("quantization.subchannel does not support PipelineModule yet.")
-        if self.autotp_size() > 1:
-            raise ValueError("quantization.subchannel does not support AutoTP yet: the tensor-parallel layers "
-                             "replace nn.Linear and would run unquantized.")
-        from deepspeed.runtime.quantization.subchannel import convert_to_subchannel_quantization
-        convert_to_subchannel_quantization(model, recipe)
 
     def _autoep_zero3_param_converter(self, model):
         if not self.zero_optimization_partition_weights():
@@ -1497,16 +1498,17 @@ class DeepSpeedEngine(Module):
         if self.training_dataloader is not None and self.curriculum_learning_enabled():
             self.training_dataloader.data_sampler.set_custom_curriculum_learning_schedule(schedule_func_dict)
 
-    def get_global_grad_norm(self) -> Optional[float]:
+    def get_global_grad_norm(self) -> Optional[Union[float, torch.Tensor]]:
         """Return the 2-norm of all gradients. If there is model parallelism,
         the norm will be global.
         The computed norm will be cached and reused until the next step() pass.
-        Returns ``None`` when ZeRO Stage 1/2 gradient-norm computation is disabled.
+        Returns ``None`` before the first step, when ZeRO Stage 1/2 gradient-norm computation is disabled,
+        or for fp32 training without ZeRO when gradient clipping is disabled, since no norm is computed there.
         .. note::
             In the presence of model parallelism, this is a collective call
             and acts as a barrier among ``mpu.get_model_parallel_group()``.
         Returns:
-            Optional[float]: norm, or ``None`` when disabled
+            Optional[Union[float, torch.Tensor]]: norm, or ``None`` when unavailable
         """
         return self._global_grad_norm
 
@@ -1820,6 +1822,10 @@ class DeepSpeedEngine(Module):
     def bfloat16_enabled(self):
         return self._config.bfloat16_config.enabled
 
+    def quantized_format_enabled(self, format_name):
+        """Whether an enabled training quantizer uses this format family."""
+        return self._config.quantization_config.is_format_enabled(format_name)
+
     def fp16_master_weights_and_gradients(self):
         return self._config.float16_config.fp16_master_weights_and_grads
 
@@ -2115,7 +2121,8 @@ class DeepSpeedEngine(Module):
                 scheduler = getattr(torch.optim.lr_scheduler, scheduler_name)
 
             scheduler_params = self.scheduler_params()
-            instantiated_scheduler = scheduler(optimizer, **scheduler_params)
+            # torch schedulers accept only a torch.optim.Optimizer, not a DeepSpeed optimizer wrapper.
+            instantiated_scheduler = scheduler(lr_schedules.get_torch_optimizer(optimizer), **scheduler_params)
             return instantiated_scheduler
         else:
             return None
@@ -2539,11 +2546,8 @@ class DeepSpeedEngine(Module):
 
         reflow_engine.reject_optimizer_without_reflow(self, basic_optimizer)
         # A slot that is empty on this stage can have gradients on a peer in the same norm reduction.
-        if preserve_pipeline_groups:
-            # ZeRO and BF16 replace each group with one flat tensor, including the empty ones.
-            from .pipe.checkpoint import PipelineCheckpointGroups
-            self._pipeline_checkpoint_groups = PipelineCheckpointGroups(basic_optimizer.param_groups)
-        else:
+        self._preserve_pipeline_groups = preserve_pipeline_groups
+        if not preserve_pipeline_groups:
             basic_optimizer.param_groups[:] = [group for group in basic_optimizer.param_groups if group["params"]]
             log_dist("Removing param_group that has no 'params' in the basic Optimizer", ranks=[0])
         # A client optimizer has to become the matching Reflow CPU optimizer; the config-built one already is one.
@@ -2551,6 +2555,7 @@ class DeepSpeedEngine(Module):
             basic_optimizer = reflow_engine.maybe_remap_client_optimizer(self, basic_optimizer)
 
         self._check_for_duplicates(basic_optimizer)
+        self._validate_muon_tp_replicated_groups(basic_optimizer)
 
         self.basic_optimizer = basic_optimizer
         log_dist(f"DeepSpeed Basic Optimizer = {basic_optimizer.__class__.__name__}", ranks=[0])
@@ -2758,6 +2763,85 @@ class DeepSpeedEngine(Module):
             torch_optimizer = getattr(torch.optim, self.optimizer_name())
             optimizer = torch_optimizer(model_parameters, **optimizer_parameters)
         return optimizer
+
+    @staticmethod
+    def _muon_tp_replicated_param(basic_optimizer):
+        if basic_optimizer is None:
+            return None
+        hybrid_classes = []
+        pure_classes = []
+        for mod_name, cls_name in (
+            ("deepspeed.runtime.zero.muon.muon_optimizer", "MuonWithAuxAdam"),
+            ("deepspeed.runtime.zero.muon.original_muon", "MuonWithAuxAdam"),
+            ("deepspeed.runtime.zero.muon.original_muon", "SingleDeviceMuonWithAuxAdam"),
+        ):
+            mod = sys.modules.get(mod_name)
+            cls = getattr(mod, cls_name, None) if mod is not None else None
+            if cls is not None:
+                hybrid_classes.append(cls)
+        native_muon = getattr(torch.optim, "Muon", None)
+        if native_muon is not None:
+            pure_classes.append(native_muon)
+        for mod_name, cls_name in (
+            ("deepspeed.runtime.zero.muon.original_muon", "Muon"),
+            ("deepspeed.runtime.zero.muon.original_muon", "SingleDeviceMuon"),
+        ):
+            mod = sys.modules.get(mod_name)
+            cls = getattr(mod, cls_name, None) if mod is not None else None
+            if cls is not None:
+                pure_classes.append(cls)
+        if hybrid_classes and isinstance(basic_optimizer, tuple(hybrid_classes)):
+            groups = [pg for pg in basic_optimizer.param_groups if pg.get("use_muon")]
+        elif pure_classes and isinstance(basic_optimizer, tuple(pure_classes)):
+            groups = basic_optimizer.param_groups
+        else:
+            return None
+        return next(
+            (p for pg in groups
+             for p in pg.get("params", ()) if p.requires_grad and get_tp_replicated_flat_range(p) is not None),
+            None,
+        )
+
+    def _validate_muon_tp_replicated_groups(self, basic_optimizer):
+        bad_param = self._muon_tp_replicated_param(basic_optimizer)
+        should_reject = bad_param is not None
+        if dist.is_initialized():
+            flag = torch.tensor(
+                [1 if should_reject else 0],
+                dtype=torch.int,
+                device=get_accelerator().current_device_name(),
+            )
+            pp_group = None
+            if self.mpu is not None:
+                for getter_name in ("get_pipeline_model_parallel_group", "get_pipe_parallel_group"):
+                    getter = getattr(self.mpu, getter_name, None)
+                    if callable(getter):
+                        try:
+                            pp_group = getter()
+                        except AssertionError:
+                            # Megatron-style MPU getters assert when the PP group is uninitialized.
+                            pp_group = None
+                        if pp_group is not None:
+                            break
+            groups_to_check = [
+                self.data_parallel_group,
+                self.mpu.get_model_parallel_group()
+                if self.mpu is not None and hasattr(self.mpu, "get_model_parallel_group") else None,
+                pp_group,
+            ]
+            seen_groups = set()
+            for pg_group in groups_to_check:
+                if pg_group is None or pg_group in seen_groups:
+                    continue
+                seen_groups.add(pg_group)
+                if dist.get_world_size(group=pg_group) > 1:
+                    dist.all_reduce(flag, op=dist.ReduceOp.MAX, group=pg_group)
+            should_reject = bool(flag.item() > 0)
+        if should_reject:
+            if bad_param is not None:
+                validate_muon_tp_replicated_param(bad_param)
+            raise NotImplementedError("Muon optimizer is not supported with AutoTP parameters that contain "
+                                      "tensor-parallel replicated slices (e.g., GPTBigCode multi-query fused c_attn).")
 
     def _configure_random_ltd_scheduler(self, configs):
         return RandomLTDScheduler(configs)
@@ -3167,9 +3251,6 @@ class DeepSpeedEngine(Module):
 
         if self.module.training and self.random_ltd_enabled():
             self.random_ltd_scheduler.update_seq(self.global_steps)
-
-        if self.training_dataloader is None:
-            self.tput_timer.start()
 
         self._start_timers(self.engine_timers.forward_timers)
 
@@ -3786,7 +3867,7 @@ class DeepSpeedEngine(Module):
             param.grad = None
 
     def clip_fp32_gradients(self):
-        clip_grad_norm_(parameters=self.module.parameters(), max_norm=self.gradient_clipping(), mpu=self.mpu)
+        return clip_grad_norm_(parameters=self.module.parameters(), max_norm=self.gradient_clipping(), mpu=self.mpu)
 
     def _take_model_step(self, lr_kwargs):
         if self.gradient_clipping() > 0.0:
@@ -3794,7 +3875,8 @@ class DeepSpeedEngine(Module):
                 # Unscale for gradient clipping
                 self.torch_autocast_z0_gradscaler.unscale_(self.optimizer)
             if not (self.fp16_enabled() or self.bfloat16_enabled() or self.zero_optimization()):
-                self.clip_fp32_gradients()
+                # fp32 ZeRO-0 has no DeepSpeed optimizer wrapper to record the norm, so keep the one clipping computed
+                self._global_grad_norm = self.clip_fp32_gradients()
         if self.torch_autocast_z0_gradscaler:
             self.torch_autocast_z0_gradscaler.step(self.optimizer)
             self.torch_autocast_z0_gradscaler.update()
@@ -3914,7 +3996,7 @@ class DeepSpeedEngine(Module):
         if self.zenflow:
             self._zenflow_step(lr_kwargs)
 
-        self.tput_timer.stop(global_step=self.is_gradient_accumulation_boundary(), report_speed=report_progress)
+        self.tput_timer.step(global_step=self.is_gradient_accumulation_boundary(), report_speed=report_progress)
 
         self._stop_timers(self.engine_timers.step_timers)
 
@@ -4629,13 +4711,15 @@ class DeepSpeedEngine(Module):
         bf16_mode = self.bfloat16_enabled()
         return self._get_rank_zero_ckpt_name(checkpoints_path, tag, self.checkpoint_mp_rank, pp_rank, bf16_mode)
 
-    def _get_ckpt_name(self, checkpoints_path, tag, mp_placeholder=None, pp_placeholder=None):
+    def _get_ckpt_name(self, checkpoints_path, tag, mp_placeholder=None, pp_placeholder=None, partition_weights=None):
         if mp_placeholder is not None:
             mp_rank_str = mp_placeholder
         else:
             mp_rank_str = f"{self.checkpoint_mp_rank:02d}"
 
-        if self.zero_optimization_partition_weights():
+        if partition_weights is None:
+            partition_weights = self.zero_optimization_partition_weights()
+        if partition_weights:
             if pp_placeholder is not None:
                 pp_rank = pp_placeholder
             else:
@@ -4684,7 +4768,28 @@ class DeepSpeedEngine(Module):
                                                 pp_placeholder="0" if self.load_universal_checkpoint() else None)
         import glob
 
-        ckpt_files = glob.glob(ckpt_file_pattern)
+        def matching_files(pattern):
+            # Only the generated filename contains wildcards. A tag like run[1] must never select run1.
+            directory, filename = os.path.split(pattern)
+            return glob.glob(os.path.join(glob.escape(directory), filename))
+
+        ckpt_files = matching_files(ckpt_file_pattern)
+        if self.load_universal_checkpoint():
+            # The source's ZeRO stage named these files, and it may differ from ours. A universal load reads
+            # only metadata from them, so the other stage's naming serves as well, unless both exist together.
+            other_pattern = self._get_ckpt_name(checkpoints_path,
+                                                tag,
+                                                mp_placeholder="*",
+                                                pp_placeholder="0",
+                                                partition_weights=not self.zero_optimization_partition_weights())
+            other_files = matching_files(other_pattern)
+            if ckpt_files and other_files:
+                raise ValueError(
+                    f"Universal checkpoint directory {os.path.join(checkpoints_path, str(tag))} contains "
+                    "both ZeRO-1/2 (mp_rank_*_model_states.pt) and ZeRO-3 (zero_pp_rank_*_model_states.pt) "
+                    "model state files; reconvert into a clean directory.")
+            if not ckpt_files:
+                ckpt_files = other_files
         ckpt_files.sort()
         return ckpt_files
 
@@ -4749,26 +4854,52 @@ class DeepSpeedEngine(Module):
             # Prepare for checkpoint load by ensuring all parameters are partitioned
             self.optimizer.checkpoint_event_prologue()
 
+        universal = self.load_universal_checkpoint()
+        load_zero_optimizer_states = load_optimizer_states and not load_module_only
+        # LambdaLR keeps one callable per target group. Loading by position first can discard
+        # saved entries before ZeRO matches the groups by parameter name.
+        defer_scheduler = (universal and self.zero_optimization() and load_zero_optimizer_states
+                           and load_lr_scheduler_states and self.lr_scheduler is not None
+                           and not self.zero_nvme_offload_optimizer())
+        load_scheduler_now = load_lr_scheduler_states and not defer_scheduler
+        # The model file and the optimizer shards must use the same mapping for this load.
+        pipeline_groups = None
+        # Engines without a configured optimizer have no group layout to match.
+        if not universal and not load_module_only and getattr(self, "_preserve_pipeline_groups", False):
+            from .pipe.checkpoint import PipelineCheckpointGroups
+            pipeline_groups = PipelineCheckpointGroups()
         load_path, client_states = self._load_checkpoint(load_dir,
                                                          tag,
                                                          load_module_strict=load_module_strict,
                                                          load_optimizer_states=load_optimizer_states,
-                                                         load_lr_scheduler_states=load_lr_scheduler_states,
+                                                         load_lr_scheduler_states=load_scheduler_now,
                                                          load_module_only=load_module_only,
-                                                         custom_load_fn=custom_load_fn)
+                                                         custom_load_fn=custom_load_fn,
+                                                         pipeline_groups=pipeline_groups)
 
         zero3 = self.zero_optimization_partition_weights()
-        universal = self.load_universal_checkpoint()
         zero_checkpoint_requested = load_path is not None and self.zero_optimization()
         # Universal checkpoints keep the model weights only under zero/, so module-only loads still need it.
         load_zero_checkpoint = zero_checkpoint_requested and (not load_module_only or zero3 or universal)
-        load_zero_optimizer_states = load_optimizer_states and not load_module_only
 
         if load_zero_checkpoint and not self.zero_nvme_offload_optimizer():
             self._load_zero_checkpoint(load_dir,
                                        tag,
                                        load_optimizer_states=load_zero_optimizer_states,
-                                       load_lr_scheduler_states=load_lr_scheduler_states)
+                                       load_lr_scheduler_states=load_lr_scheduler_states,
+                                       pipeline_groups=pipeline_groups)
+            if defer_scheduler:
+                # _load_checkpoint returns deferred states in the client payload.
+                saved_state = client_states.pop('lr_scheduler')
+                group_order = getattr(self.optimizer, 'universal_param_group_order', None)
+                if group_order is None or saved_state is None:
+                    self.lr_scheduler.load_state_dict(saved_state)
+                else:
+                    from deepspeed.checkpoint.universal_checkpoint import restore_universal_scheduler_order
+                    restore_universal_scheduler_order(self.lr_scheduler,
+                                                      group_order,
+                                                      self.optimizer.universal_saved_param_group_count,
+                                                      saved_state=saved_state)
 
         if load_zero_checkpoint and self.zero_nvme_offload_optimizer():
             from shutil import copytree, disk_usage
@@ -4913,7 +5044,8 @@ class DeepSpeedEngine(Module):
                          load_optimizer_states=True,
                          load_lr_scheduler_states=True,
                          load_module_only=False,
-                         custom_load_fn=None):
+                         custom_load_fn=None,
+                         pipeline_groups=None):
 
         from deepspeed.runtime.state_dict_factory import SDLoaderFactory
 
@@ -5023,7 +5155,7 @@ class DeepSpeedEngine(Module):
             # The model-states file may be memory-mapped. Tensors outside the module weights outlive this load, in
             # the lr scheduler or in the returned client state, and must not depend on the file, which a later save
             # to the same tag truncates.
-            checkpoint = {key: value if key == 'module' else copy.deepcopy(value) for key, value in checkpoint.items()}
+            checkpoint = copy_state_except(checkpoint, 'module')
 
         self.loaded_checkpoint_dp_world_size = checkpoint['dp_world_size']
 
@@ -5039,11 +5171,11 @@ class DeepSpeedEngine(Module):
             # independently of whether the caller wants to resume momentum and other optimizer state.
             load_bf16_shards = (self.pipeline_parallelism and isinstance(self.optimizer, BF16_Optimizer)
                                 and not self.load_universal_checkpoint())
-            if self._pipeline_checkpoint_groups is not None and not self.load_universal_checkpoint():
+            if pipeline_groups is not None:
                 # A new optimizer layout is valid when only the model and training counters are reused.
                 load_scheduler = load_lr_scheduler_states and self.lr_scheduler is not None
                 if load_optimizer_states or load_scheduler or has_zero_optimizer_state or load_bf16_shards:
-                    self._pipeline_checkpoint_groups.restore(checkpoint, self, load_optimizer_states, load_scheduler)
+                    pipeline_groups.restore(checkpoint, self, load_optimizer_states, load_scheduler)
             if (self.optimizer is not None and not has_zero_optimizer_state
                     and (load_optimizer_states or load_bf16_shards)):
                 if self.has_moe_layers:
@@ -5064,7 +5196,10 @@ class DeepSpeedEngine(Module):
                     optim_checkpoint = checkpoint
 
                 if load_bf16_shards and isinstance(optim_checkpoint.get('optimizer'), dict):
-                    self._load_zero_checkpoint(load_dir, tag, load_optimizer_states=load_optimizer_states)
+                    self._load_zero_checkpoint(load_dir,
+                                               tag,
+                                               load_optimizer_states=load_optimizer_states,
+                                               pipeline_groups=pipeline_groups)
                 elif not load_optimizer_states:
                     # A weights-only checkpoint has no optimizer partitions to read.
                     self.optimizer.refresh_fp32_params()
@@ -5107,7 +5242,12 @@ class DeepSpeedEngine(Module):
 
         return load_path, client_state
 
-    def _load_zero_checkpoint(self, load_dir, tag, load_optimizer_states=True, load_lr_scheduler_states=False):
+    def _load_zero_checkpoint(self,
+                              load_dir,
+                              tag,
+                              load_optimizer_states=True,
+                              load_lr_scheduler_states=False,
+                              pipeline_groups=None):
 
         load_serial = None
         dp_size_changed = (not self.load_universal_checkpoint()
@@ -5152,10 +5292,10 @@ class DeepSpeedEngine(Module):
                                            "Saved fp32 weights are required for this checkpoint load.")
 
         param_shapes = self._get_zero_param_shapes()
-        if self._pipeline_checkpoint_groups is not None and not universal:
+        if pipeline_groups is not None:
             scheduler = self.lr_scheduler if load_lr_scheduler_states else None
-            self._pipeline_checkpoint_groups.restore_partitions(zero_sd_list, self.basic_optimizer,
-                                                                load_optimizer_states, scheduler, param_shapes)
+            pipeline_groups.restore_partitions(zero_sd_list, self.basic_optimizer, load_optimizer_states, scheduler,
+                                               param_shapes)
         self.optimizer.load_state_dict(state_dict_list=zero_sd_list,
                                        load_optimizer_states=load_optimizer_states,
                                        load_from_fp32_weights=True,
@@ -6002,7 +6142,9 @@ class DeepSpeedEngine(Module):
                 zero_partition_count=dist.get_world_size(group=self.optimizer.dp_process_group),
                 param_families=self._autoep_zero_optimizer_param_families(),
             )
-        self.checkpoint_engine.save(zero_sd, zero_checkpoint_name)
+        # The fp32 master partitions require grad so that the base optimizer steps them; save them without it, from the
+        # device they are on, as every checkpoint engine saved them before.
+        self.checkpoint_engine.save(detach_tensors(zero_sd), zero_checkpoint_name)
 
         if self.global_rank == 0:
             self._copy_recovery_script(save_path)

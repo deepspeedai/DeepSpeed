@@ -6,109 +6,119 @@
 from deepspeed.checkpoint.constants import (BASE_OPTIMIZER_STATE, BASE_OPTIMIZER_STATE_STEP, GROUP_PADDINGS,
                                             PARAM_ALIGNMENT_PADDINGS, PARAM_GROUPS, PARAM_SLICE_MAPPINGS,
                                             PARTITION_COUNT, SINGLE_PARTITION_OF_FP32_GROUPS)
+from deepspeed.checkpoint.universal_checkpoint import SCHEDULER_PER_GROUP_KEYS
 
 
 class PipelineCheckpointGroups:
-    """Reinsert only the empty slots dropped before wrapping the optimizer in older releases."""
+    """Match a native checkpoint's nonempty groups in order, independently of empty slots."""
 
-    def __init__(self, groups):
-        self.size = len(groups)
-        self.kept = [i for i, group in enumerate(groups) if group['params']]
-
-    def _expand(self, saved, current):
-        if len(saved) != len(self.kept) or len(current) != self.size:
-            raise ValueError("Checkpoint parameter groups do not match the pipeline stage's nonempty groups")
+    def _remap(self, saved, current):
+        if len(saved) != self.saved_size or len(current) != self.size:
+            raise ValueError("Pipeline checkpoint parameter group count mismatch")
         groups = list(current)
-        for index, value in zip(self.kept, saved):
-            groups[index] = value
+        for src, dst in self.pairs:
+            groups[dst] = saved[src]
         return groups
 
-    def _optimizer_state(self, saved, optimizer):
-        # The optimizer assigns its own serialized parameter IDs. In ZeRO and BF16 even
-        # an empty slot has a flat parameter, so inserting groups also shifts these IDs.
-        current = optimizer.state_dict()[PARAM_GROUPS]
-        groups = self._expand(saved[PARAM_GROUPS], current)
-        ids = {}
-        for index in self.kept:
-            source, target = groups[index], current[index]
-            if len(source['params']) != len(target['params']):
+    def _optimizer_state(self, saved, optimizer, load_optimizer):
+        # A flat optimizer assigns a parameter ID even to a zero-length master.
+        # Do not let a discarded slot's state overwrite a remapped active ID.
+        source = saved[PARAM_GROUPS]
+        if len(source) != self.saved_size:
+            raise ValueError("Pipeline checkpoint optimizer group count mismatch")
+        for src, dst in self.pairs:
+            old, new = source[src], optimizer.param_groups[dst]
+            if len(old['params']) != len(new['params']):
                 raise ValueError("Pipeline checkpoint parameter group size mismatch")
             for key in ('name', 'param_names'):
-                if key in source and key in target and source[key] != target[key]:
+                if key in old and key in new and old[key] != new[key]:
                     raise ValueError(f"Pipeline checkpoint parameter group {key} mismatch")
-            ids.update(zip(source['params'], target['params']))
-            groups[index] = dict(source, params=target['params'])
-        state = {ids.get(key, key): value for key, value in saved['state'].items()}
+        if self.identity or not load_optimizer:
+            return saved
+
+        groups = optimizer.state_dict()[PARAM_GROUPS]
+        ids = {}
+        for src, dst in self.pairs:
+            ids.update(zip(source[src]['params'], groups[dst]['params']))
+            groups[dst] = dict(source[src], params=groups[dst]['params'])
+        old_ids = {pid for group in source for pid in group['params']}
+        state = {key: value for key, value in saved['state'].items() if key not in old_ids}
+        state.update({ids[key]: value for key, value in saved['state'].items() if key in ids})
         return dict(saved, state=state, param_groups=groups)
 
     def _scheduler_state(self, saved, current):
-        # Only expand fields whose old and new layouts both follow the optimizer.
-        # Composed schedulers have one nested state dict per child, not per group.
+        # A list can also contain milestones or child schedulers. Only known
+        # per-group fields follow the optimizer's permutation.
         result = saved.copy()
-        for key, values in saved.items():
-            defaults = current.get(key)
-            if not isinstance(values, list) or not isinstance(defaults, list):
-                continue
-            if key == '_schedulers':
-                if len(values) != len(defaults):
-                    raise ValueError("Pipeline checkpoint scheduler count mismatch")
-                result[key] = [self._scheduler_state(s, c) for s, c in zip(values, defaults)]
-            elif key in ('base_lrs', '_last_lr') or (len(values) == len(self.kept) and len(defaults) == self.size):
-                result[key] = self._expand(values, defaults)
+        for key in SCHEDULER_PER_GROUP_KEYS:
+            values = saved.get(key)
+            if isinstance(values, (list, tuple)):
+                result[key] = type(values)(self._remap(values, current[key]))
+        if '_schedulers' in saved:
+            children = current['_schedulers']
+            if len(saved['_schedulers']) != len(children):
+                raise ValueError("Pipeline checkpoint scheduler count mismatch")
+            result['_schedulers'] = [self._scheduler_state(s, c) for s, c in zip(saved['_schedulers'], children)]
         return result
 
     def restore(self, checkpoint, engine, load_optimizer, load_scheduler):
-        # The model file records groups as parameter shapes (ZeRO), master
-        # partitions (BF16), or native optimizer groups (plain PyTorch).
-        if len(self.kept) == self.size:
-            return
         shapes = checkpoint.get('param_shapes')
-        saved = checkpoint.get('optimizer')
+        saved = checkpoint.get('optimizer') or {}
         if shapes is not None:
-            if len(shapes) == self.size:
-                return
-            current = engine._get_zero_param_shapes()
-            if [list(group.items()) for group in shapes] != [list(current[i].items()) for i in self.kept]:
-                raise ValueError("Pipeline checkpoint parameter names, shapes or group order differ")
-        elif saved is not None:
-            groups = saved.get(SINGLE_PARTITION_OF_FP32_GROUPS, saved.get(PARAM_GROUPS))
-            if groups is None or len(groups) == self.size:
-                return
-            if len(groups) != len(self.kept):
-                raise ValueError("Checkpoint group count does not match the pipeline stage's nonempty groups")
-            if load_optimizer and PARAM_GROUPS in saved:
-                checkpoint['optimizer'] = self._optimizer_state(saved, engine.basic_optimizer)
+            # A rank's elastic shard may be empty even for an active group.
+            # Use names and shapes from the model file, never local shard sizes.
+            source = [list(group.items()) for group in shapes]
+            target = [list(group.items()) for group in engine._get_zero_param_shapes()]
+        elif SINGLE_PARTITION_OF_FP32_GROUPS in saved:
+            # Stage-0 BF16 stores equal-sized padded master partitions.
+            source = [p.numel() for p in saved[SINGLE_PARTITION_OF_FP32_GROUPS]]
+            target = [p.numel() for p in engine.optimizer.fp32_groups_flat_partition]
+        elif PARAM_GROUPS in saved:
+            source = [len(g['params']) for g in saved[PARAM_GROUPS]]
+            target = [len(g['params']) for g in engine.basic_optimizer.param_groups]
+        elif engine.zero_optimization():
+            raise ValueError("Cannot match pipeline optimizer partitions without checkpoint parameter shapes")
         else:
             return
-        if load_scheduler:
+
+        self.saved_size, self.size = len(source), len(target)
+        src = [i for i, group in enumerate(source) if group]
+        dst = [i for i, group in enumerate(target) if group]
+        if [source[i] for i in src] != [target[i] for i in dst]:
+            raise ValueError("Pipeline checkpoint nonempty parameter groups differ in size, names, shapes or order")
+        self.pairs = list(zip(src, dst))
+        self.identity = self.saved_size == self.size and src == dst
+        if PARAM_GROUPS in saved:
+            checkpoint['optimizer'] = self._optimizer_state(saved, engine.basic_optimizer, load_optimizer)
+        if load_scheduler and not self.identity:
             checkpoint['lr_scheduler'] = self._scheduler_state(checkpoint['lr_scheduler'],
                                                                engine.lr_scheduler.state_dict())
 
     def _restore_partition(self, saved, optimizer, load_optimizer, param_shapes):
         masters = saved[SINGLE_PARTITION_OF_FP32_GROUPS]
-        if len(masters) == self.size:
-            return
-        if not masters or len(masters) != len(self.kept):
+        if len(masters) != self.saved_size:
             raise ValueError("Checkpoint master weights do not match the pipeline stage's nonempty groups")
-        # BF16 may only have names for the subset of parameters in this shard.
-        for index, mapping in zip(self.kept, saved.get(PARAM_SLICE_MAPPINGS, [])):
-            if not mapping.keys() <= param_shapes[index].keys():
-                raise ValueError("Checkpoint shard does not match the pipeline stage's parameter groups")
-        # Restore the master weights even when momentum is explicitly skipped.
-        # All active tensors are reused, including the unpadded ZeRO partitions.
-        saved[SINGLE_PARTITION_OF_FP32_GROUPS] = self._expand(masters, [masters[0].new_empty(0)] * self.size)
-        for key, empty in ((GROUP_PADDINGS, 0), (PARAM_ALIGNMENT_PADDINGS, []), (PARAM_SLICE_MAPPINGS, {})):
-            if key in saved:
-                saved[key] = self._expand(saved[key], [empty] * self.size)
-        if isinstance(saved.get(PARTITION_COUNT), list):
-            saved[PARTITION_COUNT] = self._expand(saved[PARTITION_COUNT], [saved[PARTITION_COUNT][0]] * self.size)
+        if PARAM_SLICE_MAPPINGS in saved:
+            mappings = self._remap(saved[PARAM_SLICE_MAPPINGS], [{} for _ in range(self.size)])
+            for mapping, shapes in zip(mappings, param_shapes):
+                if not mapping.keys() <= shapes.keys():
+                    raise ValueError("Checkpoint shard does not match the pipeline stage's parameter groups")
+            saved[PARAM_SLICE_MAPPINGS] = mappings
         if load_optimizer:
             state = saved[BASE_OPTIMIZER_STATE]
             if isinstance(state, dict):
-                saved[BASE_OPTIMIZER_STATE] = self._optimizer_state(state, optimizer)
-            else:
-                # Elastic checkpoints store state per group rather than per parameter.
-                saved[BASE_OPTIMIZER_STATE] = self._expand(state, [{} for _ in range(self.size)])
+                saved[BASE_OPTIMIZER_STATE] = self._optimizer_state(state, optimizer, load_optimizer)
+            elif not self.identity:
+                saved[BASE_OPTIMIZER_STATE] = self._remap(state, [{} for _ in range(self.size)])
+        if self.identity:
+            return
+        # Restore master weights even when the caller skips optimizer state.
+        saved[SINGLE_PARTITION_OF_FP32_GROUPS] = self._remap(masters, [masters[0].new_empty(0)] * self.size)
+        for key, empty in ((GROUP_PADDINGS, 0), (PARAM_ALIGNMENT_PADDINGS, [])):
+            if key in saved:
+                saved[key] = self._remap(saved[key], [empty] * self.size)
+        if isinstance(saved.get(PARTITION_COUNT), list):
+            saved[PARTITION_COUNT] = self._remap(saved[PARTITION_COUNT], [saved[PARTITION_COUNT][0]] * self.size)
 
     def restore_partitions(self, partitions, optimizer, load_optimizer, scheduler, param_shapes):
         elastic = False
