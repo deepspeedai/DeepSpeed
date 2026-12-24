@@ -22,104 +22,108 @@ STEP_GLOBAL_TIMER = 'step'
 TIME_EPSILON = 1e-6
 
 
+class Timer:
+    """Timer."""
+
+    def __init__(self, name):
+        self.name_ = name
+        self.started_ = False
+        self.use_host_timer = get_accelerator().use_host_timers()
+        self.start_event = None
+        self.stop_event = None
+        self.start_time = 0.0
+        self.end_time = 0.0
+        # Reading device events waits for the device, so the latest interval is
+        # measured when it is first needed instead of in stop().
+        self.read_pending = False
+        self.latest_elapsed_msec = 0.0
+        self.total_elapsed_msec = 0.0
+        self.num_intervals = 0
+
+    def start(self):
+        """Start the timer."""
+        assert not self.started_, f"{self.name_} timer has already been started"
+        # Measure the previous interval before its events are recorded again.
+        self._read_latest()
+        if self.use_host_timer:
+            self.start_time = time.time()
+        else:
+            if self.start_event is None:
+                event_class = get_accelerator().Event
+                self.start_event = event_class(enable_timing=True)
+            self.start_event.record()
+        self.started_ = True
+
+    def stop(self, reset=False, record=False):
+        """Stop the timer."""
+        assert self.started_, "timer is not started"
+        if self.use_host_timer:
+            self.end_time = time.time()
+        else:
+            if self.stop_event is None:
+                event_class = get_accelerator().Event
+                self.stop_event = event_class(enable_timing=True)
+            self.stop_event.record()
+        self.read_pending = True
+        self.started_ = False
+
+    def _read_latest(self):
+        if not self.read_pending:
+            return
+        if self.use_host_timer:
+            self.latest_elapsed_msec = (self.end_time - self.start_time) * 1000.0
+        else:
+            get_accelerator().current_stream().wait_event(self.stop_event)
+            self.stop_event.synchronize()
+            self.latest_elapsed_msec = self.start_event.elapsed_time(self.stop_event)
+        self.total_elapsed_msec += self.latest_elapsed_msec
+        self.num_intervals += 1
+        self.read_pending = False
+
+    def reset(self):
+        """Reset timer."""
+        self.started_ = False
+        self.read_pending = False
+        self.latest_elapsed_msec = 0.0
+        self.total_elapsed_msec = 0.0
+        self.num_intervals = 0
+
+    def _elapsed(self, reset, total):
+        # A timer still running here was not stopped by its caller, so end its interval.
+        if self.started_:
+            self.stop()
+        # Get the elapsed time.
+        self._read_latest()
+        if total:
+            elapsed_ = self.total_elapsed_msec
+        else:
+            elapsed_ = self.latest_elapsed_msec
+        # Reset the elapsed time
+        if reset:
+            self.reset()
+        return elapsed_
+
+    def elapsed(self, reset=True):
+        """Elapsed time in ms of the latest start/stop interval."""
+        return self._elapsed(reset, total=False)
+
+    def elapsed_total(self, reset=True):
+        """Total elapsed time in ms of all intervals since the last reset."""
+        return self._elapsed(reset, total=True)
+
+    def mean(self):
+        """Mean elapsed time in ms of all intervals since the last reset."""
+        self.elapsed(reset=False)
+        if self.num_intervals == 0:
+            return 0.0
+        return self.total_elapsed_msec / self.num_intervals
+
+
 class SynchronizedWallClockTimer:
     """Group of timers. Borrowed from Nvidia Megatron code"""
 
-    class Timer:
-        """Timer."""
-
-        def __init__(self, name):
-            self.name_ = name
-            self.started_ = False
-            self.use_host_timer = get_accelerator().use_host_timers()
-            self.start_event = None
-            self.stop_event = None
-            self.start_time = 0.0
-            self.end_time = 0.0
-            # Reading device events waits for the device, so the latest interval is
-            # measured when it is first needed instead of in stop().
-            self.read_pending = False
-            self.latest_elapsed_msec = 0.0
-            self.total_elapsed_msec = 0.0
-            self.num_intervals = 0
-
-        def start(self):
-            """Start the timer."""
-            assert not self.started_, f"{self.name_} timer has already been started"
-            # Measure the previous interval before its events are recorded again.
-            self._read_latest()
-            if self.use_host_timer:
-                self.start_time = time.time()
-            else:
-                if self.start_event is None:
-                    event_class = get_accelerator().Event
-                    self.start_event = event_class(enable_timing=True)
-                self.start_event.record()
-            self.started_ = True
-
-        def stop(self, reset=False, record=False):
-            """Stop the timer."""
-            assert self.started_, "timer is not started"
-            if self.use_host_timer:
-                self.end_time = time.time()
-            else:
-                if self.stop_event is None:
-                    event_class = get_accelerator().Event
-                    self.stop_event = event_class(enable_timing=True)
-                self.stop_event.record()
-            self.read_pending = True
-            self.started_ = False
-
-        def _read_latest(self):
-            if not self.read_pending:
-                return
-            if self.use_host_timer:
-                self.latest_elapsed_msec = (self.end_time - self.start_time) * 1000.0
-            else:
-                get_accelerator().current_stream().wait_event(self.stop_event)
-                self.stop_event.synchronize()
-                self.latest_elapsed_msec = self.start_event.elapsed_time(self.stop_event)
-            self.total_elapsed_msec += self.latest_elapsed_msec
-            self.num_intervals += 1
-            self.read_pending = False
-
-        def reset(self):
-            """Reset timer."""
-            self.started_ = False
-            self.read_pending = False
-            self.latest_elapsed_msec = 0.0
-            self.total_elapsed_msec = 0.0
-            self.num_intervals = 0
-
-        def _elapsed(self, reset, total):
-            # A timer still running here was not stopped by its caller, so end its interval.
-            if self.started_:
-                self.stop()
-            # Get the elapsed time.
-            self._read_latest()
-            if total:
-                elapsed_ = self.total_elapsed_msec
-            else:
-                elapsed_ = self.latest_elapsed_msec
-            # Reset the elapsed time
-            if reset:
-                self.reset()
-            return elapsed_
-
-        def elapsed(self, reset=True):
-            """Elapsed time in ms of the latest start/stop interval."""
-            return self._elapsed(reset, total=False)
-
-        def elapsed_total(self, reset=True):
-            """Total elapsed time in ms of all intervals since the last reset."""
-            return self._elapsed(reset, total=True)
-
-        def mean(self):
-            """Mean elapsed time in ms of all intervals since the last reset."""
-            self.elapsed(reset=False)
-            if self.num_intervals == 0:
-                return 0.0
-            return self.total_elapsed_msec / self.num_intervals
+    # Downstream code refers to SynchronizedWallClockTimer.Timer.
+    Timer = Timer
 
     def __init__(self):
         self.timers = {}
@@ -203,38 +207,30 @@ class NoopTimer:
         ...
 
 
-class ThroughputTimer:
+class ThroughputTimer(Timer):
+    """Samples per second, reported every ``steps_per_output`` optimizer steps.
 
-    def __init__(self,
-                 config,
-                 batch_size,
-                 start_step=2,
-                 steps_per_output=None,
-                 monitor_memory=False,
-                 logging_fn=None,
-                 sync_current_stream=False):
+    The inherited interval is the report window. It starts at the end of optimizer step ``start_step`` and
+    restarts at each report, so the windows cover the run from then on. It is timed with device events where
+    the accelerator has them, so the reporting rank waits only for the end of its window.
+    """
+
+    def __init__(self, config, batch_size, start_step=2, steps_per_output=None, monitor_memory=False, logging_fn=None):
         from deepspeed.utils import logger
+        super().__init__("throughput")
+        # Host time does not wait for the device.
+        self.use_host_timer = self.use_host_timer or not config.synchronized
         self.config = config
-        self.start_time = 0
-        self.end_time = 0
-        self.started = False
         self.batch_size = 1 if batch_size is None else batch_size
         self.start_step = start_step
+        self.steps_per_output = steps_per_output
+        self.monitor_memory = monitor_memory
+        self.logging = logger.info if logging_fn is None else logging_fn
         self.epoch_count = 0
         self.micro_step_count = 0
         self.global_step_count = 0
-        self.total_elapsed_time = 0
-        self.step_elapsed_time = 0
-        self.steps_per_output = steps_per_output
-        self.monitor_memory = monitor_memory
-        self.logging = logging_fn
-        if self.logging is None:
-            self.logging = logger.info
-        self.initialized = False
-        # Reflow avoids a device-wide timer sync: waiting for its H2D side stream would delay
-        # the next GPU compute launch and reduce overlap with the CPU optimizer workers.
-        # Other runs keep the original full-device synchronization.
-        self.sync_current_stream = sync_current_stream
+        self.window_start_step = 0
+        self.timed_steps = 0
 
         if self.monitor_memory and importlib.util.find_spec("psutil") is None:
             raise ImportError("Unable to import 'psutils', please install package")
@@ -243,79 +239,65 @@ class ThroughputTimer:
         self.epoch_count += 1
         self.micro_step_count = 0
 
-    def _init_timer(self):
-        self.initialized = True
-
-    def _synchronize(self):
-        if self.sync_current_stream:
-            get_accelerator().current_stream().synchronize()
-        else:
-            get_accelerator().synchronize()
-
-    def start(self):
-        if not self.config.enabled:
+    def step(self, global_step=False, report_speed=True):
+        """Call after every micro-step; ``global_step`` marks the end of an optimizer step."""
+        if not self.config.enabled or self.steps_per_output is None:
             return
-        self._init_timer()
-        self.started = True
-        if self.global_step_count >= self.start_step:
-            if self.config.synchronized:
-                self._synchronize()
-            self.start_time = time.time()
-
-    def _is_report_boundary(self):
-        if self.steps_per_output is None:
-            return False
-        return self.global_step_count % self.steps_per_output == 0
-
-    def stop(self, global_step=False, report_speed=True):
-        if not self.config.enabled or not self.started:
-            return
-        self.started = False
         self.micro_step_count += 1
-        if global_step:
-            self.global_step_count += 1
+        if not global_step:
+            return
+        self.global_step_count += 1
+        if not self.started_:
+            if self.global_step_count >= self.start_step:
+                self.window_start_step = self.global_step_count
+                self.start()
+            return
+        if self.global_step_count % self.steps_per_output != 0:
+            return
 
-        if self.start_time > 0:
-            if self.config.synchronized:
-                self._synchronize()
-            self.end_time = time.time()
-            duration = self.end_time - self.start_time
-            self.total_elapsed_time += duration
-            self.step_elapsed_time += duration
-
-            if global_step:
-                if report_speed and self._is_report_boundary():
-                    self.logging(
-                        "epoch={}/micro_step={}/global_step={}, RunningAvgSamplesPerSec={}, CurrSamplesPerSec={}, "
-                        "MemAllocated={}GB, MaxMemAllocated={}GB".format(
-                            self.epoch_count,
-                            self.micro_step_count,
-                            self.global_step_count,
-                            self.avg_samples_per_sec(),
-                            self.batch_size / (self.step_elapsed_time + TIME_EPSILON),
-                            round(get_accelerator().memory_allocated() / 1024**3, 2),
-                            round(get_accelerator().max_memory_allocated() / 1024**3, 2),
-                        ))
-                    if self.monitor_memory:
-                        import psutil
-                        virt_mem = psutil.virtual_memory()
-                        swap = psutil.swap_memory()
-                        self.logging("epoch={}/micro_step={}/global_step={}, vm %: {}, swap %: {}".format(
-                            self.epoch_count,
-                            self.micro_step_count,
-                            self.global_step_count,
-                            virt_mem.percent,
-                            swap.percent,
-                        ))
-                self.step_elapsed_time = 0
+        self.stop()
+        if report_speed:
+            window_steps = self.global_step_count - self.window_start_step
+            window_seconds = self.elapsed(reset=False) / 1000
+            self.timed_steps += window_steps
+            self.logging("epoch={}/micro_step={}/global_step={}, RunningAvgSamplesPerSec={}, CurrSamplesPerSec={}, "
+                         "MemAllocated={}GB, MaxMemAllocated={}GB".format(
+                             self.epoch_count,
+                             self.micro_step_count,
+                             self.global_step_count,
+                             self.avg_samples_per_sec(),
+                             self.batch_size * window_steps / (window_seconds + TIME_EPSILON),
+                             round(get_accelerator().memory_allocated() / 1024**3, 2),
+                             round(get_accelerator().max_memory_allocated() / 1024**3, 2),
+                         ))
+            if self.monitor_memory:
+                import psutil
+                virt_mem = psutil.virtual_memory()
+                swap = psutil.swap_memory()
+                self.logging("epoch={}/micro_step={}/global_step={}, vm %: {}, swap %: {}".format(
+                    self.epoch_count,
+                    self.micro_step_count,
+                    self.global_step_count,
+                    virt_mem.percent,
+                    swap.percent,
+                ))
+        else:
+            # Only the reporting rank reads its windows; dropping them here avoids waiting for the device.
+            self.reset()
+        self.window_start_step = self.global_step_count
+        self.start()
 
     def avg_samples_per_sec(self):
-        if self.global_step_count > 0:
-            total_step_offset = self.global_step_count - self.start_step
-            avg_time_per_step = self.total_elapsed_time / total_step_offset
-            # training samples per second
-            return self.batch_size / avg_time_per_step
-        return float("-inf")
+        """Samples per second over the completed report windows.
+
+        ``-inf`` before the first report, and ``None`` if the windows measured no time.
+        """
+        if self.timed_steps == 0:
+            return float("-inf")
+        # A coarse or mocked host clock can measure a window as zero.
+        if self.total_elapsed_msec == 0:
+            return None
+        return self.batch_size * self.timed_steps / (self.total_elapsed_msec / 1000)
 
 
 def trim_mean(data, trim_percent):

@@ -91,3 +91,36 @@ def test_attention(BATCH, H, N_CTX, D_HEAD, causal, use_flash, dtype=torch.float
                                     use_ds_attention=False)
     tri_out = tri_out.reshape((BATCH, N_CTX, H, D_HEAD)).permute(0, 2, 1, 3)
     assert (allclose(ref_out, tri_out))
+
+
+# The flash kernel must add the mask to the scaled scores like ref_torch_attention when N_CTX is not a multiple of its
+# key block, read each example's mask row through the mask's batch stride, and share a single-row mask across the batch.
+@pytest.mark.inference_ops
+@pytest.mark.parametrize("D_HEAD", [64, 128])
+@pytest.mark.parametrize("shared_mask", [False, True])
+def test_flash_attention_additive_mask(D_HEAD, shared_mask, BATCH=2, H=4, N_CTX=300, dtype=torch.float16):
+    if not deepspeed.get_accelerator().is_triton_supported():
+        pytest.skip("triton is not supported on this system")
+    if not deepspeed.HAS_TRITON:
+        pytest.skip("triton is not installed")
+
+    dev = deepspeed.accelerator.get_accelerator().device_name()
+    from deepspeed.ops.transformer.inference.triton.attention import _triton_packed_flash
+    torch.manual_seed(20)
+    q = torch.empty((BATCH, H, N_CTX, D_HEAD), dtype=dtype, device=dev).normal_(mean=0, std=.5)
+    k = torch.empty((BATCH, H, N_CTX, D_HEAD), dtype=dtype, device=dev).normal_(mean=0, std=.5)
+    v = torch.empty((BATCH, H, N_CTX, D_HEAD), dtype=dtype, device=dev).normal_(mean=0, std=.5)
+    sm_scale = 0.3
+
+    # a finite bias in rows padded with NaN, so reading past a row's N_CTX keys poisons the output
+    rows = 1 if shared_mask else BATCH
+    storage = torch.full((rows, N_CTX + 64), float("nan"), dtype=dtype, device=dev)
+    bias = storage[:, :N_CTX].normal_()
+    mask = bias[:, None, None, :]
+    ref_out = ref_torch_attention(q, k, v, mask, sm_scale)
+
+    heads_last = [t.permute(0, 2, 1, 3).reshape((BATCH, N_CTX, H * D_HEAD)) for t in (q, k, v)]
+    qkv = torch.cat(heads_last, dim=-1)
+    tri_out = _triton_packed_flash(qkv, D_HEAD, mask, sm_scale, causal=False, add_mask=True)
+    tri_out = tri_out.reshape((BATCH, N_CTX, H, D_HEAD)).permute(0, 2, 1, 3)
+    assert (allclose(ref_out, tri_out))
