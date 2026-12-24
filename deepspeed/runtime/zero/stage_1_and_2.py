@@ -2849,6 +2849,7 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
                                                                transposed_shape=self._zenflow_transposed_shape(p))
                     for norm_slices, excluded_slices in slice_iter:
                         for sub in norm_slices:
+                            # Before torch 2.6, empty tensors corrupt the other norms on CUDA (pytorch/pytorch#140066).
                             if use_foreach and sub.numel() > 0:
                                 norm_indices.append(len(all_norms))
                                 norm_tensors.append(sub)
@@ -2864,11 +2865,8 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
                 try:
                     norms = torch._foreach_norm(norm_tensors, 2.0, dtype=norm_dtype)
                 except (TypeError, NotImplementedError):
-                    # Older PyTorch lacks dtype=; some accelerators do not implement foreach norms.
+                    # torch < 2.4 has no dtype=; from 2.8, a kernel without this dtype raises NotImplementedError.
                     pass
-                except RuntimeError as error:
-                    if "Could not run" not in str(error) and "not implemented" not in str(error).lower():
-                        raise
                 if norms is None:
                     norms = (torch.linalg.vector_norm(sub.to(norm_dtype), ord=norm_type) for sub in norm_tensors)
                 for index, norm in zip(norm_indices, norms):
