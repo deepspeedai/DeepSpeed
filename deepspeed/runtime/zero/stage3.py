@@ -1015,13 +1015,13 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
                 self.sub_group_process_groups.append(sub_group_process_group)
                 self.sub_group_partition_counts.append(sub_group_partition_count)
 
-                if self.zenflow:
-                    for param in sub_group:
-                        param.group_id = param_group_idx
-
                 # record sub group -> group mapping
                 self.sub_group_to_group_id[sub_group_idx] = fp16_param_groups[param_group_idx].get(
                     "_ds_source_param_group_id", param_group_idx)
+
+                if self.zenflow:
+                    for param in sub_group:
+                        param.group_id = self.sub_group_to_group_id[sub_group_idx]
 
                 # record total elements of parameter partitions in sub group
                 self.fp16_partitioned_groups_flat_numel.append(sum(p.partition_numel() for p in sub_group))

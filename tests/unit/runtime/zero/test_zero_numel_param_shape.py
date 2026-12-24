@@ -474,25 +474,21 @@ class TestZero3EmptyParameterNativeCheckpoint(DistributedTest):
         adapted.destroy()
 
         for tag in ("legacy_recorded", "legacy"):
-            if tag == "legacy_recorded" and not exclude_frozen:
+            for strict in (True, False):
                 legacy_model = create_engine()
-                path, client_state = legacy_model.load_checkpoint(tmpdir, tag=tag)
+                path, client_state = legacy_model.load_checkpoint(tmpdir, tag=tag, load_module_strict=strict)
                 assert path is not None
                 assert client_state["zero3_empty_param_shapes"] == {"user": 1}
                 assert legacy_model.module.empty.weight.shape == torch.Size([0, HIDDEN])
+                train_step(legacy_model)
+                assert legacy_model.global_steps == 2
                 legacy_model.destroy()
-                continue
-
-            # With no saved logical shape or source alias identity, a strict
-            # load must not guess from the destination model's tied weights.
-            legacy_model = create_engine()
-            with pytest.raises(RuntimeError, match="size mismatch"):
-                legacy_model.load_checkpoint(tmpdir, tag=tag, load_module_strict=True)
-            legacy_model.destroy()
 
             def adapt_legacy(src, dst):
                 for name in ("empty.weight", "empty.alias_weight", "alias_empty.weight", "alias_empty.alias_weight"):
-                    expected = [0, HIDDEN] if name == "empty.weight" and not exclude_frozen else [0]
+                    expected = [
+                        0, HIDDEN
+                    ] if not exclude_frozen and (tag == "legacy_recorded" or name == "empty.weight") else [0]
                     assert src[name].shape == torch.Size(expected)
                     src[name] = src[name].reshape(0, HIDDEN)
                 dst.load_state_dict(src, strict=True)
@@ -503,6 +499,157 @@ class TestZero3EmptyParameterNativeCheckpoint(DistributedTest):
             assert client_state["zero3_empty_param_shapes"] == {"user": 1}
             assert legacy_model.module.empty.weight.shape == torch.Size([0, HIDDEN])
             legacy_model.destroy()
+
+    def test_native_resume_with_raw_stage_config(self, tmpdir, exclude_frozen):
+        config = {
+            "train_micro_batch_size_per_gpu": 1,
+            "zero_optimization": {
+                "stage": "3"
+            },
+            "zero_allow_untested_optimizer": True,
+        }
+
+        def create_engine():
+            model = EmptyTailModel()
+            optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
+            return deepspeed.initialize(model=model, optimizer=optimizer, config=config)[0]
+
+        engine = create_engine()
+        try:
+            assert engine.save_checkpoint(tmpdir, tag="quoted", exclude_frozen_parameters=exclude_frozen)
+            path = engine._get_ckpt_name(tmpdir, "quoted")
+            checkpoint = torch.load(path, map_location="cpu", weights_only=False)
+            assert checkpoint["ds_config"]["zero_optimization"]["stage"] == "3"
+            assert engine.save_checkpoint(tmpdir, tag="legacy_path", exclude_frozen_parameters=exclude_frozen)
+            legacy_path = engine._get_ckpt_name(tmpdir, "legacy_path")
+            legacy = torch.load(legacy_path, map_location="cpu", weights_only=False)
+            legacy["module"]._metadata[""].pop(ZERO3_EMPTY_PARAM_METADATA)
+            # Old writers could persist a JSON path rather than the parsed configuration.
+            legacy["ds_config"] = "old-config.json"
+            legacy["module"]["empty.weight"] = legacy["module"]["empty.weight"].reshape(0)
+            torch.save(legacy, legacy_path)
+        finally:
+            engine.destroy()
+        dist.barrier()
+
+        for tag in ("quoted", "legacy_path"):
+            for strict in (True, False):
+                restored = create_engine()
+                try:
+                    assert restored.load_checkpoint(tmpdir, tag=tag, load_module_strict=strict)[0] is not None
+                    assert restored.module.empty.weight.shape == torch.Size([0, HIDDEN])
+                finally:
+                    restored.destroy()
+
+        def custom_load_fn(src, dst):
+            assert src["empty.weight"].shape == torch.Size([0, HIDDEN])
+            dst.load_state_dict(src, strict=True)
+
+        restored = create_engine()
+        try:
+            assert restored.load_checkpoint(tmpdir, tag="quoted", custom_load_fn=custom_load_fn)[0] is not None
+        finally:
+            restored.destroy()
+
+    def test_native_legacy_zenflow_empty_shape(self, tmpdir, exclude_frozen):
+        if exclude_frozen:
+            pytest.skip("This regression requires saved frozen parameter shapes")
+
+        class Model(torch.nn.Module):
+
+            def __init__(self, width, reverse):
+                super().__init__()
+                self.dense = torch.nn.Linear(HIDDEN, HIDDEN, bias=False)
+                self.empty = torch.nn.Linear(width, 0, bias=False) if reverse else torch.nn.Linear(
+                    0, width, bias=False)
+
+            def forward(self, x):
+                return self.dense(x).sum()
+
+        def create_engine(width=HIDDEN, reverse=False, zenflow=True):
+            config = {
+                "train_micro_batch_size_per_gpu": 1,
+                "zero_allow_untested_optimizer": True,
+                "zero_optimization": {
+                    "stage": 3,
+                    "zenflow": {
+                        "select_strategy": "step",
+                        "select_interval": 1,
+                        "update_interval": 1,
+                        "full_warm_up_rounds": 5,
+                        "topk_ratio": 0.5,
+                    },
+                },
+            }
+            if not zenflow:
+                config["zero_optimization"].pop("zenflow")
+            model = Model(width, reverse)
+            return deepspeed.initialize(model=model, optimizer=torch.optim.Adam(model.parameters()), config=config)[0]
+
+        source = create_engine()
+        try:
+            for tag in ("modern", "modern_path", "legacy", "legacy_path", "legacy_missing_config", "non_zenflow",
+                        "non_zenflow_false"):
+                assert source.save_checkpoint(tmpdir, tag=tag)
+                if tag == "modern":
+                    continue
+                path = source._get_ckpt_name(tmpdir, tag)
+                legacy = torch.load(path, map_location="cpu", weights_only=False)
+                if tag == "modern_path":
+                    legacy["ds_config"] = "historical-config.json"
+                    torch.save(legacy, path)
+                    continue
+                legacy["module"]._metadata[""].pop(ZERO3_EMPTY_PARAM_METADATA)
+                legacy["module"]["empty.weight"] = legacy["module"]["empty.weight"].reshape(0)
+                # Historical ZenFlow outside zero.Init recorded the transposed physical shape.
+                legacy["frozen_param_shapes"]["empty.weight"] = torch.Size([0, HIDDEN])
+                if tag == "non_zenflow":
+                    legacy["ds_config"]["zero_optimization"].pop("zenflow")
+                elif tag == "non_zenflow_false":
+                    legacy["ds_config"]["zero_optimization"]["zenflow"] = False
+                elif tag == "legacy_path":
+                    legacy["ds_config"] = "historical-config.json"
+                elif tag == "legacy_missing_config":
+                    legacy.pop("ds_config")
+                torch.save(legacy, path)
+        finally:
+            source.destroy()
+        dist.barrier()
+
+        for tag in ("legacy", "legacy_path", "legacy_missing_config", "modern", "modern_path"):
+            for strict in (True, False):
+                target = create_engine()
+                try:
+                    assert target.load_checkpoint(tmpdir, tag=tag, load_module_strict=strict)[0] is not None
+                    assert target.module.empty.weight.shape == torch.Size([HIDDEN, 0])
+                finally:
+                    target.destroy()
+
+        for tag, width, reverse, zenflow in (("legacy", HIDDEN // 2, False, True), ("modern", HIDDEN, True, True),
+                                             ("non_zenflow", HIDDEN, False,
+                                              True), ("non_zenflow_false", HIDDEN, False,
+                                                      True), ("legacy", HIDDEN, False,
+                                                              False), ("legacy_path", HIDDEN // 2, False, True),
+                                             ("legacy_path", HIDDEN, False, False), ("modern_path", HIDDEN, True,
+                                                                                     True)):
+            target = create_engine(width, reverse, zenflow)
+            try:
+                with pytest.raises(RuntimeError, match="size mismatch for empty.weight"):
+                    target.load_checkpoint(tmpdir, tag=tag)
+            finally:
+                target.destroy()
+
+        def adapt(src, dst):
+            assert src["empty.weight"].shape == torch.Size([0, HIDDEN])
+            src["empty.weight"] = src["empty.weight"].reshape(HIDDEN, 0)
+            dst.load_state_dict(src, strict=True)
+
+        for tag in ("legacy", "legacy_path", "legacy_missing_config"):
+            target = create_engine()
+            try:
+                assert target.load_checkpoint(tmpdir, tag=tag, custom_load_fn=adapt)[0] is not None
+            finally:
+                target.destroy()
 
     @pytest.mark.parametrize("source_kind", ["partitioned", "buffer", "frozen"])
     def test_native_source_shape_does_not_follow_destination_alias(self, tmpdir, exclude_frozen, source_kind):
@@ -518,7 +665,7 @@ class TestZero3EmptyParameterNativeCheckpoint(DistributedTest):
 
         class AliasModel(EmptyTailModel):
 
-            def __init__(self, tied):
+            def __init__(self, tied, tie_unknown_buffer_alias=False):
                 super().__init__()
                 self.a = torch.nn.Parameter(torch.empty(0, HIDDEN))
                 if tied:
@@ -532,19 +679,21 @@ class TestZero3EmptyParameterNativeCheckpoint(DistributedTest):
                     self.shared.register_parameter("value", self.b)
                 elif source_kind == "buffer":
                     self.shared_buffer = torch.nn.Module()
-                    if tied:
+                    if tied or tie_unknown_buffer_alias:
                         self.b_alias = self.a
-                        self.shared_buffer.register_parameter("value", self.a)
                     else:
                         self.register_buffer("b_alias", self.b)
+                    if tied:
+                        self.shared_buffer.register_parameter("value", self.a)
+                    else:
                         self.shared_buffer.register_buffer("value", self.b)
                     self.alias_buffer = self.shared_buffer
 
             def forward(self, x):
                 return super().forward(x) + self.b.sum() * 0
 
-        def create_engine(tied):
-            model = AliasModel(tied)
+        def create_engine(tied, tie_unknown_buffer_alias=False):
+            model = AliasModel(tied, tie_unknown_buffer_alias)
             optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
             return deepspeed.initialize(model=model,
                                         model_parameters=model.parameters(),
@@ -618,6 +767,21 @@ class TestZero3EmptyParameterNativeCheckpoint(DistributedTest):
             error = "Missing key.*b" if source_kind == "frozen" and exclude_frozen else "size mismatch for b"
             with pytest.raises(RuntimeError, match=error):
                 target.load_checkpoint(tmpdir, tag=tag, load_module_strict=True)
+            target.destroy()
+
+        if source_kind == "buffer":
+            # A legacy checkpoint omits same-module buffer aliases. The old
+            # native load accepted these indistinguishable flat placeholders.
+            # Modern metadata must not infer the alias shape from the target.
+            target = create_engine(False, tie_unknown_buffer_alias=True)
+            with pytest.raises(RuntimeError, match="size mismatch for b_alias"):
+                target.load_checkpoint(tmpdir, tag="source")
+            target.destroy()
+
+            target = create_engine(False, tie_unknown_buffer_alias=True)
+            assert target.load_checkpoint(tmpdir, tag="legacy_source")[0] is not None
+            assert target.module.b_alias is target.module.a
+            assert target.module.b_alias.shape == torch.Size([0, HIDDEN])
             target.destroy()
 
     def test_native_resume_with_frozen_empty_alias(self, tmpdir, exclude_frozen):

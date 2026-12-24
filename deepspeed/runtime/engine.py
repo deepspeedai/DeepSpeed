@@ -5118,7 +5118,8 @@ class DeepSpeedEngine(Module):
                         if isinstance(module, _AutoEPMoELayer):
                             z3_params_to_fetch.extend(module.experts.parameters())
         if not self.load_universal_checkpoint():
-            checkpoint_for_module = self._restore_native_zero3_empty_parameter_shapes(checkpoint)
+            checkpoint_for_module = self._restore_native_zero3_empty_parameter_shapes(
+                checkpoint, allow_legacy_fallback=custom_load_fn is None)
             self.load_module_state_dict(checkpoint=checkpoint_for_module,
                                         strict=load_module_strict,
                                         custom_load_fn=custom_load_fn,
@@ -5951,13 +5952,12 @@ class DeepSpeedEngine(Module):
         metadata[""] = root_metadata
         module._metadata = metadata
 
-    def _restore_native_zero3_empty_parameter_shapes(self, checkpoint):
+    def _restore_native_zero3_empty_parameter_shapes(self, checkpoint, allow_legacy_fallback):
         # Restore the saved source shape. PyTorch or the caller's custom load
         # function decides how that source shape maps to the destination.
-        saved_config = checkpoint.get('ds_config')
-        saved_zero = saved_config.get('zero_optimization') if isinstance(saved_config, dict) else None
-        if (not self.zero_optimization_partition_weights() or not isinstance(saved_zero, dict)
-                or saved_zero.get('stage') != ZeroStageEnum.weights):
+        # The native loader only selects model-state files named for the
+        # destination ZeRO stage. Older checkpoints may store an unparsed config.
+        if not self.zero_optimization_partition_weights():
             return checkpoint
         module = copy(checkpoint['module'])
         metadata = copy(getattr(module, "_metadata", {}))
@@ -5982,6 +5982,18 @@ class DeepSpeedEngine(Module):
         def source_has_other_kind(name):
             return name in source_other_names or aliases.get(name, name) in source_other_names
 
+        # Legacy ZenFlow could save the transposed physical shape of a
+        # partitioned empty parameter. Only the default native loader may
+        # retain the historical compatibility with that reversed logical shape.
+        saved_config = checkpoint.get('ds_config')
+        saved_zero = saved_config.get('zero_optimization') if isinstance(saved_config, dict) else None
+        # Historical writers could have saved just a config filename. Do not
+        # reopen it; in that case the original source option is unavailable.
+        source_may_use_zenflow = (not isinstance(saved_config, dict)
+                                  or (isinstance(saved_zero, dict) and saved_zero.get('zenflow') not in (None, False)))
+        legacy_zenflow = empty_metadata is None and allow_legacy_fallback and self.zenflow and source_may_use_zenflow
+        legacy_targets = dict(self.module.named_parameters(remove_duplicate=False)) if legacy_zenflow else {}
+
         # Use saved names rather than destination names when possible: a custom
         # load function can rename parameters or adapt their shapes.
         if shapes is not None:
@@ -5991,11 +6003,26 @@ class DeepSpeedEngine(Module):
                 canonical = aliases.get(name, name)
                 shape = shapes.get(name, shapes.get(canonical))
                 if shape is not None and shape.numel() == 0 and torch.is_tensor(saved) and tuple(saved.shape) == (0, ):
+                    target = legacy_targets.get(name)
+                    if (target is not None and not hasattr(target, "ds_id") and target.numel() == 0 and len(shape) == 2
+                            and tuple(target.shape) == tuple(reversed(shape))):
+                        shape = target.shape
                     module[name] = saved.reshape(shape)
 
-        # Missing legacy source metadata is ambiguous: a flat empty tensor may
-        # be a partition placeholder, an actual buffer alias, or a parameter
-        # alias. Keep its saved shape for the default or custom load function.
+        if empty_metadata is None and allow_legacy_fallback:
+            # Old native checkpoints loaded flat placeholders into partitioned
+            # parameters. When no source shape or other source kind is known,
+            # preserve that behavior for the default loader using the logical
+            # destination shape. Custom loaders still see the saved shape.
+            for name, param in self.module.named_parameters(remove_duplicate=False):
+                if hasattr(param, "ds_id") or param.numel() != 0 or source_has_other_kind(name):
+                    continue
+                canonical = aliases.get(name, name)
+                if shapes is not None and (name in shapes or canonical in shapes):
+                    continue
+                saved = module.get(name)
+                if torch.is_tensor(saved) and tuple(saved.shape) == (0, ):
+                    module[name] = saved.reshape(param.shape)
         return {**checkpoint, 'module': module}
 
     def _get_buffer_names(self):
