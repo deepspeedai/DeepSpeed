@@ -54,6 +54,7 @@ from deepspeed.checkpoint.constants import (
     ZERO_STAGE,
     LOSS_SCALER,
 )
+from deepspeed.checkpoint.utils import clone_tensors_for_torch_save
 from deepspeed.accelerator import get_accelerator
 
 # Toggle this to true to enable correctness test
@@ -4014,7 +4015,7 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
         if self.zero_hpz_optimizer_sharding:
             # torch.save serializes a view's entire backing storage. Give each rank its own compact tensors.
             def checkpoint_partition(tensor):
-                return self._hpz_primary_lane(tensor).to(device="cpu", copy=True)
+                return clone_tensors_for_torch_save(self._hpz_primary_lane(tensor))
 
             state_dict[FP32_FLAT_GROUPS] = [checkpoint_partition(p) for p in self.fp32_partitioned_groups_flat]
             optimizer_state = state_dict[OPTIMIZER_STATE_DICT]
@@ -4282,7 +4283,7 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
     def load_state_dict(self,
                         state_dict_list,
                         load_optimizer_states=True,
-                        load_from_fp32_weights=None,
+                        load_from_fp32_weights=False,
                         checkpoint_folder=None,
                         load_serial=None,
                         param_shapes=None):
@@ -4315,8 +4316,6 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
             raise NotImplementedError(
                 "ZeRO-3 elastic checkpointing is deprecated and unsupported. Use Universal Checkpointing instead.")
 
-        if load_from_fp32_weights is None:
-            load_from_fp32_weights = self.zero_hpz_optimizer_sharding
         if checkpoint_folder:
             self._load_universal_checkpoint(checkpoint_folder, load_optimizer_states, load_from_fp32_weights)
         else:
