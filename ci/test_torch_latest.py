@@ -1777,6 +1777,8 @@ def test_workflow_keeps_github_execution_trusted_and_preserves_modes():
     collect = text.split("\n  collect-tests:\n", 1)[1].split("\n  deploy:\n", 1)[0]
     assert "id-token: write" in deploy
     assert "id-token: write" not in collect
+    # The PR labeler only applies skip-gpu-test. Gating on another label skipped GPU tests on nearly every entry.
+    assert '.name != "skip-gpu-test"' in collect
     assert "CANDIDATE_ROOT" not in deploy
     assert "checkout-candidate" not in deploy
     assert "pull_request.head.sha || github.sha" in deploy

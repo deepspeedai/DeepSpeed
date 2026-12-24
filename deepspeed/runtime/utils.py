@@ -504,6 +504,15 @@ def get_global_norm(norm_list):
     return sqrt(total_norm)
 
 
+def _nan_to_inf(local_max):
+    """Map a NaN local maximum to +inf so a MAX all-reduce cannot drop it.
+
+    A MAX all-reduce may not propagate NaN (on Gloo it depends on which rank holds it).
+    +inf always wins a MAX and is still an invalid norm.
+    """
+    return torch.where(torch.isnan(local_max), torch.full_like(local_max, float('inf')), local_max)
+
+
 def clip_grad_norm_(parameters, max_norm, norm_type=2, mpu=None):
     """Clips gradient norm of an iterable of parameters.
 
@@ -598,6 +607,7 @@ def clip_grad_norm_(parameters, max_norm, norm_type=2, mpu=None):
         total_norm = total_norm.to(get_accelerator().current_device_name())
         # Take max across all GPUs.
         if mpu is not None:
+            total_norm = _nan_to_inf(total_norm)
             dist.all_reduce(total_norm, op=dist.ReduceOp.MAX, group=mpu.get_model_parallel_group())
     else:
         tensor_mp_rank = bwc_tensor_model_parallel_rank(mpu=mpu) if mpu is not None else 0
@@ -694,8 +704,9 @@ def get_flattened_grad_norm(parameters, norm_type=2, mpu=None, grad_norm_mask=No
 
     norm_type = float(norm_type)
     if norm_type == inf:
-        total_norm = max(p.grad.data.abs().max() for p in parameters)
-        total_norm_cuda = get_accelerator().FloatTensor([float(total_norm)])
+        local_max = _get_local_norm_contribution([p.grad.data for p in parameters], norm_type,
+                                                 get_accelerator().current_device_name())
+        total_norm_cuda = _nan_to_inf(local_max).reshape(1)
         # Take max across all GPUs.
         if mpu is not None:
             dist.all_reduce(total_norm_cuda, op=dist.ReduceOp.MAX, group=mpu.get_model_parallel_group())
@@ -800,8 +811,9 @@ def get_weight_norm(parameters, norm_type=2, mpu=None):
 
     norm_type = float(norm_type)
     if norm_type == inf:
-        total_norm = max(p.data.abs().max() for p in parameters)
-        total_norm_cuda = get_accelerator().FloatTensor([float(total_norm)])
+        local_max = _get_local_norm_contribution([p.data for p in parameters], norm_type,
+                                                 get_accelerator().current_device_name())
+        total_norm_cuda = _nan_to_inf(local_max).reshape(1)
         # Take max across all GPUs.
         if mpu is not None:
             dist.all_reduce(total_norm_cuda, op=dist.ReduceOp.MAX, group=mpu.get_model_parallel_group())
@@ -1198,6 +1210,8 @@ def get_global_norm_of_tensors(input_tensors, norm_type=2, mpu=None, moe_ep_grou
     device = get_accelerator().current_device_name()
     return_device = input_tensors[0].device if input_tensors else device
     device_total_norm = _get_local_norm_contribution(input_tensors, norm_type, device)
+    if norm_type == inf:
+        device_total_norm = _nan_to_inf(device_total_norm)
     reduce_op = dist.ReduceOp.MAX if norm_type == inf else dist.ReduceOp.SUM
 
     if mpu is not None:
