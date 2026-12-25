@@ -258,53 +258,54 @@ class DeepSpeedHybridEngine(DeepSpeedEngine):
                 partition_size = self._config.hybrid_engine.tp_gather_partition_size
 
                 layer_groups = math.ceil(len(self.layer_params) / partition_size)
-                for lg in range(layer_groups):
-                    non_active_params = []
-                    non_active_lora_params = []
-                    for layer_id in range(lg * partition_size, min(len(self.layer_params), (lg + 1) * partition_size),
-                                          1):
-                        non_tp_params.extend(self.layer_params[layer_id][:4])
-                        non_active_params.extend(get_inactive_params(self.layer_params[layer_id]))
-                        non_active_params.extend(get_inactive_params(self.layer_lora_params[layer_id]))
-                    with GatheredParameters(non_active_params):
+                # Copied shards are released even when a step before generation fails.
+                try:
+                    for lg in range(layer_groups):
+                        non_active_params = []
+                        non_active_lora_params = []
                         for layer_id in range(lg * partition_size,
                                               min(len(self.layer_params), (lg + 1) * partition_size), 1):
-                            if len(self.all_lora_params) > 0:
-                                self._fuse_lora_layer(layer_id)
-
-                            # The shards are copies, so unfusing restores only the training weights.
-                            try:
-                                self._inference_containers[layer_id].apply_tensor_parallelism(
-                                    mp_replace=self.mp_replace, reversed_dim=True)
-                            finally:
+                            non_tp_params.extend(self.layer_params[layer_id][:4])
+                            non_active_params.extend(get_inactive_params(self.layer_params[layer_id]))
+                            non_active_params.extend(get_inactive_params(self.layer_lora_params[layer_id]))
+                        with GatheredParameters(non_active_params):
+                            for layer_id in range(lg * partition_size,
+                                                  min(len(self.layer_params), (lg + 1) * partition_size), 1):
                                 if len(self.all_lora_params) > 0:
-                                    self._unfuse_lora_layer(layer_id)
+                                    self._fuse_lora_layer(layer_id)
 
-                # TODO(cmikeh2) Evaluate if this can be deferred when release_inference_cache
-                # is enabled.
-                gc.collect()
-                get_accelerator().empty_cache()
+                                # The shards are copies, so unfusing restores only the training weights.
+                                try:
+                                    self._inference_containers[layer_id].apply_tensor_parallelism(
+                                        mp_replace=self.mp_replace, reversed_dim=True)
+                                finally:
+                                    if len(self.all_lora_params) > 0:
+                                        self._unfuse_lora_layer(layer_id)
 
-                self._gather_latency = time.time() - self._t0
+                    # TODO(cmikeh2) Evaluate if this can be deferred when release_inference_cache
+                    # is enabled.
+                    gc.collect()
+                    get_accelerator().empty_cache()
 
-                input_shape = inputs[0].shape if len(inputs) > 0 else \
-                                kwargs['input_ids'].shape
-                output = torch.zeros(
-                    (input_shape[0] * self._config.hybrid_engine.inference_tp_size, ) + input_shape[1:],
-                    dtype=inputs[0].dtype if len(inputs) > 0 else kwargs['input_ids'].dtype,
-                    device=inputs[0].device if len(inputs) > 0 else kwargs['input_ids'].device)
-                input_cont = inputs[0].contiguous() if len(inputs) > 0 else kwargs['input_ids'].contiguous()
-                dist.all_gather_into_tensor(output, input_cont, group=self.mp_group)
+                    self._gather_latency = time.time() - self._t0
 
-                if len(inputs) > 0:
-                    inputs = (output, *inputs[1:])
-                else:
-                    kwargs['input_ids'] = output
+                    input_shape = inputs[0].shape if len(inputs) > 0 else \
+                                    kwargs['input_ids'].shape
+                    output = torch.zeros(
+                        (input_shape[0] * self._config.hybrid_engine.inference_tp_size, ) + input_shape[1:],
+                        dtype=inputs[0].dtype if len(inputs) > 0 else kwargs['input_ids'].dtype,
+                        device=inputs[0].device if len(inputs) > 0 else kwargs['input_ids'].device)
+                    input_cont = inputs[0].contiguous() if len(inputs) > 0 else kwargs['input_ids'].contiguous()
+                    dist.all_gather_into_tensor(output, input_cont, group=self.mp_group)
 
-                self.retake_inference_cache()
+                    if len(inputs) > 0:
+                        inputs = (output, *inputs[1:])
+                    else:
+                        kwargs['input_ids'] = output
 
-                non_active_params = get_inactive_params(non_tp_params)
-                try:
+                    self.retake_inference_cache()
+
+                    non_active_params = get_inactive_params(non_tp_params)
                     with GatheredParameters(non_active_params):
                         generate_ret_vals = self._generate(*inputs, **kwargs)
                 finally:

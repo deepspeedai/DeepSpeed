@@ -234,3 +234,21 @@ def test_lora_is_unfused_when_copying_a_shard_fails(monkeypatch: pytest.MonkeyPa
         _tp_engine(monkeypatch, layers, lambda input_ids: input_ids).generate(torch.ones(1, 3, dtype=torch.long))
 
     assert all(torch.equal(layer.weight, torch.zeros(2)) for layer in layers)
+
+
+@pytest.mark.parametrize("failing_step", ["copy", "workspace"])
+def test_copied_shards_are_released_when_a_step_before_generation_fails(monkeypatch: pytest.MonkeyPatch,
+                                                                        failing_step: str) -> None:
+    layers = [_LayerShards(), _LayerShards(fail_copy=failing_step == "copy")]
+    engine = _tp_engine(monkeypatch, layers, lambda input_ids: input_ids)
+
+    def retake_inference_cache() -> None:
+        raise RuntimeError("Unable to retake inference workspace.")
+
+    if failing_step == "workspace":
+        object.__setattr__(engine, "retake_inference_cache", retake_inference_cache)
+
+    with pytest.raises(RuntimeError):
+        engine.generate(torch.ones(1, 3, dtype=torch.long))
+
+    assert all(layer.shard is None for layer in layers)
