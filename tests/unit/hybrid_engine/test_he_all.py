@@ -10,7 +10,6 @@ import torch
 import pytest
 import deepspeed
 from packaging.version import Version
-from deepspeed.ops.op_builder import OpBuilder
 from deepspeed.ops.op_builder.builder import CUDAOpBuilder
 from unit.common import DistributedTest
 from deepspeed.accelerator import get_accelerator
