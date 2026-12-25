@@ -413,6 +413,8 @@ class TestB2Schedule(DistributedTest):
         assert packed[0].window_puts == {1: 16} and packed[0].window_put_runs == 1
         assert (packed[0].window_packs, packed[0].window_unpacks) == (2, 0)
         assert (packed[1].window_packs, packed[1].window_unpacks) == (0, 2)
+        assert (packed[0].window_packed_elements, packed[0].window_unpacked_elements) == (16, 0)
+        assert (packed[1].window_packed_elements, packed[1].window_unpacked_elements) == (0, 16)
         assert packed[0].sends == {}
         # Without a reserve they stay messages.
         staged = schedule_transfers([plan, plan], endpoints, StagingBudget(1 << 20), 4, **window)

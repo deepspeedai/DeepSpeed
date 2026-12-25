@@ -510,7 +510,8 @@ NVLink between each pair. The barrier that ends the call takes
 ``window_hosts``, ``window_puts`` and ``window_pack_bytes`` describe its puts:
 they go out all at once, while the copies inside each host run, and take their
 bytes over ``put_capacity`` plus ``seconds_per_put`` each. Packed operations add
-their copies before and after. So ``cheapest`` can weigh the same
+their copies before and after, which the device makes at ``copy_capacity`` as it
+does those of the staged rounds. So ``cheapest`` can weigh the same
 move put and staged for a given machine, where ``puts='auto'`` uses fixed
 thresholds. A model without ``seconds_per_run``, ``seconds_per_run_region``,
 ``seconds_per_launch`` or ``put_capacity`` refuses the stages that need them

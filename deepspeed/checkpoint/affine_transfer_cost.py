@@ -45,9 +45,9 @@ A batch run with a ``TransferWindow`` copies the operations that touch a window 
 starts on its own as soon as its rounds and local copies are done, and all of them then wait at a barrier, which
 takes ``seconds_per_window_barrier``. A process makes its copies one after another, each over the slowest resource
 on its route plus ``device_seconds_per_region``, while its host launches them at the cost of a region each. A
-resource that several processes copy over is also busy for all of their bytes. Both use ``window_capacity`` (the
-message capacity when none is given), and each copy is routed from its source's process to its target's and counted
-once, by the process that makes it. A fused stage makes a process's copies in one launch of
+resource that several processes copy over is also busy for all of their bytes, from when each of them starts. Both
+use ``window_capacity`` (the message capacity when none is given), and each copy is routed from its source's process
+to its target's and counted once, by the process that makes it. A fused stage makes a process's copies in one launch of
 ``seconds_per_launch``. A kernel makes those and the strided ones of any other stage, at ``kernel_window_capacity``
 when it is given, since a kernel can be slower than the copy engine that moves a contiguous region.
 
@@ -58,10 +58,11 @@ from the last peer takes on top of its ``window_capacity``. The copies a kernel 
 A100s joined by NVSwitch neither kind did.
 
 A window across hosts can also put data straight into another host's window. All of a process's puts go out in
-one call, and the network carries them while the copies inside each host run. They take their bytes over
-``put_capacity`` on the busiest resource, which differs from a message's, plus ``seconds_per_put`` for each put of
-the process with the most. The launches that gather strided regions into one run come before a process's puts, and
-those that spread it again after its peers'.
+one call, and the network carries them while the copies inside each host run. Those into one process take their
+bytes over ``put_capacity`` on the busiest resource, which differs from a message's, plus ``seconds_per_put`` for
+each put of the sender that makes the most. The copies that gather strided regions into one run come before a
+process's puts, and those that spread it again after its peers' puts and its own window copies. The device makes
+them at ``copy_capacity`` and ``device_seconds_per_region``, as it does those around a message.
 
 The capacities and costs depend on the machine, the transport configuration and the executor, so
 they are calibrated for each. Every rank must reach the same choice, because each rank runs its own
@@ -71,7 +72,7 @@ rank-local measurement. A plan's one-time preparation is not priced here.
 
 import math
 from dataclasses import dataclass
-from typing import AbstractSet, Callable, Dict, Hashable, Mapping, Optional, Sequence, Set, Tuple, Union
+from typing import AbstractSet, Callable, Dict, Hashable, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 from .affine import ParamAffineMap
 from .affine_transfer import AffineTransferError, PlanBudget, ReplicaPolicy, TransferPlan, plan_transfers
@@ -339,10 +340,7 @@ def _move_seconds(stage: TransferStage, model: TransferCostModel, schedules: Map
     def copy_all(process: int, regions: int, elements: int) -> None:
         if regions:
             launch_seconds = _list_seconds(stage, model, regions, region_seconds)
-            device_seconds = 0.0 if stage.fused else regions * model.device_seconds_per_region
-            if model.copy_capacity is not None:
-                device_seconds += elements * stage.element_size / model.copy_capacity
-            clocks[process].copy(launch_seconds, device_seconds)
+            clocks[process].copy(launch_seconds, _device_copy_seconds(stage, model, regions, elements))
 
     clocks = {process: _Clock() for process in schedules}
     round_counts = {process: _round_count(schedule) for process, schedule in schedules.items()}
@@ -419,13 +417,18 @@ def _window_seconds(stage: TransferStage, model: TransferCostModel, schedules: M
     def list_seconds(regions: int) -> float:
         return _list_seconds(stage, model, regions, region_seconds)
 
+    def pack_seconds(regions: int, elements: int) -> float:
+        # The device copies while the host is still launching.
+        return max(list_seconds(regions), _device_copy_seconds(stage, model, regions, elements))
+
     # Only the barrier orders the processes: each packs and copies as soon as its own rounds are done.
     started = {
-        process: finished[process] + list_seconds(schedule.window_packs)
+        process: finished[process] + pack_seconds(schedule.window_packs, schedule.window_packed_elements)
         for process, schedule in schedules.items()
     }
     copied = dict(started)
-    busy: Dict[Resource, float] = {}
+    # Per resource, who copies over it and for how long.
+    busy: Dict[Resource, List[Tuple[int, float]]] = {}
     for process, schedule in schedules.items():
         # Each copy is listed once, by the process that makes it, and crosses from its source's process
         # to its target's.
@@ -440,22 +443,27 @@ def _window_seconds(stage: TransferStage, model: TransferCostModel, schedules: M
                 for resource in model.route(sender, receiver)
             }
             for resource, seconds in crossing.items():
-                busy[resource] = busy.get(resource, 0.0) + seconds
+                busy.setdefault(resource, []).append((process, seconds))
             copier_seconds += max(crossing.values(), default=0.0)
         if not stage.fused:
             copier_seconds += schedule.window_copy_chunks * model.device_seconds_per_region
             copier_seconds += _last_peer_elements(schedule) * stage.element_size * model.seconds_per_last_peer_byte
         copied[process] += max(copier_seconds, list_seconds(schedule.window_copy_chunks))
 
-    # A resource that several processes copy over is busy at least this long after the first of them starts.
-    busiest = max(busy.values(), default=0.0)
-    first = min((started[process] for process, schedule in schedules.items() if schedule.window_copy_chunks),
-                default=0.0)
-    landed = max((started[process] for process, schedule in schedules.items() if schedule.window_puts), default=0.0)
-    landed += _put_seconds(stage, model, schedules)
-    moved = max(first + busiest, landed)
+    # Processes that copy over the same resource share it, so each is done only once the resource is.
+    for shared in busy.values():
+        free = 0.0
+        for process, seconds in sorted(shared, key=lambda entry: started[entry[0]]):
+            # It idles until the next process starts.
+            free = max(free, started[process]) + seconds
+        for process, _ in shared:
+            copied[process] = max(copied[process], free)
+
+    landed = _landed_seconds(stage, model, schedules, started)
     ended = max(
-        max(copied[process], moved) + list_seconds(schedule.window_unpacks) for process, schedule in schedules.items())
+        max(copied[process], landed.get(process, 0.0)) +
+        pack_seconds(schedule.window_unpacks, schedule.window_unpacked_elements)
+        for process, schedule in schedules.items())
     return dict.fromkeys(schedules, ended + model.seconds_per_window_barrier)
 
 
@@ -486,25 +494,34 @@ def _list_seconds(stage: TransferStage, model: TransferCostModel, regions: int,
     return model.seconds_per_launch if stage.fused else regions * region_seconds
 
 
-def _put_seconds(stage: TransferStage, model: TransferCostModel, schedules: Mapping[int, ProcessSchedule]) -> float:
-    """Every process's puts to other hosts, which are all under way at once."""
+def _device_copy_seconds(stage: TransferStage, model: TransferCostModel, regions: int, elements: int) -> float:
+    """How long a device takes for one list of region copies within its own memory."""
+    seconds = 0.0 if stage.fused else regions * model.device_seconds_per_region
+    if model.copy_capacity is not None:
+        seconds += elements * stage.element_size / model.copy_capacity
+    return seconds
+
+
+def _landed_seconds(stage: TransferStage, model: TransferCostModel, schedules: Mapping[int, ProcessSchedule],
+                    started: Mapping[int, float]) -> Dict[int, float]:
+    """When the last put into each process's window has landed. All puts are under way at once."""
+    senders: Dict[int, List[int]] = {}
     loads: Dict[Resource, int] = {}
     for process, schedule in schedules.items():
         for peer, elements in schedule.window_puts.items():
+            senders.setdefault(peer, []).append(process)
             for resource in model.route(process, peer):
                 loads[resource] = loads.get(resource, 0) + elements * stage.element_size
-    if not loads:
-        return 0.0
-    if model.put_capacity is None:
-        raise AffineTransferError('the model has no put_capacity, so it cannot price puts to another host')
-    busiest = 0.0
-    for resource, load in loads.items():
-        if resource[0] not in model.put_capacity:
-            raise AffineTransferError(f'resource {resource!r} carries puts, but the model has no put capacity for '
-                                      f'{resource[0]!r}')
-        busiest = max(busiest, load / model.put_capacity[resource[0]])
-    most_puts = max(schedule.window_put_runs for schedule in schedules.values())
-    return busiest + most_puts * model.seconds_per_put
+
+    landed = {}
+    for receiver, putting in senders.items():
+        begun = max(started[sender] for sender in putting)
+        routes = [model.route(sender, receiver) for sender in putting]
+        slowest = max((loads[resource] / _put_capacity(model, resource) for route in routes for resource in route),
+                      default=0.0)
+        most_puts = max(schedules[sender].window_put_runs for sender in putting)
+        landed[receiver] = begun + slowest + most_puts * model.seconds_per_put
+    return landed
 
 
 def _capacity(model: TransferCostModel, resource: Resource) -> float:
@@ -532,6 +549,16 @@ def _kernel_window_capacity(model: TransferCostModel, resource: Resource) -> flo
         raise AffineTransferError(f'resource {resource!r} is copied through a window, but the model has no kernel '
                                   f'window capacity for {kind!r}')
     return model.kernel_window_capacity[kind]
+
+
+def _put_capacity(model: TransferCostModel, resource: Resource) -> float:
+    if model.put_capacity is None:
+        raise AffineTransferError('the model has no put_capacity, so it cannot price puts to another host')
+    kind = resource[0]
+    if kind not in model.put_capacity:
+        raise AffineTransferError(f'resource {resource!r} carries puts, but the model has no put capacity for '
+                                  f'{kind!r}')
+    return model.put_capacity[kind]
 
 
 def _is_number(value: object) -> bool:

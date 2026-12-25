@@ -1104,7 +1104,8 @@ class ProcessSchedule:
     ``window_puts`` maps each peer on another host to the elements this process puts into its window, packed
     ones included, in ``window_put_runs`` puts. The executor may need fewer, since it also joins neighbouring
     parameters where their shards lie next to each other in both windows. ``window_packs`` counts the regions this
-    process packs before its puts, and ``window_unpacks`` those it unpacks after its peers'.
+    process packs before its puts, of ``window_packed_elements`` elements, and ``window_unpacks`` and
+    ``window_unpacked_elements`` those it unpacks after its peers'.
     """
     process: int
     sends: Mapping[int, Tuple[ScheduledRound, ...]]
@@ -1121,7 +1122,9 @@ class ProcessSchedule:
     window_puts: Mapping[int, int] = field(default_factory=dict)
     window_put_runs: int = 0
     window_packs: int = 0
+    window_packed_elements: int = 0
     window_unpacks: int = 0
+    window_unpacked_elements: int = 0
 
 
 def _scheduled_rounds(rounds_by_peer, direct_by_peer) -> Dict[int, Tuple[ScheduledRound, ...]]:
@@ -1241,7 +1244,9 @@ def _scheduled_puts(indexed, window_copies, packed: Mapping[Tuple[int, int], Tup
     elements: Dict[Tuple[int, int], int] = {}
     runs: Dict[int, int] = {}
     packs: Dict[int, int] = {}
+    packed_elements: Dict[int, int] = {}
     unpacks: Dict[int, int] = {}
+    unpacked_elements: Dict[int, int] = {}
     # Without the buffers, only the chunks of one pair of shards are known to lie next to each other.
     chunks: Dict[Tuple[int, int, int, int], List[Tuple[int, int, int]]] = {}
     for item, operation, direction, sender in window_copies:
@@ -1261,8 +1266,11 @@ def _scheduled_puts(indexed, window_copies, packed: Mapping[Tuple[int, int], Tup
         if _mapped_direction(item, operation, window_locations, 'pull', hosts, puts) == 'put':
             continue
         elements[pair] = elements.get(pair, 0) + operation.elements
-        packs[pair[0]] = packs.get(pair[0], 0) + 1
-        unpacks[pair[1]] = unpacks.get(pair[1], 0) + 1
+        sender, receiver = pair
+        packs[sender] = packs.get(sender, 0) + 1
+        packed_elements[sender] = packed_elements.get(sender, 0) + operation.elements
+        unpacks[receiver] = unpacks.get(receiver, 0) + 1
+        unpacked_elements[receiver] = unpacked_elements.get(receiver, 0) + operation.elements
     for sender, _ in packed:
         # Everything packed for one peer is one run.
         runs[sender] = runs.get(sender, 0) + 1
@@ -1276,7 +1284,9 @@ def _scheduled_puts(indexed, window_copies, packed: Mapping[Tuple[int, int], Tup
             },
             'window_put_runs': runs.get(process, 0),
             'window_packs': packs.get(process, 0),
+            'window_packed_elements': packed_elements.get(process, 0),
             'window_unpacks': unpacks.get(process, 0),
+            'window_unpacked_elements': unpacked_elements.get(process, 0),
         }
     return fields
 

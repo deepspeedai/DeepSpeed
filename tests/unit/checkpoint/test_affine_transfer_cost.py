@@ -605,6 +605,34 @@ def test_window_copies_of_different_processes_share_only_the_resources_they_name
     assert estimate_seconds([pulled], port) == pytest.approx(2.0)
 
 
+def test_a_shared_resource_idles_until_a_process_that_starts_late_copies():
+    # Process 3 pulls 32 bytes from process 0 at once. Processes 1 and 2 first copy 128 bytes of their own at 32 B/s,
+    # 4 s, and then pull 64 bytes each.
+    own = contiguous_split_map((17, 4), [1, 8, 8], 0)
+    shared = plan_transfer(contiguous_split_map((9, 4), [1, 4, 4], 0), replicated_map((9, 4), 1))
+    stage = TransferStage([plan_transfer(own, own), shared],
+                          TransferEndpoints({
+                              0: 0,
+                              1: 1,
+                              2: 2
+                          }, {
+                              0: 3,
+                              1: 1,
+                              2: 2
+                          }),
+                          4,
+                          prepared=True,
+                          window_locations=[({0}, set())] * 2)
+    nodes = dict.fromkeys(range(4), 0)
+    costs = dict(seconds_per_run=0.0, seconds_per_run_region=0.0, copy_capacity=32.0)
+    # Over links of their own the late pulls take 2 s each.
+    links = TransferCostModel(node_route(nodes, ('device_pair', )), {'device_pair': 32.0}, **costs)
+    assert estimate_seconds([stage], links) == pytest.approx(4 + 2)
+    # Process 0's one port is free from 1 s to 4 s, and then carries both of them.
+    port = TransferCostModel(node_route(nodes, ('device_send', )), {'device_send': 32.0}, **costs)
+    assert estimate_seconds([stage], port) == pytest.approx(4 + 2 + 2)
+
+
 def test_a_prepared_run_pays_for_every_buffer_it_checks():
     # Process 1 holds a source and the target of each plan: 2 buffers for one plan and 6 for three, against
     # process 0's 1 and 3. A one-shot call has no such check to price.
@@ -696,6 +724,96 @@ def test_packed_operations_pay_their_copies_before_and_after_the_put():
     # Fused, all of a process's packs are one launch, and so are its unpacks.
     fused = replace(stage, fused=True)
     assert estimate_seconds([fused], _put_model(seconds_per_launch=0.01)) == pytest.approx(0.5 + 0.01 + 64 / 32 + 0.01)
+
+
+def test_packing_takes_the_device_as_long_as_its_copies_do():
+    # Process 0 packs 64 bytes and each receiver unpacks 32, at 32 B/s and 0.25 s a region, which takes longer than
+    # launching the copies.
+    stage = _rows_from_process_0([2, 3], axis=1, window_pack_bytes=1024)
+    model = _put_model(copy_capacity=32.0, device_seconds_per_region=0.25, seconds_per_launch=0.01)
+    packed, unpacked = 2 * 0.25 + 64 / 32, 1 * 0.25 + 32 / 32
+    assert estimate_seconds([stage], model) == pytest.approx(0.5 + packed + 64 / 32 + unpacked)
+    # A fused kernel copies the regions of a list at once.
+    assert estimate_seconds([replace(stage, fused=True)], model) == pytest.approx(0.5 + 64 / 32 + 64 / 32 + 32 / 32)
+
+
+def test_a_receiver_unpacks_while_other_processes_still_copy():
+    # Process 1 pulls 32 bytes from process 0 at 4 B/s, 8 s. Meanwhile process 0 packs the other 32 bytes for process 2
+    # at 8 B/s, puts them at 32 B/s, and process 2 unpacks them: 4 + 1 + 4 s.
+    stage = _rows_from_process_0([1, 2], axis=1, window_pack_bytes=1024)
+    model = _put_model(window_capacity={'device_pair': 4.0}, copy_capacity=8.0)
+    assert estimate_seconds([stage], model) == pytest.approx(0.5 + 4 + 1 + 4)
+    slower = replace(model, window_capacity={'device_pair': 2.0})
+    assert estimate_seconds([stage], slower) == pytest.approx(0.5 + 16)
+
+
+def test_a_receiver_unpacks_once_its_own_puts_have_landed():
+    # Process 0 packs 48 bytes for process 2 and 16 for process 3 at 16 B/s, 4 s, and puts process 3 another 64 as they
+    # lie. Each receiver takes 32 B/s, so process 2 has its bytes after 1.5 s and unpacks for 3 s, while process 3
+    # waits 2.5 s and unpacks for 1 s.
+    stage = _rows_from_process_0([2, 3], axis=1, window_pack_bytes=1024)
+    whole = replicated_map((4, 4), 1)
+    plans = [
+        plan_transfer(contiguous_split_map((4, 4), [3, 1], 1), whole),
+        plan_transfer(contiguous_split_map((4, 4), [0, 4], 0), whole),
+    ]
+    stage = replace(stage, plans=plans, window_locations=[({0}, {0, 1})] * 2)
+    model = _put_model(copy_capacity=16.0, put_capacity={'network_send': 1e18, 'network_receive': 32.0})
+    assert estimate_seconds([stage], model) == pytest.approx(0.5 + 4 + max(1.5 + 3, 2.5 + 1))
+
+
+def test_a_receiver_waits_for_the_last_of_the_processes_that_put_into_its_window():
+    # Process 0 puts 32 bytes into process 2's window as they lie. Process 1 first packs 64 bytes at 32 B/s, 2 s, then
+    # makes two puts, 48 bytes to process 2 and 16 to process 3. Both send at 16 B/s, so process 1's puts land last,
+    # and then process 2 unpacks its 48 bytes.
+    whole = plan_transfer(contiguous_split_map((2, 4), [2, 0], 0), contiguous_split_map((2, 4), [2, 0], 0))
+    columns = plan_transfer(contiguous_split_map((4, 4), [3, 1], 1), contiguous_split_map((4, 4), [0, 4], 0))
+    stage = TransferStage([whole, columns],
+                          TransferEndpoints({
+                              0: 0,
+                              1: 1
+                          }, {
+                              0: 2,
+                              1: 3
+                          }),
+                          4,
+                          prepared=True,
+                          window_locations=[({0, 1}, {0, 1})] * 2,
+                          window_hosts=(0, 0, 2, 2),
+                          window_puts=True,
+                          window_pack_bytes=1024)
+    network = {'network_send': 16.0, 'network_receive': 32.0}
+    model = _put_model(copy_capacity=32.0, put_capacity=network, seconds_per_put=0.25)
+    assert estimate_seconds([stage], model) == pytest.approx(0.5 + 2 + 64 / 16 + 2 * 0.25 + 48 / 32)
+
+
+def test_a_process_unpacks_after_the_window_copies_it_shares_a_resource_for():
+    # Processes 1 and 2 each pull 64 bytes from process 3 through its one 32 B/s port, so both are done after 4 s.
+    # Process 0 has packed 64 bytes by 2 s and put half of them to each, which they unpack at 32 B/s, 1 s.
+    pulled = plan_transfer(contiguous_split_map((8, 4), [4, 4], 0), contiguous_split_map((8, 4), [8, 0], 0))
+    put = plan_transfer(contiguous_split_map((4, 4), [2, 2], 1), contiguous_split_map((4, 4), [0, 4], 0))
+    stage = TransferStage([pulled, put],
+                          TransferEndpoints({
+                              0: 3,
+                              1: 0
+                          }, {
+                              0: 1,
+                              1: 2
+                          }),
+                          4,
+                          prepared=True,
+                          window_locations=[({0, 1}, {0, 1})] * 2,
+                          window_hosts=(0, 1, 1, 1),
+                          window_puts=True,
+                          window_pack_bytes=1024)
+    network = {'network_send': 1e18, 'network_receive': 1e18}
+    model = TransferCostModel(node_route(dict(enumerate(stage.window_hosts)), ('device_send', )),
+                              {'device_send': 32.0},
+                              seconds_per_run=0.0,
+                              seconds_per_run_region=0.0,
+                              copy_capacity=32.0,
+                              put_capacity=network)
+    assert estimate_seconds([stage], model) == pytest.approx(2 * 64 / 32 + 32 / 32)
 
 
 def test_a_put_the_model_was_not_calibrated_for_is_refused():
