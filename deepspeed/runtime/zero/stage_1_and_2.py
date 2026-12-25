@@ -43,7 +43,8 @@ from deepspeed.accelerator import get_accelerator
 from deepspeed.module_inject.auto_ep_folding import apply_folding_correction_to_grad_buffer
 from deepspeed.checkpoint.constants import (DS_VERSION, GROUP_PADDINGS, PARAM_ALIGNMENT_PADDINGS, PARTITION_COUNT,
                                             LOSS_SCALER, SINGLE_PARTITION_OF_FP32_GROUPS, BASE_OPTIMIZER_STATE,
-                                            BASE_OPTIMIZER_STATE_STEP, CLIP_GRAD, ZERO_STAGE, PARAM_SLICE_MAPPINGS)
+                                            BASE_OPTIMIZER_STATE_STEP, CLIP_GRAD, ZERO_STAGE, PARAM_SLICE_MAPPINGS,
+                                            SLICE_MAPPINGS_FOLLOW_FLAT_BUFFER)
 from deepspeed.utils import link_hp_params, lazy_init_hp_params_optimizer_state
 from deepspeed.checkpoint import enable_universal_checkpoint
 from deepspeed.checkpoint.constants import UNIVERSAL_CHECKPOINT_INFO
@@ -3618,6 +3619,7 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
 
         state_dict[DS_VERSION] = version
         state_dict[PARAM_SLICE_MAPPINGS] = self._param_slice_mappings
+        state_dict[SLICE_MAPPINGS_FOLLOW_FLAT_BUFFER] = True
 
         autotp_uc_info = self._get_universal_checkpoint_info()
         if autotp_uc_info is not None:

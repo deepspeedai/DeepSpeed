@@ -201,3 +201,11 @@ def copy_file(src, dst_dir, num_workers=COPY_WORKERS):
                 # Some file systems do not support direct I/O.
                 pass
     shutil.copy2(src, dst_dir)
+
+
+def uses_round_robin_flat_order(ds_config):
+    """Whether a run with this config lays out its ZeRO-1/2 flat buffers in round-robin order."""
+    zero_config = ds_config.get('zero_optimization')
+    # The config is as the user wrote it, and ZeroStageEnum and 2.0 are equal to the integers.
+    return isinstance(zero_config, dict) and bool(zero_config.get('round_robin_gradients')) \
+        and zero_config.get('stage') in (1, 2, '1', '2')

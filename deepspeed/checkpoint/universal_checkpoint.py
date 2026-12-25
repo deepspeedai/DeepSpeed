@@ -10,13 +10,14 @@ import types
 from typing import List, Tuple, Union
 from dataclasses import dataclass
 from .affine import ParamAffineMap, SCALE_POWER_BY_STATE
-from .utils import torch_load_mmap
+from .utils import torch_load_mmap, uses_round_robin_flat_order
 from .constants import (FP32_WEIGHT_KEY, PARAM, VOCAB_TENSOR, CAT_DIM, PARAM_N_SUB_PARAMS, SUB_PARAM_SHAPE,
                         EP_IS_EXPERT_PARAM, EP_NUM_EXPERTS, DS_AUTOEP_UC_META, DS_AUTOTP_UC_META,
                         AUTOEP_EXPERT_PLACEMENT, AUTOEP_PARAM_EP_RANK, AUTOEP_PARAM_LOCAL_EXPERTS,
                         AUTOEP_PARAM_LOGICAL_SHAPE, AUTOEP_PLACEMENT_EXPERTS, AUTOEP_PLACEMENT_RANK,
                         AUTOEP_PLACEMENT_RANKS, UNIVERSAL_CHECKPOINT_VERSION_KEY, OPTIMIZER_STATE_DICT,
-                        ZERO3_SUB_GROUP_PARAMS, PARAM_GROUP_PARAM_NAMES)
+                        ZERO3_SUB_GROUP_PARAMS, PARAM_GROUP_PARAM_NAMES, SLICE_MAPPINGS_FOLLOW_FLAT_BUFFER,
+                        MODEL_FILE_PREFIX)
 from .autoep_affine import autoep_metadata_to_affine_map, extract_autoep_rank_tensor
 
 
@@ -246,6 +247,29 @@ def _shape_flat_universal_state(param, tensor, ckpt_file):
                          "checkpoint converted from ZeRO-3 can be loaded into ZeRO-1/2 only without tensor "
                          "parallelism.")
     return tensor.view(param.shape)
+
+
+def check_round_robin_conversion(model_state, model_file, universal_dir, round_robin_gradients):
+    """Refuse a round_robin_gradients checkpoint converted before ds_to_universal followed the order of the ZeRO-1/2
+    flat buffers. Its fragments are stored under the names of other parameters, unless there was a single partition."""
+    ds_config = model_state.get('ds_config')
+    if isinstance(ds_config, dict):
+        if not uses_round_robin_flat_order(ds_config):
+            return
+        advice = "Convert the source checkpoint again."
+    else:
+        # DeepSpeed 0.18.5 and earlier saved the path of a config file. Loading such a conversion used to come out right
+        # if this run and the source run both use round robin, so take this run's setting for the source's.
+        if not round_robin_gradients or not os.path.basename(model_file).startswith(MODEL_FILE_PREFIX):
+            return
+        advice = "Load the source checkpoint with this version and its own settings, save it and convert that."
+    if model_state.get('dp_world_size') == 1:
+        return
+    optim_state_path = os.path.join(universal_dir, 'zero', 'optimizer_state.pt')
+    if not os.path.isfile(optim_state_path) \
+            or SLICE_MAPPINGS_FOLLOW_FLAT_BUFFER not in torch.load(optim_state_path, weights_only=False):
+        raise ValueError(f"{universal_dir} was converted by a version of ds_to_universal that stored fragments of "
+                         f"round_robin_gradients checkpoints under the names of other parameters. {advice}")
 
 
 def load_universal_optimizer_step(optim_sd, checkpoint_dir, param_names):

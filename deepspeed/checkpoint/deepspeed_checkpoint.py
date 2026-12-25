@@ -16,7 +16,7 @@ from .constants import (MODEL_FILE_PREFIX, LAYER_FILE_PREFIX)
 
 from .reshape_meg_2d import reshape_meg_2d_parallel, meg_2d_parallel_map
 from .zero_checkpoint import ZeROCheckpoint
-from .utils import torch_load_mmap
+from .utils import torch_load_mmap, uses_round_robin_flat_order
 from .constants import *
 from deepspeed.runtime.constants import CHECKPOINT, UNIVERSAL_SKIP_EXPERT_FP32
 
@@ -132,11 +132,12 @@ class DeepSpeedCheckpoint(object):
     @staticmethod
     def _round_robin_flat_order(model_state):
         """Per optimizer group, the (name, numel) of its parameters in the order of the flat buffer, which
-        PARAM_SHAPES keeps, or None if the checkpoint was not saved with round_robin_gradients."""
+        PARAM_SHAPES keeps, or None if it was not saved by ZeRO-1/2 with round_robin_gradients."""
         ds_config, param_shapes = model_state.get('ds_config'), model_state.get(PARAM_SHAPES)
-        zero_config = ds_config.get('zero_optimization') if isinstance(ds_config, dict) else None
-        if not isinstance(zero_config, dict) or not zero_config.get('round_robin_gradients') or not param_shapes:
+        if not isinstance(ds_config, dict) or not uses_round_robin_flat_order(ds_config) or not param_shapes:
             return None
+        if not isinstance(DeepSpeedCheckpoint._lightweight_param_shapes(model_state), dict):
+            return None  # malformed, which the conversion reports
         return [[(name, torch.Size(shape).numel()) for name, shape in group.items()] for group in param_shapes]
 
     @staticmethod

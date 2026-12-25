@@ -541,6 +541,7 @@ class TestAutoEPZero12UniversalCheckpoint(DistributedTest):
         _run_training_steps_with_inputs(engine, _fixed_training_inputs(num_steps=1))
 
         universal_dirs = []
+        marker = stage_1_and_2.SLICE_MAPPINGS_FOLLOW_FLAT_BUFFER
         for tag in ("round-robin", "parameter-order"):
             if tag == "parameter-order":
                 # Checkpoints saved before the offsets followed the round-robin order hold the mapping this gives.
@@ -550,7 +551,9 @@ class TestAutoEPZero12UniversalCheckpoint(DistributedTest):
                                   lambda param_offsets=None, **kwargs: link_hp_params(**kwargs)):
                     engine.optimizer._link_all_hp_params()
                 engine.optimizer._param_slice_mappings = engine.optimizer._create_param_mapping()
-            engine.save_checkpoint(str(tmpdir), tag=tag)
+                marker = "unknown_to_earlier_versions"
+            with patch.object(stage_1_and_2, "SLICE_MAPPINGS_FOLLOW_FLAT_BUFFER", marker):
+                engine.save_checkpoint(str(tmpdir), tag=tag)
             universal_dirs.append(_convert_checkpoint_to_universal(str(tmpdir), tag))
             _assert_expert_params_match_universal(engine, universal_dirs[-1])
         engine.destroy()

@@ -5,7 +5,6 @@
 
 # DeepSpeed Team
 
-from collections import OrderedDict
 from functools import partial
 from itertools import chain
 from pathlib import Path
@@ -40,6 +39,7 @@ from deepspeed.checkpoint import (
     PARAM_ALIGNMENT_PADDINGS,
     PARTITION_COUNT,
     ROUND_ROBIN_FLAT_ORDER,
+    SLICE_MAPPINGS_FOLLOW_FLAT_BUFFER,
     PARAM_SHAPES,
     PARAM,
     CAT_DIM,
@@ -165,7 +165,7 @@ def _slice_mapping_of_partition(flat_order, partition_index, partition_count):
     alignment = 2 * partition_count  # as ZeRO-1/2 aligns the flat buffer
     partition_size = math.ceil(sum(numel for _, numel in flat_order) / alignment) * alignment // partition_count
     partition_start = partition_size * partition_index
-    mapping, offset = OrderedDict(), 0
+    mapping, offset = {}, 0
     for name, numel in flat_order:
         start, end = max(offset, partition_start), min(offset + numel, partition_start + partition_size)
         if start < end:
@@ -174,12 +174,19 @@ def _slice_mapping_of_partition(flat_order, partition_index, partition_count):
     return mapping
 
 
+def _undo_round_robin(flat_order, partition_count):
+    """The parameter order that ZeRO-1/2's _round_robin_reorder() turned into ``flat_order``."""
+    count = len(flat_order)
+    positions = [i for first in range(partition_count) for i in range(first, count, partition_count)]
+    return [flat_order[k] for k in sorted(range(count), key=positions.__getitem__)]
+
+
 def _round_robin_slice_mappings(param_slice_mappings, flat_orders, optim_sd, dp_index, dp_degree,
                                 use_data_before_expert_parallel):
     """Return param_slice_mappings with every fragment under the name of the parameter that owns it.
 
-    Checkpoints of earlier versions hold a mapping in parameter order although the flat buffer is in round-robin
-    order. ``flat_orders`` is the buffer's real order, so the mapping is computed again from it.
+    For checkpoints of earlier versions, which hold a mapping in parameter order although the flat buffer is in
+    round-robin order. ``flat_orders`` is the buffer's real order, so the mapping is computed again from it.
     """
     alignment_paddings = optim_sd.get(PARAM_ALIGNMENT_PADDINGS)
     mappings = []
@@ -198,11 +205,13 @@ def _round_robin_slice_mappings(param_slice_mappings, flat_orders, optim_sd, dp_
             partition_index = dp_index % partition_count
         else:
             partition_index = dp_index // (dp_degree // partition_count)
-        mapping = _slice_mapping_of_partition(flat_orders[group_id], partition_index, partition_count)
-        if mapping != dict(saved):
-            print(f"[universal checkpoint] dp {dp_index}, group {group_id}: the saved mapping does not follow the "
-                  "round-robin order of the flat buffer; computing it again")
-        mappings.append(mapping)
+        # The model file has the order of another run if the client state that load_checkpoint() returned was saved.
+        flat_order = flat_orders[group_id]
+        parameter_order = _undo_round_robin(flat_order, partition_count)
+        if dict(saved) != _slice_mapping_of_partition(parameter_order, partition_index, partition_count):
+            raise RuntimeError(f"The saved mapping of optimizer group {group_id} on dp {dp_index} does not match "
+                               f"the {PARAM_SHAPES} in the model file, so the order of the flat buffer is unknown.")
+        mappings.append(_slice_mapping_of_partition(flat_order, partition_index, partition_count))
     return mappings
 
 
@@ -216,8 +225,8 @@ def extract_zero_shards(dir,
     ``aio_io.write_pointers``), which only a conversion that uses DeepNVMe reads. Fragments of tensors that cannot be
     located in the file are written as usual.
 
-    ``round_robin_flat_orders``: for each model file, the parameter order of the flat buffers if the checkpoint was saved
-    with round_robin_gradients (see ``_round_robin_slice_mappings``), else None."""
+    ``round_robin_flat_orders``: for each model file in the order of its rank, the parameter order of the flat buffers if
+    the checkpoint was saved with round_robin_gradients (see ``_round_robin_slice_mappings``), else None."""
     pp_index, tp_index, dp_index = indices_3D
     _t = {"start": time.perf_counter()}
     _cpu0 = os.times()
@@ -226,9 +235,10 @@ def extract_zero_shards(dir,
 
     optim_sd = sd[OPTIMIZER_STATE_DICT]
     param_slice_mappings = optim_sd[PARAM_SLICE_MAPPINGS]
-    if round_robin_flat_orders is not None:
-        # The model files are ordered pp-major, see _convert().
-        flat_orders = round_robin_flat_orders[pp_index * ds_checkpoint.tp_degree + tp_index]
+    # The ranks are pp-major, see _convert().
+    flat_orders = round_robin_flat_orders[pp_index * ds_checkpoint.tp_degree +
+                                          tp_index] if round_robin_flat_orders else None
+    if flat_orders is not None and SLICE_MAPPINGS_FOLLOW_FLAT_BUFFER not in optim_sd:
         param_slice_mappings = _round_robin_slice_mappings(param_slice_mappings, flat_orders, optim_sd, dp_index,
                                                            ds_checkpoint.dp_degree, use_data_before_expert_parallel)
     universal_checkpoint_info = ds_checkpoint.get_checkpoint_info(UNIVERSAL_CHECKPOINT_INFO)
@@ -768,12 +778,13 @@ def _extract_zero_shard_files(args, ds_checkpoint, temp_dir, pointers=False, use
         itertools.product(range(ds_checkpoint.pp_degree), range(ds_checkpoint.tp_degree),
                           range(ds_checkpoint.dp_degree)))
 
-    flat_orders = [metadata[ROUND_ROBIN_FLAT_ORDER] for _, metadata in ds_checkpoint.model_state_metadata]
+    # The model files are listed as text, where rank 100 comes before rank 11; the ZeRO files are ordered by number.
+    model_files = sorted(ds_checkpoint.model_state_metadata, key=lambda item: natural_keys(item[0]))
     do_work = partial(extract_zero_shards,
                       temp_dir,
                       ds_checkpoint,
                       pointers=pointers,
-                      round_robin_flat_orders=None if None in flat_orders else flat_orders,
+                      round_robin_flat_orders=[metadata[ROUND_ROBIN_FLAT_ORDER] for _, metadata in model_files],
                       use_data_before_expert_parallel=use_data_before_expert_parallel)
     return _do_parallel_work(do_work, _3d_range_list, args.num_extract_workers)
 
@@ -1286,6 +1297,7 @@ def _save_optimizer_state(args, ds_checkpoint, extracted_groups):
 
     optim_sd = sd[OPTIMIZER_STATE_DICT]
     output_sd = {k: v for k, v in optim_sd.items() if k not in sharded_states}
+    output_sd[SLICE_MAPPINGS_FOLLOW_FLAT_BUFFER] = True  # see check_round_robin_conversion()
 
     # Each pipeline stage runs its own optimizer, whose groups may carry their own settings, so keep every
     # stage's groups along with the parameter names each holds; a loader matches its groups by those names.
