@@ -97,14 +97,20 @@ class RolloutEngine(ABC):
 
     @abstractmethod
     def generate(self, request: RolloutRequest, sampling: SamplingConfig) -> RolloutBatch:
-        """Run generation, return prompt+response in one tensor."""
+        """Return a rollout batch with prompt and response tokens in one tensor.
+
+        If a decode graph is invalidated during generation, HybridEngineRollout
+        raises ``deepspeed.runtime.rollout.RolloutInvalidatedError``. Retry the
+        request from its prompts after the update completes.
+        """
 
     @abstractmethod
     def sync_weights(self, step: int) -> None:
         """Push updated weights into the rollout backend.
 
-        No-op when the rollout engine is co-located with the training engine
-        (e.g. hybrid engine shares weights directly).
+        Call between rollouts. Engines sharing weights with training
+        may still need to invalidate cached projections and decode graphs
+        after an in-place write.
         """
 
     def shutdown(self) -> None:

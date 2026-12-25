@@ -2,10 +2,10 @@
 
 # DeepSpeed Team
 
+import ctypes
 import sys
 
 from .builder import OpBuilder
-from .pin_memory_load import load_pin_memory_module
 
 
 class PinMemoryBuilder(OpBuilder):
@@ -37,4 +37,9 @@ class PinMemoryBuilder(OpBuilder):
         return ['csrc/pin_memory']
 
     def load(self, verbose=False):
-        return load_pin_memory_module(self, verbose=verbose)
+        module = super().load(verbose=verbose)
+        # async_io and gds find the process-wide pin manager through the symbols this op exports.
+        so_path = getattr(module, "__file__", None)
+        if so_path:
+            ctypes.CDLL(so_path, mode=ctypes.RTLD_GLOBAL)
+        return module

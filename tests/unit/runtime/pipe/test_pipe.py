@@ -88,6 +88,40 @@ class TestPipeGradientAccumulationScaling(DistributedTest):
         assert torch.allclose(actual_weight, expected_weight)
 
 
+class TestPipeLastStageOutputCleanup(DistributedTest):
+    world_size = 2
+
+    @pytest.mark.parametrize("gas", [1, 2])
+    def test_last_stage_frees_forward_outputs_after_backward(self, gas):
+        config = {
+            "train_batch_size": gas,
+            "train_micro_batch_size_per_gpu": 1,
+            "gradient_accumulation_steps": gas,
+            "gradient_clipping": 0.0,
+            "optimizer": {
+                "type": "SGD",
+                "params": {
+                    "lr": 0.1
+                }
+            },
+            "zero_allow_untested_optimizer": True,
+            "pipeline": {
+                "activation_checkpoint_interval": 0
+            },
+        }
+
+        layers = [nn.Linear(4, 4, bias=False), nn.Linear(4, 4, bias=False)]
+        model = PipelineModule(layers=layers, num_stages=2, loss_fn=nn.MSELoss())
+        engine, _, _, _ = deepspeed.initialize(config=config, model=model, model_parameters=model.parameters())
+        engine.set_dataiterator(RepeatingLoader([(torch.ones(1, 4), torch.zeros(1, 4))]))
+
+        engine.train_batch()
+
+        if engine.is_last_stage():
+            assert all(buf is None for buf in engine.pipe_buffers['outputs'])
+            assert all(buf is None for buf in engine.pipe_buffers['output_tensors'])
+
+
 @pytest.mark.parametrize('topo_config', [
     {
         "num_pp": 1,
