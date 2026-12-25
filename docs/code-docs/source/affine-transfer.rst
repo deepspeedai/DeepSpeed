@@ -600,14 +600,14 @@ prepares again. The prepared batch keeps its buffers allocated: call
 ``release()`` before ``offload_states()`` so that the memory is freed, or
 ``release_staging()`` to free only the staging buffers between syncs. Every rank
 of the group calls the sync and ``release()`` at the same points. The engine
-uses ZeRO over data parallelism alone. A ZeRO-3 engine on part of the world is
-not supported yet, since setting up its optimizer waits for every rank of the
-world.
+uses ZeRO over data parallelism alone, on every rank or on some of them. On some
+of them it needs an ``mpu`` with its data-parallel group, and a ZeRO-3 model built
+under ``zero.Init`` takes the same group as ``data_parallel_group``.
 
 A trainer and a rollout that each run in their own torch world, as RL frameworks
 run them, sync over a weight-update group that spans both, such as one built
 with ``_new_process_group_helper``. Both worlds number their ranks from 0, so
 pass ``ranks='group'``: ``replicas`` are then ranks of that group, and the
 engine's storage maps are keyed by each trainer rank's rank in it. There the
-trainer's world holds only the trainer, so a ZeRO-3 engine sets up its optimizer
-within it. Maintenance contact: ``@Achyuthan-S``.
+trainer's world holds only the trainer, so its engine needs no ``mpu``.
+Maintenance contact: ``@Achyuthan-S``.

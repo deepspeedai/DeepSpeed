@@ -79,7 +79,8 @@ def _engine(zero_stage, trainer_ranks, dtype):
     if dtype == torch.bfloat16:
         config['bf16'] = {'enabled': True}
     if zero_stage == 3:
-        with deepspeed.zero.Init(config_dict_or_path=config):
+        data_parallel_group = mpu.get_data_parallel_group() if mpu is not None else None
+        with deepspeed.zero.Init(data_parallel_group=data_parallel_group, config_dict_or_path=config):
             model = SimpleModel(HIDDEN, nlayers=2)
     else:
         model = SimpleModel(HIDDEN, nlayers=2)
@@ -139,9 +140,8 @@ def _train_step(engine, dtype):
 class TestWeightSync(DistributedTest):
     world_size = 4
 
-    # The trainer on every rank, colocated with two TP=2 replicas; and the trainer on ranks 0-1 with one TP=2 replica
-    # on ranks 2-3, which hold no engine. ZeRO-3 on part of the world is left out: setting up its optimizer waits in
-    # barriers over the whole world, which #9074 scopes to the data-parallel group.
+    # The trainer on every rank, colocated with two TP=2 replicas; and the trainer on two ranks with one TP=2 replica
+    # on the other two, which hold no engine. The ZeRO-3 trainer leaves rank 0 out, as its rank checks once ran from it.
     @pytest.mark.parametrize(
         'zero_stage, trainer_ranks, replicas', [
             (1, [0, 1, 2, 3], [[0, 1], [2, 3]]),
@@ -149,8 +149,9 @@ class TestWeightSync(DistributedTest):
             (3, [0, 1, 2, 3], [[0, 1], [2, 3]]),
             (1, [0, 1], [[2, 3]]),
             (2, [0, 1], [[2, 3]]),
+            (3, [2, 3], [[0, 1]]),
         ],
-        ids=['zero1-colocated', 'zero2-colocated', 'zero3-colocated', 'zero1-apart', 'zero2-apart'])
+        ids=['zero1-colocated', 'zero2-colocated', 'zero3-colocated', 'zero1-apart', 'zero2-apart', 'zero3-apart'])
     def test_every_replica_holds_the_trainers_weights_after_each_sync(self, zero_stage, trainer_ranks, replicas):
         dtype = _dtype()
         engine = _engine(zero_stage, trainer_ranks, dtype)
