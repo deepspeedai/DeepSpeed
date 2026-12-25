@@ -26,6 +26,12 @@ from ..ops.transformer.inference.op_binding.workspace import WorkspaceOp
 from .hybrid_engine_graph import (DecodeGraphCache, decode_steps_from_generate_kwargs, validate_graph_capture_support)
 
 
+def _shares_partition_storage(param: torch.Tensor) -> bool:
+    """Whether a gathered ZeRO-3 parameter is a view of its own partition, as when its partition group has one rank."""
+    partition = getattr(param, "ds_tensor", None)
+    return partition is not None and param.data.untyped_storage().data_ptr() == partition.untyped_storage().data_ptr()
+
+
 class DeepSpeedHybridEngine(DeepSpeedEngine):
     r"""DeepSpeed engine for training and inference."""
     inference_mp_group = None
@@ -190,15 +196,16 @@ class DeepSpeedHybridEngine(DeepSpeedEngine):
     def _copy_inference_shards(self, layer_id: int, gathered_ids: Set[int]) -> None:
         """
         Copy a layer's inference shards with LoRA fused into them and its training weights unchanged.
-        Repartitioning drops the fused update from the weights gathered for the copy. Persistent or
-        already available weights keep it, and unfusing in FP16 or BF16 does not restore them exactly,
-        so only those are saved and restored.
+        Repartitioning drops the fused update from a weight gathered into a buffer of its own. Persistent
+        or already available weights keep it, and so do gathered weights that are views of their
+        partition, as when the partition group has one rank. Unfusing in FP16 or BF16 does not restore
+        those exactly, so only they are saved and restored.
         """
         container = self._inference_containers[layer_id]
         resident = []
         if len(self.all_lora_params) > 0:
             resident = [(param, param.detach().clone()) for param in container.get_lora_base_params()
-                        if id(param) not in gathered_ids]
+                        if id(param) not in gathered_ids or _shares_partition_storage(param)]
         try:
             if len(self.all_lora_params) > 0:
                 self._fuse_lora_layer(layer_id)

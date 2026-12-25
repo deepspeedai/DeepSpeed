@@ -11,6 +11,7 @@ from typing import Callable, List, Optional, Tuple
 import pytest
 import torch
 
+import deepspeed
 from deepspeed.comm import pg_utils
 from deepspeed.module_inject import ReplaceWithTensorSlicing
 from deepspeed.module_inject.containers.base import BaseTransformerContainer
@@ -21,7 +22,9 @@ from deepspeed.ops.transformer.inference.config import DeepSpeedInferenceConfig
 from deepspeed.ops.transformer.inference.op_binding.base import BaseOp
 from deepspeed.runtime import hybrid_engine
 from deepspeed.runtime.hybrid_engine import DeepSpeedHybridEngine
+from deepspeed.runtime.zero import GatheredParameters
 from deepspeed.runtime.zero.partition_parameters import ZeroParamStatus
+from unit.common import DistributedTest
 
 HIDDEN_SIZE = 8
 INFERENCE_TP_SIZE = 2
@@ -175,15 +178,15 @@ class _LayerShards:
         return [self.weight]
 
     def fuse_lora(self) -> None:
-        self.weight += self.update
+        self.weight.data += self.update
 
     def unfuse_lora(self) -> None:
-        self.weight -= self.update
+        self.weight.data -= self.update
 
     def apply_tensor_parallelism(self, mp_replace: object, reversed_dim: bool) -> None:
         if self.fail_copy:
             raise RuntimeError("Out of memory while copying the inference shard")
-        self.shard = self.weight.clone()
+        self.shard = self.weight.data.clone()
 
     def release_memory(self) -> None:
         self.shard = None
@@ -280,6 +283,7 @@ class _GatheredWeight(torch.Tensor):
 
 def test_weights_gathered_for_the_copy_are_not_saved(monkeypatch: pytest.MonkeyPatch) -> None:
     weight = torch.zeros(2).as_subclass(_GatheredWeight)
+    weight.ds_tensor = torch.zeros(2)
     weight.ds_id = 0
     weight.ds_status = ZeroParamStatus.NOT_AVAILABLE
     layers = [_LayerShards(weight=weight)]
@@ -293,6 +297,32 @@ def test_weights_gathered_for_the_copy_are_not_saved(monkeypatch: pytest.MonkeyP
     _tp_engine(monkeypatch, layers, generate, layer_params=[[weight]]).generate(torch.ones(1, 3, dtype=torch.long))
 
     assert torch.equal(shards_during_generation[0], torch.ones(2))
+
+
+class TestTPShardsWithZeRO3(DistributedTest):
+    """A ZeRO-3 partition group of one rank gathers several weights as views of their partitions."""
+    world_size = 1
+
+    def test_lora_stays_out_of_partitions_gathered_as_views(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        with deepspeed.zero.Init(config_dict_or_path={"train_batch_size": 1, "zero_optimization": {"stage": 3}}):
+            projection = torch.nn.Linear(4, 4)
+        weight, bias = projection.weight, projection.bias
+        with GatheredParameters([weight, bias]):
+            assert weight.data.untyped_storage().data_ptr() == weight.ds_tensor.untyped_storage().data_ptr()
+        partition = weight.ds_tensor.detach().clone()
+        layers = [_LayerShards(weight=weight)]
+        shards_during_generation: List[torch.Tensor] = []
+
+        def generate(input_ids: torch.Tensor) -> torch.Tensor:
+            shards_during_generation.append(layers[0].shard.clone())
+            return input_ids
+
+        for _ in range(2):
+            engine = _tp_engine(monkeypatch, layers, generate, layer_params=[[weight, bias]])
+            engine.generate(torch.ones(1, 3, dtype=torch.long))
+
+        assert all(torch.equal(shard, partition.view(4, 4) + 1) for shard in shards_during_generation)
+        assert torch.equal(weight.ds_tensor, partition)
 
 
 def _lora_adapter(weight: torch.Tensor) -> List[object]:
