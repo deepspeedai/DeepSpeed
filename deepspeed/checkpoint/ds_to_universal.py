@@ -5,6 +5,7 @@
 
 # DeepSpeed Team
 
+from collections import OrderedDict
 from functools import partial
 from itertools import chain
 from pathlib import Path
@@ -36,6 +37,9 @@ from deepspeed.checkpoint import (
     SINGLE_PARTITION_OF_FP32_GROUPS,
     PARAM_GROUPS,
     PARAM_SLICE_MAPPINGS,
+    PARAM_ALIGNMENT_PADDINGS,
+    PARTITION_COUNT,
+    ROUND_ROBIN_FLAT_ORDER,
     PARAM_SHAPES,
     PARAM,
     CAT_DIM,
@@ -75,6 +79,7 @@ from deepspeed.checkpoint.autoep_zero3_metadata import (
 )
 from deepspeed.checkpoint.affine import ParamAffineMap, AFFINE_MAP_FORMAT_VERSION, SCALE_POWER_BY_STATE
 from deepspeed.checkpoint.autoep_affine import autoep_metadata_to_affine_map, validate_autoep_placement_descriptor
+from deepspeed.utils import fragment_address
 
 
 def parse_arguments():
@@ -155,10 +160,61 @@ def _fragment_path(dir, tp_index, dp_index, state_name, param_name):
     return os.path.join(dir, param_name, str(tp_index), f"{state_name}.{dp_index_to_str(dp_index)}")
 
 
-def extract_zero_shards(dir, ds_checkpoint, indices_3D, pointers=False):
+def _slice_mapping_of_partition(flat_order, partition_index, partition_count):
+    """Where the parameters of one ZeRO-1/2 optimizer group sit in one partition of its flat buffer."""
+    alignment = 2 * partition_count  # as ZeRO-1/2 aligns the flat buffer
+    partition_size = math.ceil(sum(numel for _, numel in flat_order) / alignment) * alignment // partition_count
+    partition_start = partition_size * partition_index
+    mapping, offset = OrderedDict(), 0
+    for name, numel in flat_order:
+        start, end = max(offset, partition_start), min(offset + numel, partition_start + partition_size)
+        if start < end:
+            mapping[name] = fragment_address(start=start - partition_start, numel=end - start)
+        offset += numel
+    return mapping
+
+
+def _round_robin_slice_mappings(param_slice_mappings, flat_orders, optim_sd, dp_index, dp_degree):
+    """Return param_slice_mappings with every fragment under the name of the parameter that owns it.
+
+    Checkpoints of earlier versions hold a mapping in parameter order although the flat buffer is in round-robin
+    order. ``flat_orders`` is the buffer's real order, so the mapping is computed again from it.
+    """
+    alignment_paddings = optim_sd.get(PARAM_ALIGNMENT_PADDINGS)
+    mappings = []
+    for group_id, saved in enumerate(param_slice_mappings):
+        if alignment_paddings and any(alignment_paddings[group_id]):
+            mappings.append(saved)  # with alignment padding the real offsets were always used
+            continue
+        partition_count = optim_sd[PARTITION_COUNT]
+        if isinstance(partition_count, (list, tuple)):
+            partition_count = partition_count[group_id]
+        if partition_count == dp_degree:
+            mapping = _slice_mapping_of_partition(flat_orders[group_id], dp_index, partition_count)
+            if mapping != dict(saved):
+                print(f"[universal checkpoint] dp {dp_index}, group {group_id}: the saved mapping does not follow the "
+                      "round-robin order of the flat buffer; computing it again")
+            mappings.append(mapping)
+        elif any(
+                _slice_mapping_of_partition(flat_orders[group_id], index, partition_count) == dict(saved)
+                for index in range(partition_count)):
+            mappings.append(saved)
+        else:
+            # An expert group has data-parallel ranks of its own, which the checkpoint does not record.
+            raise ValueError(
+                f"The saved mapping of optimizer group {group_id} does not follow the round-robin order "
+                "of its flat buffer. Load the checkpoint with this version of DeepSpeed and save it again "
+                "before converting it.")
+    return mappings
+
+
+def extract_zero_shards(dir, ds_checkpoint, indices_3D, pointers=False, round_robin_flat_orders=None):
     """``pointers``: leave the fp32 and Adam fragments in the shard file and write a pointer file for each instead (see
     ``aio_io.write_pointers``), which only a conversion that uses DeepNVMe reads. Fragments of tensors that cannot be
-    located in the file are written as usual."""
+    located in the file are written as usual.
+
+    ``round_robin_flat_orders``: for each model file, the parameter order of the flat buffers if the checkpoint was saved
+    with round_robin_gradients (see ``_round_robin_slice_mappings``), else None."""
     pp_index, tp_index, dp_index = indices_3D
     _t = {"start": time.perf_counter()}
     _cpu0 = os.times()
@@ -167,6 +223,11 @@ def extract_zero_shards(dir, ds_checkpoint, indices_3D, pointers=False):
 
     optim_sd = sd[OPTIMIZER_STATE_DICT]
     param_slice_mappings = optim_sd[PARAM_SLICE_MAPPINGS]
+    if round_robin_flat_orders is not None:
+        # The model files are ordered pp-major, see _convert().
+        flat_orders = round_robin_flat_orders[pp_index * ds_checkpoint.tp_degree + tp_index]
+        param_slice_mappings = _round_robin_slice_mappings(param_slice_mappings, flat_orders, optim_sd, dp_index,
+                                                           ds_checkpoint.dp_degree)
     universal_checkpoint_info = ds_checkpoint.get_checkpoint_info(UNIVERSAL_CHECKPOINT_INFO)
     pipeline_replicated_params = universal_checkpoint_info.get(PIPELINE_REPLICATED_PARAMETER_PATTERNS, [])
 
@@ -704,7 +765,12 @@ def _extract_zero_shard_files(args, ds_checkpoint, temp_dir, pointers=False):
         itertools.product(range(ds_checkpoint.pp_degree), range(ds_checkpoint.tp_degree),
                           range(ds_checkpoint.dp_degree)))
 
-    do_work = partial(extract_zero_shards, temp_dir, ds_checkpoint, pointers=pointers)
+    flat_orders = [metadata[ROUND_ROBIN_FLAT_ORDER] for _, metadata in ds_checkpoint.model_state_metadata]
+    do_work = partial(extract_zero_shards,
+                      temp_dir,
+                      ds_checkpoint,
+                      pointers=pointers,
+                      round_robin_flat_orders=None if None in flat_orders else flat_orders)
     return _do_parallel_work(do_work, _3d_range_list, args.num_extract_workers)
 
 

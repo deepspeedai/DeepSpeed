@@ -130,6 +130,16 @@ class DeepSpeedCheckpoint(object):
         return {name: shape for group in param_shapes for name, shape in group.items()}
 
     @staticmethod
+    def _round_robin_flat_order(model_state):
+        """Per optimizer group, the (name, numel) of its parameters in the order of the flat buffer, which
+        PARAM_SHAPES keeps, or None if the checkpoint was not saved with round_robin_gradients."""
+        ds_config, param_shapes = model_state.get('ds_config'), model_state.get(PARAM_SHAPES)
+        zero_config = ds_config.get('zero_optimization') if isinstance(ds_config, dict) else None
+        if not isinstance(zero_config, dict) or not zero_config.get('round_robin_gradients') or not param_shapes:
+            return None
+        return [[(name, torch.Size(shape).numel()) for name, shape in group.items()] for group in param_shapes]
+
+    @staticmethod
     def _lightweight_parallel_dimensions(model_state):
         dimensions = checkpoint_parallel_dimensions(model_state)
         if dimensions is None or not isinstance(dimensions, dict):
@@ -146,6 +156,7 @@ class DeepSpeedCheckpoint(object):
             metadata_by_file.append((model_file, {
                 CHECKPOINT_PARALLEL_DIMS: self._lightweight_parallel_dimensions(model_state),
                 PARAM_SHAPES: self._lightweight_param_shapes(model_state),
+                ROUND_ROBIN_FLAT_ORDER: self._round_robin_flat_order(model_state),
                 AUTOEP_LAYERS_KEY: self._lightweight_autoep_metadata(model_state),
                 'ds_config': self._lightweight_ds_config(model_state),
             }))

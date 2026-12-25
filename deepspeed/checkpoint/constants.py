@@ -79,6 +79,7 @@ ORIGINAL_VOCAB_SIZE = 'original_vocab_size'
 
 # Parameter splitting/merging
 PARAM_SLICE_MAPPINGS = 'param_slice_mappings'
+ROUND_ROBIN_FLAT_ORDER = 'round_robin_flat_order'
 CAT_DIM = "cat_dim"
 # Following is a special case where a parameter effectively contains sub parameters.
 # As an example, consider Megatron-DeepSpeed GPT SWIGLU implementation (mlp.h_to_4h).

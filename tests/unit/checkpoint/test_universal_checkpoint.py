@@ -15,6 +15,7 @@ from deepspeed.utils.torch import required_torch_version
 from deepspeed.checkpoint import UNIVERSAL_CHECKPOINT_INFO
 from deepspeed.checkpoint.constants import OPTIMIZER_STATE_DICT
 from deepspeed.checkpoint.ds_to_universal import main as convert_to_universal
+from deepspeed.utils import fragment_address
 
 from unit.common import DistributedTest, DistributedFixture
 from unit.simple_model import *
@@ -354,6 +355,70 @@ class TestUniversalCheckpointFusedTorchAdamW(DistributedTest):
         assert optimizer_states
         for state in optimizer_states:
             assert state["step"].item() == steps_before_save + steps_after_load
+        engine.destroy()
+
+
+@pytest.mark.parametrize("parameter_order_mapping", [False, True])
+class TestUniversalCheckpointRoundRobin(DistributedTest):
+    world_size = 2
+
+    def test_resume_with_another_flat_layout(self, tmpdir, parameter_order_mapping):
+        # Round-robin order depends on the world size, so a resume on another number of ranks changes the flat
+        # layout. Turning round robin off does the same without needing more devices. The layers all have the
+        # same shape: a fragment saved under another parameter's name raises nothing, it loads the wrong weights.
+        hidden_dim, nlayers = 8, 5
+
+        def initialize(round_robin_gradients, load_universal):
+            model = torch.nn.Sequential(*[torch.nn.Linear(hidden_dim, hidden_dim, bias=False) for _ in range(nlayers)])
+            zero_config = {"stage": 2, "round_robin_gradients": round_robin_gradients}
+            ds_config = {
+                "train_micro_batch_size_per_gpu": 1,
+                "zero_optimization": zero_config,
+                "checkpoint": {
+                    "load_universal": load_universal
+                }
+            }
+            optimizer = torch.optim.Adam(model.parameters(), lr=0.01)
+            engine, _, _, _ = deepspeed.initialize(model=model, optimizer=optimizer, config=ds_config)
+            return engine
+
+        engine = initialize(round_robin_gradients=True, load_universal=False)
+        for _ in range(2):
+            engine.backward(engine(torch.randn(1, hidden_dim, device=engine.device)).square().mean())
+            engine.step()
+        saved = [param.detach().cpu().clone() for param in engine.module.parameters()]
+        if parameter_order_mapping:
+            # Checkpoints saved before the offsets followed the round-robin order hold this mapping:
+            # 5 layers of 64 elements, cut into two partitions of 160.
+            mappings = [{
+                "0.weight": fragment_address(start=0, numel=64),
+                "1.weight": fragment_address(start=64, numel=64),
+                "2.weight": fragment_address(start=128, numel=32)
+            }, {
+                "2.weight": fragment_address(start=0, numel=32),
+                "3.weight": fragment_address(start=32, numel=64),
+                "4.weight": fragment_address(start=96, numel=64)
+            }]
+            engine.optimizer._param_slice_mappings = [mappings[dist.get_rank()]]
+        engine.save_checkpoint(tmpdir, tag=CP_TAG, client_state={UNIVERSAL_CHECKPOINT_INFO: {}})
+        engine.destroy()
+
+        univ_tag = f"{CP_TAG}_universal"
+        if dist.get_rank() == 0:
+            convert_to_universal(
+                SimpleNamespace(input_folder=os.path.join(tmpdir, CP_TAG),
+                                output_folder=os.path.join(tmpdir, univ_tag),
+                                num_extract_workers=1,
+                                num_merge_workers=1,
+                                keep_temp_folder=False,
+                                strict=True,
+                                inject_missing_state=False))
+        dist.barrier()
+
+        engine = initialize(round_robin_gradients=False, load_universal=True)
+        engine.load_checkpoint(tmpdir, tag=univ_tag)
+        for param, expected in zip(engine.module.parameters(), saved):
+            assert torch.equal(param.detach().cpu(), expected)
         engine.destroy()
 
 
