@@ -4,6 +4,8 @@
 # DeepSpeed Team
 
 import inspect
+from typing import Set
+
 import torch
 from deepspeed.inference.config import DeepSpeedInferenceConfig
 from deepspeed.module_inject.replace_policy import replace_policies
@@ -22,6 +24,12 @@ from deepspeed.utils import groups, logger
 from deepspeed.module_inject.layers import LinearLayer, Normalize, EmbeddingLayer, OPTEmbedding
 from ..ops.transformer.inference.op_binding.workspace import WorkspaceOp
 from .hybrid_engine_graph import (DecodeGraphCache, decode_steps_from_generate_kwargs, validate_graph_capture_support)
+
+
+def _shares_partition_storage(param: torch.Tensor) -> bool:
+    """Whether a gathered ZeRO-3 parameter is a view of its own partition, as when its partition group has one rank."""
+    partition = getattr(param, "ds_tensor", None)
+    return partition is not None and param.data.untyped_storage().data_ptr() == partition.untyped_storage().data_ptr()
 
 
 class DeepSpeedHybridEngine(DeepSpeedEngine):
@@ -185,6 +193,27 @@ class DeepSpeedHybridEngine(DeepSpeedEngine):
             with GatheredParameters(non_active_params):
                 self._unfuse_lora_layer(layer_id)
 
+    def _copy_inference_shards(self, layer_id: int, gathered_ids: Set[int]) -> None:
+        """
+        Copy a layer's inference shards with LoRA fused into them and its training weights unchanged.
+        Repartitioning drops the fused update from a weight gathered into a buffer of its own. Persistent
+        or already available weights keep it, and so do gathered weights that are views of their
+        partition, as when the partition group has one rank. Unfusing in FP16 or BF16 does not restore
+        those exactly, so only they are saved and restored.
+        """
+        container = self._inference_containers[layer_id]
+        resident = []
+        if len(self.all_lora_params) > 0:
+            resident = [(param, param.detach().clone()) for param in container.get_lora_base_params()
+                        if id(param) not in gathered_ids or _shares_partition_storage(param)]
+        try:
+            if len(self.all_lora_params) > 0:
+                self._fuse_lora_layer(layer_id)
+            container.apply_tensor_parallelism(mp_replace=self.mp_replace, reversed_dim=True)
+        finally:
+            for param, value in resident:
+                param.data.copy_(value)
+
     def retake_inference_cache(self):
         if self._config.hybrid_engine.release_inference_cache:
             retake_success = self.workspace.retake_workspace()
@@ -258,53 +287,51 @@ class DeepSpeedHybridEngine(DeepSpeedEngine):
                 partition_size = self._config.hybrid_engine.tp_gather_partition_size
 
                 layer_groups = math.ceil(len(self.layer_params) / partition_size)
-                for lg in range(layer_groups):
-                    non_active_params = []
-                    non_active_lora_params = []
-                    for layer_id in range(lg * partition_size, min(len(self.layer_params), (lg + 1) * partition_size),
-                                          1):
-                        non_tp_params.extend(self.layer_params[layer_id][:4])
-                        non_active_params.extend(get_inactive_params(self.layer_params[layer_id]))
-                        non_active_params.extend(get_inactive_params(self.layer_lora_params[layer_id]))
-                    with GatheredParameters(non_active_params):
+                # Copied shards are released even when a step before generation fails.
+                try:
+                    for lg in range(layer_groups):
+                        non_active_params = []
+                        non_active_lora_params = []
                         for layer_id in range(lg * partition_size,
                                               min(len(self.layer_params), (lg + 1) * partition_size), 1):
-                            if len(self.all_lora_params) > 0:
-                                self._fuse_lora_layer(layer_id)
+                            non_tp_params.extend(self.layer_params[layer_id][:4])
+                            non_active_params.extend(get_inactive_params(self.layer_params[layer_id]))
+                            non_active_params.extend(get_inactive_params(self.layer_lora_params[layer_id]))
+                        with GatheredParameters(non_active_params):
+                            gathered_ids = {id(param) for param in non_active_params}
+                            for layer_id in range(lg * partition_size,
+                                                  min(len(self.layer_params), (lg + 1) * partition_size), 1):
+                                self._copy_inference_shards(layer_id, gathered_ids)
 
-                            if self._inference_mpu is not None:
-                                self._inference_containers[layer_id].apply_tensor_parallelism(self.mp_replace,
-                                                                                              reversed_dim=True)
+                    # TODO(cmikeh2) Evaluate if this can be deferred when release_inference_cache
+                    # is enabled.
+                    gc.collect()
+                    get_accelerator().empty_cache()
 
-                # TODO(cmikeh2) Evaluate if this can be deferred when release_inference_cache
-                # is enabled.
-                gc.collect()
-                get_accelerator().empty_cache()
+                    self._gather_latency = time.time() - self._t0
 
-                self._gather_latency = time.time() - self._t0
+                    input_shape = inputs[0].shape if len(inputs) > 0 else \
+                                    kwargs['input_ids'].shape
+                    output = torch.zeros(
+                        (input_shape[0] * self._config.hybrid_engine.inference_tp_size, ) + input_shape[1:],
+                        dtype=inputs[0].dtype if len(inputs) > 0 else kwargs['input_ids'].dtype,
+                        device=inputs[0].device if len(inputs) > 0 else kwargs['input_ids'].device)
+                    input_cont = inputs[0].contiguous() if len(inputs) > 0 else kwargs['input_ids'].contiguous()
+                    dist.all_gather_into_tensor(output, input_cont, group=self.mp_group)
 
-                input_shape = inputs[0].shape if len(inputs) > 0 else \
-                                kwargs['input_ids'].shape
-                output = torch.zeros(
-                    (input_shape[0] * self._config.hybrid_engine.inference_tp_size, ) + input_shape[1:],
-                    dtype=inputs[0].dtype if len(inputs) > 0 else kwargs['input_ids'].dtype,
-                    device=inputs[0].device if len(inputs) > 0 else kwargs['input_ids'].device)
-                input_cont = inputs[0].contiguous() if len(inputs) > 0 else kwargs['input_ids'].contiguous()
-                dist.all_gather_into_tensor(output, input_cont, group=self.mp_group)
+                    if len(inputs) > 0:
+                        inputs = (output, *inputs[1:])
+                    else:
+                        kwargs['input_ids'] = output
 
-                if len(inputs) > 0:
-                    inputs = (output, *inputs[1:])
-                else:
-                    kwargs['input_ids'] = output
+                    self.retake_inference_cache()
 
-                self.retake_inference_cache()
-
-                non_active_params = get_inactive_params(non_tp_params)
-                with GatheredParameters(non_active_params):
-                    generate_ret_vals = self._generate(*inputs, **kwargs)
-
-                for layer_id in range(len(self.layer_params)):
-                    self._inference_containers[layer_id].release_memory()
+                    non_active_params = get_inactive_params(non_tp_params)
+                    with GatheredParameters(non_active_params):
+                        generate_ret_vals = self._generate(*inputs, **kwargs)
+                finally:
+                    for layer_id in range(len(self.layer_params)):
+                        self._inference_containers[layer_id].release_memory()
 
                 rank = dist.get_rank(group=self.mp_group)
                 generate_ret_vals = generate_ret_vals[input_shape[0] * rank:input_shape[0] * (rank + 1)]
