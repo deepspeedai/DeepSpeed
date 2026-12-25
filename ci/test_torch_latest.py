@@ -583,6 +583,14 @@ def test_sandbox_kwargs_are_fixed_and_secret_free():
         assert forbidden not in joined
 
 
+def test_torch_presets_install_wheels_built_for_the_image_cuda():
+    for name, preset in torch_latest.MODAL_TORCH_PRESETS.items():
+        cuda = preset["cuda_test_version"]
+        assert name.endswith(f"-cuda{cuda}")
+        assert f"-cuda{cuda}-" in preset["image"]
+        assert preset["index_url"].endswith("/cu" + cuda.replace(".", ""))
+
+
 def test_modal_infrastructure_smoke_uses_production_oci_shape_and_cleans_up():
     fake, state, sandbox = _fake_modal("a" * 40)
     assert torch_latest.run_modal_infrastructure_smoke({"MODAL_TORCH_PRESET": "2.10.0-cuda12.8"}, fake) == 0
@@ -1769,6 +1777,8 @@ def test_workflow_keeps_github_execution_trusted_and_preserves_modes():
     collect = text.split("\n  collect-tests:\n", 1)[1].split("\n  deploy:\n", 1)[0]
     assert "id-token: write" in deploy
     assert "id-token: write" not in collect
+    # The PR labeler only applies skip-gpu-test. Gating on another label skipped GPU tests on nearly every entry.
+    assert '.name != "skip-gpu-test"' in collect
     assert "CANDIDATE_ROOT" not in deploy
     assert "checkout-candidate" not in deploy
     assert "pull_request.head.sha || github.sha" in deploy

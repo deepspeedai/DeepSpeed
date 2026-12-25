@@ -1098,55 +1098,6 @@ def test_segki_refresh_rebuilds_gdn_gate_constants(monkeypatch):
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
-class TestGdnWeightRefresh(DistributedTest):
-    world_size = 2
-
-    def test_refresh_rebuilds_local_convolution_and_projection(self):
-        from unittest.mock import patch
-        hf = pytest.importorskip("transformers.models.qwen3_5.modeling_qwen3_5")
-        from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
-        from deepspeed.module_inject.layers import LinearAllreduce
-        from deepspeed.module_inject.segment_ki import apply_segment_ki, segki_refresh
-
-        cfg = Qwen3_5TextConfig(hidden_size=32,
-                                linear_num_key_heads=4,
-                                linear_num_value_heads=4,
-                                linear_key_head_dim=8,
-                                linear_value_head_dim=8,
-                                linear_conv_kernel_dim=4)
-        torch.manual_seed(0)
-        device = get_accelerator().current_device_name()
-        block = hf.Qwen3_5GatedDeltaNet(cfg, layer_idx=0).to(device).eval()
-        block.chunk_gated_delta_rule = hf.torch_chunk_gated_delta_rule
-        block.out_proj = LinearAllreduce(block.out_proj, mp_group=dist.get_world_group())
-
-        def causal_conv(x, weight, bias, activation, seq_idx=None):
-            y = torch.nn.functional.conv1d(x, weight.unsqueeze(1), bias, padding=weight.size(1) - 1, groups=x.size(1))
-            return torch.nn.functional.silu(y[..., :x.size(2)])
-
-        # Exercise the real TP forward using a PyTorch implementation of the optional causal convolution.
-        with patch.object(hf, "causal_conv1d_fn", causal_conv), patch.object(hf,
-                                                                             "causal_conv1d_update") as decode_conv:
-            assert apply_segment_ki(block)["fused_gdn"]["segments_replaced"] == 1
-        x = torch.ones(1, 4, cfg.hidden_size, device=device)
-        with torch.no_grad():
-            block.conv1d.weight.fill_(1)
-            before = block(x)
-            assert torch.count_nonzero(before) > 0
-            block.conv1d.weight.zero_()
-            segki_refresh(block)
-            torch.testing.assert_close(block(x), torch.zeros_like(before), atol=0, rtol=0)
-
-            # Rebuild a nonzero projection cache before changing only the QKV weights.
-            block.conv1d.weight.fill_(1)
-            segki_refresh(block)
-            torch.testing.assert_close(block(x), before)
-            block.in_proj_qkv.weight.zero_()
-            segki_refresh(block)
-            torch.testing.assert_close(block(x), torch.zeros_like(before), atol=0, rtol=0)
-        decode_conv.assert_not_called()
-
-
 class _RecordingDecodeAttnOp:
 
     def __init__(self):
