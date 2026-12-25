@@ -30,12 +30,9 @@ class DS_MegatronGPTContainer(MegatronContainer, BaseTransformerContainer):
         return self.module
 
 
-# TODO: Megatron GPT MoE inherits from Megatron policy and replaces mlp
-# TODO: Generalize MoE overall goal, expand beyond Megatron
 class MegatronLayerPolicy(TransformerPolicy):
     _orig_layer_class = None
     version = 0
-    moe_type = 'standard'
     megatron_v2 = True
     use_mup = False
 
@@ -81,30 +78,17 @@ class MegatronLayerPolicy(TransformerPolicy):
                attention.dense.weight, \
                attention.dense.bias
 
-    def mlp(self, moe_type='standard', enable_training=False):
+    def mlp(self, enable_training=False):
         from deepspeed.moe.utils import has_moe_layers
         moe, _ = has_moe_layers(self.client_module)
 
         if moe:
-            moe_experts = self.client_module.mlp.deepspeed_moe.experts.deepspeed_experts if moe_type == 'standard' else \
-                            self.client_module.mlp.moe.deepspeed_moe.experts.deepspeed_experts
+            moe_experts = self.client_module.mlp.deepspeed_moe.experts.deepspeed_experts
             num_experts = len(moe_experts)
-            if moe_type == 'standard':
-                return [moe_experts[i].dense_h_to_4h.weight for i in range(num_experts)], \
-                       [moe_experts[i].dense_h_to_4h.bias for i in range(num_experts)], \
-                       [moe_experts[i].dense_4h_to_h.weight for i in range(num_experts)], \
-                       [moe_experts[i].dense_4h_to_h.bias for i in range(num_experts)]
-            else:
-
-                return [moe_experts[i].dense_h_to_4h.weight for i in range(num_experts)], \
-                       [moe_experts[i].dense_h_to_4h.bias for i in range(num_experts)], \
-                       [moe_experts[i].dense_4h_to_h.weight for i in range(num_experts)], \
-                       [moe_experts[i].dense_4h_to_h.bias for i in range(num_experts)], \
-                       self.client_module.mlp.mlp.dense_h_to_4h.weight, \
-                       self.client_module.mlp.mlp.dense_h_to_4h.bias, \
-                       self.client_module.mlp.mlp.dense_4h_to_h.weight, \
-                       self.client_module.mlp.mlp.dense_4h_to_h.bias, \
-                       self.client_module.mlp.coefficient.weight
+            return [moe_experts[i].dense_h_to_4h.weight for i in range(num_experts)], \
+                   [moe_experts[i].dense_h_to_4h.bias for i in range(num_experts)], \
+                   [moe_experts[i].dense_4h_to_h.weight for i in range(num_experts)], \
+                   [moe_experts[i].dense_4h_to_h.bias for i in range(num_experts)]
 
         else:
             return self.client_module.mlp.dense_h_to_4h.weight, \

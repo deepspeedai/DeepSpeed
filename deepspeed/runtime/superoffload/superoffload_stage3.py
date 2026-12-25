@@ -217,7 +217,7 @@ class SuperOffloadOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
                     # buffer still holds the gradient it used.
                     self._wait_for_async_operations()
                     self._rollback_cpu_sub_group(i)
-                self.norm_for_param_grads[self.get_param_id(param)] = self._constant_buffered_norm2(grad_buffer)
+                self.norm_for_param_grads[self.get_param_id(param)] = self._param_partition_norm2(param, grad_buffer)
 
                 fp32_grad_tensor = self.fp32_partitioned_groups_flat[i].grad.narrow(
                     0, dest_offset, grad_buffer.numel())
@@ -344,7 +344,7 @@ class SuperOffloadOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
                     grad_buffer.zero_()
                 if not get_accelerator().on_accelerator(grad_buffer):
                     grad_buffer = grad_buffer.to(get_accelerator().current_device_name(), non_blocking=True)
-                self.norm_for_param_grads[self.get_param_id(param)] = self._constant_buffered_norm2(grad_buffer)
+                self.norm_for_param_grads[self.get_param_id(param)] = self._param_partition_norm2(param, grad_buffer)
                 fp32_grad_tensor = self.fp32_partitioned_groups_flat[i].grad.narrow(0, dest_offset, num_elements)
                 fp32_grad_tensor.copy_(grad_buffer.to(dtype=self.master_weights_and_grads_dtype), non_blocking=True)
                 filled = True
