@@ -272,8 +272,13 @@ class DeepSpeedHybridEngine(DeepSpeedEngine):
                             if len(self.all_lora_params) > 0:
                                 self._fuse_lora_layer(layer_id)
 
-                            self._inference_containers[layer_id].apply_tensor_parallelism(mp_replace=self.mp_replace,
-                                                                                          reversed_dim=True)
+                            # The shards are copies, so unfusing restores only the training weights.
+                            try:
+                                self._inference_containers[layer_id].apply_tensor_parallelism(
+                                    mp_replace=self.mp_replace, reversed_dim=True)
+                            finally:
+                                if len(self.all_lora_params) > 0:
+                                    self._unfuse_lora_layer(layer_id)
 
                 # TODO(cmikeh2) Evaluate if this can be deferred when release_inference_cache
                 # is enabled.

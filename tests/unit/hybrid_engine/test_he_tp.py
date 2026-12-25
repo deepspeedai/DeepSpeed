@@ -18,6 +18,8 @@ from deepspeed.module_inject.containers.llama import DS_LLAMAContainer
 from deepspeed.ops.transformer.inference import ds_attention
 from deepspeed.ops.transformer.inference.config import DeepSpeedInferenceConfig
 from deepspeed.ops.transformer.inference.op_binding.base import BaseOp
+from deepspeed.runtime import hybrid_engine
+from deepspeed.runtime.hybrid_engine import DeepSpeedHybridEngine
 
 HIDDEN_SIZE = 8
 INFERENCE_TP_SIZE = 2
@@ -156,3 +158,79 @@ def test_bloom_alibi_heads_start_at_tensor_parallel_rank(monkeypatch: pytest.Mon
                                 position_ids=None)
 
     assert head_offsets == [expected_offset]
+
+
+class _LayerShards:
+    """A layer that fuses LoRA into its training weight in place and copies that weight into its inference shard."""
+
+    def __init__(self, fail_copy: bool = False) -> None:
+        self.weight = torch.zeros(2)
+        self.shard: Optional[torch.Tensor] = None
+        self.fail_copy = fail_copy
+
+    def fuse_lora(self) -> None:
+        self.weight += 1
+
+    def unfuse_lora(self) -> None:
+        self.weight -= 1
+
+    def apply_tensor_parallelism(self, mp_replace: object, reversed_dim: bool) -> None:
+        if self.fail_copy:
+            raise RuntimeError("Out of memory while copying the inference shard")
+        self.shard = self.weight.clone()
+
+    def release_memory(self) -> None:
+        self.shard = None
+
+
+def _tp_engine(monkeypatch: pytest.MonkeyPatch, layers: List[_LayerShards],
+               generate: Callable[..., torch.Tensor]) -> DeepSpeedHybridEngine:
+    """A ZeRO-3 engine with pinned LoRA layers and a two-rank inference group, faked on one process."""
+    monkeypatch.setattr(
+        hybrid_engine, "dist",
+        SimpleNamespace(get_world_size=lambda group=None: 1,
+                        get_rank=lambda group=None: 0,
+                        all_gather_into_tensor=lambda output, tensor, group=None: output.copy_(tensor.repeat(2, 1))))
+    engine = DeepSpeedHybridEngine.__new__(DeepSpeedHybridEngine)
+    hybrid_config = SimpleNamespace(inference_tp_size=2, tp_gather_partition_size=1, release_inference_cache=False)
+    attributes = {
+        "Z3_enabled": True,
+        "gather_all_layers": True,
+        "_config": SimpleNamespace(hybrid_engine=hybrid_config),
+        "_inference_containers": layers,
+        "layer_params": [[] for _ in layers],
+        "layer_lora_params": [[] for _ in layers],
+        "all_lora_params": [torch.zeros(1)],
+        "_other_layers": [],
+        "_decode_graphs": None,
+        "_total_batch_size": None,
+        "mp_group": None,
+        "mp_replace": None,
+        "_generate": generate,
+    }
+    for name, value in attributes.items():
+        object.__setattr__(engine, name, value)
+    return engine
+
+
+def test_lora_is_fused_into_inference_shards_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    layers = [_LayerShards(), _LayerShards()]
+    shards_during_generation: List[torch.Tensor] = []
+
+    def generate(input_ids: torch.Tensor) -> torch.Tensor:
+        shards_during_generation.extend(layer.shard.clone() for layer in layers)
+        return input_ids
+
+    _tp_engine(monkeypatch, layers, generate).generate(torch.ones(1, 3, dtype=torch.long))
+
+    assert all(torch.equal(shard, torch.ones(2)) for shard in shards_during_generation)
+    assert all(torch.equal(layer.weight, torch.zeros(2)) for layer in layers)
+
+
+def test_lora_is_unfused_when_copying_a_shard_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    layers = [_LayerShards(), _LayerShards(fail_copy=True)]
+
+    with pytest.raises(RuntimeError, match="Out of memory"):
+        _tp_engine(monkeypatch, layers, lambda input_ids: input_ids).generate(torch.ones(1, 3, dtype=torch.long))
+
+    assert all(torch.equal(layer.weight, torch.zeros(2)) for layer in layers)
