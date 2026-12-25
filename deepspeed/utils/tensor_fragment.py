@@ -106,6 +106,9 @@ def set_full_hp_param(self, value, optim_state_key=None):
 def get_full_hp_grad(self):
     reduce_buffer = torch.zeros_like(self, dtype=torch.float32).flatten()
     if self._hp_mapping is not None:
+        if hasattr(self, '_zero_optimizer'):
+            # Backward copies offloaded gradients to the host without waiting for them to land.
+            self._zero_optimizer._wait_for_offload_copies()
         lp_grad_fragment = self._hp_mapping.get_lp_grad_fragment(self._index_in_param_group)
         hp_grad_fragment = lp_grad_fragment.to(torch.float32).flatten()
 
@@ -124,6 +127,9 @@ def get_full_hp_grad(self):
 
 def set_full_hp_grad(self, value):
     if self._hp_mapping is not None:
+        if hasattr(self, '_zero_optimizer'):
+            # A host copy still pending from backward would overwrite the new value.
+            self._zero_optimizer._wait_for_offload_copies()
         lp_grad_fragment = self._hp_mapping.get_lp_grad_fragment(self._index_in_param_group)
         lp_frag_address = self._hp_mapping.lp_fragment_address
         value_fragment = torch.narrow(value.flatten(), 0, lp_frag_address.start, lp_frag_address.numel)
