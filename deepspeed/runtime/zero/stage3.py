@@ -3584,6 +3584,22 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
         dist.all_gather_into_tensor(reduce_buffer, partition, group=process_group)
         return reduce_buffer.narrow(0, 0, param.ds_numel).view(param.ds_shape)
 
+    def _partition_full_value(self, param, value, partition_numel):
+        """Return this rank's partition of value, a tensor with all of param's elements.
+
+        ds_numel need not be divisible by the number of partitions, so the last ones may hold fewer elements than
+        partition_numel, or none. They are padded with zeros, as _fp32_state_allgather expects.
+        """
+        assert value.numel(
+        ) == param.ds_numel, f" Number of elements do not match: {value.numel()} != {param.ds_numel}"
+
+        start = min(partition_numel * self._get_param_partition_rank(param), param.ds_numel)
+        numel = min(partition_numel, param.ds_numel - start)
+        value_partition = value.flatten().narrow(0, start, numel)
+        if numel < partition_numel:
+            value_partition = torch.nn.functional.pad(value_partition, (0, partition_numel - numel))
+        return value_partition
+
     def _get_fp32_grad_state_partition(self, param, release_swap_buffers):
         if not get_accelerator().resolves_data_dependency():
             self.reduce_and_partition_stream.synchronize()
@@ -3616,8 +3632,7 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
             return
 
         fp32_grad, group_idx = self._get_fp32_grad_state_partition(param=param, release_swap_buffers=False)
-        my_rank = self._get_param_partition_rank(param)
-        value_partition = value.flatten().narrow(0, fp32_grad.numel() * my_rank, fp32_grad.numel())
+        value_partition = self._partition_full_value(param, value, fp32_grad.numel())
         fp32_grad.data.copy_(value_partition.data)
         self._record_grad_set(param, value_partition)
 
@@ -3661,16 +3676,10 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
         if not param.requires_grad:
             return
 
-        assert value.numel(
-        ) == param.ds_numel, f" Number of elements do not match: {value.numel()} != {param.ds_numel}"
-
         fp32_opt_state_partition, group_idx = self._get_fp32_opt_state_partition(param,
                                                                                  release_swap_buffers=False,
                                                                                  optim_state_key=optim_state_key)
-        my_rank = self._get_param_partition_rank(param)
-        value_partition = value.flatten().narrow(0,
-                                                 fp32_opt_state_partition.numel() * my_rank,
-                                                 fp32_opt_state_partition.numel())
+        value_partition = self._partition_full_value(param, value, fp32_opt_state_partition.numel())
         fp32_opt_state_partition.data.copy_(value_partition.data)
 
         if self._swappable_optimizer_subgroup(group_idx):
@@ -3767,10 +3776,7 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
 
                 fp32_grad_full = self._fp32_state_allgather(param, fp32_grad_part)
                 new_fp32_grad_full = update_func(fp32_grad_full, param)
-                my_rank = self._get_param_partition_rank(param)
-                value_partition = new_fp32_grad_full.flatten().narrow(0,
-                                                                      fp32_grad_part.numel() * my_rank,
-                                                                      fp32_grad_part.numel())
+                value_partition = self._partition_full_value(param, new_fp32_grad_full, fp32_grad_part.numel())
                 fp32_grad_part.data.copy_(value_partition.data)
                 self._record_grad_set(param, value_partition)
 
