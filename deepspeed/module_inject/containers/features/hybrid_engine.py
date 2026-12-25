@@ -58,23 +58,22 @@ class HybridEngineContainer(ABC):
         """Get the pair of lora params and its matched model parameters."""
         raise NotImplementedError("get_lora_matched_pair() must be defined for the relevant parameters.")
 
+    def _lora_update(self, lora_param, param) -> torch.Tensor:
+        """The update a LoRA adapter adds to its matched base weight, in that weight's current layout."""
+        lora_right_weight, lora_left_weight, lora_scaling = lora_param
+        return lora_scaling * torch.matmul(lora_left_weight.t(), lora_right_weight.t())
+
     def fuse_lora(self):
         """Fuse the LoRA parameters for the inference mode."""
         for maybe_lora_param, param in self.get_lora_matched_pair():
             if len(maybe_lora_param) == 3:
-                lora_right_weight, \
-                lora_left_weight, \
-                lora_scaling = maybe_lora_param
-                param.data += lora_scaling * torch.matmul(lora_left_weight.t(), lora_right_weight.t())
+                param.data += self._lora_update(maybe_lora_param, param)
 
     def unfuse_lora(self):
         """Unfuse the LoRA parameters for the training mode."""
         for maybe_lora_param, param in self.get_lora_matched_pair():
             if len(maybe_lora_param) == 3:
-                lora_right_weight, \
-                lora_left_weight, \
-                lora_scaling = maybe_lora_param
-                param.data -= lora_scaling * torch.matmul(lora_left_weight.t(), lora_right_weight.t())
+                param.data -= self._lora_update(maybe_lora_param, param)
 
     def apply_tensor_parallelism(self, mp_replace, reversed_dim=False):
         """
