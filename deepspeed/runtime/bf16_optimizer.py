@@ -27,7 +27,8 @@ from deepspeed.checkpoint.constants import UNIVERSAL_CHECKPOINT_INFO
 from deepspeed.checkpoint.constants import (DS_VERSION, PARTITION_COUNT, BASE_OPTIMIZER_STATE,
                                             SINGLE_PARTITION_OF_FP32_GROUPS, CLIP_GRAD, GROUP_PADDINGS,
                                             PARAM_SLICE_MAPPINGS)
-from deepspeed.module_inject.auto_ep_folding import (apply_folding_correction_to_grad_buffer,
+from deepspeed.module_inject.auto_ep_folding import (AUTOEP_FOLDING_GRAD_REDUCE_SKIP,
+                                                     apply_folding_correction_to_grad_buffer,
                                                      clear_autoep_folding_gradient_corrected)
 
 setattr(sys.modules[__name__], 'fragment_address', fragment_address)
@@ -525,22 +526,28 @@ class BF16_Optimizer(ZeROOptimizer):
             self.update_hp_grads(clear_lp_grads=clear_lp_grads)
 
     @torch.no_grad()
-    def _update_hp_grad(self, lp, group_idx, param_idx, clear_lp_grads):
+    def _update_hp_grad(self, lp, group_idx, param_idx, clear_lp_grads, *, retain_lp_grad=True):
         if lp.grad is None:
             return
 
+        grad = lp.grad
         if self.autoep_folding_tp_group is not None and getattr(lp, "ds_grad_is_ready", True):
-            apply_folding_correction_to_grad_buffer(self.autoep_folding_spec,
-                                                    lp,
-                                                    lp.grad,
-                                                    tp_group=self.autoep_folding_tp_group,
-                                                    param_name=self.param_names.get(lp))
+            if self.grad_acc_dtype == torch.float32:
+                grad = grad.float()
+            strategy = apply_folding_correction_to_grad_buffer(self.autoep_folding_spec,
+                                                               lp,
+                                                               grad,
+                                                               tp_group=self.autoep_folding_tp_group,
+                                                               param_name=self.param_names.get(lp))
+            # Retained LP gradients must still agree with their correction marker.
+            if retain_lp_grad and grad is not lp.grad and strategy != AUTOEP_FOLDING_GRAD_REDUCE_SKIP:
+                lp.grad.copy_(grad)
 
         hp_grad = self.fp32_groups_gradients[group_idx][param_idx]
         assert hp_grad is not None, \
             f'high precision param has no gradient, lp param_id = {id(lp)} group_info = [{group_idx}][{param_idx}]'
 
-        hp_grad.data.add_(lp.grad.data.to(hp_grad.dtype).view(hp_grad.shape))
+        hp_grad.data.add_(grad.data.to(hp_grad.dtype).view(hp_grad.shape))
         lp._hp_grad = hp_grad
         self.fp32_groups_has_gradients[group_idx][param_idx] = True
 
@@ -736,7 +743,7 @@ class BF16_Optimizer(ZeROOptimizer):
 
     def accumulate_hp_grads_and_remove_lp(self, lp_param, group_idx, param_idx):
         assert self.immediate_grad_update
-        self._update_hp_grad(lp_param, group_idx, param_idx, clear_lp_grads=False)
+        self._update_hp_grad(lp_param, group_idx, param_idx, clear_lp_grads=False, retain_lp_grad=False)
         # The high-precision buffer now holds this gradient; reduction, clipping and the step all read it
         # there. Keeping the low-precision copy until the step leaves every parameter's gradient alive twice
         # through the end of backward, and zeroing it instead frees nothing.
