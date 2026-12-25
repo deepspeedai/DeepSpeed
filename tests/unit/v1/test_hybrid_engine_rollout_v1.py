@@ -1353,10 +1353,14 @@ def test_segki_graph_rebind_at_same_address(monkeypatch, continuous, rebind):
     if not accelerator.is_available() or accelerator.create_graph() is None or not accelerator.is_bf16_supported():
         pytest.skip("requires BF16 graph capture")
     device = torch.device(accelerator.device_name())
-    if rebind == "negative_view":
-        # No derived weights: the graph still captures how the projection is read.
-        set_fused_glu_builder(monkeypatch, None)
-        monkeypatch.setattr("deepspeed.ops.module_inject.get_fused_glu_op", lambda: None)
+    # Storage identity matters only for backends with derived weights. Lazy
+    # views must invalidate the graph even without a native backend.
+    op = None
+    if rebind == "storage":
+        from deepspeed.module_inject.kernel_reference import grouped_linear
+        op = SimpleNamespace(grouped_linear=grouped_linear, refresh_weights=lambda: None)
+    set_fused_glu_builder(monkeypatch, op)
+    monkeypatch.setattr("deepspeed.ops.module_inject.get_fused_glu_op", lambda: op)
     model = _tiny_llama(device).bfloat16()
     model.config._attn_implementation = "sdpa"
     reference = copy.deepcopy(model)
