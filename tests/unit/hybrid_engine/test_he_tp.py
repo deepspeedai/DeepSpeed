@@ -4,6 +4,7 @@
 # DeepSpeed Team
 """CPU checks for HybridEngine inference tensor parallelism."""
 
+import contextlib
 from types import SimpleNamespace
 from typing import Callable, List, Optional, Tuple
 
@@ -20,6 +21,7 @@ from deepspeed.ops.transformer.inference.config import DeepSpeedInferenceConfig
 from deepspeed.ops.transformer.inference.op_binding.base import BaseOp
 from deepspeed.runtime import hybrid_engine
 from deepspeed.runtime.hybrid_engine import DeepSpeedHybridEngine
+from deepspeed.runtime.zero.partition_parameters import ZeroParamStatus
 
 HIDDEN_SIZE = 8
 INFERENCE_TP_SIZE = 2
@@ -163,16 +165,20 @@ def test_bloom_alibi_heads_start_at_tensor_parallel_rank(monkeypatch: pytest.Mon
 class _LayerShards:
     """A layer that fuses LoRA into its training weight in place and copies that weight into its inference shard."""
 
-    def __init__(self, fail_copy: bool = False) -> None:
-        self.weight = torch.zeros(2)
+    def __init__(self, weight: Optional[torch.Tensor] = None, update: float = 1.0, fail_copy: bool = False) -> None:
+        self.weight = torch.zeros(2) if weight is None else weight
+        self.update = update
         self.shard: Optional[torch.Tensor] = None
         self.fail_copy = fail_copy
 
+    def get_lora_base_params(self) -> List[torch.Tensor]:
+        return [self.weight]
+
     def fuse_lora(self) -> None:
-        self.weight += 1
+        self.weight += self.update
 
     def unfuse_lora(self) -> None:
-        self.weight -= 1
+        self.weight -= self.update
 
     def apply_tensor_parallelism(self, mp_replace: object, reversed_dim: bool) -> None:
         if self.fail_copy:
@@ -183,8 +189,10 @@ class _LayerShards:
         self.shard = None
 
 
-def _tp_engine(monkeypatch: pytest.MonkeyPatch, layers: List[_LayerShards],
-               generate: Callable[..., torch.Tensor]) -> DeepSpeedHybridEngine:
+def _tp_engine(monkeypatch: pytest.MonkeyPatch,
+               layers: List[_LayerShards],
+               generate: Callable[..., torch.Tensor],
+               layer_params: Optional[List[List[torch.Tensor]]] = None) -> DeepSpeedHybridEngine:
     """A ZeRO-3 engine with pinned LoRA layers and a two-rank inference group, faked on one process."""
     monkeypatch.setattr(
         hybrid_engine, "dist",
@@ -198,7 +206,7 @@ def _tp_engine(monkeypatch: pytest.MonkeyPatch, layers: List[_LayerShards],
         "gather_all_layers": True,
         "_config": SimpleNamespace(hybrid_engine=hybrid_config),
         "_inference_containers": layers,
-        "layer_params": [[] for _ in layers],
+        "layer_params": layer_params if layer_params is not None else [[] for _ in layers],
         "layer_lora_params": [[] for _ in layers],
         "all_lora_params": [torch.zeros(1)],
         "_other_layers": [],
@@ -227,7 +235,7 @@ def test_lora_is_fused_into_inference_shards_only(monkeypatch: pytest.MonkeyPatc
     assert all(torch.equal(layer.weight, torch.zeros(2)) for layer in layers)
 
 
-def test_lora_is_unfused_when_copying_a_shard_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_training_weights_are_restored_when_copying_a_shard_fails(monkeypatch: pytest.MonkeyPatch) -> None:
     layers = [_LayerShards(), _LayerShards(fail_copy=True)]
 
     with pytest.raises(RuntimeError, match="Out of memory"):
@@ -252,3 +260,36 @@ def test_copied_shards_are_released_when_a_step_before_generation_fails(monkeypa
         engine.generate(torch.ones(1, 3, dtype=torch.long))
 
     assert all(layer.shard is None for layer in layers)
+
+
+def test_fp16_training_weights_are_restored_exactly(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Unfusing in FP16 does not undo fusing: 1.0 + 0.0004 - 0.0004 is 0.99951171875."""
+    layers = [_LayerShards(weight=torch.ones(1, dtype=torch.float16), update=4e-4)]
+
+    _tp_engine(monkeypatch, layers, lambda input_ids: input_ids).generate(torch.ones(1, 3, dtype=torch.long))
+
+    assert torch.equal(layers[0].weight, torch.ones(1, dtype=torch.float16))
+
+
+class _GatheredWeight(torch.Tensor):
+    """A ZeRO-3 weight gathered for the copy. Repartitioning drops its changes, so saving it would only add memory."""
+
+    def detach(self) -> torch.Tensor:
+        raise AssertionError("A weight gathered for the copy was saved")
+
+
+def test_weights_gathered_for_the_copy_are_not_saved(monkeypatch: pytest.MonkeyPatch) -> None:
+    weight = torch.zeros(2).as_subclass(_GatheredWeight)
+    weight.ds_id = 0
+    weight.ds_status = ZeroParamStatus.NOT_AVAILABLE
+    layers = [_LayerShards(weight=weight)]
+    monkeypatch.setattr(hybrid_engine, "GatheredParameters", lambda params: contextlib.nullcontext())
+    shards_during_generation: List[torch.Tensor] = []
+
+    def generate(input_ids: torch.Tensor) -> torch.Tensor:
+        shards_during_generation.append(layers[0].shard.clone())
+        return input_ids
+
+    _tp_engine(monkeypatch, layers, generate, layer_params=[[weight]]).generate(torch.ones(1, 3, dtype=torch.long))
+
+    assert torch.equal(shards_during_generation[0], torch.ones(2))

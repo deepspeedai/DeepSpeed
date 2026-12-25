@@ -4,6 +4,8 @@
 # DeepSpeed Team
 
 import inspect
+from typing import Set
+
 import torch
 from deepspeed.inference.config import DeepSpeedInferenceConfig
 from deepspeed.module_inject.replace_policy import replace_policies
@@ -185,6 +187,26 @@ class DeepSpeedHybridEngine(DeepSpeedEngine):
             with GatheredParameters(non_active_params):
                 self._unfuse_lora_layer(layer_id)
 
+    def _copy_inference_shards(self, layer_id: int, gathered_ids: Set[int]) -> None:
+        """
+        Copy a layer's inference shards with LoRA fused into them and its training weights unchanged.
+        Repartitioning drops the fused update from the weights gathered for the copy. Persistent or
+        already available weights keep it, and unfusing in FP16 or BF16 does not restore them exactly,
+        so only those are saved and restored.
+        """
+        container = self._inference_containers[layer_id]
+        resident = []
+        if len(self.all_lora_params) > 0:
+            resident = [(param, param.detach().clone()) for param in container.get_lora_base_params()
+                        if id(param) not in gathered_ids]
+        try:
+            if len(self.all_lora_params) > 0:
+                self._fuse_lora_layer(layer_id)
+            container.apply_tensor_parallelism(mp_replace=self.mp_replace, reversed_dim=True)
+        finally:
+            for param, value in resident:
+                param.data.copy_(value)
+
     def retake_inference_cache(self):
         if self._config.hybrid_engine.release_inference_cache:
             retake_success = self.workspace.retake_workspace()
@@ -269,18 +291,10 @@ class DeepSpeedHybridEngine(DeepSpeedEngine):
                             non_active_params.extend(get_inactive_params(self.layer_params[layer_id]))
                             non_active_params.extend(get_inactive_params(self.layer_lora_params[layer_id]))
                         with GatheredParameters(non_active_params):
+                            gathered_ids = {id(param) for param in non_active_params}
                             for layer_id in range(lg * partition_size,
                                                   min(len(self.layer_params), (lg + 1) * partition_size), 1):
-                                if len(self.all_lora_params) > 0:
-                                    self._fuse_lora_layer(layer_id)
-
-                                # The shards are copies, so unfusing restores only the training weights.
-                                try:
-                                    self._inference_containers[layer_id].apply_tensor_parallelism(
-                                        mp_replace=self.mp_replace, reversed_dim=True)
-                                finally:
-                                    if len(self.all_lora_params) > 0:
-                                        self._unfuse_lora_layer(layer_id)
+                                self._copy_inference_shards(layer_id, gathered_ids)
 
                     # TODO(cmikeh2) Evaluate if this can be deferred when release_inference_cache
                     # is enabled.

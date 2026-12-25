@@ -4,6 +4,8 @@
 # DeepSpeed Team
 
 from abc import ABC, abstractmethod
+from typing import List
+
 import torch
 
 
@@ -62,6 +64,10 @@ class HybridEngineContainer(ABC):
         """The update a LoRA adapter adds to its matched base weight, in that weight's current layout."""
         lora_right_weight, lora_left_weight, lora_scaling = lora_param
         return lora_scaling * torch.matmul(lora_left_weight.t(), lora_right_weight.t())
+
+    def get_lora_base_params(self) -> List[torch.Tensor]:
+        """The base weights that fuse_lora() updates in place."""
+        return [param for maybe_lora_param, param in self.get_lora_matched_pair() if len(maybe_lora_param) == 3]
 
     def fuse_lora(self):
         """Fuse the LoRA parameters for the inference mode."""
