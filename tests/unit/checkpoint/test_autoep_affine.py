@@ -45,6 +45,31 @@ def test_uniform_placement_lowers_and_round_trips(num_experts, ep_size):
     assert torch.equal(affine_map.rebuild(expected_shards), full_tensor)
 
 
+@pytest.mark.parametrize('axis', [1, 2])
+def test_tensor_sharded_experts_transfer_in_both_directions(axis):
+    full = torch.arange(60, dtype=torch.float32).reshape(3, 4, 5)
+    placement = make_autoep_placement_descriptor(3, [[2, 0], [1, 2]])
+    widths = [1, full.size(axis) - 1]
+    split = autoep_placement_to_affine_map(placement, full.shape, partition_dim=axis, shard_widths=widths)
+    whole = autoep_placement_to_affine_map(make_autoep_placement_descriptor(3, [[0, 1, 2]]), full.shape)
+    expected = [part.contiguous() for ids in ([2, 0], [1, 2]) for part in full[ids].split(widths, dim=axis)]
+    shards = {rank: torch.empty_like(part) for rank, part in enumerate(expected)}
+    writes = _execute(plan_transfer(split, whole), {0: full}, shards)
+    for rank, part in enumerate(expected):
+        assert torch.equal(shards[rank], part)
+        assert torch.all(writes[rank] == 1)
+    restored = torch.empty_like(full)
+    _execute(plan_transfer(whole, split), shards, {0: restored})
+    assert torch.equal(restored, full)
+
+
+@pytest.mark.parametrize('axis,widths', [(0, [1, 2]), (1, [2, 1]), (1, [0, 4]), (2, None), (None, [2, 2])])
+def test_expert_split_requires_a_complete_inner_dimension(axis, widths):
+    placement = make_autoep_placement_descriptor(3, [[0, 1, 2]])
+    with pytest.raises(ValueError):
+        autoep_placement_to_affine_map(placement, (3, 4, 5), partition_dim=axis, shard_widths=widths)
+
+
 def test_non_contiguous_non_uniform_placement_preserves_local_order():
     experts_by_rank = [[4, 1, 5], [0], [3, 2]]
     descriptor = make_autoep_placement_descriptor(6, experts_by_rank)
