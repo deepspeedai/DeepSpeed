@@ -2820,8 +2820,10 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
             norm_device = get_accelerator().current_device_name()
             norm_tensors = []
             norm_indices = []
-            # ZenFlow can generate masked chunks; keep those streaming rather than retaining a full gradient.
-            use_foreach = norm_type == 2.0 and not self.zenflow
+            # Batch only where _foreach_norm is validated: some XPU builds return wrong norms without raising
+            # (intel/torch-xpu-ops#6035). ZenFlow can generate masked chunks; keep those streaming rather than
+            # retaining a full gradient.
+            use_foreach = norm_type == 2.0 and not self.zenflow and get_accelerator()._name in ("cuda", "cpu")
             param_gradients = (g for g in gradients if not getattr(g, "_zero_padding", False))
             for g, p in zip(param_gradients, params):
                 # Pipeline parallelism may replicate parameters. Avoid multi-counting.
@@ -2864,8 +2866,9 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
                 norms = None
                 try:
                     norms = torch._foreach_norm(norm_tensors, 2.0, dtype=norm_dtype)
-                except (TypeError, NotImplementedError):
-                    # torch < 2.4 has no dtype=; from 2.8, a kernel without this dtype raises NotImplementedError.
+                except (TypeError, NotImplementedError, RuntimeError):
+                    # torch < 2.4 has no dtype=; a kernel without this dtype raises RuntimeError before torch 2.8
+                    # and NotImplementedError from 2.8.
                     pass
                 if norms is None:
                     norms = (torch.linalg.vector_norm(sub.to(norm_dtype), ord=norm_type) for sub in norm_tensors)
