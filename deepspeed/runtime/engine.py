@@ -2644,12 +2644,16 @@ class DeepSpeedEngine(Module):
             self._autoep_folding_group_handles = folding_group_handles
 
         # Set deepspeed parallelism spec. for the model including expert parallelism
+        if self.pipeline_parallelism:
+            MoE._create_process_groups_of_all_stages(self.module, self._config.use_data_before_expert_parallel_)
         for _, module in self.module.named_modules():
             if _AutoEPMoELayer is not None and isinstance(module, _AutoEPMoELayer):
                 module.set_deepspeed_parallelism(self._config.use_data_before_expert_parallel_,
                                                  folding_group_handles=folding_group_handles)
             elif hasattr(module, 'set_deepspeed_parallelism'):
                 module.set_deepspeed_parallelism(self._config.use_data_before_expert_parallel_)
+            # An earlier pipeline engine may have made this layer's group for another stage only
+            groups._OTHER_STAGES_EXPERT_GROUPS.discard(getattr(module, 'ep_group_name', None))
 
         # Query the groups module to get information about various parallel groups
         self.local_all_to_all_group = None

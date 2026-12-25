@@ -4,11 +4,14 @@
 # DeepSpeed Team
 
 import torch
+import copy
 import deepspeed
 import pytest
 import gc
 import random
-from unit.common import DistributedTest
+from contextlib import nullcontext
+from pathlib import Path
+from unit.common import DistributedTest, allclose_on_all_ranks
 from unit.simple_model import SimplePRMoEModel, SimpleMoEModel, sequence_dataloader
 import deepspeed.comm as dist
 import deepspeed.moe.sharded_moe as sharded_moe
@@ -17,7 +20,10 @@ from deepspeed.moe.layer import MoE
 from deepspeed.moe.sharded_moe import (top1gating, top2gating, topkgating, _route_slots, _sparse_encode,
                                        _sparse_decode)
 from deepspeed.moe.utils import split_params_into_different_moe_groups_for_optimizer, is_moe_param
+from deepspeed.pipe import LayerSpec, PipelineModule
 from deepspeed.runtime.fp16.fused_optimizer import FP16_Optimizer
+from deepspeed.runtime.pipe.topology import PipeModelDataParallelTopology
+from deepspeed.utils import groups
 from deepspeed.utils.torch import required_torch_version
 
 
@@ -649,3 +655,119 @@ class TestExpertWeightGradWithZero(DistributedTest):
         assert len(expert_weight_grad_ep1) == len(expert_weight_grad_ep2)
         for grad_from_ep1, grad_from_ep2 in zip(expert_weight_grad_ep1, expert_weight_grad_ep2):
             assert torch.allclose(grad_from_ep1, grad_from_ep2, atol=0, rtol=1e-4)
+
+
+class _MoEBlock(torch.nn.Module):
+
+    def __init__(self, hidden_dim, ep_size, **kwargs):
+        super().__init__()
+        expert = torch.nn.Linear(hidden_dim, hidden_dim)
+        self.moe = MoE(hidden_size=hidden_dim, expert=expert, num_experts=2 * ep_size, ep_size=ep_size, **kwargs)
+
+    def forward(self, x):
+        output, _, _ = self.moe(x)
+        return x + output
+
+
+class TestMoEPipeline(DistributedTest):
+    """A pipeline stage only builds its own layers, but every rank has to clip by the norm of the whole model."""
+    world_size = 2
+    non_daemonic_procs = True  # a pool cannot be closed while its workers hang
+
+    def _train_and_check_norm(self, precision, ep_size_per_stage):
+        if precision != "fp32" and not getattr(get_accelerator(), f"is_{precision}_supported")():
+            pytest.skip(f"{precision} is not supported on this accelerator")
+
+        hidden_dim = 8
+        layers = []
+        for ep_size in ep_size_per_stage:
+            layers.append(LayerSpec(torch.nn.Linear, hidden_dim, hidden_dim))
+            layers.append(LayerSpec(_MoEBlock, hidden_dim, ep_size) if ep_size else LayerSpec(torch.nn.Identity))
+        torch.manual_seed(0)
+        model = PipelineModule(layers, num_stages=2, loss_fn=torch.nn.functional.mse_loss, partition_method="uniform")
+        config = {
+            "train_micro_batch_size_per_gpu": 2,
+            "gradient_clipping": 0.1,
+            "optimizer": {
+                "type": "AdamW",
+                "params": {
+                    "torch_adam": precision != "fp16"  # FP16_Optimizer needs the fused one
+                }
+            },
+        }
+        if precision != "fp32":
+            config[precision] = {"enabled": True}
+        if precision == "fp16":
+            config["fp16"]["loss_scale"] = 1.0
+        engine, _, _, _ = deepspeed.initialize(config=config, model=model, model_parameters=model.parameters())
+
+        squares = []
+        for param in engine.module.parameters():
+            # The data-parallel ranks get the same batch here. An expert's averaged gradient is grad / ep_size, and
+            # dp_world_size / ep_size ranks hold it.
+            ep_size = int(param.group_name.split("_")[-1]) if is_moe_param(param) else 1
+            share = 1 / (ep_size * engine.dp_world_size)
+            param.register_hook(lambda grad, share=share: squares.append(grad.float().pow(2).sum() * share))
+
+        dtype = {"fp32": torch.float32, "fp16": torch.float16, "bf16": torch.bfloat16}[precision]
+        generator = torch.Generator().manual_seed(0)
+        batch = tuple(torch.randn(2, 4, hidden_dim, generator=generator).to(engine.device, dtype) for _ in range(2))
+        engine.train_batch(data_iter=iter([batch]))
+
+        expected = torch.stack(squares).sum()
+        dist.all_reduce(expected)
+        norm = torch.tensor(float(engine.get_global_grad_norm()))
+        allclose_on_all_ranks(norm, expected.sqrt().cpu(), rtol=1e-3, atol=0)
+        return engine
+
+    @pytest.mark.parametrize("precision", ["fp32", "fp16", "bf16"])
+    def test_stage_without_experts(self, precision):
+        self._train_and_check_norm(precision, ep_size_per_stage=[None, 1])
+
+    @pytest.mark.world_size(4)
+    @pytest.mark.parametrize("precision", ["fp32", "fp16", "bf16"])
+    def test_stages_with_different_ep_sizes(self, precision, tmpdir):
+        engine = self._train_and_check_norm(precision, ep_size_per_stage=[1, 2])
+
+        # The file names only depend on the stage's own experts, as in checkpoints of earlier versions.
+        engine.save_checkpoint(tmpdir, tag="step")
+        dist.barrier()
+        files = {path.name for path in Path(tmpdir, "step").glob("expp_rank_*")}
+        assert files == {
+            "expp_rank_0_mp_rank_00_optim_states.pt", "expp_rank_0_mp_rank_01_optim_states.pt",
+            "expp_rank_1_mp_rank_01_optim_states.pt"
+        }
+
+    def _initialize(self, model, mpu=None):
+        config = {"train_micro_batch_size_per_gpu": 2, "optimizer": {"type": "AdamW", "params": {"torch_adam": True}}}
+        return deepspeed.initialize(config=config, model=model, model_parameters=model.parameters(), mpu=mpu)[0]
+
+    def _initialize_with_tensor_parallelism(self, layers):
+        topology = PipeModelDataParallelTopology(num_pp=2, num_mp=2, num_dp=1)
+        return self._initialize(PipelineModule(layers, topology=topology, partition_method="uniform"))
+
+    @pytest.mark.world_size(4)
+    @pytest.mark.parametrize("same_on_every_stage", [False, True])
+    def test_mixed_expert_tensor_parallelism(self, same_on_every_stage):
+        layers = [
+            LayerSpec(_MoEBlock, 8, ep_size=2),
+            LayerSpec(_MoEBlock, 8, ep_size=1, enable_expert_tensor_parallelism=True),
+        ]
+        refused = pytest.raises(ValueError, match="enable_expert_tensor_parallelism")
+        with nullcontext() if same_on_every_stage else refused:
+            self._initialize_with_tensor_parallelism(layers * 2 if same_on_every_stage else layers)
+
+    @pytest.mark.world_size(4)
+    def test_expert_tensor_parallelism_on_one_stage(self):
+        self._initialize_with_tensor_parallelism([
+            LayerSpec(torch.nn.Linear, 8, 8),
+            LayerSpec(_MoEBlock, 8, ep_size=1, enable_expert_tensor_parallelism=True),
+        ])
+        assert groups._get_expert_model_parallel_world_size() == 2
+
+    @pytest.mark.world_size(4)
+    def test_later_engine_with_experts_on_every_rank(self):
+        layers = [LayerSpec(torch.nn.Linear, 8, 8), LayerSpec(_MoEBlock, 8, ep_size=1)]
+        pipeline = self._initialize_with_tensor_parallelism(layers)
+        self._initialize(copy.deepcopy(_MoEBlock(8, ep_size=1)), mpu=pipeline.grid)
+        assert groups._get_max_expert_size() == 1  # used for the names of checkpoint files

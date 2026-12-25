@@ -3,13 +3,16 @@
 
 # DeepSpeed Team
 
+from itertools import chain
 from typing import Optional, Tuple
 
 import torch
 from torch import nn
 from torch.nn import functional as F
 
+from deepspeed import comm as dist
 from deepspeed.utils import groups, log_dist
+from deepspeed.utils.bwc import bwc_tensor_model_parallel_world_size
 from .experts import Experts
 from .sharded_moe import MOELayer, TopKGate
 
@@ -101,6 +104,44 @@ class MoE(nn.Module):
                     self.ep_size, mpu=groups.mpu, use_data_before_expert_parallel_=use_data_before_expert_parallel_)
         # Set the group handle for the MOELayer (deepspeed_moe) object
         self.deepspeed_moe._set_ep_group(groups._get_expert_parallel_group(self.expert_group_name))
+
+    @classmethod
+    def _create_process_groups_of_all_stages(cls,
+                                             stage: nn.Module,
+                                             use_data_before_expert_parallel_: bool = False) -> None:
+        """Create the expert groups of a whole pipeline model on every rank.
+
+        Every process has to create every process group, in the same order, but a pipeline stage only holds its own
+        layers. If the stages differ, a subclass gets these groups too, even if it would create other ones itself.
+        """
+        own = {}
+        for module in stage.modules():
+            if isinstance(module, cls):
+                # The first layer with an ep_size creates the groups, see _create_process_groups
+                own.setdefault(module.ep_size, module.enable_expert_tensor_parallelism)
+        every_rank = [None] * dist.get_world_size()
+        dist.all_gather_object(every_rank, list(own.items()))
+        if all(layers == every_rank[0] for layers in every_rank):
+            return  # the layers create the same groups in the same order on every rank
+
+        all_layers = list(chain(*every_rank))
+        mixed = len({expert_tp for _, expert_tp in all_layers}) > 1
+        if mixed and bwc_tensor_model_parallel_world_size(groups.mpu) > 1:
+            raise ValueError("With tensor parallelism, a pipeline whose stages have different MoE layers cannot mix "
+                             "layers with and without enable_expert_tensor_parallelism. Use one setting for all.")
+
+        for ep_size, expert_tp in all_layers:
+            expert_group_name = f"ep_size_{ep_size}"
+            if expert_group_name in groups._get_expert_parallel_group_dict():
+                continue
+            if expert_tp:
+                groups._create_expert_data_and_model_parallel(
+                    ep_size, mpu=groups.mpu, use_data_before_expert_parallel_=use_data_before_expert_parallel_)
+            else:
+                groups._create_expert_and_data_parallel(
+                    ep_size, use_data_before_expert_parallel_=use_data_before_expert_parallel_)
+            if ep_size not in own:
+                groups._OTHER_STAGES_EXPERT_GROUPS.add(expert_group_name)
 
     def forward(self,
                 hidden_states: torch.Tensor,
