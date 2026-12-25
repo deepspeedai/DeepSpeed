@@ -23,8 +23,6 @@ import torch
 from deepspeed.ops.triton_ops._triton import _TRITON_AVAILABLE, triton, tl
 from deepspeed.utils.torch import required_torch_version
 
-_IS_ROCM_PYTORCH = getattr(torch.version, "hip", None) is not None
-BACKENDS = ("auto", "triton", "torch")
 _TRITON_BLOCK = 4096
 
 if _TRITON_AVAILABLE:
@@ -40,7 +38,9 @@ if _TRITON_AVAILABLE:
             offsets = start + tl.arange(0, BLOCK)
             values = tl.load(row_ptr + offsets, mask=offsets < n_cols, other=float("-inf")).to(tl.float32)
             new_max = tl.maximum(running_max, tl.max(values, axis=0))
-            running_sum = running_sum * tl.exp(running_max - new_max) + tl.sum(tl.exp(values - new_max), axis=0)
+            # Fully masked leading tiles contribute zero until a finite logit establishes the maximum.
+            shift = tl.where(new_max == float("-inf"), 0.0, new_max)
+            running_sum = running_sum * tl.exp(running_max - shift) + tl.sum(tl.exp(values - shift), axis=0)
             running_max = new_max
         log_sum_exp = running_max + tl.log(running_sum)
         target = tl.load(target_ptr + row)
@@ -67,22 +67,6 @@ if _TRITON_AVAILABLE:
             tl.store(grad_ptr + row * grad_row_stride + offsets, grad.to(grad_ptr.dtype.element_ty), mask=mask)
 
 
-def triton_backend_available() -> bool:
-    return _TRITON_AVAILABLE and not _IS_ROCM_PYTORCH
-
-
-def _resolve_backend(backend: str, logits: torch.Tensor) -> str:
-    if backend not in BACKENDS:
-        raise ValueError(f"Unsupported chunked cross-entropy backend {backend!r}; expected one of {BACKENDS}")
-    on_cuda = logits.device.type == "cuda"
-    if backend == "auto":
-        return "triton" if on_cuda and triton_backend_available() else "torch"
-    if backend == "triton" and not (on_cuda and triton_backend_available()):
-        raise RuntimeError("The Triton chunked cross-entropy backend needs CUDA logits and Triton; use "
-                           'backend="torch" to run elsewhere')
-    return backend
-
-
 # Rows are processed in blocks of about this many FP32 elements, so a block's temporaries stay near
 # 256 MiB whatever the vocabulary size.
 _BLOCK_ELEMENTS = 1 << 26
@@ -102,6 +86,11 @@ def _validate_block_rows(block_rows: int | None) -> int | None:
     if block_rows <= 0:
         raise ValueError(f"block_rows must be a positive integer or None, got {block_rows}")
     return block_rows
+
+
+def _validate_backend(backend: str) -> None:
+    if backend not in ("triton", "torch"):
+        raise ValueError(f"Unsupported chunked cross-entropy backend {backend!r}; expected 'triton' or 'torch'")
 
 
 def _refuse_create_graph():
@@ -200,17 +189,18 @@ def chunked_cross_entropy(logits: torch.Tensor,
                           ignore_index: int = -100,
                           reduction: str = "mean",
                           block_rows: int | None = None,
-                          backend: str = "auto") -> torch.Tensor:
+                          backend: str = "triton") -> torch.Tensor:
     """``torch.nn.functional.cross_entropy(logits.float(), target, ...)`` without FP32 ``[rows, vocab]`` tensors.
 
     ``logits`` is ``[rows, vocab]`` and ``target`` is ``[rows]`` with dtype ``torch.long``; targets are
     not converted from other dtypes. As with ``cross_entropy``, "mean"
     divides by the number of non-ignored rows, so it is NaN when every row is ignored. ``backend``
-    "auto" uses Triton for CUDA logits when it is available and PyTorch otherwise; naming a backend
-    that cannot run raises instead of substituting the other. ``block_rows`` must be a positive
-    integer or ``None`` and controls the PyTorch backend only.
+    "triton" uses the Triton kernels for CUDA logits when Triton is available and the PyTorch backend
+    otherwise; "torch" always uses the PyTorch backend. ``block_rows`` must be a positive integer or
+    ``None`` and controls the PyTorch backend only.
     """
     block_rows = _validate_block_rows(block_rows)
+    _validate_backend(backend)
     if logits.dim() != 2 or target.shape != logits.shape[:1]:
         raise ValueError(f"Expected [rows, vocab] logits and [rows] targets, got {tuple(logits.shape)} and "
                          f"{tuple(target.shape)}")
@@ -230,7 +220,7 @@ def chunked_cross_entropy(logits: torch.Tensor,
         torch._assert_async(targets_in_range, f"Target is out of range for vocabulary size {logits.shape[-1]}")
     else:
         torch._assert_async(targets_in_range)
-    if _resolve_backend(backend, logits) == "triton":
+    if backend == "triton" and logits.device.type == "cuda" and _TRITON_AVAILABLE:
         loss = _TritonCrossEntropy.apply(logits, target, ignore_index)
     else:
         if block_rows is None:
@@ -246,9 +236,8 @@ def chunked_cross_entropy(logits: torch.Tensor,
 class ChunkedCausalLMLoss:
     """Drop-in for Hugging Face's ``ForCausalLMLoss`` with the same shifting, ignoring and normalization."""
 
-    def __init__(self, block_rows: int | None = None, backend: str = "auto"):
-        if backend not in BACKENDS:
-            raise ValueError(f"Unsupported chunked cross-entropy backend {backend!r}; expected one of {BACKENDS}")
+    def __init__(self, block_rows: int | None = None, backend: str = "triton"):
+        _validate_backend(backend)
         self.block_rows = _validate_block_rows(block_rows)
         self.backend = backend
 
@@ -280,7 +269,9 @@ class ChunkedCausalLMLoss:
         return loss
 
 
-def install_chunked_causal_lm_loss(model, block_rows: int | None = None, backend: str = "auto") -> ChunkedCausalLMLoss:
+def install_chunked_causal_lm_loss(model,
+                                   block_rows: int | None = None,
+                                   backend: str = "triton") -> ChunkedCausalLMLoss:
     """Make a Hugging Face causal LM compute its training loss with :class:`ChunkedCausalLMLoss`.
 
     Only models whose ``loss_function`` is the stock ``ForCausalLMLoss`` are accepted, since this

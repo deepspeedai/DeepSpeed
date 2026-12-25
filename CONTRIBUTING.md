@@ -62,9 +62,9 @@ run their Modal tests on the merge queue entry instead of on every PR push, to
 conserve GPU quota. `ci/tests_fetcher.py` looks at the files your PR
 changes, builds an import graph over `deepspeed/` and the `unit` test helpers,
 and selects only the tests that could be affected. The selection is previewed on
-the PR by a cheap no-secret job. Add the exact `needs-gpu-test` label before the
-PR enters the merge queue when those selected GPU tests should run. The full
-design — and how to drive and extend it — is in
+the PR by a cheap no-secret job. The selected GPU tests run on the merge queue
+unless the PR has the exact `skip-gpu-test` label when it enters the queue. The
+full design — and how to drive and extend it — is in
 [`.github/workflows/TEST_SELECTION.md`](.github/workflows/TEST_SELECTION.md).
 
 How it decides:
@@ -78,8 +78,8 @@ How it decides:
 
 Escape hatches:
 * **Force full test selection:** put `[test all]` (or `[no filter]`) anywhere in
-  a commit message on the branch. Queue GPU execution still requires the exact
-  `needs-gpu-test` label.
+  a commit message on the branch. The exact `skip-gpu-test` label still skips
+  queue GPU execution.
 * **Run all by touching infra:** changes to the run-all globs (CI config, build
   system, `deepspeed/__init__.py`, collectives/accelerator, shared fixtures, etc.)
   trigger everything, except documentation files. See `COMMON_RUN_ALL_GLOBS` /
@@ -143,6 +143,10 @@ After receiving the PRs, we will review them and merge them after necessary test
 
 ### Step 3: release and maintenance
 After the PRs are merged, we will announce the feature on our website (with credit to the feature author). We ask the feature author to commit to the maintenance of the feature.
+
+## Publishing a DeepSpeed release
+
+Maintainers can use the [release guide](release/README.md) to select a version and approve publication.
 
 ## Developer Certificate of Origin
 This project welcomes contributions and suggestions. All contributions to deepspeedai projects
