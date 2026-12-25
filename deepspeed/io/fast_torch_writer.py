@@ -10,8 +10,8 @@ import weakref
 import torch
 from deepspeed.ops.op_builder import AsyncIOBuilder
 
-from .fast_file_writer import (FastFileWriter, FastFileWriterConfig, _default_num_threads, _piece_bytes,
-                               _zip_plan_works)
+from .fast_file_writer import (FastFileWriter, FastFileWriterConfig, _default_num_threads, _new_owned_buffer,
+                               _piece_bytes, _zip_plan_works)
 from .zip_plan import Plan
 
 WINDOW_BYTES = 512 << 20
@@ -41,8 +41,9 @@ class FastTorchWriter:
               ``512 * par`` bytes.
             - ``block_size`` (int, default 1 MiB): the size of each I/O request.
             - ``queue_depth`` (int, default 128): the requests in flight.
-            - ``window_bytes`` (int, default 512 MiB): the page-locked memory that the file is written through. It is
-              allocated by the first ``save`` and rounded down to whole windows of a multiple of ``512 * par`` bytes.
+            - ``window_bytes`` (int, default 512 MiB): the pinned memory that the file is written through. It is
+              allocated by the first ``save``, pinned by the accelerator (page-locked by DeepNVMe when the accelerator
+              does not pin host memory), and rounded down to whole windows of a multiple of ``512 * par`` bytes.
               It must hold two such windows (one with ``double_buffer=False``), or the constructor raises
               ``ValueError``.
             - ``double_buffer`` (bool, default True): split ``window_bytes`` into two windows, so that the next one is
@@ -81,13 +82,9 @@ class FastTorchWriter:
         if self._shared is not None:
             return self._shared
         if self._buffer is None:
-            nbytes = self._window * (2 if self._double_buffer else 1)
-            try:
-                self._buffer = self._handle.new_cpu_locked_tensor(nbytes, torch.empty(0, dtype=torch.uint8))
-            except RuntimeError as e:
-                raise MemoryError(f"cannot lock {nbytes} bytes of memory: {e}") from e
-            # The handle's pinned-memory manager, not the tensor, owns the locked pages.
-            self._free_buffer = weakref.finalize(self, self._handle.free_cpu_locked_tensor, self._buffer)
+            self._buffer, free = _new_owned_buffer(self._handle, self._window * (2 if self._double_buffer else 1))
+            if free is not None:  # the handle's pinned-memory manager, not the tensor, owns the locked pages
+                self._free_buffer = weakref.finalize(self, free, self._buffer)
         return FastFileWriterConfig(dnvme_handle=self._handle,
                                     pinned_tensor=self._buffer,
                                     double_buffer=self._double_buffer)
@@ -159,11 +156,15 @@ class FastTorchWriter:
         writer.close()
 
     def close(self):
-        """Frees the page-locked buffer of a writer made from ``kwargs`` (a later ``save`` allocates it again); a
-        shared ``config`` is left as it is."""
+        """Releases the buffer of a writer made from ``kwargs`` (a later ``save`` allocates it again); a shared
+        ``config`` is left as it is. A buffer that DeepNVMe locked or that DeepSpeed's native pinning made is freed at
+        once. One that torch pinned goes back to torch's pinned-memory cache, which keeps it pinned (and counted against
+        ``ulimit -l``) for later allocations, until the cache is emptied."""
         if self._buffer is not None:
             self._buffer = None
-            self._free_buffer()
+            if self._free_buffer is not None:
+                self._free_buffer()
+                self._free_buffer = None
 
     def __enter__(self):
         return self

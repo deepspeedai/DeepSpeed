@@ -51,6 +51,13 @@ class NativePinnedMemory(object):
         return self._new_locked(example, shape)
 
     def _new_locked(self, example, out_shape):
+        # Under ``torch.inference_mode()`` the tensors made here are inference tensors, which have no ``_base``, so the
+        # views below would not keep ``base`` alive and its finalizer would free the pages while they are in use.
+        import torch
+        with torch.inference_mode(False):
+            return self._new_locked_tensor(example, out_shape)
+
+    def _new_locked_tensor(self, example, out_shape):
         numel = 1
         for dim in out_shape:
             numel *= int(dim)
