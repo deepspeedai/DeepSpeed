@@ -30,7 +30,9 @@ import deepspeed
 import deepspeed.comm as dist
 from deepspeed.accelerator import get_accelerator
 from deepspeed.checkpoint.affine_transfer_executor import StagingBudget
+from deepspeed.ops.op_builder import FusedAdamBuilder
 from deepspeed.runtime.rollout.zero3_repartition import TrainerMPU, Zero3Repartition
+from deepspeed.runtime.zero.offload_config import OffloadStateTypeEnum
 from deepspeed.utils import safe_get_full_fp32_param, safe_get_full_optimizer_state
 from unit.common import DistributedTest
 
@@ -831,6 +833,145 @@ class TestZero3Repartition(DistributedTest):
         assert to_four.trace_restarted, "ranks with another fetch trace joined, and nobody restarted"
         train(3, [0, 1, 2, 3])
         check_against_plain("back on four ranks", [0, 1, 2, 3])
+
+    @pytest.mark.parametrize("states", ["weights", "all"])
+    def test_offload_states_around_moves(self, states):
+        # An RL loop may offload the trainer during a rollout and also resize it. offload_states() makes its host copies
+        # once, as large as the partitions, and keeps them after reload_states(), Adam's beside the moments in the
+        # optimizer state. A move while states are offloaded must be refused, or the reload would bring back the old
+        # layout's weights; a move after a reload must move the moments alone and forget the host copies, or the next
+        # offload would copy into buffers of the old size. C trains on four ranks and never offloads.
+        if not get_accelerator().is_bf16_supported():
+            pytest.skip("bf16 is not supported")
+        rank = dist.get_rank()
+        config = copy.deepcopy(CONFIG)
+        config["bf16"] = {"enabled": True}
+        include = [
+            OffloadStateTypeEnum.lp_params, OffloadStateTypeEnum.lp_grads, OffloadStateTypeEnum.contiguous_grad_buffer
+        ]
+        if states == "all":
+            # The fp32 master and the moments are offloaded with FusedAdam only.
+            if not deepspeed.ops.__compatible_ops__[FusedAdamBuilder.NAME]:
+                pytest.skip("FusedAdam is not available")
+            del config["optimizer"]["params"]["torch_adam"]
+            include = None
+        four, two = [0, 1, 2, 3], [0, 1]
+        b4, b2, c_mpu = TrainerMPU(four), TrainerMPU(two), TrainerMPU(four)
+        engines = []
+        for mpu in (b4, c_mpu):
+            model = IntegerGradients()
+            engines.append(
+                deepspeed.initialize(model=model, model_parameters=model.parameters(), config=config, mpu=mpu)[0])
+        engine, plain = engines
+        opt = engine.optimizer
+        to_two, to_four = Zero3Repartition(engine, b2), Zero3Repartition(engine, b4)
+
+        def agree(where, problem):
+            everyone = [None] * dist.get_world_size()
+            dist.all_gather_object(everyone, problem)
+            assert not any(everyone), f"{where}: {everyone}"
+
+        def train(step, ranks):
+            x = IntegerGradients.micro_batches(step)
+            for e, members in ((engine, ranks), (plain, four)):
+                if rank in members:
+                    for k in range(members.index(rank), 4, len(members)):
+                        e.backward(e(x[k]))
+                        e.step()
+                dist.barrier()
+
+        def offload(ranks):
+            agree("offload_states",
+                  raised(lambda: engine.offload_states(include=include) if rank in ranks else None)[rank])
+
+        def reload(ranks):
+            agree("reload_states", raised(lambda: engine.reload_states() if rank in ranks else None)[rank])
+            moments = Zero3Repartition._describe(engine)["moments"] if rank in ranks else list(MOMENTS)
+            agree("the moments that would move", moments if moments != list(MOMENTS) else None)
+
+        def move(repartition):
+            agree("the move", raised(repartition.execute)[rank])
+            held = [name for name in vars(opt) if name.endswith(("pin_buffer", "pin_buffers"))]
+            held += [k for state in opt.optimizer.state.values() for k in state if k.endswith("offload_buffer")]
+            agree("host copies of the old layout", held)
+
+        def refused(repartition):
+            errors = raised(repartition.execute)
+            assert all("reload_states() first" in e for e in errors), errors
+
+        def check(where, ranks):
+            expected = full_state(plain)
+            bad = []
+            if rank in ranks:
+                got = full_state(engine)
+                bad = [k for k in expected if not torch.allclose(got[k], expected[k], rtol=1e-6, atol=1e-7)]
+                # The gradients do not depend on the weights, so wrong bf16 weights would not show in the state.
+                for name, p in engine.module.named_parameters():
+                    with deepspeed.zero.GatheredParameters([p]):
+                        if not torch.equal(p.data, got[f"fp32:{name}"].to(p.dtype)):
+                            bad.append(f"weights:{name}")
+            agree(where, bad)
+
+        train(0, four)
+        offload(four)
+        refused(to_two)
+        reload(four)
+        check("after a refused shrink", four)
+        move(to_two)
+        check("after the shrink", two)
+        train(1, two)
+        offload(two)
+        refused(to_four)
+        reload(two)
+        train(2, two)
+        check("on two ranks", two)
+        move(to_four)
+        check("after the grow", four)
+        train(3, four)
+        offload(four)
+        reload(four)
+        train(4, four)
+        check("back on four ranks", four)
+
+    def test_batch_sizes_changed_while_ranks_sit_out(self):
+        # The caller may change the batch sizes on the ranks that train; a rank that comes back must take them over, or it
+        # accumulates over another number of micro-batches than the others. Its old sizes must not refuse a move either:
+        # the engine's global batch of 4 at the start does not split over three ranks, the later one of 6 does.
+        rank = dist.get_rank()
+        four, two, three = (TrainerMPU(ranks) for ranks in ([0, 1, 2, 3], [0, 1], [0, 1, 2]))
+        model = IntegerGradients()
+        engine = deepspeed.initialize(model=model, model_parameters=model.parameters(), config=CONFIG, mpu=four)[0]
+
+        def check(ranks, train_batch, micro_batch, accumulation):
+            sizes = (engine.train_batch_size(), engine.train_micro_batch_size_per_gpu(),
+                     engine.gradient_accumulation_steps(), engine.optimizer.gradient_accumulation_steps)
+            everyone = [None] * dist.get_world_size()
+            dist.all_gather_object(everyone, sizes)
+            assert [everyone[r]
+                    for r in ranks] == [(train_batch, micro_batch, accumulation, accumulation)] * len(ranks)
+
+        def move(mpu):
+            errors = raised(Zero3Repartition(engine, mpu).execute)
+            assert not any(errors), errors
+
+        check([0, 1, 2, 3], 4, 1, 1)
+        move(two)
+        check([0, 1], 4, 1, 2)
+        if rank in (0, 1):
+            engine.set_train_batch_size(6)
+        move(three)
+        check([0, 1, 2], 6, 1, 2)
+        if rank in (0, 1, 2):
+            engine.set_train_batch_size(12)
+            engine.set_train_micro_batch_size(2)
+        move(four)
+        check([0, 1, 2, 3], 24, 2, 3)
+        for x in IntegerGradients.micro_batches(0)[:3]:
+            engine.backward(engine(x))
+            engine.step()
+        steps = [None] * dist.get_world_size()
+        dist.all_gather_object(steps, (engine.global_steps, engine.was_step_applied()))
+        assert steps == [(1, True)] * 4, steps
 
     def test_trainer_mpu_serves_the_checkpoint_writer(self):
         # checkpoint.writer asks the mpu for its pipeline and tensor ranks when the engine is built.

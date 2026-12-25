@@ -31,10 +31,16 @@ from deepspeed.checkpoint.affine_transfer_executor import (StagingBudget, Transf
                                                            TransferStats, prepare_transfers)
 from deepspeed.checkpoint.zero_affine import (_global_ranks, _zero3_bounds, zero_optimizer_storage_shard,
                                               zero_storage_affine_map)
+from deepspeed.runtime.zero.offload_states import _make_offload_state_key
 from deepspeed.runtime.zero.utils import agreement_ids
 from deepspeed.utils.bwc import bwc_pipeline_parallel_world_size, bwc_tensor_model_parallel_world_size
 
 __all__ = ['TrainerMPU', 'Zero3Repartition']
+
+# Host copies that offload_states() makes once, as large as the partitions, and keeps after reload_states(): Adam's in
+# the optimizer state beside the moments, the others as attributes of the optimizer.
+_HOST_MOMENTS = tuple(_make_offload_state_key(k) for k in ('exp_avg', 'exp_avg_sq'))
+_HOST_BUFFERS = ('hp_params_pin_buffers', 'lp_param_contiguous_pin_buffer', 'lp_grad_partitions_flat_pin_buffers')
 
 _ENGINE_COUNTERS = ('global_steps', 'global_samples', 'micro_steps', 'skipped_steps', '_step_applied')
 
@@ -112,6 +118,8 @@ def _flat_state(opt, flat) -> Tuple[List[str], Dict[str, tuple]]:
     to rebuild them."""
     moments, scalars = [], {}
     for key, value in opt.optimizer.state.get(flat, {}).items():
+        if key in _HOST_MOMENTS:
+            continue
         if torch.is_tensor(value) and value.shape == flat.shape:
             moments.append(key)
         elif torch.is_tensor(value) and value.numel() == 1:
@@ -127,6 +135,19 @@ def _flat_state(opt, flat) -> Tuple[List[str], Dict[str, tuple]]:
 def _state_kinds(opt) -> Tuple[List[str], Dict[str, tuple]]:
     """:func:`_flat_state` of the first sub-group, which stands for every sub-group (checked in ``_check``)."""
     return _flat_state(opt, opt.fp32_partitioned_groups_flat[0])
+
+
+def _drop_host_copies(opt) -> None:
+    """Forget the host copies of the old layout's sizes; the next offload_states() makes new ones."""
+    buffers = [state.pop(k) for state in opt.optimizer.state.values() for k in _HOST_MOMENTS if k in state]
+    for name in _HOST_BUFFERS:
+        held = opt.__dict__.pop(name, None)
+        if held is not None:
+            buffers += held if isinstance(held, list) else [held]
+    accelerator = get_accelerator()
+    for buffer in buffers:
+        if accelerator.is_pinned(buffer):  # not after offload_states(pin_memory=False)
+            accelerator.unpin_memory(buffer)
 
 
 def _release_training_state(engine) -> None:
@@ -183,9 +204,9 @@ class Zero3Repartition:
     tensor objects are pointed at them, so the optimizer state (keyed by them), the hooks and the parameter coordinator
     (which hold them) stay valid. The fp32 master partitions and the optimizer's moments move as one transfer batch; the
     low-precision partitions are then refreshed from the fp32 master, as after an optimizer step, and the scalar
-    optimizer state, the param-group settings, the loss scaler, the engine's step counters and the LR scheduler are
-    taken from the old layout. The global batch is kept: the gradient accumulation steps are recomputed for the new
-    data-parallel size, so ``train_batch_size`` must divide over it.
+    optimizer state, the param-group settings, the loss scaler, the engine's step counters, its batch sizes and the LR
+    scheduler are taken from the old layout. The global batch is kept: the gradient accumulation steps are recomputed for
+    the new data-parallel size, so ``train_batch_size`` must divide over it.
 
     Every rank of the world builds the object with the same ``mpu`` and calls :meth:`execute` at the same point,
     between optimizer steps. ``engine`` is the same object across changes on every rank that has held or will hold the
@@ -213,7 +234,8 @@ class Zero3Repartition:
     and only ranks that held the engine when it was built. Offloaded state, low-precision master weights or optimizer
     states (``bf16_master_weights_and_grads``, ``bf16_optimizer_states``), frozen parameters (e.g. a LoRA base), hpZ,
     MiCS, Muon, ZenFlow, quantized weights or gradients, fp16 ``torch_autocast`` and tensor, pipeline or sequence
-    parallelism are refused.
+    parallelism are refused. An engine can use ``offload_states`` before and after a move, but not across one: a move
+    between ``offload_states`` and ``reload_states`` is refused too.
 
     Not moved, and up to the caller: module buffers (e.g. BatchNorm's running statistics), which a rank that comes back
     has as it left them; and a training loader the engine built, whose sampler still splits the data over the old ranks.
@@ -267,6 +289,10 @@ class Zero3Repartition:
         if any(unsupported.values()):
             raise NotImplementedError('Zero3Repartition does not support '
                                       f'{", ".join(name for name, used in unsupported.items() if used)}')
+        if opt.offloaded_states:
+            # reload_states() would point the engine back at host copies of the old layout.
+            raise RuntimeError('Zero3Repartition cannot move states that engine.offload_states() has offloaded; call '
+                               'engine.reload_states() first')
         # The optimizer's groups are made once: a parameter frozen since then is still in them, and one that was frozen
         # then is not. Either is partitioned (e.g. a LoRA base) and would need its own move.
         optimized = {id(p) for g in opt.fp16_groups for p in g}
@@ -297,6 +323,8 @@ class Zero3Repartition:
         # The micro-step counter moves at the next forward, so after the first backward only the flag shows it.
         if opt.micro_step_id != 0 or opt._epilogue_ran_this_backward:
             raise RuntimeError('Zero3Repartition runs only between optimizer steps (gradients are pending)')
+        if not self.holds_state(engine):
+            return  # its batch sizes may be out of date; it takes the old layout's
         train_batch = engine.train_batch_size()
         if train_batch % (engine.train_micro_batch_size_per_gpu() * len(self.new_ranks)):
             raise ValueError(f'train_batch_size {train_batch} does not split over {len(self.new_ranks)} ranks '
@@ -323,6 +351,8 @@ class Zero3Repartition:
                 k: getattr(engine, k)
                 for k in _ENGINE_COUNTERS if hasattr(engine, k)
             },
+            # The caller may have changed them while some ranks sat out.
+            'batch_sizes': (engine.train_batch_size(), engine.train_micro_batch_size_per_gpu()),
             'scheduler': scheduler.state_dict() if scheduler is not None else None,
             # Updated at every optimizer step, as fp16's dynamic loss scale is, so a rank that sat out has an old one.
             'loss_scaler': opt.loss_scaler,
@@ -484,7 +514,7 @@ class Zero3Repartition:
         prepared = prepare_transfers(requests, endpoints, torch.float32, self.budget)
 
         if new_member:
-            self._install(engine, new)
+            self._install(engine, new, info['batch_sizes'])
         # With the shards read back from the engine, the run also checks that it now uses the buffers agreed on.
         requests = self._requests(info, kinds, sources, self._shards(engine, kinds) if new_member else {})
         stats = prepared.run(requests)
@@ -494,6 +524,8 @@ class Zero3Repartition:
 
         # Release what the old layout held: the views above on every rank, the whole state on a rank that leaves.
         del sources, new, requests, prepared
+        if old_member or new_member:
+            _drop_host_copies(engine.optimizer)
         if old_member and not new_member:
             _release_training_state(engine)
             engine.optimizer._repartition_member = False
@@ -525,7 +557,7 @@ class Zero3Repartition:
         engine.data_parallel_group = group
         engine.seq_data_parallel_group = group
 
-    def _install(self, engine, new: _NewLayout) -> None:
+    def _install(self, engine, new: _NewLayout, batch_sizes: Tuple[int, int]) -> None:
         """Point the engine at the new layout's buffers. The values come from the transfer and _finish."""
         opt = _zero3_optimizer(engine)
         self._repoint(engine)
@@ -591,10 +623,12 @@ class Zero3Repartition:
         opt._epilogue_ran_this_backward = False
         opt._repartition_member = True
 
-        # The engine's sizes and the batch arithmetic (same global batch, new accumulation steps).
+        # The engine's sizes and the batch arithmetic (the old layout's global batch and micro-batch, new accumulation
+        # steps).
         engine.dp_world_size = n
         engine.seq_dp_world_size = n
-        engine.set_train_batch_size(engine.train_batch_size())
+        train_batch, engine._config.train_micro_batch_size_per_gpu = batch_sizes
+        engine.set_train_batch_size(train_batch)
         opt.gradient_accumulation_steps = engine.gradient_accumulation_steps()
 
     def _finish(self, engine, info) -> None:

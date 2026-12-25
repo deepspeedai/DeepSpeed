@@ -609,6 +609,8 @@ partitions are refreshed from the fp32 master, and the global batch is kept.
 The scope is ZeRO-3 with every parameter trained, over data parallelism alone,
 and only ranks that held the engine when it was built; offload, hpZ, MiCS, Muon,
 ZenFlow, quantized weights or gradients and fp16 ``torch_autocast`` are refused.
+So is a move between ``engine.offload_states`` and ``engine.reload_states``:
+reload first; the next ``offload_states`` makes host copies of the new sizes.
 Module buffers and the data loader's sampler are left to the caller. A rank that
 left must not use its engine until it comes back: its partitions have no memory
 behind them, and its collectives would wait for the group it left.
