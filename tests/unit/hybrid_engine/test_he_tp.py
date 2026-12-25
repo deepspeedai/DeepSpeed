@@ -213,7 +213,7 @@ def _tp_engine(monkeypatch: pytest.MonkeyPatch,
         "_decode_graphs": None,
         "_total_batch_size": None,
         "mp_group": None,
-        "mp_replace": None,
+        "mp_replace": ReplaceWithTensorSlicing(mp_size=INFERENCE_TP_SIZE, out_dim=0, in_dim=1),
         "_generate": generate,
     }
     for name, value in attributes.items():
@@ -293,3 +293,79 @@ def test_weights_gathered_for_the_copy_are_not_saved(monkeypatch: pytest.MonkeyP
     _tp_engine(monkeypatch, layers, generate, layer_params=[[weight]]).generate(torch.ones(1, 3, dtype=torch.long))
 
     assert torch.equal(shards_during_generation[0], torch.ones(2))
+
+
+def _lora_adapter(weight: torch.Tensor) -> List[object]:
+    rows, columns = weight.shape
+    return [torch.randn(columns, 2, dtype=weight.dtype), torch.randn(2, rows, dtype=weight.dtype), 0.25]
+
+
+def _lora_update(adapter: List[object]) -> torch.Tensor:
+    lora_right, lora_left, lora_scaling = adapter
+    return lora_scaling * torch.matmul(lora_left.t(), lora_right.t())
+
+
+def _gptneox_lora_layer() -> DS_GPTNEOXContainer:
+    """A GPT-NeoX layer in FP16 with nonzero LoRA adapters on all four projections, in the training QKV layout."""
+    container = object.__new__(DS_GPTNEOXContainer)
+    container.is_meta = False
+    container.hidden_size = HIDDEN_SIZE
+    container.num_attention_heads = 2
+    container._qkv_inference_layout = False
+    container.qkvw = _weight(3 * HIDDEN_SIZE, HIDDEN_SIZE).half()
+    container.qkvb = torch.nn.Parameter(torch.zeros(3 * HIDDEN_SIZE, dtype=torch.float16), requires_grad=False)
+    container.dense_w = _weight(HIDDEN_SIZE, HIDDEN_SIZE).half()
+    container._h4h_w = _weight(4 * HIDDEN_SIZE, HIDDEN_SIZE).half()
+    container._4hh_w = _weight(HIDDEN_SIZE, 4 * HIDDEN_SIZE).half()
+    container.dense_b = container._h4h_b = container._4hh_b = None
+    container.attn_nw = container.attn_nb = container.input_nw = container.input_nb = None
+    container.lora_params = [
+        _lora_adapter(weight) for weight in (container._h4h_w, container._4hh_w, container.qkvw, container.dense_w)
+    ]
+    container.module = SimpleNamespace(attention=SimpleNamespace(attn_qkvw=container.qkvw,
+                                                                 attn_qkvb=container.qkvb,
+                                                                 attn_ow=container.dense_w,
+                                                                 attn_ob=None),
+                                       mlp=SimpleNamespace(inter_w=container._h4h_w,
+                                                           inter_b=None,
+                                                           output_w=container._4hh_w,
+                                                           output_b=None))
+    return container
+
+
+@pytest.mark.parametrize("generation_fails", [False, True])
+def test_gptneox_lora_shards_match_an_independently_fused_layer(monkeypatch: pytest.MonkeyPatch,
+                                                                generation_fails: bool) -> None:
+    layer = _gptneox_lora_layer()
+    fc1_lora, fc2_lora, qkv_lora, out_lora = layer.lora_params
+    # Fuse in the training layout, then move QKV to Q/K/V-contiguous rows and take rank 0's shards.
+    qkv = (layer.qkvw + _lora_update(qkv_lora)).view(2, 3, -1, HIDDEN_SIZE).transpose(0, 1)
+    half = HIDDEN_SIZE // INFERENCE_TP_SIZE
+    expected_shards = [
+        qkv.reshape(3, HIDDEN_SIZE, HIDDEN_SIZE)[:, :half].reshape(-1, HIDDEN_SIZE),
+        (layer.dense_w + _lora_update(out_lora))[:, :half],
+        (layer._h4h_w + _lora_update(fc1_lora))[:4 * half],
+        (layer._4hh_w + _lora_update(fc2_lora))[:, :4 * half],
+    ]
+    layer.transform_for_inference()
+    training_weights = [weight.detach().clone() for weight in (layer.qkvw, layer.dense_w, layer._h4h_w, layer._4hh_w)]
+    shards_during_generation: List[torch.Tensor] = []
+
+    def generate(input_ids: torch.Tensor) -> torch.Tensor:
+        attention, mlp = layer.module.attention, layer.module.mlp
+        shards_during_generation.extend(shard.detach().clone() for shard in (attention.attn_qkvw, attention.attn_ow,
+                                                                             mlp.inter_w, mlp.output_w))
+        if generation_fails:
+            raise RuntimeError("Generation failed")
+        return input_ids
+
+    with contextlib.ExitStack() as stack:
+        if generation_fails:
+            stack.enter_context(pytest.raises(RuntimeError, match="Generation failed"))
+        _tp_engine(monkeypatch, [layer], generate).generate(torch.ones(1, 3, dtype=torch.long))
+
+    for actual, expected in zip(shards_during_generation, expected_shards):
+        assert torch.equal(actual, expected)
+    for weight, before in zip((layer.qkvw, layer.dense_w, layer._h4h_w, layer._4hh_w), training_weights):
+        assert torch.equal(weight, before)
+    assert layer.module.attention.attn_qkvw is layer.qkvw
