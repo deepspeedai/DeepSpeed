@@ -367,6 +367,92 @@ Example of <i>**scheduler**</i>
 | 0 | Not supported | Not supported |
 | 1/2/3 | Requires ZeRO-Offload + `DeepSpeedCPUAdam` (optimizer states stay fp32 on CPU) | On GPU without offload, or on CPU with `offload_optimizer` + `DeepSpeedCPUAdam`; optimizer states kept in bf16 either way |
 
+### Training quantization
+
+`quantization` selects a training quantization backend, then its recipe.
+Use `quantization.torchao.hifloat8` for Ascend HiFloat8 with BF16 parameters
+and ZeRO stages 0–2. DeepSpeed selects modules and applies AO configs through
+one `quantize_` call. Use `quantization.subchannel.int8` or
+`quantization.subchannel.fp8` for the subchannel path. Enable one backend per engine.
+
+| HiFloat8 field | Meaning | Default |
+| --- | --- | --- |
+| `enabled` | Enable HiFloat8 conversion | `false` |
+| `backend` | AO implementation | `"torchao"` |
+| `module_name_patterns` | Glob scope over Linear and AutoEP expert container names | `[]` |
+| `min_numel` | Minimum matrix size, per expert for grouped weights | `0` |
+| `expected_module_count` | Required number of converted logical modules after exclusions | `null` |
+| `config` | Shared AO numerical overrides | `null`, using `15/15/224` ranges |
+| `module_configs` | Exact FQNs, `re:` full-match regexes and `_default` mapped to numerical overrides or `null` | `null` |
+
+```json
+{
+  "quantization": {
+    "torchao": {
+      "hifloat8": {
+        "enabled": true,
+        "module_configs": {
+          "model.layers.0.self_attn.q_proj": {
+            "grad_dst_type_max": 15
+          },
+          "re:model\\.layers\\.[0-9]+\\.self_attn\\.q_proj": {
+            "grad_dst_type_max": 224
+          },
+          "_default": null
+        }
+      }
+    }
+  }
+}
+```
+
+Exact names win over regexes, which are evaluated in JSON order, then `_default`.
+A recipe dictionary overrides the shared `config`. A null recipe skips the module.
+With `module_name_patterns`, unmatched modules inside that scope inherit the shared
+recipe. With only `module_configs`, unmatched modules are skipped. Every explicit
+selector must match an eligible module inside the scope. The old
+`quantization.hifloat8` and top-level `hifloat8` spellings remain accepted.
+Use a single spelling for the recipe.
+
+`engine.quantized_format_enabled("hifloat8")`, `("fp8")`, or `("int8")`
+queries whether the active training quantizer uses that format family. For
+subchannel, any enabled forward/dx/dw GEMM in the family makes the query true.
+BF16 parameter precision remains controlled by the top-level `bf16` setting.
+
+For experimental CUDA FP8 training, use `quantization.torchao.fp8`. It accepts the
+same module-selection fields as HiFloat8, scoped to dense `nn.Linear` modules.
+`config` and `module_configs` supply keyword arguments to AO's public
+`Float8TrainingOpConfig`, for example `float8_linear_recipe` set to `rowwise`,
+`tensorwise` or `rowwise_with_gw_hp`. Scaling and numerical behavior belong to AO.
+FP8 requires the selected Linear parameters to be unshared. Exclude tied
+layers with `module_name_patterns` or a `null` entry in `module_configs`.
+Enable one AO format per engine. This path requires BF16 parameters,
+`torchao>=0.18,<0.19` and NVIDIA compute capability 9.0 or newer. ZeRO-3,
+AutoTP, PipelineModule and custom model-parallel units are rejected; FP8 AutoEP
+and offload have not been validated.
+
+```json
+{
+  "bf16": {"enabled": true},
+  "quantization": {
+    "torchao": {
+      "fp8": {
+        "enabled": true,
+        "config": {"float8_linear_recipe": "rowwise"},
+        "module_configs": {
+          "model.layers.0.self_attn.q_proj": {"float8_linear_recipe": "tensorwise"},
+          "re:model\\.layers\\.[0-9]+\\.self_attn\\.q_proj": {},
+          "_default": null
+        }
+      }
+    }
+  }
+}
+```
+
+See [HiFloat8 training](../tutorials/hifloat8_training/) for numerical fields and
+the conversion lifecycle.
+
 ### PyTorch Automatic Mixed Precision (torch.autocast) training options
 
 <i>**torch_autocast**</i>: [dictionary]
@@ -672,6 +758,8 @@ Note that if the value of "device" is not specified or not supported, an asserti
 | ------------------------------------------------------------------------------------------ | ------- |
 | Number of parameter elements to maintain in CPU memory when offloading to NVMe is enabled. | 1e9     |
 
+Applies to ZeRO-3 training when `offload_param.device` is set to `nvme`.
+
 ### Optimizer offloading
 Enabling and configuring ZeRO optimization of offloading optimizer computation to CPU and state to CPU/NVMe. CPU offloading is available with ZeRO stage 1, 2, 3. NVMe offloading is available only with ZeRO stage 3.
 Note that if the value of "device" is not specified or not supported, an assertion will be triggered.
@@ -816,7 +904,7 @@ Configuring the asynchronous I/O module for offloading parameter and optimizer s
   "aio": {
     "block_size": 1048576,
     "queue_depth": 8,
-    "thread_count": 1,
+    "intra_op_parallelism": 1,
     "single_submit": false,
     "overlap_events": true
   }
@@ -833,7 +921,7 @@ Configuring the asynchronous I/O module for offloading parameter and optimizer s
 | ---------------- | ------- |
 | I/O queue depth. | 8       |
 
-***thread_count***: [integer]
+***intra_op_parallelism***: [integer]
 
 | Description                                                               | Default |
 | ------------------------------------------------------------------------- | ------- |
@@ -1113,7 +1201,7 @@ smoke coverage used for this AutoEP surface produced the following version gates
 
 | Description                                                                                                    | Default  |
 | -------------------------------------------------------------------------------------------------------------- | -------- |
-| How the DeepEP route applies one FP32 routing weight to each received row at the existing `score_apply` boundary. `"auto"` resolves to `"eager"`, preserving `(rows.float() * weights).to(rows.dtype)`. `"fused"` is experimental and uses a separate Triton pointwise operator for that per-row product only; it does not perform the top-k reduction or move the BF16/FP16 rounding point. It requires `comm_backend="deepep"`, `autoep_size > 1`, CUDA, Triton, contiguous bfloat16/float16 rows shaped `[N, H]`, and contiguous FP32 weights shaped `[N, 1]` on the same device; DeepEP dispatch currently supports BF16 rows only. Fused weight gradients can differ from eager due to FP32 summation order. Unsupported configurations fail rather than falling back. | `"auto"` |
+| How the DeepEP route applies one FP32 routing weight to each received row at the existing `score_apply` boundary. `"auto"` resolves to `"eager"`, preserving `(rows.float() * weights).to(rows.dtype)`. `"fused"` is experimental and uses a separate Triton pointwise operator for that per-row product only; it does not perform the top-k reduction or move the BF16/FP16 rounding point. It requires `comm_backend="deepep"`, `autoep_size > 1`, CUDA, Triton, contiguous bfloat16/float16 rows shaped `[N, H]`, and contiguous FP32 weights shaped `[N, 1]` on the same device; DeepEP dispatch currently supports BF16 rows only. Fused weight gradients can differ from eager due to FP32 summation order. `"activation"` is experimental and applies the weight in FP32 inside the expert activation before the bias-free linear down projection, rounding to the projection dtype once. This is the same mathematical function as post-expert weighting, but changes evaluation order and intermediate rounding; bitwise equality is not guaranteed. Separate/fused gate+up and backward overlap are composable; only parameter gradients are deferred, not the FP32 router-weight gradient. Weighted Triton kernels are first-order only (`create_graph=True` raises). Requires a resolved `score_apply="post"`, `comm_backend="deepep"` and `autoep_size > 1`; overlap's restrictions also apply when enabled. Unsupported configurations or weight metadata fail explicitly. | `"auto"` |
 
 ***gate_up_impl***: [string]
 
@@ -1290,6 +1378,27 @@ Use a built-in preset but override specific naming/weight fields for a fine-tune
 | ----------- | ------- |
 | Low-precision training recipes, one subsection per recipe. `subchannel` quantizes the GEMMs of `nn.Linear` modules and AutoEP grouped experts to FP8 or INT8 with one scale per block of the reduction dimension. Parameters, gradients, optimizer state and module outputs keep their usual precision; only the GEMM operands are quantized, on the fly. | None |
 
+The named `subchannel.int8` and `subchannel.fp8` forms take the same options
+as the flat `subchannel` form below. Within a named recipe, a GEMM with no
+format override uses `int8` or `e4m3`, respectively. The FP8 recipe also
+accepts `e5m2`. Both named recipes accept `none` for individual GEMMs.
+Use the flat spelling to assign different format families to different GEMMs.
+
+```json
+{
+  "quantization": {
+    "subchannel": {
+      "int8": {
+        "enabled": true,
+        "modules": ["*.experts"],
+        "forward": {"block_size": 128},
+        "dx": {"format": "none"}
+      }
+    }
+  }
+}
+```
+
 ```json
 "quantization": {
   "subchannel": {
@@ -1338,7 +1447,9 @@ Per-GEMM settings:
 
 | Description                                                                                                                                                                                                                             | Default |
 | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- |
-| Print progress report every N training steps. The report includes the number of training steps, number of skipped optimizer updates (likely due to overflows in mixed-precision training), current learning rate, and current momentum. | `10`    |
+| Print a progress report every N optimizer steps, including the step count, skipped updates, learning rate, and momentum. When unset, DeepSpeed does not print periodic reports. | `None` |
+
+The throughput timer is enabled by default and reports only when `steps_per_print` is set. Each report covers the window since the previous report, starting after the first two optimizer steps: `CurrSamplesPerSec` covers that window and `RunningAvgSamplesPerSec` all completed windows. A window is wall-clock time, so evaluation, checkpointing and data loading between steps count toward it. Windows are timed with device events where the accelerator supports them, so the reporting rank waits for the device once per report rather than on each micro-batch. `engine.tput_timer.avg_samples_per_sec()` returns the running average, or `-inf` before the first report. Set `timers.throughput.synchronized` to `false` to time on the host without waiting for the device, or `timers.throughput.enabled` to `false` to disable the timer.
 
 <i>**wall_clock_breakdown**</i>: [boolean]
 
@@ -1850,6 +1961,7 @@ Example of <i>**comms_logger**</i> configuration for logging specific operations
 "checkpoint": {
     "tag_validation"="Warn",
     "load_universal"=false,
+    "universal_skip_expert_fp32"=true,
     "use_node_local_storage"=false,
     "parallel_write":{
         "pipeline_stage": false
@@ -1869,6 +1981,12 @@ Example of <i>**comms_logger**</i> configuration for logging specific operations
 | -------------------------------------- | ------- |
 | Load the latest checkpoint for all.    | `false` |
 
+<i>**universal_skip_expert_fp32**</i>: [boolean]
+
+| Description | Default |
+| ----------- | ------- |
+| Read by `ds_to_universal` from the `ds_config` saved in the checkpoint it converts. For AutoEP models, the conversion consolidates the fp32 copy of every expert weight from the optimizer states, so it does not also write the fp32 copy of the expert stack held in the model-states file, which would be overwritten. Set to `false` to write it anyway. | `true` |
+
 <i>**use_node_local_storage**</i>: [boolean]
 
 | Description                                                                                                                                                               | Default |
@@ -1880,6 +1998,34 @@ Example of <i>**comms_logger**</i> configuration for logging specific operations
 | Description                                                   | Default |
 | ------------------------------------------------------------- | ------- |
 | Use pipeline stages to parallelize the writing of checkpoints.| `false` |
+
+<i>**writer**</i>: [dictionary]
+
+Selects how checkpoint files are written. Without a `writer` entry, checkpoints are written with `torch.save`.
+
+```json
+"checkpoint": {
+    "writer": {
+        "type": "FAST",
+        "io_buffer_size": 268435456,
+        "io_buffer_double": true,
+        "show_statistics": false
+    }
+}
+```
+
+| Option | Description | Default |
+| ------ | ----------- | ------- |
+| `type` | `FAST` writes through a pinned host buffer with DeepNVMe, `PYTHON` through Python file I/O, and `MOCK` writes nothing (for benchmarking). | `FAST` |
+| `io_buffer_size` | Size in bytes of the pinned buffer the `FAST` writer stages data in. Two halves are used, one filled while the other is written. | 256 MiB |
+| `io_buffer_double` | Use double buffering with the `FAST` writer. | `true` |
+| `show_statistics` | Print the writer's I/O statistics when a file is closed. | `false` |
+| `data_parallel` | Chooses the ranks that write checkpoint files: every data-parallel rank (`replica`), or one rank per socket (`socket`) or per machine (`machine`). Each writer saves the complete file under a name of its own. When unset, data-parallel rank 0 writes the model states (and the expert states of its expert-data-parallel group), and with ZeRO stages 1 and 2 every rank also writes its own ZeRO state. | unset |
+| `io_multiplier` | Multiplies the `<number of writers>` in the names of `FAST` files; it does not change which ranks write. | 1 |
+
+With ZeRO stages 0 to 2, the `FAST` writer names every file `<file>-<writer>.<number of writers>`, whether or not `data_parallel` is set: `<writer>` is the writer's index and `<number of writers>` is the number of writers `data_parallel` selects (1 when it is unset) times `io_multiplier`. With ZeRO stage 3 the names are unchanged. DeepSpeed's checkpoint-name lookup only matches file names that end in `.pt`, so `load_checkpoint` does not find the files written with ZeRO stages 0 to 2; load them by name.
+
+With the `FAST` writer every file is an ordinary `torch.save` checkpoint: for the default zip format it is byte-identical to `torch.save(obj, file)` and loads with `torch.load`. The speedup, which comes from computing checksums on a thread pool and overlapping them with DeepNVMe writes, needs stock PyTorch with `torch.serialization.skip_data` and the `async_io` op, and a pinned host buffer. The legacy format (`"checkpoint_serialization": false`), a GDS device buffer, and any object or PyTorch version that fails DeepSpeed's check of the zip layout, are written through a plain stream without the speedup.
 
 ### AutoSP options
 

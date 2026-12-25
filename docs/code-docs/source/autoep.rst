@@ -1,3 +1,7 @@
+.. Copyright (c) DeepSpeed Team.
+.. SPDX-License-Identifier: Apache-2.0
+.. DeepSpeed Team
+
 AutoEP (Automatic Expert Parallelism)
 =====================================
 
@@ -33,7 +37,7 @@ Transformers build that exposes the matching config/model classes,
        but the tested ``4.x`` builds do not match the validated AutoEP layout.
    * - ``qwen3_5_moe``
      - ``5.2.0``
-     - Requires the Qwen3.5 text-backbone ``qwen3_5_moe_text`` model type;
+     - Supports text input through the text backbone or the MoE wrapper; vision input is untested;
        for performance on Qwen3.5's Gated DeltaNet layers, install optimized
        kernels. See the `Hugging Face Transformers kernel loading docs
        <https://huggingface.co/docs/transformers/kernel_doc/loading_kernels>`__
@@ -150,10 +154,32 @@ value other than ``False`` instead of silently changing the requested behavior.
 1. During ``deepspeed.initialize()``, AutoEP scans the model for MoE layers
    using preset-defined patterns (router name, expert name, weight shapes).
 2. Detected MoE blocks are replaced with ``AutoEPMoELayer``, which uses
-   TorchTitan's grouped GEMM kernels and AllToAll token dispatch.
+   grouped GEMM and AllToAll token dispatch. The accelerator may supply a
+   native grouped operation; otherwise the existing PyTorch/Triton paths apply.
 3. EP/EDP process groups are created automatically based on ``autoep_size``.
 4. Expert parameters are marked for expert-data-parallel gradient reduction;
    router and shared-expert parameters use standard data-parallel reduction.
+
+**Optional HiFloat8 training:**
+
+The ``quantization.torchao.hifloat8`` section selects Linear and GroupedExperts
+modules. On NPU the accelerator resolves the public TorchAO HiFloat8 config.
+DeepSpeed maps the selected Linear and stateless grouped GEMM leaves to
+that config and calls ``torchao.quantization.quantize_`` once. AO owns the
+config parsing and GEMM handlers. DeepSpeed keeps the expert parameters,
+routing, padding and activation on the expert container.
+
+For separate gate and up projections, the ``get_grouped_mm()`` hook supplies
+high-precision grouped GEMM. On NPU it uses TorchNPU autograd without a
+TorchAO dependency. Unquantized experts with ``gate_up_impl="fused"`` still
+require ``torch._grouped_mm``. HiFloat8 requires
+BF16 parameters and currently supports ZeRO stages 0–2; quantized checkpoint
+ingestion into ZeRO-3 remains unsupported.
+
+AutoEP builds permutation indices on the host when the token counts are on
+the CPU or the active accelerator cannot run the fused Triton index kernel.
+Otherwise, it uses the fused kernel. Both paths preserve the same expert
+ordering and padding.
 
 **Router outputs and activation checkpointing:**
 
@@ -525,6 +551,52 @@ gradient norm after backward and before optimizer clipping in ``engine.step()``.
 Adam's first update can differ on the scale of the learning rate when a
 near-zero gradient changes sign, even if the overall gradients agree closely.
 
+``"activation"`` (experimental) applies the weight inside the expert
+activation instead, between the experts' first projections and their down
+projection: ``h = act(gate, up) * weight``. The down projection is linear and has
+no bias, so this is the same mathematical function as ``"post"``, without a
+separate pass over the expert output. For ``swiglu`` a
+fused Triton kernel computes ``silu(gate) * up * weight`` in FP32 with one
+rounding and returns the weight gradient from the same backward; other
+activations compute the same product in FP32 in plain PyTorch before casting
+to the projection dtype. This changes evaluation order and intermediate
+rounding, including for FP32; BF16/FP16 results round at the weighted activation
+instead of the weighted expert output. Bitwise equality to ``"eager"`` is not
+claimed. It requires ``score_apply`` to resolve to
+``"post"``, ``comm_backend="deepep"`` and ``autoep_size > 1``, and is rejected
+otherwise.
+
+Both separate and fused gate+up projections are supported. The packed SwiGLU
+path reads the two projection halves in place and writes a packed gradient,
+using the same weighted kernel arithmetic without copying the halves.
+With ``overlap_weight_grad``, the custom expert backward returns the FP32
+row-weight gradient alongside dX; only the parameter-gradient GEMMs are deferred.
+This preserves the router gradient through DeepEP's async combine. The parent
+option's ZeRO-stage/backend restrictions still apply.
+
+Weighted Triton activations support first-order gradients only:
+``create_graph=True`` raises. Forward and backward select the input device's
+current stream and restore the caller's device. Unsupported weight shape,
+dtype or device placement is rejected before launching a kernel. Weighted
+projections must be 2-D ``[N, H]`` (packed ``[N, 2 * I]`` with an even width),
+one weight per row. The standalone weighted backward rounds an incoming gradient
+to the output dtype first, as autograd does.
+The four direct weighted SwiGLU entrypoints select Triton only for CUDA
+tensors. Valid CPU inputs use the eager expression even on a Triton-capable
+host with the CPU accelerator selected.
+Activation weighting is not yet validated with cross-backward staging
+(``deferred_dw_flush_period > 1``); that combination is rejected rather than
+silently ignoring either option. Existing ``overlap_weight_grad`` support
+at ZeRO stages 1/2 is unchanged. Subchannel-quantized expert GEMMs
+(``quantization.subchannel``) are likewise not yet validated with activation
+weighting and are rejected when converting the experts.
+
+On Qwen3-30B-A3B with 8 H100s (expert parallel size 8, micro-batch 4, 16
+accumulation steps, sequence length 4096, DeepEP with 36 SMs), an equivalent
+benchmark prototype cut the step by 685 ms (3.5%) against the separate
+weighting pass. The rest of the stack also had the fused gate+up projection,
+the backward weight-gradient overlap and the recomputed-combine skip.
+
 ``"fused"`` is rejected, rather than silently ignored, when AutoEP cannot honor
 it:
 
@@ -842,6 +914,88 @@ Requirements and limits:
   constants. Differentiating those gradients again (double backward) raises.
   ``torch.compile`` and ``torch.func`` transforms are not covered.
 
+**Attention outputs kept for the recompute (experimental):**
+
+Like RoPE, this belongs to the attention layers, so it is installed rather than
+configured under ``expert_parallel``:
+
+.. code-block:: python
+
+    from deepspeed.runtime.activation_checkpointing.attention_stash import install_attention_stash
+
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
+    stashed_layers = install_attention_stash(model, num_layers=30)
+
+With Hugging Face per-layer reentrant checkpointing, backward recomputes each
+decoder layer, including its attention forward. For the last ``num_layers``
+decoder layers, the first forward instead calls the cuDNN SDPA op that
+``F.scaled_dot_product_attention`` dispatches to, with the log-sum-exp its
+backward needs, and keeps the output until the layer's recompute. The recompute
+still recomputes the projections, norms and rotary embedding, then builds the
+attention node from the kept output; its backward is the call PyTorch's own
+derivative makes. Each stashed layer saves one attention forward per
+micro-batch and holds one attention output plus its FP32 log-sum-exp from its
+forward to its recompute: ``batch * seq * heads * (head_dim * 2 + 4)`` bytes for
+BF16, 136 MB per layer for Qwen3-30B-A3B at batch 4 and sequence 4096. Choose
+``num_layers`` to fit that memory.
+
+In the tested cuDNN configuration, the attention output and key/value
+gradients were numerically equal under ``torch.equal`` to Hugging Face's SDPA
+call; this is not a guarantee of matching signed-zero bit patterns. cuDNN accumulates the query
+gradient non-deterministically, which is why PyTorch does not select cuDNN SDPA
+under ``torch.use_deterministic_algorithms(True)``. The query gradient from a
+kept output is as accurate as a normal recompute's against an FP32 reference,
+and differs from one only as much as two normal recomputes differ from each
+other.
+
+Measured with an equivalent benchmark prototype on Qwen3-30B-A3B, 8 H100
+GPUs, ``autoep_size=8`` with DeepEP, sequence 4096, micro-batch 4, 16
+accumulation steps: 30 stashed layers took
+528 ms (2.8%) off a 18.7 s step and raised peak allocated memory by 4.1 GB;
+all 48 layers took 826 ms (4.4%) for 6.5 GB.
+
+Each kept output belongs to one checkpoint call of its decoder layer. The stash
+records the call inside the callable the layer's reentrant checkpoint runs, and
+the recompute runs that same callable again, so a backward can only use the
+output its own forward kept. This holds whether Transformers checkpoints the
+layer's ``__call__`` or only its ``forward``, and when several live forwards
+read the same input tensor, such as one ``inputs_embeds`` passed twice; their
+backwards may run in any order. The output of a forward whose graph is freed
+without a backward is released with that graph. A checkpoint call made without
+grad, such as generation or a ``torch.no_grad()`` forward in training mode,
+builds no graph and uses the normal attention.
+
+Requirements and limits:
+
+- A Hugging Face model with ``attn_implementation="sdpa"``, whose decoder
+  layers are ``GradientCheckpointingLayer`` modules with a ``self_attn``
+  submodule, trained with Hugging Face per-layer gradient checkpointing and
+  ``use_reentrant=True``, enabled before installing; installation raises
+  otherwise. Each stashed layer's checkpoint function becomes the same
+  reentrant ``torch.utils.checkpoint`` call that also records the layer's input.
+  Enabling or disabling checkpointing afterwards replaces it, and the next
+  training forward or recompute of a stashed layer raises, as does a training
+  forward outside such a checkpoint.
+- PyTorch must select cuDNN SDPA for the layer's inputs, which needs CUDA with
+  cuDNN and depends on the GPU; causal self-attention without an attention mask
+  (no padding), attention dropout, a KV cache, a ``position_bias`` or a
+  ``softcap``. Anything else raises when the layer runs.
+- First-order query/key/value gradients only; ``create_graph=True`` raises.
+  A saved output is consumed once, so repeated backward through a retained
+  graph is not supported. Evaluation, including under ``torch.inference_mode()``,
+  bypasses the stash.
+- The installer wraps Hugging Face's ``"sdpa"`` entry in
+  ``ALL_ATTENTION_FUNCTIONS`` for the whole process; attention modules without a
+  stash call the original function. Installing twice on one layer raises
+  before changing any other selected layer. Pending inputs are released even
+  when the decoder forward raises.
+- The registry entry must be the canonical Hugging Face SDPA function, or
+  this installer's own wrapper around it. Existing Ulysses or custom SDPA
+  wrappers are rejected before any patch is installed; bypassing their
+  communication or attention semantics would be incorrect.
+- ``torch.compile`` and DeepSpeed's own activation checkpointing are not
+  covered.
+
 **Constraints:**
 
 - ``autoep_size`` must divide ``num_experts`` for all detected MoE layers.
@@ -996,7 +1150,9 @@ stores, so a plan built from it reads directly from runtime storage:
 - Map ranks are global ranks. The logical shape is the parameter's own shape,
   and each shard is a rank's flat storage, which
   ``zero_param_storage_shard(param)`` in ``deepspeed.checkpoint.zero_affine``
-  returns: ``param.data.view(-1)``, or under ZeRO-3 the partition
+  returns. Under ZeRO-0/1/2, this is ``param.detach().view(-1)``,
+  which shares the parameter's storage and version counter so that
+  autograd can detect in-place writes. Under ZeRO-3, it is the partition
   ``param.ds_tensor`` without its padding.
   ``target_map`` must use the same logical shape;
   ``autoep_storage_affine_map`` in ``deepspeed.checkpoint.autoep_affine`` builds
@@ -1025,6 +1181,22 @@ stores, so a plan built from it reads directly from runtime storage:
 - ``autotp_storage_affine_maps(model)`` in ``deepspeed.checkpoint.zero_affine``
   describes the experts of an AutoEP layer with this method, so a model-wide
   description under AutoTP and AutoEP is consistent.
+
+To plan a transfer into tensor-sharded experts, split the intermediate
+dimension of each expert in the target placement. For example, for a
+``w1`` or ``w3`` tensor shaped ``[8, 4096, 1024]``::
+
+    from deepspeed.checkpoint.autoep_affine import autoep_placement_to_affine_map
+
+    target_map = autoep_placement_to_affine_map(
+        target, (8, 4096, 1024), partition_dim=1, shard_widths=[2048, 2048])
+    plan = plan_transfer(target_map, storage_maps["w1"])
+
+For ``w2`` shaped ``[8, 1024, 4096]``, use axis 2. The positive widths must
+sum to the size of the selected axis. Target locations are logical IDs
+``ep_rank * len(shard_widths) + etp_rank``. Omitting both keywords preserves
+EP-local numbering. This describes a layout for planning only. Live AutoEP
+training and checkpoint loading still require expert tensor parallel size 1.
 
 The maps and plans use the affine representation that Universal Checkpoint
 uses for expert parameters; see ``deepspeed/checkpoint/affine_ir_spec.md``.

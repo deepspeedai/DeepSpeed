@@ -63,13 +63,17 @@ forward. Results remain in the user-requested matrix order.
 HybridEngine Rollout CUDA Graph Decode
 --------------------------------------
 
-``HybridEngineRolloutConfig(use_graph_capture=True)`` captures the decode
-forward pass in a CUDA graph and replays it for every generated token. Only the
-model forward is captured; the next token is chosen from the graph's output
-logits after each replay. Greedy decoding (``temperature <= 0``) takes the
-argmax. Sampling applies the ``temperature``, ``top_k`` and ``top_p`` settings
-of ``SamplingConfig`` with Hugging Face's logits warpers, in the order
-``generate()`` applies them, so both paths sample from the same distribution.
+``HybridEngineRolloutConfig(use_graph_capture=True)`` captures one decode step
+in a CUDA graph and replays it for every generated token. The step is the model
+forward followed by the choice of the next token and the update of the decode
+position, attention mask and output buffer, so replay performs the complete decode
+step without host token processing. Cache backends may optionally perform fixed
+metadata planning immediately before replay. The host checks EOS every 16 steps
+and stops once every row has produced it.
+Greedy decoding (``temperature <= 0``) takes the argmax. Sampling applies the
+``temperature``, ``top_k`` and ``top_p`` settings of ``SamplingConfig`` with
+Hugging Face's logits warpers, in the order ``generate()`` applies them, so both
+paths sample from the same distribution.
 Both greedy decoding and sampling first apply the repetition penalty from the
 model's ``generation_config``, as ``generate()`` does. Other
 ``generation_config`` settings are not applied on the graph path. Continuous
@@ -87,11 +91,26 @@ dtype, parameter layout, training mode and autocast setting. The prompt is still
 prefilled eagerly on every call, so one graph serves all prompt widths with the
 same total length. In-place weight updates, such as an optimizer step, are
 replayed without recapturing. The graph and cache stay allocated between
-rollouts until the shape changes or ``rollout.shutdown()`` releases them. When
-segment kernels are installed on the model, by this rollout's ``use_segki=True``
-or by another rollout over the same model, ``sync_weights()`` and
-``refresh_weights()`` also release them, because the injected kernels cache
-tensors derived from the weights.
+rollouts until the shape changes or ``rollout.shutdown()`` releases them. Because
+captured replays also select the tokens, changing the sampling settings, the
+repetition penalty or the EOS ids captures the graph again. If segment kernels cache
+derived weights, refreshing those caches releases affected graphs. Stateless
+kernels and composite fallbacks alone do not require recapture.
+
+Updating weights between batches
+--------------------------------
+
+Use one rollout engine. Finish the current batch before modifying weights.
+On all participating ranks, make the writes visible to ``sync_weights(step)``
+and complete the refresh before starting the next ``generate()``. Order work
+on private streams accordingly. If refresh fails, fix the cause and repeat
+the sync before generating.
+
+If a binding or cache changes during graph decoding, ``generate()`` can raise
+``deepspeed.runtime.rollout.RolloutInvalidatedError``, a subclass of
+``RuntimeError``. No partial batch is returned. After a successful update,
+retry the original prompts with fresh KV state. This is a safeguard for
+invalidated graphs, not a way to overlap weight writes with generation.
 
 Shared Prompt Prefill
 ---------------------
@@ -130,10 +149,9 @@ Scope and semantics
   on the first ``generate()`` call for a decode shape and is excluded from
   decode-rate measurements.
 - **Graph reuse**: later calls with the same decode shape replay the captured
-  graph. ``sync_weights()`` / ``refresh_weights()`` drop the derived weight
-  caches and release the graph, so the next call recaptures with the trained
-  weights. Updating weights without calling either of them is not supported
-  while segment kernels are installed on the model.
+  graph. After updating weights, call ``sync_weights()`` or ``refresh_weights()``
+  as described above. Only models with derived weight caches require graph
+  recapture for an in-place weight update.
 - **Packed (varlen) sequences**: the GDN conv/scan wrappers forward the
   packed-sequence boundary markers (``seq_idx`` / ``cu_seqlens``) exactly as
   the native forward does; packed *training* (gradients through the packed

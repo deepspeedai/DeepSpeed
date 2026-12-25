@@ -582,10 +582,15 @@ communication speedup.
 Measured piece counts are bounded by topology and block structure, not model size: across
 an 8× hidden sweep, codegen 4→8 holds at 40, bigcode 2→4 at 7, Yuan o_proj at 4.
 
-**8.3 Scale and floating point.** `(x / N) * N` is exact for power-of-two `N` in fp32, bf16
-and fp16 alike, because dividing by `2^k` only shifts the exponent — so a bias round-trips
-bit-exactly at every TP degree in normal use. It is lossy for non-power-of-two `N` (3, 6,
-12), where a converted-and-restored bias may differ in the last bits from the original.
+**8.3 Scale and floating point.** For power-of-two `N`, `(x / N) * N` returns `x` exactly
+while `x / N` is still a normal number, because dividing by `2^k` then only shifts the
+exponent. The smallest normal number is about 1.2e-38 in fp32 and bf16, so only values below
+`N × 1.2e-38` can lose bits there. In fp16 it is 6.1e-5, so a value below `N × 6.1e-5` may:
+at `N = 4`, `1.000e-04` comes back as `1.001e-04`. A bias therefore round-trips bit-exactly at
+a power-of-two TP degree when its nonzero entries are at least `N` times the smallest normal
+number: in practice always in fp32 and bf16, but not for small entries in fp16. It is lossy
+for non-power-of-two `N` (3, 6, 12), where a converted-and-restored bias may differ in the
+last bits from the original.
 
 **8.4 AutoEP, ZeRO, and offload placement.** AutoEP persists a versioned
 `ParamAffineMap` for each expert parameter in addition to a versioned placement

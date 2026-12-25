@@ -81,17 +81,24 @@ def test_cuda_synchronize_omits_none_device(monkeypatch):
     assert calls == [(), (2, )]
 
 
+def _active_pin_manager(accelerator=None):
+    accelerator = accelerator or get_accelerator()
+    get_manager = getattr(accelerator, "get_active_pin_manager", None)
+    if get_manager is not None:
+        return get_manager()
+    from deepspeed.utils.pin_memory import get_active_native_pinned_memory
+    return get_active_native_pinned_memory()
+
+
 def _require_native(monkeypatch):
     # Backend selection is env-driven and evaluated per call, so set native for
-    # the whole test and skip if the pin_memory op cannot be built (constructing
-    # the native manager raises in that case).
-    from deepspeed.utils.pin_memory import get_active_native_pinned_memory
+    # the whole test and skip if the active manager cannot be created.
     monkeypatch.setenv("DS_PIN_MEMORY_BACKEND", "native")
     try:
-        if get_active_native_pinned_memory() is None:
+        if _active_pin_manager() is None:
             pytest.skip("native backend not selected")
     except Exception:
-        pytest.skip("pin_memory op could not be built; native pinning unavailable")
+        pytest.skip("native pinning unavailable")
 
 
 def test_pin_memory_torch_backend(monkeypatch):
