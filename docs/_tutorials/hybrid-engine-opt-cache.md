@@ -27,12 +27,13 @@ Legacy BLOOM and OPT models can use ZeRO-3 with pinned parameters and
 copies its inference weight shards while the training parameters are gathered.
 Generation releases those copies before training resumes.
 
-The legacy-inference CI job uses Transformers 4.43.4 separately from the
-DeepSpeed-Chat environment. Its offline tests compare generated tokens and
-logits against independent Hugging Face models on one and two GPUs, check
-repeated generation and a training step, and verify that inference shards
-are released. Projection-only tests cover GPT-NeoX's fused QKV layout and
-Llama's gated MLP; they do not qualify those models' generation or cache APIs.
+No CI workflow runs these tests: they need one or two GPUs and Transformers
+4.43.4, and the default pytest options deselect their `seq_inference` marker.
+They compare generated tokens and logits against independent Hugging Face
+models on one and two GPUs, check repeated generation and a training step,
+and verify that inference shards are released. Projection-only tests cover
+GPT-NeoX's fused QKV layout and Llama's gated MLP; they do not qualify those
+models' generation or cache APIs.
 
 Run the tests from the `tests` directory:
 
