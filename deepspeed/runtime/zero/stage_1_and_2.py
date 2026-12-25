@@ -659,7 +659,7 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
             # Allocated on the first non-boundary accumulation so GAS=1 training pins no extra host memory.
             self.accumulated_grads_in_cpu = [None] * len(self.partition_size)
             self.norm_for_param_grads = {}
-            self.local_overflow = False
+            self.local_overflow = torch.zeros(1, dtype=torch.bool, device=get_accelerator().current_device_name())
             self.grad_position = {}
             # Param ids reduced since the last step(); used to finalize only active params in unmanaged mode.
             self._offload_accumulated_param_ids = set()
@@ -1857,6 +1857,14 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
             event.synchronize()
         self._pending_offload_events.clear()
 
+    def _wait_for_offload_copies_on_stream(self):
+        if self._offload_gradient_safety_enabled:
+            stream = get_accelerator().current_stream()
+            # Both the overflow flag and host gradient buffers are shared across backward streams.
+            for producer, event in self._pending_offload_events.items():
+                if producer != stream:
+                    stream.wait_event(event)
+
     def get_grad_position(self, group_id, tensor_list, first_offset, partition_size):
         if not any(self.round_robin_bit16_padding[group_id]):
             current_offset = 0
@@ -1909,8 +1917,9 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
             ]
 
     def update_offload_overflow_tracker(self, grad):
-        if grad is not None and self._has_inf_or_nan(grad.data):
-            self.local_overflow = True
+        if grad is not None:
+            self._wait_for_offload_copies_on_stream()
+            self.local_overflow.logical_or_(self._has_inf_or_nan(grad.data))
 
     def update_offload_overflow_tracker_for_param_grad(self, param):
         grad_accum = self.get_param_gradient_attribute(param)
@@ -2001,13 +2010,6 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
         src_tensor = grad_accum.view(-1).narrow(0, source_offset, num_elements)
         if src_tensor.dtype != self.master_weights_and_grads_dtype:
             src_tensor = src_tensor.to(self.master_weights_and_grads_dtype)
-
-        if self._offload_gradient_safety_enabled:
-            stream = get_accelerator().current_stream()
-            # Successive backwards can overwrite the same CPU fragment from different streams.
-            for producer, event in self._pending_offload_events.items():
-                if producer != stream:
-                    stream.wait_event(event)
 
         dest_tensor.copy_(src_tensor, non_blocking=True)
         self._record_gradient_stream(grad_accum, get_accelerator().current_stream())
@@ -3091,7 +3093,7 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
     def reset_cpu_buffers(self):
         self._wait_for_offload_copies()
         self.norm_for_param_grads = {}
-        self.local_overflow = False
+        self.local_overflow.zero_()
         self._host_owned_compact_partitions.clear()
         # Adam consumes the partition gradient; a parameter idle in the next window must not reuse it.
         for fp32_partition in self.single_partition_of_fp32_groups:
@@ -3428,8 +3430,7 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
 
     def has_overflow(self, partition_gradients=True):
         overflow = self.local_overflow if self.cpu_offload else self.has_overflow_partitioned_grads_serial()
-        overflow_gpu = get_accelerator().ByteTensor([overflow]) if self.cpu_offload else overflow.byte().to(
-            get_accelerator().current_device_name())
+        overflow_gpu = overflow.byte().to(get_accelerator().current_device_name())
 
         dist.all_reduce(overflow_gpu, op=dist.ReduceOp.MAX, group=self.dp_process_group)
 
