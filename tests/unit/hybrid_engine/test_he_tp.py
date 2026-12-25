@@ -5,15 +5,19 @@
 """CPU checks for HybridEngine inference tensor parallelism."""
 
 from types import SimpleNamespace
-from typing import Callable, List, Tuple
+from typing import Callable, List, Optional, Tuple
 
 import pytest
 import torch
 
+from deepspeed.comm import pg_utils
 from deepspeed.module_inject import ReplaceWithTensorSlicing
 from deepspeed.module_inject.containers.base import BaseTransformerContainer
 from deepspeed.module_inject.containers.gptneox import DS_GPTNEOXContainer
 from deepspeed.module_inject.containers.llama import DS_LLAMAContainer
+from deepspeed.ops.transformer.inference import ds_attention
+from deepspeed.ops.transformer.inference.config import DeepSpeedInferenceConfig
+from deepspeed.ops.transformer.inference.op_binding.base import BaseOp
 
 HIDDEN_SIZE = 8
 INFERENCE_TP_SIZE = 2
@@ -113,3 +117,42 @@ def test_full_weights_are_split(layer: Callable[[int], Layer]) -> None:
         expected_shape = list(training_weight.shape)
         expected_shape[dim] //= INFERENCE_TP_SIZE
         assert list(_shard(container, part, name).shape) == expected_shape, name
+
+
+@pytest.mark.parametrize("mp_group, expected_offset", [(object(), 2), (None, 0)], ids=["tp_group", "no_tp_group"])
+def test_bloom_alibi_heads_start_at_tensor_parallel_rank(monkeypatch: pytest.MonkeyPatch, mp_group: Optional[object],
+                                                         expected_offset: int) -> None:
+    """Global rank 3 is rank 1 of its two-rank group, so its ALiBi heads start at its group's second half."""
+    monkeypatch.setattr(BaseOp, "inference_module", SimpleNamespace())
+    monkeypatch.setattr(ds_attention.DeepSpeedSelfAttention, "num_layers", 0)
+    monkeypatch.setattr(ds_attention.DeepSpeedSelfAttention, "_qkv_buffers", [])
+    monkeypatch.setattr(
+        ds_attention, "dist",
+        SimpleNamespace(is_initialized=lambda: True, get_rank=lambda group=None: 3 if group is None else 1))
+    monkeypatch.setattr(pg_utils, "dist", SimpleNamespace(get_world_size=lambda group=None: 2))
+    mp_size = 1 if mp_group is None else 2
+    config = DeepSpeedInferenceConfig(hidden_size=HIDDEN_SIZE,
+                                      heads=4,
+                                      mp_size=mp_size,
+                                      dtype=torch.float32,
+                                      set_empty_params=True)
+    attention = ds_attention.BloomSelfAttention(config, mp_group=mp_group)
+    head_offsets: List[int] = []
+
+    def softmax(attn_scores: torch.Tensor, attn_mask: torch.Tensor, alibi: torch.Tensor, triangular: bool,
+                recompute: bool, local_attention: bool, window_size: int, async_op: bool, layer_scale: float,
+                head_offset: int, mp_size: int) -> torch.Tensor:
+        head_offsets.append(head_offset)
+        return attn_scores
+
+    attention.softmax_func.softmax_func = softmax
+
+    attention.compute_attention(qkv_out=torch.randn(1, 3, 3 * HIDDEN_SIZE // mp_size),
+                                input_mask=torch.ones(1, 3, dtype=torch.long),
+                                layer_past=None,
+                                alibi=torch.zeros(config.heads, 1, 3),
+                                is_prompt=True,
+                                token_idx=None,
+                                position_ids=None)
+
+    assert head_offsets == [expected_offset]
