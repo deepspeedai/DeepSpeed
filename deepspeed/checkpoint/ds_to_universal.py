@@ -174,7 +174,8 @@ def _slice_mapping_of_partition(flat_order, partition_index, partition_count):
     return mapping
 
 
-def _round_robin_slice_mappings(param_slice_mappings, flat_orders, optim_sd, dp_index, dp_degree):
+def _round_robin_slice_mappings(param_slice_mappings, flat_orders, optim_sd, dp_index, dp_degree,
+                                use_data_before_expert_parallel):
     """Return param_slice_mappings with every fragment under the name of the parameter that owns it.
 
     Checkpoints of earlier versions hold a mapping in parameter order although the flat buffer is in round-robin
@@ -189,26 +190,28 @@ def _round_robin_slice_mappings(param_slice_mappings, flat_orders, optim_sd, dp_
         partition_count = optim_sd[PARTITION_COUNT]
         if isinstance(partition_count, (list, tuple)):
             partition_count = partition_count[group_id]
-        if partition_count == dp_degree:
-            mapping = _slice_mapping_of_partition(flat_orders[group_id], dp_index, partition_count)
-            if mapping != dict(saved):
-                print(f"[universal checkpoint] dp {dp_index}, group {group_id}: the saved mapping does not follow the "
-                      "round-robin order of the flat buffer; computing it again")
-            mappings.append(mapping)
-        elif any(
-                _slice_mapping_of_partition(flat_orders[group_id], index, partition_count) == dict(saved)
-                for index in range(partition_count)):
-            mappings.append(saved)
+        if dp_degree % partition_count != 0:
+            raise RuntimeError(f"ZeRO DP degree {dp_degree} is not divisible by the {partition_count} partitions of "
+                               f"optimizer group {group_id}.")
+        # An expert group is partitioned over the ranks that hold the same experts, see _autoep_zero12_dp_ranks().
+        if use_data_before_expert_parallel:
+            partition_index = dp_index % partition_count
         else:
-            # An expert group has data-parallel ranks of its own, which the checkpoint does not record.
-            raise ValueError(
-                f"The saved mapping of optimizer group {group_id} does not follow the round-robin order "
-                "of its flat buffer. Load the checkpoint with this version of DeepSpeed and save it again "
-                "before converting it.")
+            partition_index = dp_index // (dp_degree // partition_count)
+        mapping = _slice_mapping_of_partition(flat_orders[group_id], partition_index, partition_count)
+        if mapping != dict(saved):
+            print(f"[universal checkpoint] dp {dp_index}, group {group_id}: the saved mapping does not follow the "
+                  "round-robin order of the flat buffer; computing it again")
+        mappings.append(mapping)
     return mappings
 
 
-def extract_zero_shards(dir, ds_checkpoint, indices_3D, pointers=False, round_robin_flat_orders=None):
+def extract_zero_shards(dir,
+                        ds_checkpoint,
+                        indices_3D,
+                        pointers=False,
+                        round_robin_flat_orders=None,
+                        use_data_before_expert_parallel=False):
     """``pointers``: leave the fp32 and Adam fragments in the shard file and write a pointer file for each instead (see
     ``aio_io.write_pointers``), which only a conversion that uses DeepNVMe reads. Fragments of tensors that cannot be
     located in the file are written as usual.
@@ -227,7 +230,7 @@ def extract_zero_shards(dir, ds_checkpoint, indices_3D, pointers=False, round_ro
         # The model files are ordered pp-major, see _convert().
         flat_orders = round_robin_flat_orders[pp_index * ds_checkpoint.tp_degree + tp_index]
         param_slice_mappings = _round_robin_slice_mappings(param_slice_mappings, flat_orders, optim_sd, dp_index,
-                                                           ds_checkpoint.dp_degree)
+                                                           ds_checkpoint.dp_degree, use_data_before_expert_parallel)
     universal_checkpoint_info = ds_checkpoint.get_checkpoint_info(UNIVERSAL_CHECKPOINT_INFO)
     pipeline_replicated_params = universal_checkpoint_info.get(PIPELINE_REPLICATED_PARAMETER_PATTERNS, [])
 
@@ -760,7 +763,7 @@ def _do_parallel_work(do_work, work_chunks, num_workers):
     return results
 
 
-def _extract_zero_shard_files(args, ds_checkpoint, temp_dir, pointers=False):
+def _extract_zero_shard_files(args, ds_checkpoint, temp_dir, pointers=False, use_data_before_expert_parallel=False):
     _3d_range_list = list(
         itertools.product(range(ds_checkpoint.pp_degree), range(ds_checkpoint.tp_degree),
                           range(ds_checkpoint.dp_degree)))
@@ -770,7 +773,8 @@ def _extract_zero_shard_files(args, ds_checkpoint, temp_dir, pointers=False):
                       temp_dir,
                       ds_checkpoint,
                       pointers=pointers,
-                      round_robin_flat_orders=None if None in flat_orders else flat_orders)
+                      round_robin_flat_orders=None if None in flat_orders else flat_orders,
+                      use_data_before_expert_parallel=use_data_before_expert_parallel)
     return _do_parallel_work(do_work, _3d_range_list, args.num_extract_workers)
 
 
@@ -1565,7 +1569,8 @@ def _convert(args):
         extracted_groups = _extract_zero_shard_files(args,
                                                      ds_checkpoint,
                                                      temp_dir,
-                                                     pointers=bool(autoep_expert_param_info) and aio_io.enabled())
+                                                     pointers=bool(autoep_expert_param_info) and aio_io.enabled(),
+                                                     use_data_before_expert_parallel=use_data_before_expert_parallel)
 
         print('*** 2. Merging slices .....')
         _merge_tp_slice_files(args,

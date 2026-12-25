@@ -6,6 +6,7 @@
 
 import os
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import deepspeed
 import pytest
@@ -16,6 +17,7 @@ from deepspeed import comm as dist
 from deepspeed.checkpoint.autoep_universal import _zero12_fragment_path, consolidate_autoep_zero12_expert_states
 from deepspeed.checkpoint.ds_to_universal import main as convert_to_universal
 from deepspeed.runtime.config import DeepSpeedConfig
+from deepspeed.runtime.zero import stage_1_and_2
 from deepspeed.runtime.zero.utils import ZeRORuntimeException
 from unit.common import DistributedFixture, DistributedTest
 from unit.v1.moe.autoep_test_utils import (
@@ -529,6 +531,35 @@ class TestAutoEPZero12UniversalCheckpoint(DistributedTest):
                                            rtol=1e-4,
                                            atol=1e-5,
                                            msg=f"{path_name} resume loss diverged at step {step}.")
+
+    @pytest.mark.parametrize("data_before_experts", [False, True])
+    def test_round_robin_with_parameter_order_mapping(self, tmpdir, data_before_experts):
+        config = make_autoep_integration_config(zero_stage=2, ep_size=2)
+        config["zero_optimization"]["round_robin_gradients"] = True
+        config["use_data_before_expert_parallelism"] = data_before_experts
+        engine, _, _, _ = deepspeed.initialize(model=MockMoETransformer(), config=config)
+        _run_training_steps_with_inputs(engine, _fixed_training_inputs(num_steps=1))
+
+        universal_dirs = []
+        for tag in ("round-robin", "parameter-order"):
+            if tag == "parameter-order":
+                # Checkpoints saved before the offsets followed the round-robin order hold the mapping this gives.
+                link_hp_params = stage_1_and_2.link_hp_params
+                with patch.object(stage_1_and_2,
+                                  "link_hp_params",
+                                  lambda param_offsets=None, **kwargs: link_hp_params(**kwargs)):
+                    engine.optimizer._link_all_hp_params()
+                engine.optimizer._param_slice_mappings = engine.optimizer._create_param_mapping()
+            engine.save_checkpoint(str(tmpdir), tag=tag)
+            universal_dirs.append(_convert_checkpoint_to_universal(str(tmpdir), tag))
+            _assert_expert_params_match_universal(engine, universal_dirs[-1])
+        engine.destroy()
+
+        if dist.get_rank() == 0:
+            for param_name in {name for name, _, _ in _expert_params(engine)}:
+                for key in UNIVERSAL_STATE_KEYS:
+                    expected, actual = (_load_universal_expert_state(path, param_name, key) for path in universal_dirs)
+                    assert torch.equal(actual, expected), f"{param_name} {key}"
 
 
 class TestAutoEPZero3UniversalCheckpoint(DistributedTest):
