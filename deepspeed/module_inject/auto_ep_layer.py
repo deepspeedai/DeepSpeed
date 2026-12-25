@@ -957,7 +957,8 @@ class AutoEPMoELayer(nn.Module):
 
         Collective: under ZeRO-1/2 the expert-data-parallel ranks exchange their ranges, and the
         expert-parallel ranks then exchange the maps of their packed tensors, so every rank must call this
-        for the same layers in the same order. NVMe-offloaded optimizer states are not supported.
+        for the same layers in the same order. NVMe-offloaded optimizer states are not supported. SuperOffload
+        keeps the optimizer states in a worker process, so only the master copy's shard can be read there.
         """
         if self.folding_group_handles is not None and self.folding_group_handles.spec.etp_size > 1:
             raise NotImplementedError("Expert storage maps do not describe expert tensor-parallel shards yet.")

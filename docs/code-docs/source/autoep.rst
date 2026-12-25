@@ -1193,7 +1193,9 @@ their ranges, then the EP ranks exchange their maps, and every rank calls it for
 the same layers in the same order. ``autotp_storage_affine_maps(model,
 optimizer_states=True)`` uses it for the experts of an AutoEP layer.
 NVMe-offloaded optimizer states and expert tensor parallelism raise
-``NotImplementedError``.
+``NotImplementedError``. SuperOffload keeps the optimizer states in a worker
+process, so there ``zero_optimizer_storage_shard`` returns only the master
+weights' shard and refuses the states'.
 
 To plan a transfer into tensor-sharded experts, split the intermediate
 dimension of each expert in the target placement. For example, for a
