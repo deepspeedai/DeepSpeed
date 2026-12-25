@@ -8,6 +8,7 @@ import gc
 import collections
 import itertools
 import re
+import socket
 from typing import Deque, Dict, Set, List, Container, Optional, NamedTuple, Union
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -886,17 +887,29 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
             raise ValueError("zero_optimizer_replicas requires resident, dense ZeRO-3 parameters with the "
                              "configured hpZ layout and full-world data parallelism.")
 
+        hostnames = [None] * world_size
+        dist.all_gather_object(hostnames, socket.gethostname())
+
         accelerator = get_accelerator()
         self._hpz_adam_step_event = None if accelerator.is_synchronized_device() else accelerator.Event()
 
         # Create the process groups in the same order on all ranks.
+        same_host_ranks = None
         for column in range(stride):
             ranks = tuple(range(column, world_size, stride))
             group = dist.new_group(ranks)
+            if rank == 0 and same_host_ranks is None and len({hostnames[peer] for peer in ranks}) == 1:
+                same_host_ranks = ranks
             if column == rank % stride:
                 self._hpz_optimizer_group = group
                 self._hpz_replica_ranks = ranks
                 self._hpz_lane = ranks.index(rank)
+
+        if same_host_ranks is not None:
+            logger.warning(
+                "With zero_optimizer_replicas, all ranks in replica group %s report the same hostname. "
+                "If that host fails, you can lose all copies of the shard. Spread replica ranks across hosts.",
+                same_host_ranks)
 
     def _hpz_primary_lane(self, tensor):
         return tensor.detach().view(len(self._hpz_replica_ranks), -1)[self._hpz_lane]

@@ -379,6 +379,11 @@ ranks and ``R = 2``, ranks 0 and 2 share one shard. Ranks 1 and 3 share the othe
 With ranks numbered node by node, the copies of a shard sit on different nodes
 only when ``D / R`` is at least the number of ranks per node.
 
+DeepSpeed warns at initialization if all ranks in a replica group report the
+same hostname. Spread each group's ranks across nodes so a single node failure
+does not remove every copy of a shard. The check is best effort because
+reported hostnames may not correspond to physical nodes.
+
 Once every rank has completed the optimizer step, pause the surviving workers
 between steps. For example, run this on rank 2 to read rank 0's shard directly
 from rank 2's optimizer memory.

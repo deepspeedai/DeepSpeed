@@ -5,6 +5,8 @@
 
 from contextlib import nullcontext
 from datetime import timedelta
+from io import StringIO
+import logging
 import math
 import os
 import signal
@@ -18,7 +20,7 @@ from deepspeed import comm as dist
 from deepspeed.accelerator import get_accelerator
 from deepspeed.ops.adam import FusedAdam
 from deepspeed.runtime.zero.config import DeepSpeedZeroConfig
-from deepspeed.utils import safe_get_full_fp32_param, safe_get_full_optimizer_state, safe_get_local_fp32_param
+from deepspeed.utils import logger, safe_get_full_fp32_param, safe_get_full_optimizer_state, safe_get_local_fp32_param
 from deepspeed.utils.zero_to_fp32 import get_fp32_state_dict_from_zero_checkpoint
 from unit.common import DistributedTest, get_master_port
 
@@ -410,6 +412,35 @@ def _replica_state(engine, replicas):
 
 class TestOptimizerReplicas(DistributedTest):
     world_size = 4
+
+    @pytest.mark.parametrize("hostnames,replicas,example_ranks", [
+        pytest.param("AAAA", 2, (0, 2), id="single-host"),
+        pytest.param("BAAA", 2, (1, 3), id="single-host-group-without-rank-zero"),
+        pytest.param("AABB", 2, None, id="two-hosts-two-copies"),
+        pytest.param("AABB", 4, None, id="two-hosts-four-copies"),
+        pytest.param("AAAA", 1, None, id="replication-disabled"),
+    ])
+    def test_warns_when_all_replicas_share_a_hostname(self, hostnames, replicas, example_ranks):
+        if not get_accelerator().is_bf16_supported():
+            pytest.skip("requires BF16 model weights")
+        rank = dist.get_rank()
+        log = StringIO()
+        handler = logging.StreamHandler(log)
+        handler.setLevel(logging.WARNING)
+        logger.addHandler(handler)
+        try:
+            with patch("socket.gethostname", return_value=hostnames[rank]):
+                engine = _replica_engine(rank, hpz_size=1, replicas=replicas)
+        finally:
+            logger.removeHandler(handler)
+        engine.destroy()
+
+        warnings = [line for line in log.getvalue().splitlines() if "zero_optimizer_replicas" in line]
+        if rank == 0 and example_ranks is not None:
+            assert len(warnings) == 1
+            assert str(example_ranks) in warnings[0]
+        else:
+            assert not warnings
 
     # hpZ 0 disables hpZ like 1. hpZ 8 on four ranks is clamped to the world size, as plain hpZ does.
     @pytest.mark.parametrize("hpz_size,replicas,zero_init", [
