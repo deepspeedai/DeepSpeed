@@ -421,7 +421,7 @@ class ParamAffineMap:
         The moments themselves convert correctly under their powers, but Adam's update also
         depends on ``lr`` and ``eps``, and those live in the coordinate the optimizer was
         training in, as does any weight decay. Restoring a rescaled parameter without rescaling
-        them (``lr / scale``, ``eps * scale``) resumes on a different trajectory, with an error
+        them (``lr / |scale|``, ``eps * |scale|``) resumes on a different trajectory, with an error
         that grows step by step and no failure to show for it. Describing that transform is
         outside this module, which knows about parameter geometry and not about optimizers,
         so refuse until the checkpoint contract covers it.

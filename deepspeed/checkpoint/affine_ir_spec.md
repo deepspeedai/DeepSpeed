@@ -97,9 +97,9 @@ divided — off by 16× — and silently change the trajectory after a resume.
 **Optimizer states are refused for now.** The moment powers above are correct — verified
 end to end on real training in #8385 — but they are not sufficient. Adam's update also
 depends on `lr` and `eps`, and those live in the coordinate the optimizer was training in:
-resuming a rescaled parameter needs `lr / s` and `eps * s`, and with weight decay the
+resuming a rescaled parameter needs `lr / |s|` and `eps * |s|`, and with weight decay the
 coupled decay (Adam's `weight_decay`) times `s²` or the decoupled decay (AdamW's) times
-`s`. The two runs must also start from matching states, that is, the moments at the powers
+`|s|`. The two runs must also start from matching states, that is, the moments at the powers
 above and the same step count, and the whole parameter must have one `s`, because an
 optimizer applies these settings to whole parameters. Keeping the source values resumes on a
 different trajectory, with an error that grows every step and nothing to signal it. Since
