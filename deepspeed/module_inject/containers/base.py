@@ -235,13 +235,23 @@ class BaseTransformerContainer(ABC):
         # TODO(cmikeh2): Re-enable this once verified
         #self.apply_weight_quantization()
 
+    def _inference_shard_width(self, width: int, mp_size: int) -> int:
+        """
+        Width of this rank's inference shard of a projection whose training weight is `width` wide.
+        Weights that training already split over the tensor-parallel group, such as under an external
+        mpu, keep their width. Full weights are divided across the group.
+        """
+        if self.dense_w.shape[1] < self.hidden_size:
+            return width
+        return width // mp_size
+
     def attention_qkv_mp(self, mp_replace, reversed_dim=False):
         qkvw: torch.Tensor = self.module.attention.attn_qkvw
         qkvb: torch.Tensor | None = self.module.attention.attn_qkvb
         if reversed_dim:
-            qkvw = qkvw[:self.qkvw.shape[0] // mp_replace.mp_size]
+            qkvw = qkvw[:self._inference_shard_width(self.qkvw.shape[0], mp_replace.mp_size)]
             if self.qkvb is not None:
-                qkvb = qkvb[:self.qkvb.shape[0] // mp_replace.mp_size]
+                qkvb = qkvb[:self._inference_shard_width(self.qkvb.shape[0], mp_replace.mp_size)]
         self.module.attention.attn_qkvw = mp_replace.strided_copy(dst=qkvw,
                                                                   src=self.qkvw,
                                                                   num_splits=3,
@@ -256,7 +266,7 @@ class BaseTransformerContainer(ABC):
     def attention_o_mp(self, mp_replace, reversed_dim=False):
         dense_w: torch.Tensor = self.module.attention.attn_ow
         if reversed_dim:
-            dense_w = dense_w[:, :self.dense_w.shape[1] // mp_replace.mp_size]
+            dense_w = dense_w[:, :self._inference_shard_width(self.dense_w.shape[1], mp_replace.mp_size)]
         self.module.attention.attn_ow = mp_replace.copy(dst=dense_w,
                                                         src=self.dense_w,
                                                         int8=reversed_dim,
@@ -270,9 +280,9 @@ class BaseTransformerContainer(ABC):
         inter_w: torch.Tensor = self.module.mlp.inter_w
         inter_b: torch.Tensor | None = self.module.mlp.inter_b
         if reversed_dim:
-            inter_w = inter_w[:self._h4h_w.shape[0] // mp_replace.mp_size]
+            inter_w = inter_w[:self._inference_shard_width(self._h4h_w.shape[0], mp_replace.mp_size)]
             if self._h4h_b is not None:
-                inter_b = inter_b[:self._h4h_b.shape[0] // mp_replace.mp_size]
+                inter_b = inter_b[:self._inference_shard_width(self._h4h_b.shape[0], mp_replace.mp_size)]
         self.module.mlp.inter_w = mp_replace.copy(dst=inter_w,
                                                   src=self._h4h_w,
                                                   int8=reversed_dim,
@@ -285,7 +295,7 @@ class BaseTransformerContainer(ABC):
     def mlp_output_mp(self, mp_replace, reversed_dim=False):
         output_w: torch.Tensor = self.module.mlp.output_w
         if reversed_dim:
-            output_w = output_w[:, :self._4hh_w.shape[1] // mp_replace.mp_size]
+            output_w = output_w[:, :self._inference_shard_width(self._4hh_w.shape[1], mp_replace.mp_size)]
         self.module.mlp.output_w = mp_replace.copy(dst=output_w,
                                                    src=self._4hh_w,
                                                    int8=reversed_dim,

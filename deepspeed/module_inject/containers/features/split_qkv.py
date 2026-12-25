@@ -43,7 +43,7 @@ class HybridSplitQKVContainer(HybridEngineContainer):
             ]
             for name, src in params:
                 dst: torch.Tensor | None = getattr(self.module.attention, name)
-                dst = mp_replace.copy(dst=dst[:src.shape[0] // mp_replace.mp_size],
+                dst = mp_replace.copy(dst=dst[:self._inference_shard_width(src.shape[0], mp_replace.mp_size)],
                                       src=src,
                                       int8=reversed_dim,
                                       allocate_tensor=reversed_dim) if src is not None else None

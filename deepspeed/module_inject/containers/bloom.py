@@ -48,9 +48,9 @@ class DS_BloomContainer(MetaTensorContainer, HybridEngineContainer, BaseTransfor
         qkvw: torch.Tensor = self.module.attention.attn_qkvw
         qkvb: torch.Tensor | None = self.module.attention.attn_qkvb
         if reversed_dim:
-            qkvw = qkvw[:self.qkvw.shape[0] // mp_replace.mp_size]
+            qkvw = qkvw[:self._inference_shard_width(self.qkvw.shape[0], mp_replace.mp_size)]
             if self.qkvb is not None:
-                qkvb = qkvb[:self.qkvb.shape[0] // mp_replace.mp_size]
+                qkvb = qkvb[:self._inference_shard_width(self.qkvb.shape[0], mp_replace.mp_size)]
         self.module.attention.attn_qkvw = mp_replace.copy(dst=qkvw,
                                                           src=self.qkvw,
                                                           int8=reversed_dim,

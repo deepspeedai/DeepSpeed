@@ -46,7 +46,7 @@ class HybridGatedMLPContainer(HybridEngineContainer):
             ]
             for name, src in params:
                 dst: torch.Tensor | None = getattr(self.module.mlp, name)
-                dst = mp_replace.copy(dst=dst[:src.shape[0] // mp_replace.mp_size],
+                dst = mp_replace.copy(dst=dst[:self._inference_shard_width(src.shape[0], mp_replace.mp_size)],
                                       src=src,
                                       int8=reversed_dim,
                                       allocate_tensor=reversed_dim) if src is not None else None
@@ -55,9 +55,9 @@ class HybridGatedMLPContainer(HybridEngineContainer):
             inter_w: torch.Tensor = self.module.mlp.inter_w
             inter_b: torch.Tensor | None = self.module.mlp.inter_b
             if reversed_dim:
-                inter_w = inter_w[:self._h4h_w.shape[0] // mp_replace.mp_size]
+                inter_w = inter_w[:self._inference_shard_width(self._h4h_w.shape[0], mp_replace.mp_size)]
                 if self._h4h_b is not None:
-                    inter_b = inter_b[:self._h4h_b.shape[0] // mp_replace.mp_size]
+                    inter_b = inter_b[:self._inference_shard_width(self._h4h_b.shape[0], mp_replace.mp_size)]
             self.module.mlp.inter_w = mp_replace.strided_copy(dst=inter_w,
                                                               src=self._h4h_w,
                                                               num_splits=2,
