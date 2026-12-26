@@ -194,8 +194,8 @@ def test_unshard_param_for_singleton_dp_preserves_nvme_backing(monkeypatch, para
         assert swapper.elements_per_buffer >= param_numel
         assert swapper.ensure_buffer_size_calls == [param_numel]
         assert swapper.release_calls == ([7, 7, 7] if initially_nvme else [7])
-        assert swapper.swap_out_calls == ([(7, param_numel // 2), (7, param_numel)]
-                                          if initially_nvme else [(7, param_numel)])
+        assert swapper.swap_out_calls == ([(7, param_numel // 2),
+                                           (7, param_numel)] if initially_nvme else [(7, param_numel)])
         assert torch.equal(swapper.disk_storage[7], full)
     else:
         assert param.ds_tensor.final_location is None
