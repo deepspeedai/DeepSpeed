@@ -7,6 +7,7 @@ from typing import Tuple
 
 import torch
 import deepspeed.comm as dist
+from deepspeed.sequence._autosp_gather import _all_gather_sequence, _reduce_scatter_sequence
 from .sp_dp_registry import get_group, is_setup, sp_size
 
 
@@ -151,11 +152,7 @@ def all_gather_sequence(input: torch.Tensor, dim: int) -> torch.Tensor:
     assert is_setup(), 'Incorrect initialization of SP/DP mesh.'
     gid = dist.get_rank() // sp_size()
     group = get_group(gid)
-
-    input = input.contiguous()
-    shards = [torch.empty_like(input) for _ in range(sp_size())]
-    dist.all_gather(shards, input, group=group)
-    return torch.cat(shards, dim=dim)
+    return _all_gather_sequence(input, group, sp_size(), dim=dim)
 
 
 @torch.library.register_fake("autosp::all_gather_sequence")
@@ -170,12 +167,7 @@ def reduce_scatter_sequence(input: torch.Tensor, dim: int) -> torch.Tensor:
     """Sum `input` over the SP group and keep this rank's shard along `dim`; the adjoint of all_gather_sequence."""
     assert is_setup(), 'Incorrect initialization of SP/DP mesh.'
     group = get_group(dist.get_rank() // sp_size())
-
-    dim = dim % input.dim()
-    input = input.movedim(dim, 0).contiguous()
-    output = input.new_empty((input.shape[0] // sp_size(), ) + tuple(input.shape[1:]))
-    dist.reduce_scatter_tensor(output, input, group=group)
-    return output.movedim(0, dim).contiguous()
+    return _reduce_scatter_sequence(input, group, sp_size(), dim=dim)
 
 
 @torch.library.register_fake("autosp::reduce_scatter_sequence")

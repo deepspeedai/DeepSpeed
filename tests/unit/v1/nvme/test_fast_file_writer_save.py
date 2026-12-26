@@ -14,7 +14,8 @@ import torch
 
 import deepspeed
 from deepspeed.accelerator import get_accelerator
-from deepspeed.io import FastFileWriter, FastFileWriterConfig, fast_file_writer
+from deepspeed.io import FastFileReader, FastFileWriter, FastFileWriterConfig, fast_file_writer
+from deepspeed.io import zip_plan as zp
 from deepspeed.io.zip_plan import Plan, crc32_combine, plan_selfcheck
 from deepspeed.ops.op_builder import AsyncIOBuilder, GDSBuilder
 from deepspeed.utils.torch import required_torch_version
@@ -25,12 +26,16 @@ BLOCK_SIZE = 1024 * 1024
 QUEUE_DEPTH = 8
 
 
-def _handle(parallelism=1):
-    # Only the tests that write files need DeepNVMe; the zip-plan tests below run wherever torch does.
+def _require_aio():
+    # Only the tests that read or write files need DeepNVMe; the zip-plan tests below run wherever torch does.
     if not deepspeed.ops.__compatible_ops__[AsyncIOBuilder.NAME]:
         pytest.skip("async_io op is not compatible on this system")
     if not sys.platform.startswith("linux"):
         pytest.skip("O_DIRECT and /proc/self/fd are Linux-only")
+
+
+def _handle(parallelism=1):
+    _require_aio()
     return AsyncIOBuilder().load(verbose=False).aio_handle(block_size=BLOCK_SIZE,
                                                            queue_depth=QUEUE_DEPTH,
                                                            single_submit=False,
@@ -151,6 +156,98 @@ def test_crc32_combine(a_len, b_len):
 @pytest.mark.parametrize("name", OBJECT_NAMES)
 def test_plan_matches_torch_save(name, window, piece):
     _check_plan_in_windows(_objects()[name], window, piece)
+
+
+@pytest.fixture
+def fast_crc():
+    """The aio module with the PCLMULQDQ checksum, or a skip where it does not run."""
+    _require_aio()
+    fast = zp._fast_crc()
+    if fast is None:
+        pytest.skip("the fast crc32 needs an x86-64 CPU with PCLMULQDQ")
+    return fast
+
+
+CRC_SIZES = [0, 1, 15, 16, 17, 63, 64, 65, 100, 127, 128, 4095, 4096, 4097, (1 << 20) + 13]
+
+
+@pytest.mark.parametrize("size", CRC_SIZES)
+@pytest.mark.parametrize("seed", [0, 0xDEADBEEF])
+def test_fast_crc32_matches_zlib(fast_crc, size, seed):
+    data = np.random.default_rng(size).integers(0, 256, size, dtype=np.uint8)
+    assert fast_crc.crc32(torch.from_numpy(data), seed) == zlib.crc32(data, seed)
+
+
+@pytest.mark.parametrize("nt", [False, True])
+@pytest.mark.parametrize("dst_offset", [0, 1, 7, 16])
+@pytest.mark.parametrize("size", CRC_SIZES)
+def test_fast_copy_crc32_copies_and_matches_zlib(fast_crc, size, dst_offset, nt):
+    data = np.random.default_rng(size).integers(0, 256, size, dtype=np.uint8)
+    out = np.full(size + 64, 0xAB, np.uint8)  # the guard bytes show a write outside dst
+    dst = out[dst_offset:dst_offset + size]
+    assert fast_crc.copy_crc32(torch.from_numpy(dst), torch.from_numpy(data), 5, nt) == zlib.crc32(data, 5)
+    assert np.array_equal(dst, data)
+    assert (out[:dst_offset] == 0xAB).all() and (out[dst_offset + size:] == 0xAB).all()
+
+
+def test_fast_crc32_rejects_what_it_cannot_checksum(fast_crc):
+    with pytest.raises(RuntimeError, match="uint8"):
+        fast_crc.crc32(torch.zeros(4, dtype=torch.float32), 0)
+    with pytest.raises(RuntimeError, match="equal size"):
+        fast_crc.copy_crc32(torch.zeros(4, dtype=torch.uint8), torch.zeros(5, dtype=torch.uint8), 0, False)
+
+
+@needs_zip_plan
+@pytest.mark.parametrize("fast", [True, False])
+@pytest.mark.parametrize("window", [4097, 1 << 30])
+@pytest.mark.parametrize("name", OBJECT_NAMES)
+def test_plan_with_and_without_fast_crc_matches_torch_save(request, monkeypatch, name, window, fast):
+    """zlib is the fallback where the extension is missing or the CPU lacks PCLMULQDQ, and it must be the same bytes."""
+    if fast:
+        request.getfixturevalue("fast_crc")
+    else:
+        monkeypatch.setattr(zp, "_fast_crc", lambda: None)
+    _check_plan_in_windows(_objects()[name], window, 1 << 20)
+
+
+class _RecordingHandle:
+    """A DeepNVMe handle that notes the offset and size of every write it is given."""
+
+    def __init__(self, aio):
+        self.aio, self.writes = aio, []
+
+    def __getattr__(self, name):
+        return getattr(self.aio, name)
+
+    def async_pwrite(self, buffer, fd, offset):
+        self.writes.append((offset, buffer.numel()))
+        return self.aio.async_pwrite(buffer, fd, offset)
+
+
+@pytest.mark.sequential
+@needs_zip_plan
+@pytest.mark.parametrize("extra_units", [0, 2])
+def test_windows_are_written_in_whole_filesystem_blocks_per_thread(tmp_path, extra_units):
+    """DeepNVMe gives each of its threads an equal share of a write; a share off a filesystem block is serialized.
+    With ``extra_units``, a window the size of half the buffer would not be a whole number of blocks per thread."""
+    aio = _handle(parallelism=2)
+    recorder = _RecordingHandle(aio)
+    block = min(max(os.stat(tmp_path).st_blksize, 512), fast_file_writer.MAX_BLOCK_BYTES)
+    unit = aio.get_alignment() * (block // 512)
+    obj = {"t": torch.arange(1 << 20, dtype=torch.float32), "u": torch.arange(12345, dtype=torch.int16)}
+    nbytes = 2 * 8 * unit + extra_units * aio.get_alignment()
+    pinned = aio.new_cpu_locked_tensor(nbytes, torch.empty(0, dtype=torch.uint8))
+    writer = FastFileWriter(file_path=str(tmp_path / "ckpt.pt"),
+                            config=FastFileWriterConfig(dnvme_handle=recorder, pinned_tensor=pinned),
+                            num_threads=4)
+    writer.save(obj)
+    writer.close()
+    aio.free_cpu_locked_tensor(pinned)
+    assert len(recorder.writes) > 2
+    *full, (last_offset, last_length) = recorder.writes
+    assert all(offset % unit == 0 and length % unit == 0 for offset, length in full), recorder.writes
+    assert last_offset % unit == 0 and last_length % unit == 0, recorder.writes
+    assert (tmp_path / "ckpt.pt").read_bytes() == _reference(obj)
 
 
 @pytest.mark.sequential
@@ -390,6 +487,52 @@ def test_factory_writers_save(tmp_path, monkeypatch, writer_type, zip_serializat
         assert torch.equal(torch.load(path)["t"], obj["t"])
     if writer_type == "FAST":
         assert path.read_bytes() == _reference(obj, zip_serialization)
+
+
+@needs_zip_plan  # without the zip plan ``save`` takes the stream path, which ignores ``source``
+@pytest.mark.sequential
+@pytest.mark.parametrize("pinned_units", [2, 6])
+def test_save_reads_tensors_of_a_mapped_file_from_the_file(tmp_path, pinned_units):
+    base = torch.arange(300001, dtype=torch.float32)
+    original = {
+        "a": base[10:5000],
+        "b": base,
+        "c": torch.arange(777, dtype=torch.bfloat16),
+        "d": torch.empty(0),
+        "n": 3
+    }
+    src = tmp_path / "src" / "ckpt.pt"
+    src.parent.mkdir()
+    torch.save(original, src)
+    loaded = torch.load(src, mmap=True, weights_only=False)
+    aio = _handle()
+    reader = FastFileReader(par=1)
+    source = reader.mapped_source(str(src))
+    writer, _ = _writer(tmp_path / "out.pt", aio, 2 * pinned_units * aio.get_alignment())
+    writer.save(loaded, source=source)
+    writer.close()
+    assert source.src_bytes > 0
+    assert reader.stat["read"] > 0
+    assert (tmp_path / "out.pt").read_bytes() == _reference(original)
+    reader.close()
+
+
+@pytest.mark.sequential
+def test_reader_read_ranges_and_tensors(tmp_path):
+    _require_aio()
+    data = torch.arange(100000, dtype=torch.int32)
+    path = tmp_path / "t.pt"
+    torch.save({"x": data}, path)
+    raw = path.read_bytes()
+    reader = FastFileReader(par=2)
+    ranges = [(5, 100), (4096, 4096), (len(raw) - 50, 50), (1000, 20000)]
+    for (off, n), got in zip(ranges, reader.read_ranges(str(path), ranges)):
+        assert bytes(got) == raw[off:off + n]
+    loaded = torch.load(path, mmap=True, weights_only=False)
+    (copy, ) = reader.read_tensors([loaded["x"]], str(path))
+    assert torch.equal(copy, data)
+    assert reader.read_tensors([torch.arange(5)], str(path)) == [None]
+    reader.close()
 
 
 @pytest.mark.skipif(get_accelerator().device_name() != "cuda", reason="FastFileWriter needs CUDA pinned memory")

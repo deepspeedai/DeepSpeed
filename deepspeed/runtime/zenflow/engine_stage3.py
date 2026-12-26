@@ -248,6 +248,7 @@ def update_selected_channels(optimizer_z3: "DeepSpeedZeroOptimizer_Stage3", para
         local_indices = [(idx.item() - rk_offset) for idx in global_topk_indices
                          if rk_offset <= idx < rk_offset + length]
         param.selected_indices = torch.tensor(local_indices, device=get_accelerator().current_device_name())
+        optimizer_z3.selective_optimizer.resize_selected_mv(param)
         optimizer_z3.param_id_grad_sum_buffer_offset[param.ds_id] = []
 
     optimizer_z3.grad_sum_buffer = None
@@ -291,7 +292,10 @@ def _process_selected_fp32_groups_grad(optimizer_z3, params_to_update, grad_part
                 optimizer_z3.critic_sum_buffer[curr_buffer_idx] = param.selected_grad.abs().sum()
                 curr_buffer_idx += 1
 
-        if optimizer_z3.offload_selective_optimizer and not hasattr(param, 'exp_avg_cpu_data'):
+        # Each selection can leave this rank with a different number of rows, and so with moments of another size.
+        moments = getattr(param, 'exp_avg_cpu_data', None)
+        resized = moments is not None and moments.numel() != param.selected_grad.numel()
+        if optimizer_z3.offload_selective_optimizer and (moments is None or resized):
             buffer = torch.zeros(param.selected_grad.numel(), dtype=param.dtype, device=optimizer_z3.device)
             param.exp_avg_cpu_data = get_accelerator().pin_memory(
                 buffer) if optimizer_z3.offload_optimizer_pin_memory else buffer
@@ -499,7 +503,7 @@ def partition_grads(optimizer_z3, params_to_release: List[Parameter], grad_parti
 
             if optimizer_z3.is_gradient_accumulation_boundary():
                 optimizer_z3.norm_for_param_grads[optimizer_z3.get_param_id(
-                    param)] = optimizer_z3._constant_buffered_norm2(grad_buffer)
+                    param)] = optimizer_z3._param_partition_norm2(param, grad_buffer)
 
                 if optimizer_z3._swappable_optimizer_subgroup(i):
                     if not i in offload_fp32_gradients.keys():

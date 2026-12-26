@@ -31,11 +31,11 @@ import torch
 from deepspeed.accelerator import get_accelerator
 
 _M64 = (1 << 64) - 1
-_ID_RECORD = ".data/serialization_id"
+ID_RECORD = ".data/serialization_id"
 PIECE_BYTES = 64 << 20  # default size of the pieces a tensor record is filled in, so a thread pool can share them out
 
 
-class _SeekSink:
+class SeekSink:
     """Seekable file-like over a numpy uint8 buffer."""
 
     def __init__(self, buf):
@@ -64,7 +64,7 @@ class _SeekSink:
         return True
 
 
-def _hash_combine(seed, value):
+def hash_combine(seed, value):
     """``c10::hash_combine`` on a 64-bit ``size_t``."""
     return (seed ^ ((value + 0x9e3779b9 + ((seed << 6) & _M64) + (seed >> 2)) & _M64)) & _M64
 
@@ -130,7 +130,7 @@ def _zip64_fields(extra, values):
     return list(values)
 
 
-def _central_directory(buf, n):
+def central_directory(buf, n):
     """Entries of the zip in ``buf[:n]`` in file order: ``(name, crc_offset, data_offset, size, descriptor_crc_offset)``.
 
     ``torch.save`` writes records in streaming mode (flag bit 3): the local header holds no CRC or sizes and a data
@@ -304,6 +304,38 @@ def _copy(dst, src):
         dst[:] = src
 
 
+FAST_CRC_MIN_BYTES = 4096  # below this, calling into the extension costs more than zlib saves
+_FAST_CRC = []  # the aio module if its crc32 runs on this CPU, else None; set on first use
+
+
+def _fast_crc():
+    """The DeepNVMe extension if it has the PCLMULQDQ ``copy_crc32`` for this CPU, else None. The checksum of a save is
+    its bottleneck: zlib.crc32 runs at 2 GiB/s per thread and the extension at 8, fused with the copy."""
+    if not _FAST_CRC:
+        module = None
+        try:
+            from deepspeed.ops.op_builder import AsyncIOBuilder
+            loaded = AsyncIOBuilder().load(verbose=False)
+            if loaded.has_fast_crc32():
+                module = loaded
+        except Exception:  # no libaio, no compiler, or an extension built before crc32 existed
+            pass
+        _FAST_CRC.append(module)
+    return _FAST_CRC[0]
+
+
+def _copy_crc32(dst, src, fast):
+    """``_copy(dst, src)``, then ``zlib.crc32(dst)``, with ``fast`` (the result of ``_fast_crc()``) if it is not
+    None."""
+    if fast is None or len(dst) < FAST_CRC_MIN_BYTES:
+        _copy(dst, src)
+        return zlib.crc32(dst)
+    if isinstance(src, np.ndarray) and src.dtype == np.uint8 and src.flags.c_contiguous:
+        return fast.copy_crc32(torch.from_numpy(dst), torch.from_numpy(src), 0, True)
+    _copy(dst, src)  # a device tensor: the copy is the device's, the checksum is ours
+    return fast.crc32(torch.from_numpy(dst), 0)
+
+
 class Plan:
     """``torch.save(obj, stream)`` laid out without its tensor data, for writing in windows of any size.
 
@@ -322,12 +354,12 @@ class Plan:
         with contextlib.ExitStack() as stack:
             skip_data = functools.partial(stack.enter_context, torch.serialization.skip_data())
             torch.save(obj, sink, pickle_module=_recording_pickle(found, skip_data))
-        entries = _central_directory(sink, sink.end)
+        entries = central_directory(sink, sink.end)
         self.sink, self.n = sink, sink.end
         n = self.n
         self.records, self.id_rec = [], None
         for name, central_crc, data, size, desc_crc in entries:
-            if name.endswith(_ID_RECORD):
+            if name.endswith(ID_RECORD):
                 self.id_rec = (name, central_crc, data, size, desc_crc)
             if "/data/" not in name:
                 continue
@@ -381,7 +413,7 @@ class Plan:
         combined = 0
         for rec_name in self.names:
             if rec_name != name and rec_name not in self.empty:  # torch leaves empty records out of the hash
-                combined = _hash_combine(combined, _get_crc(self.sink, self.central[rec_name]))
+                combined = hash_combine(combined, _get_crc(self.sink, self.central[rec_name]))
         old = self.sink[data:data + size].decode()
         new = (old[:20] + str(combined).zfill(20)).encode()
         if len(new) != size:
@@ -398,12 +430,12 @@ class Plan:
         pieces = self.pieces(lo, hi)
         if len(arrays) != len(pieces):
             raise ValueError("one array per piece expected")
+        fast = _fast_crc()  # loaded here, before the pool threads would each load it
 
         def one(job):
             (r, a, b), src = job
             dst = out[r.data + a - lo:r.data + b - lo]
-            _copy(dst, src)
-            return zlib.crc32(dst)
+            return _copy_crc32(dst, src, fast)
 
         jobs = list(zip(pieces, arrays))
         if pool is not None and len(jobs) > 1:
@@ -443,7 +475,7 @@ def plan_selfcheck():
             }],
         }
         ref = np.zeros(1 << 20, np.uint8)
-        sink = _SeekSink(ref)
+        sink = SeekSink(ref)
         torch.save(obj, sink)
         plan = Plan(obj)
         out = np.full(plan.n, 0xCD, np.uint8)

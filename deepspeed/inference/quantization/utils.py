@@ -162,31 +162,6 @@ class DeQuantizer:
         return data
 
 
-def get_AsyncPartitionedParameterSwapper(model: nn.Module):
-    for param_name, param in model.named_parameters():
-        if hasattr(param, 'nvme_swapper') and param.nvme_swapper is not None:
-            return param.nvme_swapper
-    return None
-
-
-def recursive_setattr(model, module_name, module):
-    """
-    Recursively set the attribute of a module.
-    Args:
-        model (`torch.nn.Module`)
-            The model to set the attribute in.
-        module_name (`str`)
-            The name of the module to set the attribute in.
-        module (`torch.nn.Module`)
-            The module to set the attribute to.
-    """
-    split_list = module_name.split('.')
-    output = model
-    for name in split_list[:-1]:
-        output = getattr(output, name)
-    output.__setattr__(split_list[-1], module)
-
-
 def concat_to_compat_param(quantized_weight: Tensor,
                            quant_scale: Tensor,
                            quant_min: Tensor,

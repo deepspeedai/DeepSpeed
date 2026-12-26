@@ -28,8 +28,21 @@ def _zip_plan_works():
     return _selfcheck
 
 
+DIRECT_BLOCK_BYTES = 512  # the unit of the handle's alignment
+MAX_BLOCK_BYTES = 64 << 10  # a larger preferred I/O size (a striped or network filesystem) is not worth the alignment
+
+
 def _round_up(n, unit):
     return -(-n // unit) * unit
+
+
+def _default_num_threads():
+    return min(8, os.cpu_count() or 1)
+
+
+def _piece_bytes(window, num_threads):
+    """Pieces small enough that the threads share a window out, whatever the buffer size."""
+    return max(1 << 20, min(PIECE_BYTES, window // max(1, num_threads)))
 
 
 FASTIO_STAT_KEYS = [
@@ -62,19 +75,28 @@ class FastFileWriter(BaseFileWriter):
         super(FastFileWriter, self).__init__(file_path)
         # The writer owns the whole file: an earlier, longer file must not leave a tail after the new bytes.
         self._aio_fd = os.open(self._file_path, flags=os.O_DIRECT | os.O_CREAT | os.O_TRUNC | os.O_WRONLY)
-        self._dnvme_handle = config.dnvme_handle
-        self._file_offset = 0
-        io_buffer_type = Double_IO_Buffer if config.double_buffer else Single_IO_Buffer
-        self._io_buffer = io_buffer_type(config.pinned_tensor, self._dnvme_handle)
-        self._pinned_tensor = config.pinned_tensor
-        self._windows = 2 if config.double_buffer else 1
-        self._num_threads = num_threads if num_threads is not None else min(8, os.cpu_count() or 1)
-        self._num_parallel_writers = config.num_parallel_writers
-        self._writer_rank = config.writer_rank
-        self._global_rank = config.global_rank
+        try:
+            self._dnvme_handle = config.dnvme_handle
+            self._file_offset = 0
+            io_buffer_type = Double_IO_Buffer if config.double_buffer else Single_IO_Buffer
+            self._io_buffer = io_buffer_type(config.pinned_tensor, self._dnvme_handle)
+            self._pinned_tensor = config.pinned_tensor
+            self._windows = 2 if config.double_buffer else 1
+            # The handle aligns to 512 bytes per thread, the logical block of an O_DIRECT write; a filesystem's blocks
+            # are bigger (4 KiB), and ``save`` aligns the shares of its writes to them.
+            block = min(max(os.fstat(self._aio_fd).st_blksize, DIRECT_BLOCK_BYTES), MAX_BLOCK_BYTES)
+            self._block_multiple = block // DIRECT_BLOCK_BYTES
+            self._num_threads = num_threads if num_threads is not None else _default_num_threads()
+            self._num_parallel_writers = config.num_parallel_writers
+            self._writer_rank = config.writer_rank
+            self._global_rank = config.global_rank
 
-        for k in FASTIO_STAT_KEYS:
-            self._stats[k] = 0
+            for k in FASTIO_STAT_KEYS:
+                self._stats[k] = 0
+        except BaseException:
+            self._construction_failed = True  # a writer that cannot be made must not leak its file
+            os.close(self._aio_fd)
+            raise
 
     def write(self, buffer):
         assert self._file_offset % self._dnvme_handle.get_alignment() == 0
@@ -83,13 +105,19 @@ class FastFileWriter(BaseFileWriter):
         assert buffer_num_bytes == num_written_bytes
         return buffer_num_bytes
 
-    def save(self, obj, use_zipfile=True):
+    def save(self, obj, use_zipfile=True, source=None):
         """Write ``torch.save(obj, stream)``'s bytes as this writer's whole file.
 
         On the fast path the file is completely written (not yet synced; ``close`` does that) when this returns. When
         it falls back to the stream path (``use_zipfile=False``, a GDS device buffer, a torch without ``skip_data``, or
         an object the plan cannot lay out), the file is complete only after ``close``, as with
-        ``torch.save(obj, writer)``."""
+        ``torch.save(obj, writer)``.
+
+        ``source`` supplies the bytes of tensor records from somewhere other than memory (see
+        ``FastFileReader.mapped_source``): ``bind(plan)`` is called once, then ``request(pieces)`` for a window one window
+        ahead and ``collect(token)`` for the window being filled, which returns one array (or None, meaning take that
+        piece from memory) per piece; after an error, ``collect`` is also called for a window already requested. It is
+        ignored on the stream path."""
         if self._stats[WRITE_BYTES_KEY] != 0:
             raise RuntimeError(
                 f'FastFileWriter.save needs an empty file; {self._stats[WRITE_BYTES_KEY]} bytes already written')
@@ -107,20 +135,26 @@ class FastFileWriter(BaseFileWriter):
                            'the stream path, without the zip fast path')
         if plan is None:
             return super(FastFileWriter, self).save(obj, use_zipfile)
-        self._save_plan(plan)
+        self._save_plan(plan, source)
 
     def _window_bytes(self):
         """``(alignment, window)``: with ``double_buffer`` the pinned buffer is two windows, one filled while the other
-        is written; without it the whole buffer is one window, filled and then written."""
+        is written; without it the whole buffer is one window, filled and then written.
+
+        DeepNVMe splits a write into one equal share per thread, and a share that does not start on a filesystem block
+        is a read-modify-write that XFS serializes (5 GiB/s against 30). The handle's own alignment only makes the
+        shares multiples of 512 bytes, so windows are multiples of one block per thread."""
         align = self._dnvme_handle.get_alignment()
-        return align, self._pinned_tensor.numel() // self._windows // align * align
+        per_window = self._pinned_tensor.numel() // self._windows
+        if per_window >= align * self._block_multiple:
+            align *= self._block_multiple
+        return align, per_window // align * align
 
     def _piece_bytes(self):
-        """Pieces small enough that the threads share a window out, whatever the buffer size."""
         _, window = self._window_bytes()
-        return max(1 << 20, min(PIECE_BYTES, window // max(1, self._num_threads)))
+        return _piece_bytes(window, self._num_threads)
 
-    def _save_plan(self, plan):
+    def _save_plan(self, plan, source=None):
         st = time.time()
         align, cap = self._window_bytes()
         if cap == 0:
@@ -132,10 +166,14 @@ class FastFileWriter(BaseFileWriter):
         windows = [(lo, min(plan.n, lo + window)) for lo in range(0, plan.n, window)]
         memory = {}
         pending = False
+        token = None
         pool = ThreadPoolExecutor(self._num_threads) if self._num_threads > 1 else None
         tail_fd = os.open(self._file_path, os.O_WRONLY)  # the O_DIRECT fd cannot write an unaligned tail
         try:
             os.ftruncate(self._aio_fd, plan.n)  # drops what an earlier, longer file left and sizes the file up front
+            if source is not None:
+                source.bind(plan)
+                token = source.request(plan.pieces(*windows[0])) if windows else None
             for i, (lo, hi) in enumerate(windows):
                 slot = i % self._windows
                 if pending and self._windows == 1:  # the one window is still being written, and is filled next
@@ -143,12 +181,22 @@ class FastFileWriter(BaseFileWriter):
                     pending = False
                     self._wait_for_write()
                     self._incr_stats(AIO_WRITE_SEC_KEY, time.time() - t)
+                pieces = plan.pieces(lo, hi)
+                fetched = [None] * len(pieces)
+                if source is not None:
+                    following = source.request(plan.pieces(*windows[i + 1])) if i + 1 < len(windows) else None
+                    try:
+                        fetched = source.collect(token)
+                    finally:
+                        token = following
                 sources = []
-                for r, a, b in plan.pieces(lo, hi):
-                    mem = memory.get(id(r))
-                    if mem is None:
-                        mem = memory[id(r)] = r.memory()
-                    sources.append(mem[a:b])
+                for (r, a, b), data in zip(pieces, fetched):
+                    if data is None:
+                        mem = memory.get(id(r))
+                        if mem is None:
+                            mem = memory[id(r)] = r.memory()
+                        data = mem[a:b]
+                    sources.append(data)
                 t = time.time()
                 plan.fill(lo, hi, arrays[slot][:hi - lo], sources, pool)  # overlaps the write of the previous window
                 self._incr_stats(AIO_FILL_BUFFER_SEC_KEY, time.time() - t)
@@ -157,6 +205,9 @@ class FastFileWriter(BaseFileWriter):
                 if pending:
                     pending = False
                     self._wait_for_write()
+                # Only the last window is short. Its direct write is rounded down to the same unit as the full
+                # windows (a filesystem block per thread), or its shares would start off a block and be
+                # serialized too; the buffered tail is then less than one unit.
                 body = (hi - lo) // align * align
                 if hi - lo > body:
                     t1 = time.time()
@@ -181,6 +232,11 @@ class FastFileWriter(BaseFileWriter):
             if pending:
                 try:
                     self._wait_for_write()
+                except Exception:  # noqa: BLE001 - the error that got us here matters more
+                    pass
+            if token is not None:  # the reads of a window that will not be filled are still in flight
+                try:
+                    source.collect(token)
                 except Exception:  # noqa: BLE001 - the error that got us here matters more
                     pass
             os.close(tail_fd)
@@ -216,6 +272,8 @@ class FastFileWriter(BaseFileWriter):
         self._incr_stats(FLUSH_COUNT_KEY)
 
     def __del__(self):
+        if getattr(self, '_construction_failed', False):
+            return  # the constructor closed the file, and there is nothing to drain
         self._fini()
         assert self._aio_fd == INVALID_FD
         assert self._io_buffer.get_offset() == 0, \
