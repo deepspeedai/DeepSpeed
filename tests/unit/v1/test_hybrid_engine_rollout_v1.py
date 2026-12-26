@@ -1806,16 +1806,16 @@ def test_continuous_graph_recaptures_only_when_tensor_layout_changes():
 _ALL_PATHS = [(False, None), (True, None), (True, 8), (False, 8)]
 
 
-def _require_cuda():
+def _require_graph_accelerator():
     accelerator = get_accelerator()
-    if not accelerator.is_available() or accelerator.device_name() != "cuda":
-        pytest.skip("CUDA is required for CUDA graph decode coverage")
+    if not accelerator.is_available() or accelerator.create_graph() is None:
+        pytest.skip("graph capture is required for graph decode coverage")
     return torch.device(accelerator.device_name())
 
 
 @pytest.mark.parametrize("use_graph_capture, continuous_batch_size", _ALL_PATHS)
 def test_every_path_gives_each_row_its_own_budget(use_graph_capture, continuous_batch_size):
-    device = _require_cuda()
+    device = _require_graph_accelerator()
     model = _tiny_llama(device)
     request = _random_request(batch_size=8, prompt_len=8, device=device)
     budgets = [3, 16, 1, 8, 5, 16, 2, 11]
@@ -1840,7 +1840,7 @@ def test_every_path_gives_each_row_its_own_budget(use_graph_capture, continuous_
 @pytest.mark.parametrize("use_graph_capture", [False, True])
 def test_continuous_rows_that_each_fit_share_a_wider_cache_on_accelerator(use_graph_capture):
     # 2 + 24 and 120 + 6 fit in 128 positions, but the padded width plus the largest budget, 120 + 24, does not.
-    device = _require_cuda()
+    device = _require_graph_accelerator()
     model = _tiny_llama(device)
     generator = torch.Generator().manual_seed(1)
     prompt_ids = torch.randint(1, 64, (2, 120), generator=generator).to(device)
@@ -1866,7 +1866,7 @@ def test_continuous_rows_that_each_fit_share_a_wider_cache_on_accelerator(use_gr
 
 
 def test_static_graph_warns_when_the_batch_passes_max_positions(monkeypatch):
-    device = _require_cuda()
+    device = _require_graph_accelerator()
     model = _tiny_llama(device)
     warnings = []
     monkeypatch.setattr(hybrid_engine_rollout.logger, "warning_once", warnings.append)
@@ -1885,7 +1885,7 @@ def test_static_graph_warns_when_the_batch_passes_max_positions(monkeypatch):
 @pytest.mark.parametrize("temperature", [0.0, 0.7])
 @pytest.mark.parametrize("dtype, atol", [(torch.float32, 1e-4), (torch.bfloat16, 2e-2)])
 def test_log_probs_match_a_training_forward(dtype, atol, temperature, use_graph_capture, continuous_batch_size):
-    device = _require_cuda()
+    device = _require_graph_accelerator()
     if dtype is torch.bfloat16 and not get_accelerator().is_bf16_supported():
         pytest.skip("bf16 is not supported")
     model = _tiny_llama(device)
@@ -1926,7 +1926,7 @@ def test_log_probs_match_a_training_forward(dtype, atol, temperature, use_graph_
 def test_continuing_rows_in_a_second_call_matches_one_call(use_graph_capture, continuous_batch_size):
     # The caller continues each row by appending its response to its context and passing what is left of its
     # budget; the engine prefills the whole context again.
-    device = _require_cuda()
+    device = _require_graph_accelerator()
     model = _tiny_llama(device)
     request = _random_request(batch_size=4, prompt_len=8, device=device)
     rollout = _rollout(model, use_graph_capture)
