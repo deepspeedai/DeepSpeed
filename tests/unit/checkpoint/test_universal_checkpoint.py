@@ -6,6 +6,8 @@
 import os
 import glob
 import math
+from contextlib import nullcontext
+from unittest.mock import patch
 
 import deepspeed
 from types import SimpleNamespace
@@ -13,8 +15,15 @@ from torch.utils._pytree import tree_map
 
 from deepspeed.utils.torch import required_torch_version
 from deepspeed.checkpoint import UNIVERSAL_CHECKPOINT_INFO
-from deepspeed.checkpoint.constants import OPTIMIZER_STATE_DICT
+from deepspeed.checkpoint import ds_to_universal
+from deepspeed.checkpoint.constants import (OPTIMIZER_STATE_DICT, PARAM_SHAPES, PARTITION_COUNT,
+                                            ROUND_ROBIN_FLAT_ORDER, SLICE_MAPPINGS_FOLLOW_FLAT_BUFFER)
 from deepspeed.checkpoint.ds_to_universal import main as convert_to_universal
+from deepspeed.checkpoint.universal_checkpoint import check_round_robin_conversion
+from deepspeed.checkpoint.utils import uses_round_robin_flat_order
+from deepspeed.runtime.zero import stage_1_and_2
+from deepspeed.runtime.zero.config import ZeroStageEnum
+from deepspeed.utils import fragment_address
 
 from unit.common import DistributedTest, DistributedFixture
 from unit.simple_model import *
@@ -355,6 +364,152 @@ class TestUniversalCheckpointFusedTorchAdamW(DistributedTest):
         for state in optimizer_states:
             assert state["step"].item() == steps_before_save + steps_after_load
         engine.destroy()
+
+
+@pytest.mark.parametrize("parameter_order_mapping", [False, True])
+class TestUniversalCheckpointRoundRobin(DistributedTest):
+    world_size = 2
+
+    def test_resume_with_another_flat_layout(self, tmpdir, parameter_order_mapping):
+        # Round-robin order depends on the world size, so a resume on another number of ranks changes the flat
+        # layout. Turning round robin off does the same without needing more devices. The layers all have the
+        # same shape: a fragment saved under another parameter's name raises nothing, it loads the wrong weights.
+        hidden_dim, nlayers = 8, 5
+
+        def initialize(round_robin_gradients, load_universal):
+            model = torch.nn.Sequential(*[torch.nn.Linear(hidden_dim, hidden_dim, bias=False) for _ in range(nlayers)])
+            zero_config = {"stage": 2, "round_robin_gradients": round_robin_gradients}
+            ds_config = {
+                "train_micro_batch_size_per_gpu": 1,
+                "zero_optimization": zero_config,
+                "checkpoint": {
+                    "load_universal": load_universal
+                }
+            }
+            optimizer = torch.optim.Adam(model.parameters(), lr=0.01)
+            engine, _, _, _ = deepspeed.initialize(model=model, optimizer=optimizer, config=ds_config)
+            return engine
+
+        engine = initialize(round_robin_gradients=True, load_universal=False)
+        for _ in range(2):
+            engine.backward(engine(torch.randn(1, hidden_dim, device=engine.device)).square().mean())
+            engine.step()
+        saved = [param.detach().cpu().clone() for param in engine.module.parameters()]
+        client_state = {UNIVERSAL_CHECKPOINT_INFO: {}}
+        marker = SLICE_MAPPINGS_FOLLOW_FLAT_BUFFER
+        if parameter_order_mapping:
+            # Checkpoints saved before the offsets followed the round-robin order hold this mapping:
+            # 5 layers of 64 elements, cut into two partitions of 160.
+            mappings = [{
+                "0.weight": fragment_address(start=0, numel=64),
+                "1.weight": fragment_address(start=64, numel=64),
+                "2.weight": fragment_address(start=128, numel=32)
+            }, {
+                "2.weight": fragment_address(start=0, numel=32),
+                "3.weight": fragment_address(start=32, numel=64),
+                "4.weight": fragment_address(start=96, numel=64)
+            }]
+            engine.optimizer._param_slice_mappings = [mappings[dist.get_rank()]]
+            marker = "unknown_to_earlier_versions"
+        else:
+            # The order of another run, which is saved if the script passes on the client state that a load returned.
+            client_state[PARAM_SHAPES] = [{
+                f"{i}.weight": torch.Size([hidden_dim, hidden_dim])
+                for i in range(nlayers)
+            }]
+        with patch.object(stage_1_and_2, "SLICE_MAPPINGS_FOLLOW_FLAT_BUFFER", marker):
+            engine.save_checkpoint(tmpdir, tag=CP_TAG, client_state=client_state)
+        engine.destroy()
+
+        univ_tag = f"{CP_TAG}_universal"
+        if dist.get_rank() == 0:
+            convert_to_universal(
+                SimpleNamespace(input_folder=os.path.join(tmpdir, CP_TAG),
+                                output_folder=os.path.join(tmpdir, univ_tag),
+                                num_extract_workers=1,
+                                num_merge_workers=1,
+                                keep_temp_folder=False,
+                                strict=True,
+                                inject_missing_state=False))
+        dist.barrier()
+
+        engine = initialize(round_robin_gradients=False, load_universal=True)
+        engine.load_checkpoint(tmpdir, tag=univ_tag)
+        for param, expected in zip(engine.module.parameters(), saved):
+            assert torch.equal(param.detach().cpu(), expected)
+
+        # Earlier converters stored the fragments under wrong names.
+        if dist.get_rank() == 0:
+            optim_state_path = os.path.join(tmpdir, univ_tag, "zero", "optimizer_state.pt")
+            optim_state = torch.load(optim_state_path, weights_only=False)
+            del optim_state[SLICE_MAPPINGS_FOLLOW_FLAT_BUFFER]
+            torch.save(optim_state, optim_state_path)
+        dist.barrier()
+        with pytest.raises(ValueError, match="Convert the source checkpoint again"):
+            engine.load_checkpoint(tmpdir, tag=univ_tag)
+        engine.destroy()
+
+
+ROUND_ROBIN_CONFIG = {"zero_optimization": {"stage": 2, "round_robin_gradients": True}}
+
+
+@pytest.mark.parametrize("ds_config, model_file, round_robin_gradients, dp_world_size, refused", [
+    (ROUND_ROBIN_CONFIG, "mp_rank_00_model_states.pt", False, 2, True),
+    (ROUND_ROBIN_CONFIG, "mp_rank_00_model_states.pt", True, 1, False),
+    ({
+        "zero_optimization": {
+            "stage": 2
+        }
+    }, "mp_rank_00_model_states.pt", True, 2, False),
+    ({
+        "zero_optimization": {
+            "stage": 3,
+            "round_robin_gradients": True
+        }
+    }, "zero_pp_rank_0_mp_rank_00_model_states.pt", True, 2, False),
+    ("ds_config.json", "mp_rank_00_model_states.pt", True, 2, True),
+    ("ds_config.json", "mp_rank_00_model_states.pt", False, 2, False),
+    ("ds_config.json", "zero_pp_rank_0_mp_rank_00_model_states.pt", True, 2, False),
+])
+@pytest.mark.parametrize("optim_state_saved", [False, True])
+def test_conversions_of_earlier_versions(tmpdir, ds_config, model_file, round_robin_gradients, dp_world_size, refused,
+                                         optim_state_saved):
+    if optim_state_saved:
+        os.makedirs(os.path.join(tmpdir, "zero"))
+        torch.save({}, os.path.join(tmpdir, "zero", "optimizer_state.pt"))
+    model_state = {"ds_config": ds_config, "dp_world_size": dp_world_size}
+    with pytest.raises(ValueError, match="under the names of other parameters") if refused else nullcontext():
+        check_round_robin_conversion(model_state, os.path.join(tmpdir, model_file), tmpdir, round_robin_gradients)
+
+
+@pytest.mark.parametrize("stage, uses", [(1, True), (2, True), ("2", True), (2.0, True),
+                                         (ZeroStageEnum.gradients, True), (0, False), (3, False)])
+def test_round_robin_flat_order_applies_to_zero12(stage, uses):
+    # A checkpoint keeps the config as the user wrote it, before it is validated.
+    config = {"zero_optimization": {"stage": stage, "round_robin_gradients": True}}
+    assert uses_round_robin_flat_order(config) == uses
+
+
+def test_round_robin_flat_orders_follow_rank_numbers(monkeypatch):
+    # The model files are listed as text, where rank 100 comes before rank 11.
+    files = sorted(f"mp_rank_{rank:02d}_model_states.pt" for rank in range(101))
+    metadata = [(name, {ROUND_ROBIN_FLAT_ORDER: int(name.split("_")[2])}) for name in files]
+    checkpoint = SimpleNamespace(pp_degree=101, tp_degree=1, dp_degree=1, model_state_metadata=metadata)
+    monkeypatch.setattr(ds_to_universal, "_do_parallel_work", lambda do_work, *_: do_work.keywords)
+    keywords = ds_to_universal._extract_zero_shard_files(SimpleNamespace(num_extract_workers=1), checkpoint, "")
+    assert keywords["round_robin_flat_orders"] == list(range(101))
+
+
+def test_round_robin_flat_order_of_another_run_is_refused():
+    # Five parameters of the same size in the order of a run on 3 ranks, in a checkpoint saved on 2.
+    flat_order = [(f"{i}.weight", 64) for i in (0, 3, 1, 4, 2)]
+    saved = {
+        "0.weight": fragment_address(start=0, numel=64),
+        "1.weight": fragment_address(start=64, numel=64),
+        "2.weight": fragment_address(start=128, numel=32)
+    }
+    with pytest.raises(RuntimeError, match="the order of the flat buffer is unknown"):
+        ds_to_universal._round_robin_slice_mappings([saved], [flat_order], {PARTITION_COUNT: [2]}, 0, 2, False)
 
 
 @pytest.mark.parametrize("zero_stage", [1, 3])

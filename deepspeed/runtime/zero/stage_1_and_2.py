@@ -43,7 +43,8 @@ from deepspeed.accelerator import get_accelerator
 from deepspeed.module_inject.auto_ep_folding import apply_folding_correction_to_grad_buffer
 from deepspeed.checkpoint.constants import (DS_VERSION, GROUP_PADDINGS, PARAM_ALIGNMENT_PADDINGS, PARTITION_COUNT,
                                             LOSS_SCALER, SINGLE_PARTITION_OF_FP32_GROUPS, BASE_OPTIMIZER_STATE,
-                                            BASE_OPTIMIZER_STATE_STEP, CLIP_GRAD, ZERO_STAGE, PARAM_SLICE_MAPPINGS)
+                                            BASE_OPTIMIZER_STATE_STEP, CLIP_GRAD, ZERO_STAGE, PARAM_SLICE_MAPPINGS,
+                                            SLICE_MAPPINGS_FOLLOW_FLAT_BUFFER)
 from deepspeed.utils import link_hp_params, lazy_init_hp_params_optimizer_state
 from deepspeed.checkpoint import enable_universal_checkpoint
 from deepspeed.checkpoint.constants import UNIVERSAL_CHECKPOINT_INFO
@@ -846,13 +847,13 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
             partition_size = self.bit16_groups_flat[i].numel() // dist.get_world_size(
                 group=self.real_dp_process_group[i])
             flat_hp_partition = self.single_partition_of_fp32_groups[i]
-            param_offsets = None
-            if any(self.round_robin_bit16_padding[i]):
-                offset_by_param = {
-                    id(param): offset
-                    for param, offset in zip(self.round_robin_bit16_groups[i], self.round_robin_bit16_offsets[i])
-                }
-                param_offsets = [offset_by_param[id(param)] for param in self.bit16_groups[i]]
+            # Where each parameter sits in the flat buffer. The buffer is laid out in round-robin order,
+            # so the offsets cannot be summed up in `bit16_groups` order, padding or not.
+            offset_by_param = {
+                id(param): offset
+                for param, offset in zip(self.round_robin_bit16_groups[i], self.round_robin_bit16_offsets[i])
+            }
+            param_offsets = [offset_by_param[id(param)] for param in self.bit16_groups[i]]
             link_hp_params(lp_param_list=self.bit16_groups[i],
                            flat_hp_partition=flat_hp_partition,
                            gradient_dict=self.averaged_gradients,
@@ -3618,6 +3619,7 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
 
         state_dict[DS_VERSION] = version
         state_dict[PARAM_SLICE_MAPPINGS] = self._param_slice_mappings
+        state_dict[SLICE_MAPPINGS_FOLLOW_FLAT_BUFFER] = True
 
         autotp_uc_info = self._get_universal_checkpoint_info()
         if autotp_uc_info is not None:

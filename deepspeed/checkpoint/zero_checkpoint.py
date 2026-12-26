@@ -137,6 +137,8 @@ class ZeROCheckpoint(object):
         return base_optimizer_state.get(GROUP_STATE_KEY, None)
 
     def _update_partition_count(self, sd):
+        if self.target_3d.dp_degree == self.src_3d.dp_degree:
+            return  # the saved counts hold, also those of expert groups, which have fewer partitions than dp_degree
         partition_counts = self._get_optimizer_state(sd, PARTITION_COUNT)
         if partition_counts:
             num_groups = len(partition_counts)

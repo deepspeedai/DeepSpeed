@@ -5440,6 +5440,9 @@ class DeepSpeedEngine(Module):
                                         z3_params_to_fetch=z3_params_to_fetch,
                                         allowed_missing_keys=allowed_missing_keys)
         else:
+            from deepspeed.checkpoint.universal_checkpoint import check_round_robin_conversion
+            check_round_robin_conversion(checkpoint, load_path, os.path.join(load_dir, str(tag)),
+                                         self.zero_round_robin_gradients())
             self._load_universal_checkpoint_buffers(checkpoint)
             # The model-states file may be memory-mapped. Tensors outside the module weights outlive this load, in
             # the lr scheduler or in the returned client state, and must not depend on the file, which a later save
