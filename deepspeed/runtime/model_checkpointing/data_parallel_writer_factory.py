@@ -16,13 +16,17 @@ class DataParallelWriterConfig(object):
     global_rank: int
     local_rank: int
     pure_dp: bool
+    # False for a rank that writes only its own ZeRO state: the files of the model and the experts belong to the
+    # ranks the writer assignment selected.
+    model_states: bool = True
 
 
 class DataParallelWriterFactory(object):
 
-    def __init__(self, uni_parallel_info, parallel_unit):
+    def __init__(self, uni_parallel_info, parallel_unit, use_node_local_storage=False):
         self._uni_parallel_info = uni_parallel_info
         self._parallel_unit = parallel_unit
+        self._use_node_local_storage = use_node_local_storage
         if parallel_unit == CheckpointDataParallel.SOCKET:
             self._num_resources = uni_parallel_info.num_sockets
         else:
@@ -38,17 +42,20 @@ class DataParallelWriterFactory(object):
         else:
             writer_config = self._get_data_parallel_config()
 
-        if writer_config is None and zero_stage >= ZeroStageEnum.optimizer_states:
-            return self._create_config(1, 0)
+        # Every rank may still own files of its own: ZeRO 1/2 and BF16_Optimizer shards, and pipeline layers
+        # spread across data-parallel ranks.
+        if writer_config is None:
+            return self._create_config(1, 0, model_states=False)
 
         return writer_config
 
-    def _create_config(self, world_size, rank):
+    def _create_config(self, world_size, rank, model_states=True):
         return DataParallelWriterConfig(world_size=world_size,
                                         rank=rank,
                                         global_rank=self._uni_parallel_info.global_rank,
                                         local_rank=self._uni_parallel_info.local_rank,
-                                        pure_dp=self._uni_parallel_info.pure_dp)
+                                        pure_dp=self._uni_parallel_info.pure_dp,
+                                        model_states=model_states)
 
     def _get_expert_data_parallel_config(self):
         ep_info = self._uni_parallel_info.ep_info
@@ -89,8 +96,13 @@ class DataParallelWriterFactory(object):
     def _get_data_parallel_config(self):
         mpu_info = self._uni_parallel_info.mpu_info
         if self._parallel_unit is None:
-            dp_rank = self._uni_parallel_info.dp_rank if mpu_info is None else mpu_info.dp_rank
-            return self._create_config(1, 0) if dp_rank == 0 else None
+            # Without an mpu every rank is a data-parallel rank.
+            dp_rank = self._uni_parallel_info.global_rank if mpu_info is None else mpu_info.dp_rank
+            if self._use_node_local_storage:
+                is_writer = self._is_first_data_parallel_peer_on_node()
+            else:
+                is_writer = dp_rank == 0
+            return self._create_config(1, 0) if is_writer else None
 
         if self._uni_parallel_info.pure_dp:
             return self._get_parallel_write_for_ddp(self._uni_parallel_info.global_world_size,
@@ -100,6 +112,19 @@ class DataParallelWriterFactory(object):
             return self._create_config(mpu_info.dp_world_size, mpu_info.dp_rank)
 
         return self._get_parallel_write_for_3d()
+
+    def _is_first_data_parallel_peer_on_node(self):
+        # Each node restores from its own disk, so every node needs one copy of each model-parallel slice.
+        global_rank = self._uni_parallel_info.global_rank
+        mpu_info = self._uni_parallel_info.mpu_info
+        if mpu_info is None:
+            dp_peer_ranks = range(self._uni_parallel_info.global_world_size)
+        else:
+            dp_peer_ranks = mpu_info.dp_peer_ranks
+        ranks_per_machine = self._uni_parallel_info.global_world_size // self._uni_parallel_info.num_machines
+        my_machine = global_rank // ranks_per_machine
+        peers_on_my_machine = [r for r in dp_peer_ranks if r // ranks_per_machine == my_machine]
+        return global_rank == min(peers_on_my_machine)
 
     def _get_parallel_write_for_3d(self):
         mpu_info = self._uni_parallel_info.mpu_info

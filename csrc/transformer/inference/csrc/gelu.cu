@@ -432,59 +432,6 @@ INSTANTIATE_GPT_RES_ADD(__nv_bfloat16);
 #endif
 
 template <typename T>
-__global__ void moe_res_matmul(T* residual, T* coef, T* mlp_out, int seq_len, int hidden_dim)
-{
-    constexpr int granularity = 16;
-    constexpr int vals_per_access = granularity / sizeof(T);
-
-    T* residual_seq = residual + blockIdx.x * hidden_dim;
-    T* mlp_out_seq = mlp_out + blockIdx.x * hidden_dim;
-
-    for (unsigned tid = threadIdx.x * vals_per_access; tid < hidden_dim;
-         tid += blockDim.x * vals_per_access) {
-        T mlp[vals_per_access];
-        T res[vals_per_access];
-        T coef1[vals_per_access];
-        T coef2[vals_per_access];
-
-        mem_access::load_global<granularity>(mlp, mlp_out_seq + tid);
-        mem_access::load_global<granularity>(res, residual_seq + tid);
-        mem_access::load_global<granularity>(coef1, coef + tid);
-        mem_access::load_global<granularity>(coef2, coef + tid + hidden_dim);
-
-#pragma unroll
-        for (int idx = 0; idx < vals_per_access; idx++) {
-            mlp[idx] = mlp[idx] * coef2[idx] + res[idx] * coef1[idx];
-        }
-
-        mem_access::store_global<granularity>(mlp_out_seq + tid, mlp);
-    }
-}
-
-template <typename T>
-void launch_moe_res_matmul(T* residual,
-                           T* coef,
-                           T* mlp_out,
-                           int seq_len,
-                           int hidden_dim,
-                           cudaStream_t stream)
-{
-    dim3 grid_dim(seq_len);
-    dim3 block_dim(1024);
-    moe_res_matmul<<<grid_dim, block_dim, 0, stream>>>(
-        residual, coef, mlp_out, seq_len, hidden_dim);
-}
-
-#define INSTANTIATE_LAUNCH_MOE_RES_MATMUL(T) \
-    template void launch_moe_res_matmul<T>(T*, T*, T*, int, int, cudaStream_t);
-
-INSTANTIATE_LAUNCH_MOE_RES_MATMUL(float);
-#ifdef BF16_AVAILABLE
-INSTANTIATE_LAUNCH_MOE_RES_MATMUL(__nv_bfloat16);
-#endif
-INSTANTIATE_LAUNCH_MOE_RES_MATMUL(__half);
-
-template <typename T>
 __global__ void pad_data_kernel(T* padded_output, T* output, int head_size, int padded_head_size)
 {
     using T2 =

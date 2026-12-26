@@ -296,7 +296,9 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
         #num of ranks in a ZeRO param partitioning group
         self.zero_hpz_partition_size = zero_hpz_partition_size
 
-        zero_param_parallel_group = groups._get_zero_param_intra_parallel_group()
+        # Another engine's hpZ group, built for its layout, is not used when hpZ is disabled.
+        zero_param_parallel_group = (groups._get_zero_param_intra_parallel_group()
+                                     if self.zero_hpz_partition_size > 1 else None)
         print_rank_0(
             f"ZeRO Stage 3 param partitioning group {self.zero_hpz_partition_size} {zero_param_parallel_group}",
             force=False)
@@ -401,7 +403,11 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
         if self.use_muon and self.all2all_process_group is not None:
             raise ValueError("Muon and all2all process group cannot be used together")
         self.dp_process_group = self.parameter_offload.dp_process_group
-        self.sequence_parallel_size = groups._get_sequence_parallel_world_size()
+        # An engine with TP/DP groups of its own passes them as its mpu (#9081).
+        self.sequence_parallel_size = (1 if isinstance(mpu, groups.TensorParallelGroups) else
+                                       groups._get_sequence_parallel_world_size())
+        # A universal checkpoint is restored onto the tensor parallel group of the engine's own or explicit mpu.
+        self._tensor_parallel_mpu = None if hasattr(mpu, 'initialize_sequence_parallel') else mpu
 
         self.zero_quantized_nontrainable_weights = zero_quantized_nontrainable_weights
 
@@ -819,7 +825,8 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
         see_memory_usage("Before creating fp32 partitions", force=False)
         self._create_fp32_partitions()
         see_memory_usage("After creating fp32 partitions", force=False)
-        dist.barrier()
+        # Over the ranks of the partitions: a trainer on a subset of the world must not wait for the other ranks.
+        dist.barrier(group=self.dp_process_group)
 
         # To support pipelined optimizer swapping
         self._create_next_swappable_fp32_groups()
@@ -828,7 +835,7 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
 
         self.initialize_optimizer_states()
         see_memory_usage("After initializing optimizer states", force=False)
-        dist.barrier()
+        dist.barrier(group=self.dp_process_group)
 
         if dist.get_rank() == 0:
             logger.info("optimizer state initialized")
@@ -981,7 +988,7 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
                 self.param_groups_fp16_flat_cpu_memory.append(torch.empty(1, dtype=self.dtype))
 
     def _create_fp16_partitions_with_defragmentation(self, fp16_param_groups):
-        dist.barrier()
+        dist.barrier(group=self.dp_process_group)
 
         param_groups: List[List[Parameter]] = tuple(
             self._create_fp16_sub_groups(param_group["params"]) for param_group in fp16_param_groups)
@@ -1913,12 +1920,14 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
 
         with get_accelerator().stream(self.reduce_and_partition_stream):
             if self.enable_sanity_checks:
+                # Over the ranks that reduce this bucket (its parameters' partition group, as the reduction below).
                 # Positions can agree while ranks number the same parameters in another order, and the
                 # reduce-scatter below sorts the bucket by ds_id, so ranks compare that order too.
                 positions = self.parameter_offload.param_positions
                 by_ds_id = sorted(params_in_bucket, key=lambda p: p.ds_id)
                 assert_ints_same_as_other_ranks(
-                    agreement_ids(params_in_bucket, positions) + agreement_ids(by_ds_id, positions))
+                    agreement_ids(params_in_bucket, positions) + agreement_ids(by_ds_id, positions),
+                    self._get_param_partition_group(params_in_bucket[0]))
 
             if self.contiguous_gradients and bucket.elements <= self._ipg_bucket_capacity(
                     bucket) and not self.reduce_scatter:
@@ -4409,10 +4418,15 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
         # metadata, not the file format, decides whether to slice.
         if param is not None:
             from deepspeed.checkpoint.universal_checkpoint import _get_param_uc_restore_meta, _resolve_autotp_partition
+            from deepspeed.utils.bwc import bwc_tensor_model_parallel_group
             if _get_param_uc_restore_meta(param):
-                tp_group = groups.get_tensor_model_parallel_group()
-                tp_shard = _resolve_autotp_partition(param, ckpt_dict, loaded_checkpoint_state,
-                                                     dist.get_rank(tp_group), dist.get_world_size(tp_group))
+                if self._tensor_parallel_mpu is None:
+                    # No tensor-parallel mpu: this engine's parameters are TP1, whatever another engine published.
+                    tp_rank, tp_world_size = 0, 1
+                else:
+                    tp_group = bwc_tensor_model_parallel_group(self._tensor_parallel_mpu)
+                    tp_rank, tp_world_size = dist.get_rank(tp_group), dist.get_world_size(tp_group)
+                tp_shard = _resolve_autotp_partition(param, ckpt_dict, loaded_checkpoint_state, tp_rank, tp_world_size)
                 if tp_shard is not None:
                     loaded_checkpoint_state = tp_shard
             if loaded_checkpoint_state.numel() != param.ds_numel:
