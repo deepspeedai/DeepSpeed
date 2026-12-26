@@ -3631,9 +3631,11 @@ class DeepSpeedEngine(Module):
         # Register output backward hooks
         # preprocess_once_fn is called for preprocessing
         # preprocess_per_tensor_fn scales a tensor for gradient accumulation
-        hook_manager = register_output_backward_hooks(loss,
-                                                      preprocess_once_fn=backward_prologue,
-                                                      preprocess_per_tensor_fn=self._backward_prologue_per_tensor)
+        hook_manager = register_output_backward_hooks(
+            loss,
+            preprocess_once_fn=backward_prologue,
+            preprocess_per_tensor_fn=self._backward_prologue_per_tensor,
+            include_registered_outputs=self.zero_optimization_partition_weights() and z3_eager_fallback is None)
         if z3_eager_fallback is not None and hook_manager.hook_handles:
             forward_graph_id = z3_eager_fallback.record_forward_graph()
 

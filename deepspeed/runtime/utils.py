@@ -8,6 +8,7 @@ Copyright NVIDIA/Megatron
 Helper functions and classes from multiple sources.
 """
 
+from collections import OrderedDict, defaultdict
 from collections.abc import Iterable
 import os
 import sys
@@ -19,6 +20,7 @@ from numpy import prod
 
 import torch
 from torch.nn import functional as F
+from torch.utils._pytree import SUPPORTED_NODES, LeafSpec, tree_flatten, tree_unflatten
 try:
     from torch._six import inf
 except ModuleNotFoundError:
@@ -1563,6 +1565,18 @@ def maybe_loss_for_backward(value) -> bool:
     return isinstance(value, torch.Tensor) and value.numel() == 1 and value.grad_fn is not None
 
 
+def get_registered_tensor_container(value):
+    """Return tensor-tree leaves and a rebuilding function for a custom registered container."""
+    value_type = type(value)
+    # Plain containers retain their existing traversal and reconstruction semantics.
+    if value_type in (tuple, list, dict, OrderedDict, defaultdict) or value_type not in SUPPORTED_NODES:
+        return None
+    leaves, spec = tree_flatten(value)
+    if isinstance(spec, LeafSpec):
+        return None
+    return leaves, lambda touched: tree_unflatten(touched, spec)
+
+
 class OutputBackwardHookManager:
     """
     Manages backward hooks on output tensors to trigger preprocessing only once.
@@ -1594,7 +1608,7 @@ class OutputBackwardHookManager:
         # No need to manually clean up - it's freed when outputs are freed
     """
 
-    def __init__(self, preprocess_once_fn, preprocess_per_tensor_fn=None):
+    def __init__(self, preprocess_once_fn, preprocess_per_tensor_fn=None, *, include_registered_outputs=False):
         """
         Args:
             preprocess_once_fn: A callable that takes no arguments and performs
@@ -1607,6 +1621,7 @@ class OutputBackwardHookManager:
         """
         self.preprocess_once_fn = preprocess_once_fn
         self.preprocess_per_tensor_fn = preprocess_per_tensor_fn
+        self.include_registered_outputs = include_registered_outputs
         self.preprocess_done = False
         self.hook_handles = []
 
@@ -1634,28 +1649,38 @@ class OutputBackwardHookManager:
 
         return backward_hook
 
-    def _traverse_and_register_hooks(self, outputs, first_tensor_holder):
+    def _traverse_and_register_hooks(self, outputs, first_tensor_holder, seen):
         """
         Recursively traverse outputs to find tensors with grad_fn and register hooks.
 
         Args:
             outputs: Can be a tensor, tuple, list, dict, or nested structure of these.
             first_tensor_holder: List to hold the first tensor found (for attaching self)
+            seen: Identities of tensors whose hooks have already been registered
         """
         if isinstance(outputs, torch.Tensor):
-            if outputs.grad_fn is not None:
+            if outputs.grad_fn is not None and (seen is None or id(outputs) not in seen):
+                if seen is not None:
+                    seen.add(id(outputs))
                 # Store reference to first tensor to attach hook manager lifetime
                 if not first_tensor_holder:
                     first_tensor_holder.append(outputs)
                 # Pass the tensor to _make_backward_hook so per-tensor processing can access it
                 hook_handle = outputs.register_hook(self._make_backward_hook(outputs))
                 self.hook_handles.append(hook_handle)
-        elif isinstance(outputs, (tuple, list)):
-            for item in outputs:
-                self._traverse_and_register_hooks(item, first_tensor_holder)
-        elif isinstance(outputs, dict):
-            for value in outputs.values():
-                self._traverse_and_register_hooks(value, first_tensor_holder)
+        else:
+            container = get_registered_tensor_container(outputs) if self.include_registered_outputs else None
+            if container is not None:
+                leaves, _ = container
+                children = (leaf for leaf in leaves if torch.is_tensor(leaf))
+            elif isinstance(outputs, (tuple, list)):
+                children = outputs
+            elif isinstance(outputs, dict):
+                children = outputs.values()
+            else:
+                return
+            for child in children:
+                self._traverse_and_register_hooks(child, first_tensor_holder, seen)
 
     def register_hooks_on_outputs(self, outputs):
         """
@@ -1670,7 +1695,9 @@ class OutputBackwardHookManager:
 
         # Register hooks on all tensors with grad_fn
         first_tensor_holder = []
-        self._traverse_and_register_hooks(outputs, first_tensor_holder)
+        # ZeRO-3 transforms registered leaves to autograd output edges; share one hook per edge.
+        seen = set() if self.include_registered_outputs else None
+        self._traverse_and_register_hooks(outputs, first_tensor_holder, seen)
 
         # Attach this hook manager instance to the first output tensor
         # This ensures the hook manager is kept alive as long as the outputs are alive
@@ -1692,7 +1719,11 @@ class OutputBackwardHookManager:
         self.preprocess_done = False
 
 
-def register_output_backward_hooks(outputs, preprocess_once_fn, preprocess_per_tensor_fn=None):
+def register_output_backward_hooks(outputs,
+                                   preprocess_once_fn,
+                                   preprocess_per_tensor_fn=None,
+                                   *,
+                                   include_registered_outputs=False):
     """
     Convenience function to register backward hooks on outputs.
 
@@ -1724,7 +1755,9 @@ def register_output_backward_hooks(outputs, preprocess_once_fn, preprocess_per_t
         )
         # Hook manager is automatically freed when outputs are freed
     """
-    hook_manager = OutputBackwardHookManager(preprocess_once_fn, preprocess_per_tensor_fn)
+    hook_manager = OutputBackwardHookManager(preprocess_once_fn,
+                                             preprocess_per_tensor_fn,
+                                             include_registered_outputs=include_registered_outputs)
     hook_manager.register_hooks_on_outputs(outputs)
     return hook_manager
 
