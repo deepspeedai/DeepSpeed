@@ -18,6 +18,8 @@ Run with:
     NCCL_P2P_DISABLE=1 python -m pytest tests/unit/v1/sequence_parallelism/test_autosp_integration.py -v
 """
 
+from copy import deepcopy
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -92,6 +94,17 @@ class _AttnLayer(nn.Module):
 
     def forward(self, x, **kwargs):
         return self.attn(x, **kwargs)
+
+
+class _TrainableVisionAttention(nn.Module):
+
+    def __init__(self, hidden):
+        super().__init__()
+        self.attention = nn.MultiheadAttention(hidden, num_heads=2, batch_first=True)
+
+    def forward(self, hidden_states):
+        output, _ = self.attention(hidden_states, hidden_states, hidden_states, need_weights=False)
+        return output
 
 
 class _MinimalInternVLModel(nn.Module):
@@ -204,6 +217,49 @@ class TestInternVLIntegration(DistributedTest):
         assert torch.allclose(full_sp_out, ref_fused,
                               atol=1e-5), (f"rank={rank} InternVL full pipeline output differs from reference: "
                                            f"max_diff={(full_sp_out - ref_fused).abs().max().item():.2e}")
+
+    def test_training_step_matches_unsharded(self):
+        sp_group = dist.new_group(ranks=list(range(self.world_size)))
+        rank = dist.get_rank(sp_group)
+        device = get_accelerator().device_name()
+        vision_hidden, text_hidden = 8, 6
+        num_patches, text_len = 6, 10
+
+        torch.manual_seed(22)
+        full_patches = torch.randn(1, num_patches, vision_hidden).to(device).requires_grad_()
+        local_patches = full_patches.detach().chunk(self.world_size, dim=1)[rank].clone().requires_grad_()
+        text = torch.randn(1, text_len, text_hidden).to(device)
+        targets = torch.randn_like(text)
+        input_ids = torch.zeros(1, text_len, dtype=torch.long, device=device)
+        # Offset the image so one rank's fused shard uses a patch projected by the other rank.
+        input_ids[:, 1:1 + num_patches] = _INTERNVL_CONTEXT_ID
+
+        reference_vit = _TrainableVisionAttention(vision_hidden).to(device)
+        reference_projection = nn.Linear(vision_hidden, text_hidden).to(device)
+        vit = UlyssesSPViTAttention(deepcopy(reference_vit), sp_group, has_cls_token=False)
+        fusion = InternVLFusionAdapter(deepcopy(reference_projection), sp_group, image_token_id=_INTERNVL_CONTEXT_ID)
+        parameters = list(vit.parameters()) + list(fusion.parameters())
+        reference_parameters = list(reference_vit.parameters()) + list(reference_projection.parameters())
+        optimizer = torch.optim.SGD(parameters, lr=0.1)
+        reference_optimizer = torch.optim.SGD(reference_parameters, lr=0.1)
+
+        local_output = fusion(vit(local_patches), text, input_ids)
+        local_targets = targets.chunk(self.world_size, dim=1)[rank]
+        local_loss = F.mse_loss(local_output, local_targets, reduction="sum") / targets.numel()
+        local_loss.backward()
+        # Each shard contributes to the same full-sequence mean, so sum the replica gradients.
+        for parameter in parameters:
+            dist.all_reduce(parameter.grad, op=dist.ReduceOp.SUM, group=sp_group)
+        optimizer.step()
+
+        visual = reference_projection(reference_vit(full_patches))
+        reference_output = torch.cat((text[:, :1], visual, text[:, 1 + num_patches:]), dim=1)
+        F.mse_loss(reference_output, targets).backward()
+        reference_optimizer.step()
+
+        for parameter, reference_parameter in zip(parameters, reference_parameters):
+            torch.testing.assert_close(parameter, reference_parameter)
+        torch.testing.assert_close(local_patches.grad, full_patches.grad.chunk(self.world_size, dim=1)[rank])
 
 
 # ---------------------------------------------------------------------------

@@ -11,7 +11,7 @@ from deepspeed.runtime.zenflow.zenflow_stage_1_and_2 import _num_selected_column
 from deepspeed.ops.adam.zenflow_torch_adam import ZenFlowSelectiveAdamW, ZenFlowSelectiveAdamW_stage3
 
 from unit.common import DistributedTest
-from unit.simple_model import SimpleModel, random_dataloader
+from unit.simple_model import SimpleFrozenModel, SimpleModel, random_dataloader
 import deepspeed
 
 
@@ -180,6 +180,70 @@ class TestZenFlowDistributed(DistributedTest, BaseZenFlowTest):
         self.run_training_distributed(config_dict)
 
 
+class _OwnRankOnly:
+    """An mpu that makes each rank its own data-parallel group."""
+
+    def __init__(self):
+        # new_group is collective, so every rank creates every single-rank group.
+        groups = [dist.new_group(ranks=[rank]) for rank in range(dist.get_world_size())]
+        self.group = groups[dist.get_rank()]
+
+    def get_model_parallel_rank(self):
+        return 0
+
+    def get_model_parallel_world_size(self):
+        return 1
+
+    def get_model_parallel_group(self):
+        return self.group
+
+    def get_data_parallel_rank(self):
+        return 0
+
+    def get_data_parallel_world_size(self):
+        return 1
+
+    def get_data_parallel_group(self):
+        return self.group
+
+
+@pytest.mark.parametrize("offload", [False, True])
+class TestZenFlowStage3Reselection(DistributedTest, BaseZenFlowTest):
+    world_size = 2
+
+    def _train(self, offload, mpu=None):
+        torch.manual_seed(0)
+        model = torch.nn.Linear(self.hidden_dim, self.hidden_dim, bias=False)
+        config = self.get_config_dict(3, offload, "step", 2, 2, 0)
+        config["train_batch_size"] = 1 if mpu else dist.get_world_size()
+        config["optimizer"]["params"]["lr"] = 1e-2
+        engine, _, _, _ = deepspeed.initialize(model=model,
+                                               model_parameters=model.parameters(),
+                                               config=config,
+                                               mpu=mpu)
+        assert engine.dp_world_size == config["train_batch_size"]
+        half = self.hidden_dim // 2
+        for step in range(6):
+            # The inputs with the largest values get the largest gradients. They are the first half for two steps,
+            # then the second half: rank 0 holds every selected row, then none, then every one again.
+            x = torch.full((1, self.hidden_dim), 0.1)
+            x[0, :half] += torch.arange(1, half + 1) * (1 - step // 2 % 2)
+            x[0, half:] += torch.arange(1, half + 1) * (step // 2 % 2)
+            x = x.to(device=engine.device, dtype=next(engine.module.parameters()).dtype)
+            engine.backward(engine(x).float().pow(2).mean())
+            engine.step()
+        with deepspeed.zero.GatheredParameters(list(engine.module.parameters())):
+            weight = engine.module.weight.detach().cpu().clone()
+        engine.destroy()
+        return weight
+
+    def test_two_ranks_train_like_one(self, offload):
+        # Both ranks see the same data, so sharing the parameter must not change what it learns. The shared engine
+        # goes first: the data-parallel groups are process-wide, and one that has an mpu replaces them.
+        trained = self._train(offload)
+        torch.testing.assert_close(trained, self._train(offload, mpu=_OwnRankOnly()))
+
+
 @pytest.mark.parametrize("stage", [1, 2])
 class TestZenFlowSmallTopKRatio(DistributedTest, BaseZenFlowTest):
     world_size = 2
@@ -188,6 +252,34 @@ class TestZenFlowSmallTopKRatio(DistributedTest, BaseZenFlowTest):
     def test_small_positive_topk_ratio(self, stage):
         config_dict = self.get_config_dict(stage, False, "step", 1, 1, 0, topk_ratio=0.01)
         self.run_training_distributed(config_dict)
+
+
+class TestZenFlowFrozenParams(DistributedTest, BaseZenFlowTest):
+    world_size = [1, 2]
+
+    def _train(self, trainable_only):
+        torch.manual_seed(0)
+        model = SimpleFrozenModel(self.hidden_dim)
+        params = [param for param in model.parameters() if param.requires_grad or not trainable_only]
+        # The update every 2 steps goes over the whole parameter group; the steps between don't.
+        config = self.get_config_dict(3, False, "step", 100, 2, 0)
+        config["optimizer"]["params"]["lr"] = 1e-2
+        engine, _, _, _ = deepspeed.initialize(model=model, model_parameters=params, config=config)
+        for x, y in random_dataloader(model=engine, total_samples=20, hidden_dim=self.hidden_dim,
+                                      device=engine.device):
+            engine.backward(engine(x, y))
+            engine.step()
+        with deepspeed.zero.GatheredParameters(list(engine.module.parameters())):
+            trained = {name: param.detach().cpu().clone() for name, param in engine.module.named_parameters()}
+        engine.destroy()
+        return trained
+
+    def test_frozen_params_do_not_change_training(self):
+        # model.parameters() hands the frozen parameters over too, which must train the same weights.
+        expected = self._train(trainable_only=True)
+        trained = self._train(trainable_only=False)
+        for name, want in expected.items():
+            torch.testing.assert_close(trained[name], want, msg=lambda text: f"{name}: {text}")
 
 
 @pytest.mark.parametrize(

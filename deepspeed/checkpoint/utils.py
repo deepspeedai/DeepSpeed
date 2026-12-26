@@ -3,6 +3,8 @@
 
 # DeepSpeed Team
 
+from copy import deepcopy
+import glob
 import math
 import mmap
 import os
@@ -19,6 +21,11 @@ COPY_CHUNK_BYTES = 8 << 20
 DIRECT_IO_ALIGN = 4096
 # Linux ioctl that makes a file share the blocks of another, copy-on-write (XFS, Btrfs).
 FICLONE = 0x40049409
+
+
+def glob_checkpoint_files(directory, pattern):
+    """Match file names literally under the given directory except for wildcards in the pattern."""
+    return glob.glob(os.path.join(glob.escape(os.fspath(directory)), pattern))
 
 
 def get_model_ckpt_name_for_rank(base_folder, mp_rank_str):
@@ -51,6 +58,14 @@ def torch_load_mmap(path, **kwargs):
     if required_torch_version(min_version=2.1) and isinstance(path, (str, os.PathLike)) and zipfile.is_zipfile(path):
         kwargs["mmap"] = True
     return torch.load(path, **kwargs)
+
+
+def copy_state_except(state, keep):
+    """A copy of the dict ``state`` that shares nothing with it but the value of ``keep``, so that it does not depend
+    on the file ``state`` was memory-mapped from. The values are copied in one operation, so tensors and objects that
+    several of them share (or views of one storage) are still shared in the copy, as they are in a normal load."""
+    copied = deepcopy({key: value for key, value in state.items() if key != keep})
+    return {key: state[key] if key == keep else copied[key] for key in state}
 
 
 def get_layer_ckpt_name_for_rank(base_folder, layer_id, tp_rank):
@@ -90,6 +105,27 @@ def clone_tensors_for_torch_save(item, device=torch.device('cpu')):
         return tuple([clone_tensors_for_torch_save(v, device) for v in item])
     elif isinstance(item, dict):
         return type(item)({k: clone_tensors_for_torch_save(v, device) for k, v in item.items()})
+    else:
+        return item
+
+
+def detach_tensors(item):
+    """
+    Returns ``item`` with every enclosed tensor (nested in lists, tuples and dicts) detached: the same storage on the
+    same device, without ``requires_grad``. A tensor's ``ds_id``, by which ZeRO-3 NVMe module-only loads find the swap
+    file of a saved fp32 partition, is kept.
+    """
+    if torch.is_tensor(item):
+        detached = item.detach()
+        if hasattr(item, 'ds_id'):
+            detached.ds_id = item.ds_id
+        return detached
+    elif isinstance(item, list):
+        return [detach_tensors(v) for v in item]
+    elif isinstance(item, tuple):
+        return tuple(detach_tensors(v) for v in item)
+    elif isinstance(item, dict):
+        return type(item)({k: detach_tensors(v) for k, v in item.items()})
     else:
         return item
 

@@ -45,10 +45,14 @@ class CheckpointWriterFactory(object):
             if optimize_dp_state:
                 num_parallel_writers = self._data_parallel_writer.world_size * self._io_multiplier
                 writer_rank = self._data_parallel_writer.rank
-                file_path = f'{file_path}-{writer_rank}.{num_parallel_writers}'
             else:
                 num_parallel_writers = 1
                 writer_rank = 0
+
+            # The writer suffix marks a checkpoint split across data-parallel writers; a lone writer keeps the name
+            # the loaders look for.
+            if num_parallel_writers > 1:
+                file_path = f'{file_path}-{writer_rank}.{num_parallel_writers}'
 
             config = FastFileWriterConfig(dnvme_handle=self._dnvme_handle,
                                           pinned_tensor=self._io_buffer,

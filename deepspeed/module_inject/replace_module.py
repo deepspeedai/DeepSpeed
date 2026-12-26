@@ -705,6 +705,8 @@ def _replace_module(model, policies, prefix='', layer_id=0, level_id=0, state_di
                     )
                 else:
                     continue
+            elif state_dict is not None:
+                Loading.load_unlisted_affine_leaf(child, state_dict, checking_key)
             if len(child._buffers) != 0 and state_dict is not None:
                 Loading.load_buffer(child, state_dict, checking_key)
             _, layer_id = _replace_module(child,
