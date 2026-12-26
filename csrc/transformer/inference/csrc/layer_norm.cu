@@ -205,7 +205,6 @@ need to be fused into compute-bound producer operations.
 
 Args:
     output: buffer for output data
-    res_output: output of residual addition
     vals: buffer for input data
     residual: residual data
     bias: bias of of input data
@@ -213,13 +212,9 @@ Args:
     beta: bias for normalization
     epsilon: numeric stability
     elems_per_row: number of elements each block will normalize
-Template arg:
-    StoreResidual: controls whether the residual calculation is stored
-        or not. When set to false, the input `res_output` is unused.
 */
-template <typename T, int unRoll, int threadsPerGroup, int maxThreads, bool preLnResidual>
+template <typename T, int unRoll, int threadsPerGroup, int maxThreads>
 __global__ void fused_residual_ln(T* output,
-                                  T* res_output,
                                   const T* vals,
                                   const T* residual,
                                   const T* bias,
@@ -274,11 +269,6 @@ __global__ void fused_residual_ln(T* output,
             sum = reduce::element<rop::Add>(sum, vals_up_cast);
             iteration_buffer[j] = conversion::to<T>(vals_up_cast);
         }
-
-        if (preLnResidual && (thread_offset + i * stride < elems_per_row)) {
-            mem_access::store_global<ln::granularity>(res_output + base_offset + i * stride,
-                                                      iteration_buffer);
-        }
     }
 
     reduce::partitioned_block<rop::Add, threadsPerGroup>(tb, warp, sum);
@@ -330,10 +320,9 @@ __global__ void fused_residual_ln(T* output,
 }
 
 // TODO(cmikeh2): There's a bunch of redundancy here that needs to be removed/simplified.
-#define LAUNCH_FUSED_RES_LN(unRollFactor, threadsPerGroup, maxThreads)     \
-    fused_residual_ln<T, unRollFactor, threadsPerGroup, maxThreads, false> \
-        <<<grid, block, 0, stream>>>(                                      \
-            output, nullptr, vals, residual, bias, gamma, beta, epsilon, elems_per_row);
+#define LAUNCH_FUSED_RES_LN(unRollFactor, threadsPerGroup, maxThreads)                           \
+    fused_residual_ln<T, unRollFactor, threadsPerGroup, maxThreads><<<grid, block, 0, stream>>>( \
+        output, vals, residual, bias, gamma, beta, epsilon, elems_per_row);
 
 template <typename T>
 void launch_fused_residual_ln(T* output,
@@ -403,96 +392,12 @@ void launch_fused_residual_ln(T* output,
     }
 }
 
-#define LAUNCH_FUSED_RES_LN_STORE_PRE_LN_RES(unRollFactor, threadsPerGroup, maxThreads) \
-    fused_residual_ln<T, unRollFactor, threadsPerGroup, maxThreads, true>               \
-        <<<grid, block, 0, stream>>>(                                                   \
-            norm_output, res_output, vals, residual, bias, gamma, beta, epsilon, elems_per_row);
-
-template <typename T>
-void launch_fused_residual_ln_store_pre_ln_res(T* norm_output,
-                                               T* res_output,
-                                               const T* vals,
-                                               const T* residual,
-                                               const T* bias,
-                                               const T* gamma,
-                                               const T* beta,
-                                               float epsilon,
-                                               int rows,
-                                               int elems_per_row,
-                                               cudaStream_t stream)
-{
-    // 8 for __half, 4 for float
-    constexpr int T_per_load = ln::granularity / sizeof(T);
-
-    constexpr int maxThreads = 256;
-
-    // For Flaoat, unRoll 4, for __half, unRoll 2
-    constexpr int internal_unRoll = sizeof(T) == 4 ? 4 : 2;
-
-    const bool is_subblock_schedule = (elems_per_row <= 128) ? true : false;
-    const int h_per_step = is_subblock_schedule ? T_per_load : T_per_load * internal_unRoll;
-
-    // Scheduling concern: may be slightly faster for some inputs to assign multiple stages of
-    // warp-sized blocks rather than stepping up to 64/96 threads
-    const int one_step_threads = next_pow2((elems_per_row + h_per_step - 1) / h_per_step);
-    const int threadsPerGroup = (one_step_threads < maxThreads) ? one_step_threads : maxThreads;
-
-    const int groups_per_block_max =
-        is_subblock_schedule ? (maxThreads + threadsPerGroup - 1) / threadsPerGroup : 1;
-    const int groups_per_block = (rows < groups_per_block_max) ? rows : groups_per_block_max;
-    const int groups_launch = (groups_per_block + rows - 1) / groups_per_block;
-
-    dim3 block(threadsPerGroup, groups_per_block);
-    dim3 grid(groups_launch);
-
-    const int elems_per_step = threadsPerGroup * h_per_step;
-    const int external_unRoll = (elems_per_row + elems_per_step - 1) / elems_per_step;
-
-    if (is_subblock_schedule) {
-        // <=128
-        if (threadsPerGroup == 1) {
-            LAUNCH_FUSED_RES_LN_STORE_PRE_LN_RES(1, 1, maxThreads);
-        } else if (threadsPerGroup == 2) {
-            LAUNCH_FUSED_RES_LN_STORE_PRE_LN_RES(1, 2, maxThreads);
-        } else if (threadsPerGroup == 4) {
-            LAUNCH_FUSED_RES_LN_STORE_PRE_LN_RES(1, 4, maxThreads);
-        } else if (threadsPerGroup == 8) {
-            LAUNCH_FUSED_RES_LN_STORE_PRE_LN_RES(1, 8, maxThreads);
-        } else if (threadsPerGroup == 16) {
-            LAUNCH_FUSED_RES_LN_STORE_PRE_LN_RES(1, 16, maxThreads);
-        }
-    } else if (external_unRoll == 1) {
-        // 129 - 4096 elems
-        // (this can launch with 1-7 warps as well)
-        LAUNCH_FUSED_RES_LN_STORE_PRE_LN_RES(1 * internal_unRoll, maxThreads, maxThreads);
-    } else if (external_unRoll == 2) {
-        // 4097 - 8192 elems
-        LAUNCH_FUSED_RES_LN_STORE_PRE_LN_RES(2 * internal_unRoll, maxThreads, maxThreads);
-    } else if (external_unRoll == 3) {
-        // 8193 - 12288 elems
-        LAUNCH_FUSED_RES_LN_STORE_PRE_LN_RES(3 * internal_unRoll, maxThreads, maxThreads);
-    } else if (external_unRoll == 4) {
-        // 12289 - 16384 elems
-        LAUNCH_FUSED_RES_LN_STORE_PRE_LN_RES(4 * internal_unRoll, maxThreads, maxThreads);
-    }
-}
-
 #define INSTANTIATE_RES_LN(T)                  \
     template void launch_fused_residual_ln<T>( \
         T*, const T*, const T*, const T*, const T*, const T*, float, int, int, cudaStream_t);
-
-#define INSTANTIATE_PRE_LN_RES(T)                               \
-    template void launch_fused_residual_ln_store_pre_ln_res<T>( \
-        T*, T*, const T*, const T*, const T*, const T*, const T*, float, int, int, cudaStream_t);
 
 INSTANTIATE_RES_LN(__half);
 INSTANTIATE_RES_LN(float);
 #ifdef BF16_AVAILABLE
 INSTANTIATE_RES_LN(__nv_bfloat16);
-#endif
-
-INSTANTIATE_PRE_LN_RES(__half);
-INSTANTIATE_PRE_LN_RES(float);
-#ifdef BF16_AVAILABLE
-INSTANTIATE_PRE_LN_RES(__nv_bfloat16);
 #endif
