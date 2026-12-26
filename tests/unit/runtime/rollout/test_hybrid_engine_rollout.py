@@ -2679,6 +2679,7 @@ class TestContinuousGraphCaptureAgreementDevice(DistributedTest):
                 num_hidden_layers=1,
                 num_attention_heads=4,
                 num_key_value_heads=4,
+                eos_token_id=None,
                 tie_word_embeddings=False,
             ))
         ds_config = {
@@ -2700,7 +2701,7 @@ class TestContinuousGraphCaptureAgreementDevice(DistributedTest):
         }
         engine, _, _, _ = deepspeed.initialize(model=model, model_parameters=model.parameters(), config=ds_config)
         rollout = HybridEngineRollout(engine,
-                                      SimpleNamespace(pad_token_id=0, eos_token_id=2),
+                                      SimpleNamespace(pad_token_id=0, eos_token_id=None),
                                       cfg=HybridEngineRolloutConfig(use_graph_capture=True, enable_profiling=True))
         request = RolloutRequest(
             prompt_ids=torch.tensor([[5, 6], [7, 8]], device=device),
@@ -2713,8 +2714,10 @@ class TestContinuousGraphCaptureAgreementDevice(DistributedTest):
             dist.all_gather(values, torch.tensor([value], dtype=torch.int32, device=device))
             return [tensor.item() for tensor in values]
 
-        # One decode width is in play, so the first rollout captures exactly once, and the
-        # capture's warmup and record forwards keep both ranks' collective counts in step.
+        # The weights are random, so an EOS id could end either row early and change the decode
+        # width. Without one, both rows decode to the end at one width: the first rollout
+        # captures exactly once, and the capture's warmup and record forwards keep both ranks'
+        # collective counts in step.
         first = rollout.generate(request, sampling)
         assert gather(rollout.get_last_continuous_stats()["graph_captures"]) == [1, 1]
 
