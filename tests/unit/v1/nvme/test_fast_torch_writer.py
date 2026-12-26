@@ -15,7 +15,8 @@ import torch
 
 import deepspeed
 from deepspeed.io import FastFileReader, FastFileWriterConfig, FastTorchWriter, fast_file_writer, fast_torch_writer
-from deepspeed.ops.op_builder import AsyncIOBuilder
+from deepspeed.accelerator import get_accelerator
+from deepspeed.ops.op_builder import AsyncIOBuilder, PinMemoryBuilder
 
 pytestmark = [pytest.mark.sequential, pytest.mark.usefixtures("zip_plan")]  # there is no fallback to torch.save
 
@@ -213,7 +214,29 @@ class _CountingBuilder:
         return handle
 
 
+class _FakeAccelerator:
+    """An accelerator whose ``pin_empty`` makes the allocations that ``allocate`` returns (pageable by default, or
+    ``None``: it raises), and whose ``is_pinned`` says ``pins``."""
+
+    def __init__(self, pins=False, allocate=None):
+        self.pins, self.allocate, self.sizes = pins, allocate, []
+
+    def pin_empty(self, nbytes, dtype):
+        self.sizes.append(nbytes)
+        if self.allocate is None:
+            return torch.empty(nbytes, dtype=dtype)
+        return self.allocate(nbytes, dtype)
+
+    def is_pinned(self, tensor):
+        return self.pins
+
+
+def _refuse(nbytes, dtype):
+    raise RuntimeError("the device runtime is not usable")
+
+
 def test_close_frees_only_an_owned_buffer(config, tmp_path, monkeypatch):
+    monkeypatch.setattr(fast_file_writer, "get_accelerator", lambda: _FakeAccelerator(pins=False))
     monkeypatch.setattr(fast_torch_writer, "AsyncIOBuilder", _CountingBuilder)
     _CountingBuilder.handles.clear()
     obj = {"t": torch.arange(1000)}
@@ -247,3 +270,106 @@ def test_a_memory_mapped_checkpoint_is_resaved_through_a_source(config, tmp_path
     finally:
         reader.close()
     assert dst.read_bytes() == _reference(obj)
+
+
+def _native_ranges():
+    from deepspeed.utils.pin_memory import get_native_pinned_memory
+    return get_native_pinned_memory()._ranges
+
+
+@pytest.mark.parametrize("inference", [False, True])
+def test_an_owned_buffer_is_pinned_by_native_pinning(inference, tmp_path, monkeypatch):
+    _require_aio()
+    if not PinMemoryBuilder().is_compatible():
+        pytest.skip("pin_memory op is not compatible on this system")
+    monkeypatch.setenv("DS_PIN_MEMORY_BACKEND", "native")
+    monkeypatch.setattr(fast_torch_writer, "AsyncIOBuilder", _CountingBuilder)
+    _CountingBuilder.handles.clear()
+    obj = _object()
+    before = len(_native_ranges())
+    # Under inference_mode the pinned tensors have no ``_base``: the buffer must still stay allocated while it is in use.
+    with torch.inference_mode(inference), FastTorchWriter(par=1, window_bytes=PINNED_BYTES) as writer:
+        writer.save(obj, tmp_path / "a.pt")
+        assert get_accelerator().is_pinned(writer._buffer) and writer._buffer.data_ptr() % 4096 == 0
+        assert len(_native_ranges()) == before + 1
+        assert _CountingBuilder.handles[0].locked == 0
+        writer.save(obj, tmp_path / "b.pt")  # the same buffer again
+    assert writer._buffer is None
+    gc.collect()
+    assert len(_native_ranges()) == before  # released by close
+    for name in "ab":
+        assert (tmp_path / f"{name}.pt").read_bytes() == _reference(obj)
+
+
+def _misaligned(nbytes, dtype):
+    """Every allocation starts 512 bytes after a page boundary."""
+    memory = torch.empty(nbytes + 2 * 4096, dtype=dtype)
+    return memory.narrow(0, -memory.data_ptr() % 4096 + 512, nbytes)
+
+
+def test_an_unaligned_pinned_allocation_is_aligned_by_padding(tmp_path, monkeypatch):
+    _require_aio()
+    accelerator = _FakeAccelerator(pins=True, allocate=_misaligned)
+    monkeypatch.setattr(fast_file_writer, "get_accelerator", lambda: accelerator)
+    obj = _object()
+    with FastTorchWriter(par=1, window_bytes=PINNED_BYTES) as writer:
+        writer.save(obj, tmp_path / "a.pt")
+        assert writer._buffer.data_ptr() % 4096 == 0 and writer._buffer.numel() == PINNED_BYTES
+        assert writer._free_buffer is None
+    assert (tmp_path / "a.pt").read_bytes() == _reference(obj)
+
+
+def test_the_buffer_is_locked_by_deepnvme_when_the_accelerator_cannot_pin_it(config, tmp_path, monkeypatch):
+    _require_aio()
+    monkeypatch.setattr(fast_torch_writer, "AsyncIOBuilder", _CountingBuilder)
+    warnings = []
+    monkeypatch.setattr(fast_file_writer.logger, "warning", warnings.append)
+    obj = _object()
+    for accelerator, warns in ((_FakeAccelerator(pins=False), False), (_FakeAccelerator(pins=True,
+                                                                                        allocate=_refuse), True)):
+        monkeypatch.setattr(fast_file_writer, "get_accelerator", lambda a=accelerator: a)
+        _CountingBuilder.handles.clear()
+        warnings.clear()
+        with FastTorchWriter(par=1, window_bytes=PINNED_BYTES) as writer:
+            writer.save(obj, tmp_path / "a.pt")
+            assert _CountingBuilder.handles[0].locked == 1
+        assert _CountingBuilder.handles[0].locked == 0
+        assert (tmp_path / "a.pt").read_bytes() == _reference(obj)
+        assert accelerator.sizes[0] == 1  # nothing else is allocated and thrown away unless the accelerator pins
+        assert any("could not pin" in w for w in warnings) == warns
+
+
+def test_a_buffer_that_cannot_be_locked_raises_memory_error(tmp_path, monkeypatch):
+    _require_aio()
+    monkeypatch.setattr(fast_file_writer, "get_accelerator", lambda: _FakeAccelerator(pins=True, allocate=_refuse))
+
+    class _Refusing(_CountingHandle):
+
+        def new_cpu_locked_tensor(self, *args):
+            raise RuntimeError("mlock failed")
+
+    class _RefusingBuilder(_CountingBuilder):
+
+        def aio_handle(self, **kwargs):
+            return _Refusing(AsyncIOBuilder().load(verbose=False).aio_handle(**kwargs))
+
+    monkeypatch.setattr(fast_torch_writer, "AsyncIOBuilder", _RefusingBuilder)
+    writer = FastTorchWriter(par=1, window_bytes=PINNED_BYTES)
+    with pytest.raises(MemoryError, match="cannot lock"):
+        writer.save(_object(), tmp_path / "a.pt")
+    assert not (tmp_path / "a.pt").exists()
+
+
+@pytest.mark.skipif(not (get_accelerator().device_name() == "cuda" and get_accelerator().is_available()),
+                    reason="needs a CUDA device")
+def test_an_owned_buffer_is_pinned_by_the_accelerator_for_gpu_tensors(tmp_path):
+    _require_aio()
+    obj = {
+        "x": torch.randn(3 << 20, device="cuda"),
+        "y": torch.arange(1000, device="cuda"),
+        "host": torch.randn(70_001)
+    }
+    with FastTorchWriter(par=1, window_bytes=PINNED_BYTES, num_threads=4) as writer:
+        writer.save(obj, tmp_path / "gpu.pt")
+        assert writer._buffer.is_pinned() and writer._buffer.data_ptr() % 4096 == 0
+    assert (tmp_path / "gpu.pt").read_bytes() == _reference(obj)
