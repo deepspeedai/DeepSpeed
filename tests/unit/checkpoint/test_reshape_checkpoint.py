@@ -294,6 +294,53 @@ def test_aio_settings_are_chosen_by_the_caller_and_default_to_the_tuned_values()
         aio_io.configure()
 
 
+@pytest.mark.parametrize("change", [dict(block_size=8192), dict(queue_depth=64), dict(intra_op_parallelism=3)])
+def test_reconfiguring_aio_rebuilds_the_reader_writer_and_expert_handles(monkeypatch, change):
+    from deepspeed.ops.op_builder import AsyncIOBuilder
+
+    created, locked = [], set()
+
+    class Handle:
+
+        def __init__(self, single_submit, overlap_events, **options):
+            created.append(options)
+
+        def new_cpu_locked_tensor(self, nbytes, example):
+            # Exercise allocation and release without reserving a full checkpoint write window.
+            buf = example.new_empty(1).expand(nbytes)
+            locked.add(id(buf))
+            return buf
+
+        def free_cpu_locked_tensor(self, buf):
+            locked.remove(id(buf))
+
+    def use_handles():
+        aio_io.read_fragments([])
+        aio_io.zero12().ensure(4096)
+        aio_io.zero12().ensure_stage(4096)
+
+    monkeypatch.setattr(AsyncIOBuilder, "load", lambda self, **kwargs: SimpleNamespace(aio_handle=Handle))
+    config = dict(block_size=4096, queue_depth=32, intra_op_parallelism=2)
+    try:
+        aio_io.configure(**config)
+        use_handles()
+        count = len(created)
+        assert locked
+        aio_io.configure(**config, enabled=True)
+        with pytest.raises(ValueError):
+            aio_io.configure(block_size=6144)
+        use_handles()
+        assert len(created) == count
+
+        config.update(change)
+        aio_io.configure(**config, enabled=True)
+        assert not locked
+        use_handles()
+        assert created[count:] == [config] * count
+    finally:
+        aio_io.configure()
+
+
 def test_ds_to_universal_takes_aio_arguments(monkeypatch):
     monkeypatch.setattr("sys.argv", [
         "ds_to_universal", "--input_folder", "in", "--output_folder", "out", "--aio_block_size", "2097152",
