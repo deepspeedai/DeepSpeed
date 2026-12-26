@@ -618,7 +618,8 @@ expert parameters, and `AutoEPMoELayer.plan_expert_transfer(target_placement)` c
 them with a target descriptor through `plan_transfer` into shard-to-shard copies. Plan
 ranks are EP-local ranks of the respective placements; the plan is not executed, and ZeRO
 and EDP storage must still be normalized before its offsets apply.
-`AutoEPMoELayer.expert_storage_affine_maps()` describes that storage in global ranks
+`AutoEPMoELayer.expert_storage_affine_maps()` describes that storage in global ranks, and
+`expert_optimizer_storage_affine_maps()` that of the fp32 master copy and optimizer states
 (§10).
 
 `deepspeed/checkpoint/zero_affine.py` takes the first step for live training storage. It
@@ -721,7 +722,9 @@ Callers:
   are the layer's `expert_storage_affine_maps()`.
 - AutoEP expert storage nests the placement's layout map with each EP rank's EDP storage.
   It needs no communication: the placement, the EDP group table and the ZeRO-3 even split
-  are known to every rank.
+  are known to every rank. The experts' fp32 master copy and optimizer states nest the same
+  way, but under ZeRO-1/2 only a range's owner knows it, so the EDP ranks exchange their
+  ranges and the EP ranks their maps.
 
 **10.4 Replica choice** stays with the planner (§2.4): every holder appears in `locations`,
 and the planner's default or a `replica_selector` picks one.
@@ -743,8 +746,7 @@ authoritative for a rollout engine, but on a training engine they are derived fr
 master weights, which the next step casts back over them.
 
 **10.7 Not described.** Offload tiers, MiCS / hpZ, expert tensor parallelism, quantized
-ZeRO-3 storage, non-elementwise transforms, derived copies, and AutoEP expert optimizer
-states.
+ZeRO-3 storage, non-elementwise transforms, and derived copies.
 
 **10.8 One parameter in several layouts.** A parameter can be held in two layouts at once, such
 as a trainer's ZeRO-3 partitions and a rollout replica's tensor-parallel shard that is still
