@@ -115,7 +115,8 @@ from deepspeed.utils.timer import NoopTimer, ThroughputTimer, SynchronizedWallCl
     STEP_GLOBAL_TIMER
 from deepspeed.utils.debug import debug_extract_module_and_param_names, debug_clear_module_and_param_names
 from deepspeed.monitor.monitor import MonitorMaster
-from deepspeed.runtime.utils import clip_grad_norm_, compare_tensors_in_structures, maybe_loss_for_backward, is_optimized_parameter, _to_check_payload
+from deepspeed.runtime.utils import (clip_grad_norm_, compare_tensors_in_structures, is_invalid_grad_norm,
+                                     maybe_loss_for_backward, is_optimized_parameter, _to_check_payload)
 from deepspeed.runtime.data_pipeline.constants import DATA_SAMPLING, \
     DATA_ROUTING, DATA_SAMPLING_ENABLED, CURRICULUM_LEARNING, \
     CURRICULUM_LEARNING_ENABLED, DATA_SAMPLING_NUM_WORKERS, RANDOM_LTD, \
@@ -4180,7 +4181,21 @@ class DeepSpeedEngine(Module):
                                mpu=self.mpu,
                                data_parallel_group=self.data_parallel_group)
 
+    def _skip_torch_autocast_gradscaler_step(self):
+        # clip_fp32_gradients() reduces non-finite norms across parallel ranks and scales finite
+        # local gradients by 0, so ranks whose local grads were finite before clipping still need
+        # GradScaler.update() to record an overflow and back off the loss scale in lockstep.
+        for state in self.torch_autocast_z0_gradscaler._per_optimizer_states.values():
+            found_inf_per_device = state["found_inf_per_device"]
+            if found_inf_per_device:
+                for found_inf in found_inf_per_device.values():
+                    found_inf.fill_(1.0)
+            else:
+                found_inf_per_device[self.device] = torch.ones((), dtype=torch.float32, device=self.device)
+        self.torch_autocast_z0_gradscaler.update()
+
     def _take_model_step(self, lr_kwargs):
+        overflow = False
         if self.gradient_clipping() > 0.0:
             if self.torch_autocast_z0_gradscaler:
                 # Unscale for gradient clipping
@@ -4188,10 +4203,19 @@ class DeepSpeedEngine(Module):
             if not (self.fp16_enabled() or self.bfloat16_enabled() or self.zero_optimization()):
                 # fp32 ZeRO-0 has no DeepSpeed optimizer wrapper to record the norm, so keep the one clipping computed
                 self._global_grad_norm = self.clip_fp32_gradients()
+                overflow = is_invalid_grad_norm(self._global_grad_norm)
+                if overflow:
+                    log_dist(
+                        "[deepspeed] OVERFLOW! Skipping step. Gradients are non-finite, weights were not updated.",
+                        ranks=[0],
+                        level=logging.WARNING)
         if self.torch_autocast_z0_gradscaler:
-            self.torch_autocast_z0_gradscaler.step(self.optimizer)
-            self.torch_autocast_z0_gradscaler.update()
-        else:
+            if overflow:
+                self._skip_torch_autocast_gradscaler_step()
+            else:
+                self.torch_autocast_z0_gradscaler.step(self.optimizer)
+                self.torch_autocast_z0_gradscaler.update()
+        elif not overflow:
             self.optimizer.step()
 
         if hasattr(self.optimizer, '_global_grad_norm'):
@@ -4211,8 +4235,7 @@ class DeepSpeedEngine(Module):
             self.zero_grad()
 
         # Check overflow here since in DS fp16 optimizer, the overflow is updated in above step() function.
-        overflow = False
-        if hasattr(self.optimizer, "overflow"):
+        if not overflow and hasattr(self.optimizer, "overflow"):
             overflow = self.optimizer.overflow
         self._step_applied = not overflow
 
