@@ -1909,12 +1909,14 @@ class TestReflowCheckpointResume(DistributedTest):
     world_size = [1, 2]
     non_daemonic_procs = True
 
-    def test_resume_matches_uninterrupted_training(self, tmpdir):
+    # At step 6, repeated multiplication and pow round beta2**6 differently for Adam's default betas.
+    @pytest.mark.parametrize("save_step", [1, 5])
+    def test_resume_matches_uninterrupted_training(self, tmpdir, save_step):
         # A checkpoint immediately after step must include the outstanding Persist update.
         skip_if_reflow_training_unsupported()
         torch.manual_seed(1234)
         model = SimpleModel(hidden_dim=16, nlayers=2)
-        batches = make_batches(16, count=3)
+        batches = make_batches(16, count=save_step + 3)
         config = get_variant_config(True, "adam")
         config["gradient_clipping"] = 0.1
         save_dir = str(tmpdir / "resume")
@@ -1922,7 +1924,7 @@ class TestReflowCheckpointResume(DistributedTest):
 
         def continue_training(current_engine):
             snapshots = []
-            for inputs, labels in batches[1:]:
+            for inputs, labels in batches[save_step:]:
                 loss = current_engine(inputs, labels)
                 current_engine.backward(loss)
                 current_engine.step()
@@ -1935,10 +1937,10 @@ class TestReflowCheckpointResume(DistributedTest):
             return snapshots
 
         try:
-            inputs, labels = batches[0]
-            engine.backward(engine(inputs, labels))
-            engine.step()
-            assert engine.save_checkpoint(save_dir, tag="first")
+            for inputs, labels in batches[:save_step]:
+                engine.backward(engine(inputs, labels))
+                engine.step()
+            assert engine.save_checkpoint(save_dir, tag="resume")
             expected = continue_training(engine)
         finally:
             engine.destroy()
@@ -1946,7 +1948,7 @@ class TestReflowCheckpointResume(DistributedTest):
         model = SimpleModel(hidden_dim=16, nlayers=2)
         engine, _, _, _ = deepspeed.initialize(model=model, model_parameters=model.parameters(), config=config)
         try:
-            loaded_path, _ = engine.load_checkpoint(save_dir, tag="first")
+            loaded_path, _ = engine.load_checkpoint(save_dir, tag="resume")
             assert loaded_path is not None
             actual = continue_training(engine)
         finally:

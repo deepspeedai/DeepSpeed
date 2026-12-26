@@ -299,18 +299,18 @@ class TestSuperOffloadTwoRanks(DistributedTest):
             assert torch.equal(a, e), f"step {step}: max diff {(a - e).abs().max().item()}"
 
 
-def _resume_matches_uninterrupted(config, checkpoint_dir, two_groups):
-    """Train 4 steps, save, train 4 more; a new engine loads the checkpoint and trains the same 4 steps."""
+def _resume_matches_uninterrupted(config, checkpoint_dir, two_groups, save_step):
+    """Train to save_step, save, train 4 more; a new engine loads the checkpoint and trains the same 4 steps."""
     engine = _engine(config, two_groups)
-    _train(engine, 4, _all_used)
+    _train(engine, save_step, _all_used)
     engine.save_checkpoint(checkpoint_dir, tag="t")
-    uninterrupted = _train(engine, 4, _all_used, first_step=4)
+    uninterrupted = _train(engine, 4, _all_used, first_step=save_step)
     _close(engine)
     engine = _engine(config, two_groups)
     engine.load_checkpoint(checkpoint_dir, tag="t")
-    resumed = _train(engine, 4, _all_used, first_step=4)
+    resumed = _train(engine, 4, _all_used, first_step=save_step)
     _close(engine)
-    for step, (r, u) in enumerate(zip(resumed, uninterrupted)):
+    for step, (r, u) in enumerate(zip(resumed, uninterrupted), start=save_step + 1):
         assert torch.equal(r, u), f"step {step} after the resume: max diff {(r - u).abs().max().item()}"
 
 
@@ -318,8 +318,9 @@ class TestSuperOffloadCheckpoint(DistributedTest):
     world_size = 2
     non_daemonic_procs = True
 
-    # Betas of 0.5 make beta**t exact, so the resume must be bit-exact (CPU Adam recomputes beta**t on resume).
+    # Keep the exact-power control and exercise the rounding difference at step 6 with default betas.
     @pytest.mark.parametrize("two_groups", [False, True])
-    def test_resume(self, tmpdir, two_groups):
-        config = _config(super_offload=True, sub_group_size=4500, betas=[0.5, 0.5])
-        _resume_matches_uninterrupted(config, str(tmpdir), two_groups)
+    @pytest.mark.parametrize("betas, save_step", [([0.5, 0.5], 4), ([0.9, 0.999], 5)], ids=["exact", "default"])
+    def test_resume(self, tmpdir, two_groups, betas, save_step):
+        config = _config(super_offload=True, sub_group_size=4500, betas=betas)
+        _resume_matches_uninterrupted(config, str(tmpdir), two_groups, save_step)
