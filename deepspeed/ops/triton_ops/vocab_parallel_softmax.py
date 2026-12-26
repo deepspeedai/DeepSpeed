@@ -369,12 +369,11 @@ def _launch(kernel, logits, *args, max_block=None, **kwargs):
     kernel[(_num_rows(logits), )](*args, **kwargs, BLOCK=block, num_warps=_NUM_WARPS)
 
 
-def local_softmax_stats(logits):
-    """Per-row max of a ``[..., local_vocab]`` shard and ``sum(exp(z - max))`` relative to it."""
+def local_softmax_stats(logits, local_sum):
+    """Return per-row maxima and write the corresponding sum-exp into ``local_sum``."""
     local_max = torch.empty(_num_rows(logits), dtype=torch.float32, device=logits.device)
-    local_sum = torch.empty_like(local_max)
     _launch(_local_softmax_stats_kernel, logits, logits, local_max, local_sum, logits.shape[-1], *row_layout(logits))
-    return local_max, local_sum
+    return local_max
 
 
 def entropy_stats(logits):
