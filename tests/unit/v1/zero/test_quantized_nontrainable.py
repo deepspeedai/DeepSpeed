@@ -189,6 +189,14 @@ class TestZeroQuantizedNontrainableWeights(DistributedTest):
 
         engine, *_ = deepspeed.initialize(model=model, model_parameters=model.parameters(), config=_config(world_size))
         try:
+            # Prefetch can change bucket membership between steps. A frozen weight
+            # must match the value decoded from its own stored codes and scales.
+            individual = {}
+            for param in (model.w1, model.w2):
+                param.all_gather_coalesced([param]).wait()
+                individual[param] = param.detach().clone()
+                param.partition()
+
             # No quantize flag: an all-quantized bucket must select the quantized
             # gather path itself rather than returning the int8 codes as weights.
             handle = model.w1.all_gather_coalesced([model.w1, model.w2])
@@ -196,6 +204,7 @@ class TestZeroQuantizedNontrainableWeights(DistributedTest):
             for name in ("w1", "w2"):
                 gathered = getattr(model, name)
                 assert gathered.dtype == torch.float16
+                assert torch.equal(gathered.data, individual[gathered])
                 assert (gathered.data - initial[name]).abs().max() < 1e-2
             model.w1.partition()
             model.w2.partition()

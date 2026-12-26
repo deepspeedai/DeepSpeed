@@ -801,8 +801,7 @@ class AllGatherCoalescedHandle:
             # No dtype here on purpose. A quantized coalesced bucket is not grouped by dtype the
             # way the non-quantized path is, so params[0].dtype is not necessarily the dtype of
             # the rest of the bucket. Each slice is cast to its own parameter's dtype below.
-            flat_tensor = self.quantization.backend.dequantize(
-                self.quantization.quantized_param, self.quantization.scale_buffer).to(self.params[0].device)
+            flat_tensor = self.quantization.dequantize_partitions(self.world_size).to(self.params[0].device)
 
             self.partitions: List[Parameter] = []
             for i in range(self.world_size):
@@ -889,6 +888,42 @@ class QuantizationInfo:
         self.backend = None
         self.quant_handle = None
         self.scale_buffer = None
+        self.segment_sizes = []
+
+    def pack_partitions(self, params, partitions):
+        # A single dequantize call assumes a uniform number of codes per scale.
+        # Keep compatible shards together within the same pair of collectives.
+        by_group_size = defaultdict(list)
+        for param, partition in zip(params, partitions):
+            scale = getattr(partition, QUANT_SCALE_ATTR)
+            group_size = partition.numel() // scale.numel()
+            by_group_size[group_size].append((param, partition, scale))
+
+        ordered_params, codes, scales = [], [], []
+        for group_size, shards in by_group_size.items():
+            num_codes = 0
+            for param, partition, scale in shards:
+                ordered_params.append(param)
+                codes.append(partition)
+                scales.append(scale.view(-1))
+                num_codes += partition.numel()
+            self.segment_sizes.append((num_codes, num_codes // group_size))
+        return ordered_params, torch.cat(codes), torch.cat(scales)
+
+    def dequantize_partitions(self, world_size):
+        if len(self.segment_sizes) <= 1:
+            return self.backend.dequantize(self.quantized_param, self.scale_buffer)
+
+        # AllGather is rank-major. Decode each segment across ranks, then restore
+        # the rank-major layout expected by the parameter reconstruction loop.
+        code_sizes, scale_sizes = zip(*self.segment_sizes)
+        codes = self.quantized_param.view(world_size, -1).split(code_sizes, dim=1)
+        scales = self.scale_buffer.view(world_size, -1).split(scale_sizes, dim=1)
+        decoded = []
+        for code, scale in zip(codes, scales):
+            values = self.backend.dequantize(code.reshape(-1), scale.reshape(-1))
+            decoded.append(values.view(world_size, -1))
+        return torch.cat(decoded, dim=1).view(-1)
 
 
 def _no_gather_coalesced(params: Iterable[Parameter]) -> AllGatherCoalescedHandle:
@@ -1528,15 +1563,9 @@ class Init(InsertPostInitMethodToModuleSubClasses):
                                               requires_grad=False)
 
                     partitions = [active_partition(p, use_secondary_tensor) for p in params]
+                    quant_info = QuantizationInfo()
                     if is_quantized_partition(partitions[0]):
-                        # Per-partition scales differ; dequantize each and re-quantize the bucket.
-                        quantized_param, scales = get_weight_quantizer().quantize(
-                            instrument_w_nvtx(torch.cat)([
-                                get_weight_quantizer().dequantize(
-                                    partition.data.to(get_accelerator().current_device_name()),
-                                    getattr(partition, QUANT_SCALE_ATTR).to(get_accelerator().current_device_name()))
-                                for partition in partitions
-                            ]))
+                        params, quantized_param, scales = quant_info.pack_partitions(params, partitions)
                     else:
                         quantized_param, scales = get_weight_quantizer().quantize(
                             instrument_w_nvtx(torch.cat)(
@@ -1549,13 +1578,11 @@ class Init(InsertPostInitMethodToModuleSubClasses):
                     )
                     handle = _dist_allgather_fn(quantized_param, flat_tensor, ds_process_group)
                     quant_handle = _dist_allgather_fn(scales, quant_scale_buffer, ds_process_group)
-                    quant_info = QuantizationInfo()
                     quant_info.quantized_param = flat_tensor
                     quant_info.backend = get_weight_quantizer()
                     quant_info.quant_handle = quant_handle
                     quant_info.scale_buffer = quant_scale_buffer
                     quant_info.partition_sz = partition_sz
-                    quant_info.world_size = world_size
                     return AllGatherCoalescedHandle(
                         allgather_handle=handle,
                         params=params,
