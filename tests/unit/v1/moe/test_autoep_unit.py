@@ -1812,10 +1812,12 @@ class TestRoutingAndLayerSemantics:
         expected = nn.functional.linear(hidden_states.reshape(-1, 64), layer.router.gate.weight)
         torch.testing.assert_close(captured[0], expected)
 
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
     @pytest.mark.parametrize("capture_mode,score_func", [("raw", "softmax"), ("post_score", "softmax"),
                                                          ("post_score", "sigmoid")])
-    def test_router_cache_returned_logits_match_gate(self, capture_mode, score_func):
+    def test_router_cache_returned_logits_match_gate(self, capture_mode, score_func, dtype):
         source = MockMoEBlock(num_experts=4, ffn_hidden=128, hidden_size=64)
+        source.experts.to(dtype)
         layer = AutoEPMoELayer(_make_spec(return_router_logits=True,
                                           router_logits_capture_target="router",
                                           router_logits_capture_mode=capture_mode,
@@ -1824,11 +1826,11 @@ class TestRoutingAndLayerSemantics:
                                ep_size=1,
                                ep_rank=0,
                                config=_runtime_config(enabled=True, autoep_size=1))
-        inputs = torch.randn(2, 8, 64, requires_grad=True)
+        inputs = torch.randn(2, 8, 64, dtype=dtype, requires_grad=True)
         reference_inputs = inputs.detach().clone().requires_grad_(True)
 
         _, logits = layer(inputs)
-        expected = source.gate(reference_inputs.reshape(-1, 64))
+        expected = source.gate(reference_inputs.reshape(-1, 64).float())
         if capture_mode == "post_score":
             expected = expected.softmax(dim=-1) if score_func == "softmax" else expected.sigmoid()
 
@@ -1837,6 +1839,63 @@ class TestRoutingAndLayerSemantics:
         expected_grads = torch.autograd.grad(expected.square().mean(), (reference_inputs, source.gate.weight))
         for actual_grad, expected_grad in zip(actual_grads, expected_grads):
             torch.testing.assert_close(actual_grad, expected_grad)
+
+    def _shared_expert_output(self, inputs, experts, gate):
+        hdim = inputs.size(-1)
+        source = MockMoEBlock(hidden_size=hdim)
+        source.shared_experts = experts
+        source.shared_experts_gate = gate
+        spec = _make_spec(hidden_size=hdim,
+                          has_shared_experts=True,
+                          shared_experts_name="shared_experts",
+                          shared_experts_gate_name="shared_experts_gate")
+        layer = AutoEPMoELayer(spec, source, ep_size=1, ep_rank=0, config=_runtime_config(enabled=True))
+        # Zero routed output isolates the shared branch's contribution to the input gradient.
+        return layer._finalize_output(torch.zeros_like(inputs), inputs.flatten(0, 1), inputs, hdim)
+
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+    def test_fp32_shared_experts_gate(self, dtype):
+        inputs = torch.randn(2, 4, 8, dtype=dtype, requires_grad=True)
+        experts = nn.Linear(8, 8, bias=False, dtype=dtype)
+        gate = nn.Linear(8, 1, bias=False)
+        output = self._shared_expert_output(inputs, experts, gate)
+
+        params = (inputs, experts.weight, gate.weight)
+        ref_inputs, ref_experts, ref_gate = [p.detach().clone().requires_grad_() for p in params]
+        scores = nn.functional.linear(ref_inputs.float(), ref_gate).sigmoid()
+        expected = (scores * nn.functional.linear(ref_inputs, ref_experts)).to(dtype)
+        torch.testing.assert_close(output, expected, rtol=0, atol=0)
+        grads = torch.autograd.grad(output.sum(), params)
+        expected_grads = torch.autograd.grad(expected.sum(), (ref_inputs, ref_experts, ref_gate))
+        assert grads[0].count_nonzero() > 0
+        torch.testing.assert_close(grads, expected_grads)
+
+    def test_fp16_gate_preserves_large_fp32_shared_experts(self):
+
+        class FP32Expert(nn.Module):
+
+            def forward(self, x):
+                return x.float() * 20000
+
+        inputs = torch.tensor([[[4., 2., 1.]]], dtype=torch.float16)
+        gate = nn.Linear(3, 1, bias=False, dtype=torch.float16)
+        nn.init.zeros_(gate.weight)
+        output = self._shared_expert_output(inputs, FP32Expert(), gate)
+        torch.testing.assert_close(output, torch.tensor([[[40000., 20000., 10000.]]]), rtol=0, atol=0)
+
+    def test_shared_experts_gate_with_callable_weight(self):
+
+        class CallableWeightGate(nn.Module):
+
+            def weight(self):
+                raise AssertionError("The gate manages its own weight")
+
+            def forward(self, x):
+                return torch.zeros_like(x[:, :1])
+
+        inputs = torch.randn(2, 4, 8, dtype=torch.bfloat16)
+        output = self._shared_expert_output(inputs, nn.Identity(), CallableWeightGate())
+        torch.testing.assert_close(output, inputs * 0.5)
 
     @pytest.mark.parametrize("return_logits", [False, True])
     @pytest.mark.parametrize("checkpoint_mode", [None, False, True])

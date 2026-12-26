@@ -1159,8 +1159,13 @@ class AutoEPMoELayer(nn.Module):
         if self.shared_experts is not None:
             shared_expert_output = self.shared_experts(shared_expert_input)
             if self.shared_experts_gate is not None:
-                shared_expert_gate = torch.sigmoid(self.shared_experts_gate(shared_expert_input))
-                shared_expert_output = shared_expert_gate * shared_expert_output
+                gate_input = shared_expert_input
+                gate_weight = getattr(self.shared_experts_gate, "weight", None)
+                if torch.is_tensor(gate_weight) and gate_weight.is_floating_point():
+                    gate_input = gate_input.to(gate_weight.dtype)
+                shared_expert_gate = torch.sigmoid(self.shared_experts_gate(gate_input))
+                # Multiply before casting so a lower-precision gate cannot overflow the expert output.
+                shared_expert_output = (shared_expert_gate * shared_expert_output).to(shared_expert_output.dtype)
             if shared_expert_output.shape != output.shape:
                 shared_expert_output = shared_expert_output.reshape_as(output)
             output = output + shared_expert_output
@@ -1169,7 +1174,7 @@ class AutoEPMoELayer(nn.Module):
             logits = None
             if self.router_logits_capture_target == "router":
                 # Keep logits local so checkpoint early-stop cannot leave a graph owned by the layer.
-                logits = self.router.gate(x)
+                logits = self.router.gate(x.to(self.router.gate.weight.dtype))
                 if self.router_logits_capture_mode == "post_score":
                     if self.router.score_func == "softmax":
                         logits = torch.softmax(logits.float(), dim=-1).to(logits.dtype)
