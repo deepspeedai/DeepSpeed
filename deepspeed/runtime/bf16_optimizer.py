@@ -226,8 +226,11 @@ class BF16_Optimizer(ZeROOptimizer):
             self.fp32_groups_has_gradients.append([False] * len(self.bf16_groups[i]))
 
             # Record padding required for alignment
-            if partition_id == dist.get_world_size(group=self.real_dp_process_group[i]) - 1:
-                padding = self.bf16_groups_flat[i].numel() - length_without_padding
+            left_boundary = partition_id * partition_size
+            if length_without_padding <= left_boundary:
+                padding = partition_size
+            elif length_without_padding < left_boundary + partition_size:
+                padding = left_boundary + partition_size - length_without_padding
             else:
                 padding = 0
 
