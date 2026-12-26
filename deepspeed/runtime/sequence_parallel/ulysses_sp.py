@@ -1040,6 +1040,9 @@ class TiledMLP(torch.autograd.Function):
         x_grad = torch.zeros_like(x)
 
         x_shards = list(torch.chunk(x, chunks=shards, dim=0))
+        # torch.chunk may return fewer than `shards` chunks when rows do not divide evenly;
+        # use the actual chunk count so ds_grad_is_ready is set to True on the final shard.
+        shards = len(x_shards)
 
         for i, x_shard in enumerate(x_shards):
             # Tell deepspeed not to add a new grad to its ipg bucket until the last shard is run
