@@ -58,6 +58,8 @@ def _run_sandbox():
             shutil.copy(TESTS_DIR / name, Path(root) / name)
         (Path(root) / "test_sandbox.py").write_text(SANDBOX_TESTS)
         env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(REPO_DIR), str(TESTS_DIR)]))
+        # Options meant for the outer run, such as -x or -k, would change which sandbox tests run.
+        env.pop("PYTEST_ADDOPTS", None)
         # A session of its own, so a hung run's worker processes can be killed with it.
         process = subprocess.Popen(
             [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "--color=no", "-rA", "test_sandbox.py"],
