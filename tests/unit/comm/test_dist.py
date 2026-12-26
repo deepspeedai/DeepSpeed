@@ -9,6 +9,7 @@ import torch
 import deepspeed.comm as dist
 import deepspeed
 from datetime import timedelta
+from types import SimpleNamespace
 from unittest import mock
 from deepspeed.comm.torch import TorchBackend
 from deepspeed.comm import pg_utils
@@ -421,6 +422,35 @@ class TestDistInferenceAllReduce(DistributedTest):
         assert torch.all(x == result)
 
 
+@pytest.mark.skipif(get_accelerator().device_name() != 'cpu'
+                    or not deepspeed.ops.__compatible_ops__.get('deepspeed_shm_comm', False),
+                    reason='requires the native CPU SHM extension')
+@pytest.mark.parametrize("local_size", [2, 1], ids=["local-world", "non-local-world"])
+class TestNativeCPUInferenceAllReduce(DistributedTest):
+    world_size = 2
+    backend = 'gloo'
+    init_distributed = False
+    non_daemonic_procs = True
+
+    def _launch_procs(self, num_procs, init_method):
+        # The CPU device count reports sockets, not the number of Gloo ranks.
+        torch.multiprocessing.set_start_method('forkserver', force=True)
+        self._launch_non_daemonic_procs(num_procs, init_method)
+
+    def test(self, local_size):
+        # Both ranks run on one host; LOCAL_SIZE=1 describes a non-local world to SHM.
+        os.environ['LOCAL_SIZE'] = str(local_size)
+        dist.init_distributed(dist_backend=self.backend, auto_mpi_discovery=False, timeout=timedelta(seconds=30))
+        try:
+            assert dist.get_world_size() == 2
+            assert hasattr(torch.ops.deepspeed, 'inference_all_reduce_')
+            tensor = torch.full((128, ), dist.get_rank() + 1, dtype=torch.float32)
+            dist.inference_all_reduce(tensor)
+            torch.testing.assert_close(tensor, torch.full_like(tensor, 3))
+        finally:
+            dist.destroy_process_group()
+
+
 @pytest.mark.skipif(get_accelerator().device_name() != 'cpu', reason="covers the CPU shm all-reduce")
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
 class TestDistInferenceAllReduceNaN(DistributedTest):
@@ -456,16 +486,14 @@ class TestDistInferenceAllReduceNaN(DistributedTest):
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("forced_level", [0, 1, 2])
+@pytest.mark.parametrize("shm_initialized", [True, False], ids=["local-world", "non-local-world"])
 class TestInferenceAllReduceDispatch:
 
-    def test(self, dtype, forced_level, tmp_path, monkeypatch):
-        # The shm all-reduce must only run when the host ISA level covers the dtype's
-        # kernel: fp32 needs level 1 (avx2) and bf16/fp16 level 2 (avx512bw).  The
-        # collective sinks and the world size are stubbed so the routing decision is
-        # verified on any CPU instead of whichever ISA or rank count the runner
-        # happens to expose, without launching a second process.
+    def test(self, dtype, forced_level, shm_initialized, tmp_path, monkeypatch):
+        # A registered SHM op can decline initialization for a non-local world.
+        # Even when it initializes, the host ISA must cover the dtype's kernel.
         required_level = 1 if dtype == torch.float32 else 2
-        expected_route = 'shm' if forced_level >= required_level else 'process-group'
+        expected_route = 'shm' if shm_initialized and forced_level >= required_level else 'process-group'
 
         routes = []
 
@@ -485,16 +513,40 @@ class TestInferenceAllReduceDispatch:
                                                  init_method=f'file://{tmp_path}/dispatch_store',
                                                  rank=0,
                                                  world_size=1)
+        init_calls = []
+
+        def stubbed_shm_init(size, rank):
+            init_calls.append((size, rank))
+            return shm_initialized
+
+        shm_op = SimpleNamespace(initialize=stubbed_shm_init, vector_kernel_level=lambda: forced_level)
+        torch_comm = importlib.import_module("deepspeed.comm.torch")
+        monkeypatch.setattr(torch_comm, "_shm_world_group", None, raising=False)
+        monkeypatch.setattr(torch_comm, "build_shm_op", lambda: shm_op)
         backend = TorchBackend('gloo', timedelta(seconds=300), None)
+        # A second wrapper around the active world may reuse its native mapping.
+        rewrapped = TorchBackend('gloo', timedelta(seconds=300), None) if expected_route == 'shm' else None
 
         monkeypatch.setattr(torch.distributed, 'get_world_size', stubbed_world_size)
         monkeypatch.setattr(torch.distributed, 'all_reduce', stubbed_pg_all_reduce)
         monkeypatch.setattr(torch.ops.deepspeed, 'inference_all_reduce_', stubbed_shm_reduce, raising=False)
-        monkeypatch.setattr(backend, 'shm_vector_kernel_level', forced_level, raising=False)
 
         backend.inference_all_reduce(torch.ones(1, 4, dtype=dtype), torch.distributed.ReduceOp.SUM)
 
         assert routes == [expected_route]
+        if rewrapped is not None:
+            rewrapped.inference_all_reduce(torch.ones(1, 4, dtype=dtype), torch.distributed.ReduceOp.SUM)
+            assert routes == ['shm', 'shm']
+            # Replacing the group without changing its size must not reuse that mapping.
+            replacement = object()
+            original_world = torch.distributed.group.WORLD
+            try:
+                torch.distributed.group.WORLD = replacement
+                backend.inference_all_reduce(torch.ones(1, 4, dtype=dtype), torch.distributed.ReduceOp.SUM)
+            finally:
+                torch.distributed.group.WORLD = original_world
+            assert routes == ['shm', 'shm', 'process-group']
+            assert len(init_calls) == 1
 
 
 @pytest.mark.parametrize("dist_init_required", [True, False, None])

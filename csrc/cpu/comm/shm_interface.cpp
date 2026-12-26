@@ -21,9 +21,9 @@ static bool is_initialized = 0;
 
 static bool all_ranks_local_p = false;
 
-void initialize(int size, int rank)
+bool initialize(int size, int rank)
 {
-    if (is_initialized) return;
+    if (is_initialized) return false;
 
     // Check whether all ranks is on the same physical machine.
     // If true, we will use an SHM based low latency allreduce
@@ -44,6 +44,7 @@ void initialize(int size, int rank)
     if (port_string == NULL) { port_string = ""; }
 
     if (all_ranks_local_p) { shm_initialize(size, rank, addr_string, port_string); }
+    return all_ranks_local_p;
 }
 
 void inference_all_reduce_(torch::Tensor& data, int op);
