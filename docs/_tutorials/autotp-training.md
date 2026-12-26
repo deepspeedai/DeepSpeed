@@ -11,6 +11,7 @@ This tutorial covers **Automatic Tensor Parallelism** for combining tensor paral
 - [HuggingFace tp_plan Support](#huggingface-tp_plan-support)
 - [Vocabulary-parallel LM Loss](#vocabulary-parallel-lm-loss)
 - [Custom Layer Specifications](#custom-layer-specifications)
+- [Inspecting the parallel layout](#inspecting-the-parallel-layout)
 - [Limitations](#limitations)
 
 ## Introduction
@@ -617,6 +618,23 @@ For Grouped Query Attention with different Q/K/V sizes:
     }
 }
 ```
+
+## Inspecting the parallel layout
+
+When multiple training engines share a process, query each engine directly.
+For example, to identify the first rank of your tensor-parallel group:
+
+```python
+layout = engine.get_parallel_layout()
+tp_source = layout.tp.ranks[0]
+print(layout.tp.rank, layout.tp.world_size, layout.dp.ranks)
+```
+
+With four ranks and AutoTP size 2, global rank 3 normally sees TP members
+`(2, 3)` and DP members `(1, 3)`. Its local rank is 1 in both groups.
+An external MPU can supply a different order. The snapshot preserves that
+order and holds no process-group handles. This query supports dense DP and TP
+and raises `NotImplementedError` for sequence, pipeline or expert parallelism.
 
 ## Limitations
 

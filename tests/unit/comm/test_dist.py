@@ -614,3 +614,27 @@ class TestMultiRankDeviceId(DistributedTest):
 
     def test(self):
         assert_device_binding(expect_bound=True)
+
+
+class TestEngineParallelLayout(DistributedTest):
+    world_size = 4
+
+    def test_group_rank_order(self):
+        import inspect
+        from unit.v1.autotp.test_autotp_multiple_models import ExplicitLayoutMPU, build_engine
+
+        # An external MPU can opt out of the default rank sorting in PyTorch.
+        if "sort_ranks" not in inspect.signature(torch.distributed.new_group).parameters:
+            pytest.skip("This PyTorch version cannot create unsorted groups")
+
+        rank = dist.get_rank()
+        tp = ((1, 0), (3, 2))
+        dp = ((2, 0), (3, 1))
+        groups = [torch.distributed.new_group(ranks=list(ranks), sort_ranks=False) for ranks in tp + dp]
+        mpu = ExplicitLayoutMPU(groups[rank // 2], groups[2 + rank % 2])
+        engine = build_engine(tp_size=2, mpu=mpu)
+        layout = engine.get_parallel_layout()
+        for dimension, members in ((layout.tp, tp[rank // 2]), (layout.dp, dp[rank % 2])):
+            assert dimension.ranks == members
+            assert dimension.rank == members.index(rank)
+            assert dimension.world_size == len(members)
