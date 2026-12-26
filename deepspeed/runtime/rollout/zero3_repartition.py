@@ -221,7 +221,8 @@ class Zero3Repartition:
 
     Args:
         engine: the ZeRO-3 engine, or None on a rank that never holds its state.
-        mpu: the new layout, for example a :class:`TrainerMPU` over the new data-parallel ranks, made on every rank.
+        mpu: the new layout, for example a :class:`TrainerMPU` over the new data-parallel ranks, made on every rank. The
+            ranks of its data-parallel group must be in ascending order.
         budget: bytes staged per peer and direction, see
             :class:`~deepspeed.checkpoint.affine_transfer_executor.StagingBudget`.
         limits: planning limits, see :class:`~deepspeed.checkpoint.affine_transfer.PlanBudget`.
@@ -271,11 +272,14 @@ class Zero3Repartition:
         opt = _zero3_optimizer(engine)
         from deepspeed.utils import groups
         mpus = (engine.mpu, self.mpu)
+        # groups reads the process's mpu or mesh, which can be another engine's and is not the mpu to move to.
+        sequence_sizes = [groups._get_sequence_parallel_world_size()]
+        sequence_sizes += [getattr(mpu, 'get_sequence_parallel_world_size', lambda: 1)() for mpu in mpus]
         unsupported = {
             # Every tensor- or pipeline-parallel lane has its own data-parallel group; the move has one.
             'tensor parallelism': any(bwc_tensor_model_parallel_world_size(mpu) > 1 for mpu in mpus),
             'pipeline parallelism': any(bwc_pipeline_parallel_world_size(mpu) > 1 for mpu in mpus),
-            'sequence parallelism': groups._get_sequence_parallel_world_size() > 1,
+            'sequence parallelism': max(sequence_sizes) > 1,
             'hpZ': opt.zero_hpz_partition_size > 1,
             'Muon': opt.use_muon,
             # Its selective optimizer keeps state of its own, sized by the partitions.
@@ -289,6 +293,13 @@ class Zero3Repartition:
         if any(unsupported.values()):
             raise NotImplementedError('Zero3Repartition does not support '
                                       f'{", ".join(name for name, used in unsupported.items() if used)}')
+        if new_member:
+            # The plans give the partitions to the new ranks in ascending order, the engine takes its own by its rank in
+            # the group. TrainerMPU's group is sorted; another mpu's may not be.
+            group_ranks = _global_ranks(self.new_group)
+            if group_ranks != self.new_ranks:
+                raise ValueError(f'the new data-parallel group has the global ranks {group_ranks}, but '
+                                 f'Zero3Repartition needs {self.new_ranks}, in ascending order')
         if opt.offloaded_states:
             # reload_states() would point the engine back at host copies of the old layout.
             raise RuntimeError('Zero3Repartition cannot move states that engine.offload_states() has offloaded; call '

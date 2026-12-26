@@ -20,6 +20,7 @@ Attention is eager, for deterministic backward passes.
 
 import contextlib
 import copy
+import inspect
 import os
 from unittest import mock
 
@@ -33,7 +34,7 @@ from deepspeed.checkpoint.affine_transfer_executor import StagingBudget
 from deepspeed.ops.op_builder import FusedAdamBuilder
 from deepspeed.runtime.rollout.zero3_repartition import TrainerMPU, Zero3Repartition
 from deepspeed.runtime.zero.offload_config import OffloadStateTypeEnum
-from deepspeed.utils import safe_get_full_fp32_param, safe_get_full_optimizer_state
+from deepspeed.utils import groups, safe_get_full_fp32_param, safe_get_full_optimizer_state
 from unit.common import DistributedTest
 
 transformers = pytest.importorskip("transformers")
@@ -175,6 +176,25 @@ class TwoLanes(TrainerMPU):
 
     get_tensor_model_parallel_world_size = get_model_parallel_world_size
     get_tensor_model_parallel_rank = get_model_parallel_rank
+
+
+class SequenceLanes(TrainerMPU):
+    """An mpu that reports sequence parallelism over two ranks beside its data-parallel ranks."""
+
+    def get_sequence_parallel_world_size(self):
+        return 2
+
+    def get_sequence_parallel_group(self):
+        return self._mp  # not used: an engine is only built with this mpu, or refuses it
+
+
+class ReversedGroup(TrainerMPU):
+    """An mpu whose data-parallel group has ``ranks`` in descending order, so its first rank is the highest one."""
+
+    def __init__(self, ranks):
+        super().__init__(ranks)
+        # Not through deepspeed.comm, whose new_group always sorts the ranks.
+        self._dp = torch.distributed.new_group(self.ranks[::-1], sort_ranks=False)
 
 
 def raised(fn):
@@ -631,8 +651,8 @@ class TestZero3Repartition(DistributedTest):
         assert engine.dp_world_size == 4
         step(601)
 
-    @pytest.mark.parametrize("mode",
-                             ["torch_autocast", "quantized_gradients", "quantized_weights", "zenflow", "lanes"])
+    @pytest.mark.parametrize(
+        "mode", ["torch_autocast", "quantized_gradients", "quantized_weights", "zenflow", "lanes", "sequence_lanes"])
     def test_unsupported_modes_are_refused_on_every_rank(self, mode):
         # Each keeps state or groups that the move does not carry or remake (see _check): refused before anything moves.
         config = copy.deepcopy(CONFIG)
@@ -659,12 +679,50 @@ class TestZero3Repartition(DistributedTest):
             expected = "ZenFlow"
         elif mode == "lanes":
             expected = "tensor parallelism"
+        elif mode == "sequence_lanes":
+            expected = "sequence parallelism"
         half = TrainerMPU([0, 1])
-        mpu = TwoLanes() if mode == "lanes" else TrainerMPU([0, 1, 2, 3])
+        lanes = {"lanes": TwoLanes, "sequence_lanes": lambda: SequenceLanes([0, 1, 2, 3])}
+        mpu = lanes[mode]() if mode in lanes else TrainerMPU([0, 1, 2, 3])
         model = torch.nn.Linear(8, 8)
         engine = deepspeed.initialize(model=model, model_parameters=model.parameters(), config=config, mpu=mpu)[0]
+        groups.mpu = half  # one per process: an engine built later, without these lanes, sets its own
         errors = raised(Zero3Repartition(engine, half).execute)
         assert all(expected in e for e in errors), errors
+
+    @pytest.mark.parametrize("target", ["sequence_parallel", "reversed_group"])
+    def test_a_target_mpu_the_move_cannot_follow_is_refused_on_every_rank(self, target):
+        # An mpu other than TrainerMPU can bring sequence parallelism that the engine does not have, or a group whose
+        # ranks are not in ascending order. The plans place the partitions in ascending order and the engine by its rank
+        # in the group, so with equal partitions a move to such a group would succeed and swap the ranks' weights.
+        engine_mpu, half = TrainerMPU([0, 1, 2, 3]), TrainerMPU([0, 1])
+        if target == "sequence_parallel":
+            mpu, expected = SequenceLanes([0, 1]), "sequence parallelism"
+        else:
+            if "sort_ranks" not in inspect.signature(torch.distributed.new_group).parameters:
+                pytest.skip("this torch always sorts a group's ranks")
+            mpu, expected = ReversedGroup([0, 1]), "global ranks [1, 0]"
+        model = IntegerGradients()
+        engine = deepspeed.initialize(model=model, model_parameters=model.parameters(), config=CONFIG,
+                                      mpu=engine_mpu)[0]
+
+        def train(step, ranks):
+            if dist.get_rank() in ranks:
+                x = IntegerGradients.micro_batches(step)
+                for k in range(ranks.index(dist.get_rank()), 4, len(ranks)):
+                    engine.backward(engine(x[k]))
+                    engine.step()
+            dist.barrier()
+
+        train(0, [0, 1, 2, 3])
+        before = full_state(engine)
+        errors = raised(Zero3Repartition(engine, mpu).execute)
+        assert all(expected in e for e in errors), errors
+        after = full_state(engine)
+        assert all(torch.equal(after[k], before[k]) for k in before), "the refused move changed the state"
+        assert engine.mpu is engine_mpu and engine.dp_world_size == 4
+        assert not any(raised(Zero3Repartition(engine, half).execute))
+        train(1, [0, 1])
 
     def test_only_a_settled_engine_with_every_parameter_trained_moves(self):
         # A move between a backward and its step would drop the gradient: ZeRO-3 counts a micro-step only at the next
