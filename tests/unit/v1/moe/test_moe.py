@@ -19,6 +19,7 @@ from deepspeed.moe.sharded_moe import (top1gating, top2gating, topkgating, _rout
 from deepspeed.moe.utils import split_params_into_different_moe_groups_for_optimizer, is_moe_param
 from deepspeed.runtime.fp16.fused_optimizer import FP16_Optimizer
 from deepspeed.utils.torch import required_torch_version
+from unit.util import torch_assert_close, torch_assert_equal
 
 
 def _moe_fp16_zero0_config():
@@ -649,3 +650,127 @@ class TestExpertWeightGradWithZero(DistributedTest):
         assert len(expert_weight_grad_ep1) == len(expert_weight_grad_ep2)
         for grad_from_ep1, grad_from_ep2 in zip(expert_weight_grad_ep1, expert_weight_grad_ep2):
             assert torch.allclose(grad_from_ep1, grad_from_ep2, atol=0, rtol=1e-4)
+
+
+# Distinct per-rank tokens so each expert's gradient is observably different under EP.
+_ZERO1_MOE_GATE = [[1.0, 0.0], [0.0, 1.0]]
+_ZERO1_MOE_EXPERT_W = [[[0.5, -0.25], [0.25, 0.75]], [[-0.5, 0.25], [0.75, 0.5]]]
+_ZERO1_MOE_X = [[[1.0, 0.0], [0.0, 1.0], [0.5, -0.5], [-0.25, 0.75]],
+                [[0.75, 0.25], [-0.5, 0.5], [0.0, -1.0], [0.25, 1.0]]]
+_ZERO1_MOE_T = [[[0.25, -0.5], [0.5, 0.25], [-0.25, 0.5], [0.75, -0.25]],
+                [[-0.5, 0.25], [0.25, 0.75], [0.5, -0.5], [-0.25, 0.25]]]
+# Tiny model; the default 5e8-element IPG buffer would allocate ~2 GB per rank.
+_ZERO1_MOE_REDUCE_BUCKET_SIZE = 16
+
+
+class _TinyExpertMoE(torch.nn.Module):
+
+    def __init__(self):
+        super().__init__()
+        self.moe = MoE(hidden_size=2,
+                       expert=torch.nn.Linear(2, 2, bias=False),
+                       num_experts=2,
+                       ep_size=2,
+                       k=1,
+                       capacity_factor=2.0,
+                       min_capacity=0,
+                       drop_tokens=False,
+                       use_rts=False)
+
+    def forward(self, x, t):
+        y, _, _ = self.moe(x)
+        return ((y - t)**2).mean()
+
+
+def _zero1_moe_ds_config(contiguous, mixed_precision=None):
+    config = {
+        "train_micro_batch_size_per_gpu": 4,
+        "gradient_accumulation_steps": 1,
+        "train_batch_size": 8,
+        "zero_optimization": {
+            "stage": 1,
+            "contiguous_gradients": contiguous,
+            "reduce_bucket_size": _ZERO1_MOE_REDUCE_BUCKET_SIZE
+        },
+        "zero_allow_untested_optimizer": True,
+        "steps_per_print": 10**9
+    }
+    if mixed_precision == "fp16":
+        config["fp16"] = {"enabled": True, "loss_scale": 1.0}
+        config["data_types"] = {"grad_accum_dtype": "fp32"}
+    return config
+
+
+class TestZero1NoncontiguousMoEExpertReduce(DistributedTest):
+    world_size = 2
+    requires_cuda_env = False
+
+    def _run_contig_vs_noncontig(self, mixed_precision):
+        if not required_torch_version(min_version=1.8):
+            pytest.skip("DeepSpeed MoE tests need torch 1.8 or higher to run correctly")
+
+        rank = dist.get_rank()
+        model_noncontig = _TinyExpertMoE()
+        model_contig = _TinyExpertMoE()
+        with torch.no_grad():
+            for model in (model_noncontig, model_contig):
+                model.moe.deepspeed_moe.gate.wg.weight.copy_(torch.tensor(_ZERO1_MOE_GATE))
+                model.moe.deepspeed_moe.experts.deepspeed_experts[0].weight.copy_(
+                    torch.tensor(_ZERO1_MOE_EXPERT_W[rank]))
+
+        def _engine(model, contiguous):
+            param_groups = split_params_into_different_moe_groups_for_optimizer({
+                "params": list(model.parameters()),
+                "name": "dense"
+            })
+            engine, _, _, _ = deepspeed.initialize(model=model,
+                                                   optimizer=torch.optim.SGD(param_groups, lr=1.0),
+                                                   config=_zero1_moe_ds_config(contiguous, mixed_precision))
+            return engine
+
+        engine_noncontig = _engine(model_noncontig, False)
+        engine_contig = _engine(model_contig, True)
+
+        if mixed_precision is not None:
+            # fp16 + grad_accum_dtype=fp32 takes _buffered_reduce_fallback_preserving_fp32.
+            assert engine_noncontig.optimizer.dtype != torch.float32
+            assert engine_noncontig.optimizer.gradient_accumulation_dtype == torch.float32
+
+        def _expert(engine):
+            return engine.module.moe.deepspeed_moe.experts.deepspeed_experts[0].weight
+
+        def _gate(engine):
+            return engine.module.moe.deepspeed_moe.gate.wg.weight
+
+        before_expert_noncontig = _expert(engine_noncontig).detach().clone()
+        before_expert_contig = _expert(engine_contig).detach().clone()
+        before_gate_noncontig = _gate(engine_noncontig).detach().clone()
+        before_gate_contig = _gate(engine_contig).detach().clone()
+
+        input_dtype = torch.float16 if mixed_precision == "fp16" else torch.float32
+        x = torch.tensor(_ZERO1_MOE_X[rank], dtype=input_dtype, device=engine_noncontig.device)
+        t = torch.tensor(_ZERO1_MOE_T[rank], dtype=input_dtype, device=engine_noncontig.device)
+        engine_noncontig.backward(engine_noncontig(x, t))
+        engine_contig.backward(engine_contig(x, t))
+        engine_noncontig.step()
+        engine_contig.step()
+
+        expert_noncontig = (before_expert_noncontig - _expert(engine_noncontig).detach()).cpu()
+        expert_contig = (before_expert_contig - _expert(engine_contig).detach()).cpu()
+        gate_noncontig = (before_gate_noncontig - _gate(engine_noncontig).detach()).cpu()
+        gate_contig = (before_gate_contig - _gate(engine_contig).detach()).cpu()
+        # Same inputs, same init: the non-contiguous fallback must apply the same expert
+        # and gate updates as average_tensor (contiguous_gradients=true).
+        if mixed_precision is None:
+            torch_assert_equal(expert_noncontig, expert_contig)
+            torch_assert_equal(gate_noncontig, gate_contig)
+        else:
+            torch_assert_close(expert_noncontig, expert_contig)
+            torch_assert_close(gate_noncontig, gate_contig)
+
+    def test_noncontiguous_matches_contiguous_expert_update(self):
+        self._run_contig_vs_noncontig(None)
+
+    @pytest.mark.skipif(not get_accelerator().is_fp16_supported(), reason="fp16 is not supported on this accelerator")
+    def test_noncontiguous_matches_contiguous_fp16_accum_fp32(self):
+        self._run_contig_vs_noncontig("fp16")
