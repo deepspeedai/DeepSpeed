@@ -35,6 +35,7 @@ PARAM_SHAPES = 'param_shapes'
 BUFFER_NAMES = 'buffer_names'
 FROZEN_PARAM_SHAPES = 'frozen_param_shapes'
 FROZEN_PARAM_FRAGMENTS = 'frozen_param_fragments'
+ZERO3_EMPTY_PARAM_METADATA = '_deepspeed_zero3_empty_params'
 
 #########################################
 # Checkpoint naming constants

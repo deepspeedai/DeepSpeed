@@ -1022,13 +1022,13 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
                 self.sub_group_process_groups.append(sub_group_process_group)
                 self.sub_group_partition_counts.append(sub_group_partition_count)
 
-                if self.zenflow:
-                    for param in sub_group:
-                        param.group_id = param_group_idx
-
                 # record sub group -> group mapping
                 self.sub_group_to_group_id[sub_group_idx] = fp16_param_groups[param_group_idx].get(
                     "_ds_source_param_group_id", param_group_idx)
+
+                if self.zenflow:
+                    for param in sub_group:
+                        param.group_id = self.sub_group_to_group_id[sub_group_idx]
 
                 # record total elements of parameter partitions in sub group
                 self.fp16_partitioned_groups_flat_numel.append(sum(p.partition_numel() for p in sub_group))
@@ -4576,8 +4576,7 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
                 cpu_buffer = self.lp_param_buffer.to(device, non_blocking=non_blocking)
 
             self.lp_param_buffer.data = cpu_buffer
-            for tensor, offset, tensor_numel in get_mapping_to_flat_buffer(
-                [p.ds_tensor for p in self.module.parameters()]):
+            for tensor, offset, tensor_numel in get_mapping_to_flat_buffer(self._get_parameter_partitions()):
                 tensor.data = cpu_buffer.narrow(0, offset, tensor_numel)
 
             self.fp16_partitioned_groups_flat.clear()

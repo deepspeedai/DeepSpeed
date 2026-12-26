@@ -213,3 +213,99 @@ def test_split_affinity(cores, perc, expected_zf, expected_pt):
     if zf != pt:
         assert sorted(zf + pt) == sorted(cores)
         assert not (set(zf) & set(pt))
+
+
+@pytest.mark.parametrize("filter_empty", [False, True, "empty_first", "empty_last", "frozen_first", "dense_only"])
+@pytest.mark.parametrize("use_zero_init", [False, True])
+class TestZenFlowStage3EmptyParameter(DistributedTest):
+    world_size = 1
+
+    def test_selective_update_with_empty_parameter(self, filter_empty, use_zero_init):
+        if get_accelerator().device_name() != "cuda":
+            pytest.skip("ZenFlow stage 3 requires CUDA")
+
+        class Model(torch.nn.Module):
+
+            def __init__(self):
+                super().__init__()
+                self.dense = torch.nn.Linear(4 if use_zero_init else 8, 4, bias=False)
+                self.empty = torch.nn.Linear(4, 0, bias=False)
+                if filter_empty == "frozen_first":
+                    self.frozen = torch.nn.Parameter(torch.ones(4), requires_grad=False)
+
+            def forward(self, x):
+                hidden = self.dense(x)
+                return hidden.square().sum() + self.empty(hidden).sum()
+
+        config = {
+            "train_micro_batch_size_per_gpu": 1,
+            "zero_allow_untested_optimizer": True,
+            "zero_optimization": {
+                "stage": 3,
+                "reduce_bucket_size": 256,
+                "stage3_prefetch_bucket_size": 256,
+                "overlap_comm": isinstance(filter_empty, str),
+                "zenflow": {
+                    "offload": isinstance(filter_empty, str),
+                    "select_strategy": "step",
+                    "select_interval": 1,
+                    "update_interval": 1,
+                    "full_warm_up_rounds": 0,
+                    "topk_ratio": 0.5,
+                },
+            },
+        }
+        if use_zero_init:
+            with deepspeed.zero.Init(config_dict_or_path=config):
+                model = Model()
+            with deepspeed.zero.GatheredParameters(model.dense.weight, modifier_rank=0):
+                # A square symmetric matrix also works with pre-partitioned initialization.
+                model.dense.weight.data.copy_(torch.eye(4, device=model.dense.weight.device))
+                initial_weight = model.dense.weight.detach().cpu().clone()
+        else:
+            model = Model()
+            initial_weight = model.dense.weight.detach().clone()
+        if isinstance(filter_empty, str):
+            dense_group = {"params": [model.dense.weight], "lr": 0.0}
+            empty_group = {"params": [model.empty.weight], "lr": 0.0}
+            if filter_empty == "empty_first":
+                params = [empty_group, dense_group]
+            elif filter_empty == "empty_last":
+                params = [dense_group, empty_group]
+            elif filter_empty == "frozen_first":
+                params = [{"params": [model.frozen], "lr": 0.0}, dense_group, empty_group]
+            else:
+                params = [dense_group]
+        elif filter_empty:
+            params = [p for p in model.parameters() if getattr(p, "ds_numel", p.numel()) > 0]
+        else:
+            params = model.parameters()
+        optimizer = torch.optim.Adam(params, lr=1e-3)
+        engine, _, _, _ = deepspeed.initialize(model=model, optimizer=optimizer, config=config)
+        try:
+            assert model.empty.weight.shape == (0, 4)
+            assert not hasattr(model.empty.weight, "ds_id")
+            assert engine.optimizer.num_total_param == 1
+            assert [p for group in engine.optimizer.selective_optimizer.param_groups
+                    for p in group["params"]] == [model.dense.weight]
+            x = torch.ones(1, initial_weight.shape[1], device=engine.device, dtype=model.empty.weight.dtype)
+            first_loss = engine(x)
+            torch.testing.assert_close(first_loss.detach().cpu(), initial_weight.sum(dim=1).square().sum())
+            engine.backward(first_loss)
+            assert model.empty.weight.shape == (0, 4)
+            assert model.dense.weight.ds_shape == initial_weight.t().shape
+            assert model.dense.weight.selected_grad.numel() > 0
+            before = model.dense.weight.ds_tensor.detach().clone()
+            # Exercise the actual selective update independently of the CPUAdam native extension.
+            if isinstance(filter_empty, str):
+                dense_group_id = 1 if filter_empty in ("empty_first", "frozen_first") else 0
+                engine.optimizer.optimizer.param_groups[dense_group_id]["lr"] = 0.125
+                engine.optimizer._sync_selective_optimizer_lr()
+            engine.optimizer.selective_optimizer_step()
+            assert not torch.equal(model.dense.weight.ds_tensor, before)
+            if isinstance(filter_empty, str):
+                torch.testing.assert_close((model.dense.weight.ds_tensor - before).abs().max(),
+                                           before.new_tensor(0.125))
+            assert model.empty.weight not in engine.optimizer.selective_optimizer.state
+        finally:
+            engine.destroy()

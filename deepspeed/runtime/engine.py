@@ -11,6 +11,7 @@ import torch
 import hashlib
 import logging
 from collections import defaultdict, OrderedDict, deque
+from copy import copy
 from shutil import copyfile
 import gc
 
@@ -87,6 +88,7 @@ from deepspeed.checkpoint.constants import (
     EXPERT_PARAMETER_PATTERNS,
     FOLDING_METADATA_KEY,
     FROZEN_PARAM_FRAGMENTS,
+    ZERO3_EMPTY_PARAM_METADATA,
     OPTIMIZER_STATE_DICT,
     UNIVERSAL_CHECKPOINT_INFO,
     UNIVERSAL_CHECKPOINT_VERSION_KEY,
@@ -5003,7 +5005,13 @@ class DeepSpeedEngine(Module):
                     # AutoEP already loaded this rank's expert files above. The
                     # shared checkpoint's frozen fragments belong to EP rank 0.
                     continue
-                self._restore_frozen_param_fragment(param, saved_frozen_params[name].data)
+                saved = saved_frozen_params[name].data
+                if (self.zero_optimization_partition_weights() and not hasattr(param, 'ds_id') and param.numel() == 0
+                        and saved.numel() == 0):
+                    # A custom loader may adapt the shape of an empty tensor.
+                    # The fragment has no values to overwrite after module load.
+                    saved = saved.reshape(param.shape)
+                self._restore_frozen_param_fragment(param, saved)
 
     def _get_zero_ckpt_prefix(self, dp_rank, bf16_mode):
         return f'{"bf16_" if bf16_mode else ""}zero_pp_rank_{dp_rank}'
@@ -5433,7 +5441,9 @@ class DeepSpeedEngine(Module):
                         if isinstance(module, _AutoEPMoELayer):
                             z3_params_to_fetch.extend(module.experts.parameters())
         if not self.load_universal_checkpoint():
-            self.load_module_state_dict(checkpoint=checkpoint,
+            checkpoint_for_module = self._restore_native_zero3_empty_parameter_shapes(
+                checkpoint, allow_legacy_fallback=custom_load_fn is None)
+            self.load_module_state_dict(checkpoint=checkpoint_for_module,
                                         strict=load_module_strict,
                                         custom_load_fn=custom_load_fn,
                                         fetch_z3_params=fetch_z3_params,
@@ -6222,6 +6232,7 @@ class DeepSpeedEngine(Module):
         self._curr_ckpt_path = None
 
         state = self._common_checkpoint_state(module, zero_optimizer_state, save_frozen_param)
+        self._save_native_zero3_empty_parameter_shapes(state)
         autotp_uc_info = getattr(self.module, UNIVERSAL_CHECKPOINT_INFO, None)
         if autotp_uc_info is None and zero_optimizer_state:
             autotp_uc_info = _default_universal_checkpoint_info(state[CHECKPOINT_PARALLEL_DIMS])
@@ -6235,6 +6246,119 @@ class DeepSpeedEngine(Module):
 
         if self.save_non_zero_checkpoint:
             self.checkpoint_engine.save(state_dict=state, path=save_path)
+
+    def _save_native_zero3_empty_parameter_shapes(self, checkpoint):
+        # Keep the existing native ZeRO-3 wire representation of an empty
+        # parameter: a flat placeholder, with its logical shape in metadata.
+        # Unlike frozen parameters, trainable empty parameters remain present
+        # even when exclude_frozen_parameters is set.
+        if not self.zero_optimization_partition_weights() or checkpoint['module'] is None:
+            return
+        module = checkpoint['module']
+        saved_params = set()
+        shapes = OrderedDict()
+        for name, param in self.module.named_parameters(remove_duplicate=False):
+            if not hasattr(param, 'ds_id') and param.numel() == 0 and name in module:
+                module[name] = module[name].reshape(-1)
+                shapes[name] = param.shape
+                saved_params.add(param)
+
+        # Store internal shapes in the module's existing state_dict metadata,
+        # not the top-level client_state namespace. Track optimizer-excluded
+        # trainable empties separately for fp32 checkpoint conversion.
+        if not hasattr(module, "_metadata"):
+            module = OrderedDict(module)
+            checkpoint['module'] = module
+        metadata = copy(getattr(module, "_metadata", {}))
+        root_metadata = copy(metadata.get("", {}))
+        trainable = []
+        # With exclude_frozen_parameters a canonical name can be omitted
+        # while another registered name of the same parameter remains.
+        for name, param in self.module.named_parameters():
+            if param not in saved_params:
+                continue
+            shapes[name] = param.shape
+            if param.requires_grad:
+                trainable.append(name)
+            if checkpoint['frozen_param_shapes'] is not None:
+                checkpoint['frozen_param_shapes'][name] = param.shape
+                checkpoint['frozen_param_fragments'][name] = param.detach().cpu().reshape(-1)
+        root_metadata[ZERO3_EMPTY_PARAM_METADATA] = {"shapes": shapes, "trainable": trainable}
+        metadata[""] = root_metadata
+        module._metadata = metadata
+
+    def _restore_native_zero3_empty_parameter_shapes(self, checkpoint, allow_legacy_fallback):
+        # Restore the saved source shape. PyTorch or the caller's custom load
+        # function decides how that source shape maps to the destination.
+        # The native loader only selects model-state files named for the
+        # destination ZeRO stage. Older checkpoints may store an unparsed config.
+        if not self.zero_optimization_partition_weights():
+            return checkpoint
+        module = copy(checkpoint['module'])
+        metadata = copy(getattr(module, "_metadata", {}))
+        root_metadata = copy(metadata.get("", {}))
+        empty_metadata = root_metadata.pop(ZERO3_EMPTY_PARAM_METADATA, None)
+        if empty_metadata is not None:
+            metadata[""] = root_metadata
+            module._metadata = metadata
+            shapes = empty_metadata["shapes"]
+        else:
+            shapes = checkpoint.get('frozen_param_shapes')
+        aliases = checkpoint.get('shared_params') or {}
+        # Actual buffers are stored as values, not partition placeholders.
+        # Optimizer-owned and frozen nonempty source parameters also must keep
+        # their wire representation, even if a destination ties them to an
+        # empty parameter. Classify source names before destination identity.
+        source_other_names = set(checkpoint.get('buffer_names') or ())
+        source_other_names.update(name for group in checkpoint.get('param_shapes') or []
+                                  for name, shape in group.items() if shape.numel() != 0)
+        source_other_names.update(name for name, shape in (shapes or {}).items() if shape.numel() != 0)
+
+        def source_has_other_kind(name):
+            return name in source_other_names or aliases.get(name, name) in source_other_names
+
+        # Legacy ZenFlow could save the transposed physical shape of a
+        # partitioned empty parameter. Only the default native loader may
+        # retain the historical compatibility with that reversed logical shape.
+        saved_config = checkpoint.get('ds_config')
+        saved_zero = saved_config.get('zero_optimization') if isinstance(saved_config, dict) else None
+        # Historical writers could have saved just a config filename. Do not
+        # reopen it; in that case the original source option is unavailable.
+        source_may_use_zenflow = (not isinstance(saved_config, dict)
+                                  or (isinstance(saved_zero, dict) and saved_zero.get('zenflow') not in (None, False)))
+        legacy_zenflow = empty_metadata is None and allow_legacy_fallback and self.zenflow and source_may_use_zenflow
+        legacy_targets = dict(self.module.named_parameters(remove_duplicate=False)) if legacy_zenflow else {}
+
+        # Use saved names rather than destination names when possible: a custom
+        # load function can rename parameters or adapt their shapes.
+        if shapes is not None:
+            for name, saved in module.items():
+                if source_has_other_kind(name):
+                    continue
+                canonical = aliases.get(name, name)
+                shape = shapes.get(name, shapes.get(canonical))
+                if shape is not None and shape.numel() == 0 and torch.is_tensor(saved) and tuple(saved.shape) == (0, ):
+                    target = legacy_targets.get(name)
+                    if (target is not None and not hasattr(target, "ds_id") and target.numel() == 0 and len(shape) == 2
+                            and tuple(target.shape) == tuple(reversed(shape))):
+                        shape = target.shape
+                    module[name] = saved.reshape(shape)
+
+        if empty_metadata is None and allow_legacy_fallback:
+            # Old native checkpoints loaded flat placeholders into partitioned
+            # parameters. When no source shape or other source kind is known,
+            # preserve that behavior for the default loader using the logical
+            # destination shape. Custom loaders still see the saved shape.
+            for name, param in self.module.named_parameters(remove_duplicate=False):
+                if hasattr(param, "ds_id") or param.numel() != 0 or source_has_other_kind(name):
+                    continue
+                canonical = aliases.get(name, name)
+                if shapes is not None and (name in shapes or canonical in shapes):
+                    continue
+                saved = module.get(name)
+                if torch.is_tensor(saved) and tuple(saved.shape) == (0, ):
+                    module[name] = saved.reshape(param.shape)
+        return {**checkpoint, 'module': module}
 
     def _get_buffer_names(self):
         buffer_names = []
@@ -6358,14 +6482,14 @@ class DeepSpeedEngine(Module):
         def get_layer_state_dict(module, prefix=""):
             # handle params
             for name, param in module.named_parameters(recurse=False):
-                if param is None or (is_zero3_model and not hasattr(param, "ds_id")):
+                if param is None or (is_zero3_model and not hasattr(param, "ds_id") and param.numel() != 0):
                     continue
                 key = prefix + name
 
                 # When weights are manged by stage 3, we can't rely on param.data_ptr() as it will be reused
                 # as weights get gathered and reduced, but param.ds_id is unique across all zero weights
                 # (and shared params will have the same param.ds_id)
-                param_id = param.ds_id if is_zero3_model else param.data_ptr()
+                param_id = (param.ds_id if hasattr(param, "ds_id") else param) if is_zero3_model else param.data_ptr()
 
                 if param_id in shared_index:
                     # shared weights
@@ -6379,6 +6503,14 @@ class DeepSpeedEngine(Module):
 
         if dist.get_rank() == 0:
             get_layer_state_dict(self.module, prefix="")
+        # Every native ZeRO-3 rank may restore its own model-state file.
+        # Empty parameters are not partitioned and have the same registration
+        # identity on each rank; retain their aliases in every file.
+        if is_zero3_model:
+            canonical_names = {param: name for name, param in self.module.named_parameters()}
+            for name, param in self.module.named_parameters(remove_duplicate=False):
+                if not hasattr(param, "ds_id") and param.numel() == 0 and name != canonical_names[param]:
+                    shared_params_by_full_name[name] = canonical_names[param]
 
         return shared_params_by_full_name
 
@@ -6520,12 +6652,13 @@ class DeepSpeedEngine(Module):
                             # can't rely on param.data_ptr() as it will be reused as weights gets
                             # gathered and reduced, but param.ds_id is unique across all zero weights
                             # (and shared params will have the same param.ds_id)
-                            if param.ds_id in shared_params:
+                            param_id = param.ds_id if hasattr(param, "ds_id") else param
+                            if param_id in shared_params:
                                 # shared weights
-                                state_dict[key] = state_dict[shared_params[param.ds_id]]
+                                state_dict[key] = state_dict[shared_params[param_id]]
                             else:
                                 state_dict[key] = param.detach().cpu()
-                                shared_params[param.ds_id] = key
+                                shared_params[param_id] = key
 
                         # now buffers - not sure if need to take care of potentially shared weights here
                         for name, buf in module.named_buffers(recurse=False):
@@ -6542,6 +6675,13 @@ class DeepSpeedEngine(Module):
 
         see_memory_usage("before get_layer_state_dict", force=False)
         get_layer_state_dict(self.module, prefix="")
+        if dist.get_rank() == 0:
+            # The recursive traversal deduplicates tied parameters and shared
+            # child modules; retain every registered name of an empty tensor.
+            for name, param in self.module.named_parameters(remove_duplicate=False):
+                if (not hasattr(param, "ds_id") and param.numel() == 0
+                        and (param.requires_grad or not exclude_frozen_parameters) and name not in state_dict):
+                    state_dict[name] = state_dict[shared_params[param]]
         see_memory_usage("after get_layer_state_dict", force=False)
 
         if self._optimizer_has_ckpt_event_epilogue():
