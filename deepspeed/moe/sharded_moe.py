@@ -259,8 +259,14 @@ def top1gating(logits: Tensor,
         capacity = min(new_capacity, torch.tensor(mask1.size(0)).to(new_capacity.device))
 
     # Compute l_aux
-    me = torch.mean(gates, dim=0)
-    ce = torch.mean(mask1.float(), dim=0)
+    if used_token is not None:
+        used_token_float = used_token.to(dtype=gates.dtype)
+        num_used_tokens = used_token_float.sum().clamp_min(1.0)
+        me = (gates * used_token_float.unsqueeze(1)).sum(dim=0) / num_used_tokens
+        ce = mask1.float().sum(dim=0) / num_used_tokens
+    else:
+        me = torch.mean(gates, dim=0)
+        ce = torch.mean(mask1.float(), dim=0)
     l_aux = torch.sum(me * ce) * num_experts
 
     # Random Token Selection
