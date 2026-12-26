@@ -138,6 +138,18 @@ class IPGBucketZ3:
     params: List[torch.Tensor] = field(default_factory=list)
     elements: int = 0
     process_group: Optional[object] = None
+    # Streams that wrote gradients into the current bucket fill, oversized gradients included (their
+    # gradients are read directly by the reduction). Gradient hooks can run on more than one autograd
+    # stream (#8061), so the reduction has to wait for every producer, not just for the last hook's
+    # current stream.
+    copy_streams: Set[object] = field(default_factory=set)
+    # A pending read of the buffer that must finish before the next fill overwrites it: recorded on the
+    # reduce stream once it has consumed the buffer (#9133), on the allocating stream when the buffer
+    # is created or reloaded, or on the reduce stream as a fence for copies left in flight by a fill
+    # that was cleared without being reduced. ZeRO-3 has a single IPG buffer per communication dtype,
+    # so one event is enough; ZeRO-1/2's IPGBucket.reuse_events is a dict keyed by bucket index
+    # because those buckets are reused by index.
+    reuse_event: Optional[object] = None
 
     def clear(self):
         self.buffer = None
@@ -145,12 +157,16 @@ class IPGBucketZ3:
         self.params.clear()
         self.elements = 0
         self.process_group = None
+        self.copy_streams.clear()
+        self.reuse_event = None
 
     def clear_params(self):
         """Clear params and elements but keep buffer for reuse."""
         self.params.clear()
         self.elements = 0
         self.process_group = None
+        self.copy_streams.clear()
+        self.reuse_event = None
 
 
 INITIAL_MICRO_STEP_ID = -1
@@ -854,6 +870,7 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
                 if bucket_params and all(self._is_kept_in_fp32(p) for p in bucket_params):
                     bucket_numel = min(self.reduce_bucket_size, sum(p.ds_numel for p in bucket_params))
                 bucket.buffer = torch.empty(bucket_numel, dtype=dtype, device=get_accelerator().current_device_name())
+                self._record_ipg_buffer_allocation(bucket)
 
         self.grad_partitions_flat_buffer = None
         self.__param_id_to_grad_partition: Dict[int, Tensor] = {}
@@ -1868,29 +1885,82 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
     @instrument_w_nvtx
     @torch.no_grad()
     def __add_grad_to_ipg_bucket(self, param: Parameter) -> None:
-        if not get_accelerator().resolves_data_dependency():
-            self.reduce_and_partition_stream.wait_stream(get_accelerator().current_stream())
-
-        bucket = self.ipg_buckets[self.get_param_comm_dtype(param)]
+        accelerator = get_accelerator()
+        # The copy usually stays on the stream that produced the gradient: autograd already ordered it
+        # against the gradient's writers, and the source storage is released on that same stream.
+        # Batching the wait alone would leave the per-gradient ``with stream()`` context switch
+        # (~19 us, the largest per-gradient cost); moving the copy off the reduce stream removes it.
+        # The record_stream hint is kept and records the stream the copy runs on.
+        # The other half of the ordering is in __reduce_and_partition_ipg_grads.
+        producer_stream = accelerator.current_stream()
+        comm_dtype = self.get_param_comm_dtype(param)
+        bucket = self.ipg_buckets[comm_dtype]
+        copied_on_reduce_stream = False
         if self.contiguous_gradients and bucket.elements + param.grad.numel() <= self._ipg_bucket_capacity(bucket):
-            # move the gradient to a contiguous buffer
-            with get_accelerator().stream(self.reduce_and_partition_stream):
-                # move the parameter's gradient to the contiguous flat buffer
-                if self.zenflow and len(param.ds_shape) != 1:
-                    transposed_shape = param.grad.t().shape
-                    new_grad_tensor = bucket.buffer.narrow(0, bucket.elements,
-                                                           param.grad.numel()).view(transposed_shape)
-                    new_grad_tensor.copy_(param.grad.t().contiguous(), non_blocking=True)
-                else:
-                    new_grad_tensor = bucket.buffer.narrow(0, bucket.elements, param.grad.numel()).view_as(param.grad)
-                    new_grad_tensor.copy_(param.grad, non_blocking=True)
-                if not get_accelerator().is_synchronized_device():
-                    param.grad.record_stream(get_accelerator().current_stream())
-                param.grad.data = new_grad_tensor
+            # Write after read: readers of the buffer from an earlier fill (the reduction, Reflow's
+            # copy, or the allocation of the buffer) must finish before this copy overwrites it. While
+            # a read is pending, issue the copy on the reduce stream (as before): the reduce stream is
+            # already ordered after its own reduction, and the wait stays off the producing -- compute
+            # -- stream, which would otherwise stall the rest of the backward there.
+            pending_reads = () if accelerator.resolves_data_dependency() else self._ipg_pending_read_events(comm_dtype)
+            copy_stream = producer_stream
+            if pending_reads:
+                copy_stream = self.reduce_and_partition_stream
+                copy_stream.wait_stream(producer_stream)
+                for event in pending_reads:
+                    copy_stream.wait_event(event)
+            if copy_stream is producer_stream:
+                self._copy_grad_into_ipg_bucket(param, bucket, producer_stream)
+            else:
+                with accelerator.stream(copy_stream):
+                    self._copy_grad_into_ipg_bucket(param, bucket, copy_stream)
+                copied_on_reduce_stream = True
 
+        # Oversized gradients skip the copy but are still read by the reduction on the reduce stream,
+        # so the producer is tracked outside the copy branch. Copies issued on the reduce stream are
+        # already ordered with the reduction there and need no wait.
+        if not copied_on_reduce_stream:
+            bucket.copy_streams.add(producer_stream)
         bucket.params.append(param)
         bucket.process_group = self._get_param_partition_group(param)
         bucket.elements += param.grad.numel()
+
+    def _copy_grad_into_ipg_bucket(self, param: Parameter, bucket: IPGBucketZ3, stream) -> None:
+        # move the parameter's gradient to the contiguous flat buffer
+        if self.zenflow and len(param.ds_shape) != 1:
+            transposed_shape = param.grad.t().shape
+            new_grad_tensor = bucket.buffer.narrow(0, bucket.elements, param.grad.numel()).view(transposed_shape)
+            new_grad_tensor.copy_(param.grad.t().contiguous(), non_blocking=True)
+        else:
+            new_grad_tensor = bucket.buffer.narrow(0, bucket.elements, param.grad.numel()).view_as(param.grad)
+            new_grad_tensor.copy_(param.grad, non_blocking=True)
+        # Kept for the source storage lifetime under multiple autograd streams (#8061); on a single
+        # stream this simply records the copy stream.
+        if not get_accelerator().is_synchronized_device():
+            param.grad.record_stream(stream)
+        param.grad.data = new_grad_tensor
+
+    def _ipg_pending_read_events(self, comm_dtype):
+        """Readers of the IPG buffer that have not finished yet and must precede the next write."""
+        bucket = self.ipg_buckets[comm_dtype]
+        event = bucket.reuse_event
+        if event is None:
+            return ()
+        if event.query():
+            bucket.reuse_event = None
+            return ()
+        return (event, )
+
+    def _record_ipg_buffer_allocation(self, bucket: IPGBucketZ3) -> None:
+        # The allocator may hand out a block that still has work queued on the allocating stream, so
+        # order the first writes after the allocation. The event stays until the first fill sees it
+        # done (or a reduction replaces it).
+        accelerator = get_accelerator()
+        if accelerator.resolves_data_dependency():
+            return
+        allocated = accelerator.Event()
+        allocated.record(accelerator.current_stream())
+        bucket.reuse_event = allocated
 
     # Subclasses can guard writes here. The standard writer keeps its original NVTX range.
     _add_grad_to_ipg_bucket = __add_grad_to_ipg_bucket
@@ -1903,6 +1973,14 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
 
         if not params_in_bucket:
             return
+
+        if not get_accelerator().resolves_data_dependency():
+            # Read after write: the copies into this bucket were issued on the streams that produced
+            # the gradients, and all of them are enqueued by now, so one wait per producer stream
+            # covers the whole fill, including hooks that ran on several autograd streams (#8061).
+            for producer_stream in bucket.copy_streams:
+                self.reduce_and_partition_stream.wait_stream(producer_stream)
+        bucket.copy_streams.clear()
 
         self._assert_same_partition_group(params_in_bucket)
 
@@ -1945,9 +2023,17 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
 
             self.partition_grads(params_in_bucket, grad_partitions)
 
+            reduce_elements = bucket.elements
             params_in_bucket.clear()
             bucket.elements = 0
             bucket.process_group = None
+
+            # Write after read: the next fill must not overwrite the buffer before this reduction has
+            # read it. Empty and oversized reductions do not read the buffer, so they are exempt.
+            if (self.contiguous_gradients and 0 < reduce_elements <= self._ipg_bucket_capacity(bucket)
+                    and not get_accelerator().resolves_data_dependency()):
+                bucket.reuse_event = get_accelerator().Event()
+                bucket.reuse_event.record(self.reduce_and_partition_stream)
 
             if not get_accelerator().handles_memory_backpressure():
                 event = get_accelerator().Event()
@@ -2884,6 +2970,31 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
     def reset_cpu_buffers(self):
         self.norm_for_param_grads = {}
 
+    def _clear_stale_ipg_buckets(self):
+        """Clear stale IPG bucket params, keeping the buffer ordered against the next fill.
+
+        A fill left in a bucket (reentrant checkpointing, a backward that raised) can still have copies
+        in flight on its producing streams, or a reduction that has not finished reading the buffer.
+        Clearing the bucket forgets those readers, so order the next fill after them: wait for both on
+        the reduce stream and leave the recorded event for the next fill to wait on.
+        """
+        accelerator = get_accelerator()
+        for bucket in self.ipg_buckets.values():
+            stale_streams = tuple(bucket.copy_streams)
+            pending_read = bucket.reuse_event
+            if pending_read is not None and pending_read.query():
+                pending_read = None
+            bucket.clear_params()
+            if accelerator.resolves_data_dependency() or (not stale_streams and pending_read is None):
+                continue
+            for stream in stale_streams:
+                self.reduce_and_partition_stream.wait_stream(stream)
+            if pending_read is not None:
+                self.reduce_and_partition_stream.wait_event(pending_read)
+            fence = accelerator.Event()
+            fence.record(self.reduce_and_partition_stream)
+            bucket.reuse_event = fence
+
     def _pre_step(self):
         # Normally done at the end of the boundary backward already; unmanaged mode has no boundary backward.
         self._fill_missing_grad_partitions()
@@ -2912,8 +3023,7 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
         # reentrant checkpointing (use_reentrant=True), the backward pass can
         # leave params in the buckets that weren't properly processed, causing
         # errors in the next iteration.
-        for bucket in self.ipg_buckets.values():
-            bucket.clear_params()
+        self._clear_stale_ipg_buckets()
 
     def _muon_update_lacks_loss_scale(self, sub_group_id):
         """Whether this sub-group holds a Muon update that has to be scaled like a gradient.
@@ -4674,8 +4784,15 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
         if OffloadStateTypeEnum.contiguous_grad_buffer in self.offloaded_states:
             for bucket in self.ipg_buckets.values():
                 if bucket.buffer_meta is not None:
+                    if not get_accelerator().resolves_data_dependency():
+                        # The buffer is replaced: order the allocation after any pending read of the old
+                        # one and the first fill after the allocation.
+                        pending_read = bucket.reuse_event
+                        if pending_read is not None and not pending_read.query():
+                            get_accelerator().current_stream().wait_event(pending_read)
                     # We don't restore the data
                     bucket.buffer = torch.empty_like(bucket.buffer_meta, device=device)
+                    self._record_ipg_buffer_allocation(bucket)
 
             self.offloaded_states.remove(OffloadStateTypeEnum.contiguous_grad_buffer)
 
