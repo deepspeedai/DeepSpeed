@@ -21,10 +21,11 @@ from torch.optim.lr_scheduler import _LRScheduler
 from torch._utils import _flatten_dense_tensors, _unflatten_dense_tensors
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from threading import Lock
 from weakref import ref
 
-from typing import Callable, Dict, Union, Iterable, Container, List, Optional
+from typing import Callable, Dict, Union, Iterable, Container, List, Optional, Tuple
 
 import deepspeed
 
@@ -447,6 +448,37 @@ def _group_global_ranks(group):
     if size < 0:
         return []
     return [dist.get_global_rank(group, r) for r in range(size)]
+
+
+@dataclass(frozen=True)
+class ParallelDimension:
+    """Local rank and global members in process-group rank order."""
+    rank: int
+    ranks: Tuple[int, ...]
+
+    @property
+    def world_size(self) -> int:
+        return len(self.ranks)
+
+
+@dataclass(frozen=True)
+class EngineParallelLayout:
+    """A snapshot of the calling rank's data and tensor parallel groups."""
+    dp: ParallelDimension
+    tp: ParallelDimension
+
+
+def _parallel_dimension(group, size, global_rank):
+    if group is None:
+        if size == 1:
+            return ParallelDimension(0, (global_rank, ))
+        raise RuntimeError("Cannot describe a multi-rank dimension without a process group")
+
+    ranks = tuple(_group_global_ranks(group))
+    rank = dist.get_rank(group=group)
+    if len(ranks) != size or not 0 <= rank < size or ranks[rank] != global_rank:
+        raise RuntimeError("Inconsistent group membership for this engine")
+    return ParallelDimension(rank, ranks)
 
 
 def _find_autotp_sharded_state(model):
@@ -1866,6 +1898,32 @@ class DeepSpeedEngine(Module):
     def _owns_parallel_groups(self):
         """Whether this engine reads its TP/DP groups from its own TensorParallelGroups (#9081)."""
         return isinstance(self.mpu, groups.TensorParallelGroups)
+
+    def get_parallel_layout(self) -> EngineParallelLayout:
+        """Return a read-only snapshot of this rank's dense DP and TP groups.
+
+        Each dimension exposes its local ``rank``, ``world_size`` and a tuple of global
+        ``ranks`` in group order. The snapshot holds no process groups. This local
+        query requires a live engine and membership in both groups.
+
+        Raises:
+            NotImplementedError: For sequence, pipeline or expert parallelism.
+            RuntimeError: If the engine's group membership is inconsistent.
+        """
+        from deepspeed.utils.bwc import (bwc_pipeline_parallel_world_size, bwc_tensor_model_parallel_group,
+                                         bwc_tensor_model_parallel_world_size)
+
+        # Ulysses can expose its sequence group through the model-parallel getters.
+        if self.sequence_parallel_size > 1 or hasattr(self.mpu, 'initialize_sequence_parallel'):
+            raise NotImplementedError("Sequence parallel layouts are not supported")
+        if self.has_moe_layers or bwc_pipeline_parallel_world_size(self.mpu) > 1:
+            raise NotImplementedError("Expert and pipeline parallel layouts are not supported")
+
+        rank = dist.get_rank()
+        dp = _parallel_dimension(self.data_parallel_group, self.dp_world_size, rank)
+        tp = _parallel_dimension(bwc_tensor_model_parallel_group(self.mpu),
+                                 bwc_tensor_model_parallel_world_size(self.mpu), rank)
+        return EngineParallelLayout(dp, tp)
 
     def get_data_parallel_rank(self):
         if self.mpu is not None and self.mpu is not groups and not hasattr(self.mpu, 'initialize_sequence_parallel') \
