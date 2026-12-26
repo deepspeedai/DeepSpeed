@@ -779,6 +779,26 @@ def get_local_rank() -> int:
     return get_local_rank_from_launcher()
 
 
+def get_local_world_size() -> int:
+    """
+    Returns the number of processes on this node, the counterpart of :func:`get_local_rank`.
+    Unlike the other helpers, it does not need an initialized backend. It reads the launcher's
+    environment (``LOCAL_SIZE``, ``LOCAL_WORLD_SIZE`` or ``OMPI_COMM_WORLD_LOCAL_SIZE``). If the launcher set
+    none, it falls back to the world size when initialized, then to the accelerator's device count, then to 1.
+    Returns:
+        The number of local processes
+    """
+    size = get_local_world_size_from_launcher()
+    if size is not None:
+        return size
+    if cdb is not None and cdb.is_initialized():
+        return max(1, cdb.get_world_size())
+    try:
+        return max(1, get_accelerator().device_count())
+    except Exception:
+        return 1
+
+
 def get_global_rank(group: Optional[Any] = None, group_rank: int = 0) -> int:
     global cdb
     assert cdb is not None and cdb.is_initialized(
