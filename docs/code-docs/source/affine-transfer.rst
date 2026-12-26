@@ -573,3 +573,45 @@ run before any data moves, and the batch is prepared again. ``WeightArena`` keep
 rank's shards as views of one buffer that is never reallocated, and the
 executor writes targets in place. A CUDA graph captured on the arena therefore
 reads the new weights after every sync. Maintenance contact: ``@LiRunGuo``.
+
+Changing a ZeRO-3 engine's data-parallel ranks
+----------------------------------------------
+
+An RL loop may train on all GPUs in one phase and on half of them in another,
+while the other half generates. ``Zero3Repartition`` in
+``deepspeed.runtime.rollout.zero3_repartition`` changes the ranks one ZeRO-3
+engine is partitioned over, between optimizer steps, without a second engine
+and without a checkpoint::
+
+    from deepspeed.runtime.rollout.zero3_repartition import TrainerMPU, Zero3Repartition
+
+    all_ranks, half = TrainerMPU([0, 1, 2, 3]), TrainerMPU([0, 1])  # on every rank
+    engine, *_ = deepspeed.initialize(model=model, model_parameters=model.parameters(),
+                                      config=config, mpu=all_ranks)
+    to_half, to_all = Zero3Repartition(engine, half), Zero3Repartition(engine, all_ranks)
+
+    ...  # train on four ranks
+    to_half.execute()  # every rank; ranks 2 and 3 give their state back
+    ...  # train on ranks 0 and 1, with twice the accumulation steps
+    to_all.execute()   # ranks 2 and 3 receive their partitions again
+
+The fp32 master partitions and the optimizer's moments move on the IR: both
+layouts are ``zero_storage_affine_map`` storage maps, which follow from the
+parameter sizes and the ranks alone, so every rank plans the move with
+``plan_transfers`` without communication, and the move is one
+``prepare_transfers`` batch. The new partitions are allocated and the batch is
+agreed on before the engine changes, so a move that is refused raises on every
+rank and leaves the engine as it was. An object keeps the plans it made, so
+moving back to a layout reuses them. The engine keeps its tensor objects, so its
+optimizer state, hooks and parameter coordinator stay valid; the low-precision
+partitions are refreshed from the fp32 master, and the global batch is kept.
+
+The scope is ZeRO-3 with every parameter trained, over data parallelism alone,
+and only ranks that held the engine when it was built; offload, hpZ, MiCS, Muon,
+ZenFlow, quantized weights or gradients and fp16 ``torch_autocast`` are refused.
+So is a move between ``engine.offload_states`` and ``engine.reload_states``:
+reload first; the next ``offload_states`` makes host copies of the new sizes.
+Module buffers and the data loader's sampler are left to the caller. A rank that
+left must not use its engine until it comes back: its partitions have no memory
+behind them, and its collectives would wait for the group it left.
+Maintenance contact: ``@LiRunGuo``.
