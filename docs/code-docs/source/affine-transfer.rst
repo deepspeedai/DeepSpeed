@@ -516,7 +516,8 @@ A rollout engine that generates with its own tensor-parallel copy of a ZeRO
 model refreshes that copy after every optimizer step.
 ``deepspeed.runtime.rollout.affine_weight_sync`` does it shard to shard: no
 rank gathers a whole parameter. Both sides are maps keyed by global rank, also
-when the copies run over a custom process group. The trainer side comes from
+when the copies run over a custom process group, unless ``ranks='group'`` keys
+them by that group's ranks (see below). The trainer side comes from
 ``zero_param_shaped_storage_map`` (``autotp_storage_affine_maps`` should serve
 for an AutoTP model, but that is not tested yet). The inference side is a
 tensor-parallel layout held by every replica, from
@@ -573,3 +574,40 @@ run before any data moves, and the batch is prepared again. ``WeightArena`` keep
 rank's shards as views of one buffer that is never reallocated, and the
 executor writes targets in place. A CUDA graph captured on the arena therefore
 reads the new weights after every sync. Maintenance contact: ``@LiRunGuo``.
+
+Syncing from an engine
+----------------------
+
+``deepspeed.runtime.rollout.weight_sync.weight_sync`` takes the trainer's side
+from a ZeRO engine, so the caller passes only the inference layout and, at each
+sync, the inference shards::
+
+    from deepspeed.runtime.rollout.affine_weight_sync import WeightArena
+    from deepspeed.runtime.rollout.weight_sync import weight_sync
+
+    sync = weight_sync(engine, layouts, replicas)  # engine is None off the trainer
+    arena = WeightArena({name: layouts[name].shard_shapes[tp_rank] for name in layouts},
+                        torch.bfloat16, device)
+    sync(dict(arena.items()))  # after each optimizer step; {} off the replicas
+
+``layouts`` names every parameter of the engine, so that none is left stale.
+The ranks without an engine receive its storage maps once, when the sync is
+built. The first call prepares the batch with ``prepare_transfers``, and later
+calls only move data, from the trainer's shards resolved again at every call. If
+a shard moved since the batch was prepared, as ``reload_states()`` moves ZeRO-3
+partitions, every rank refuses that run before any data moves, and the call
+prepares again. The prepared batch keeps its buffers allocated: call
+``release()`` before ``offload_states()`` so that the memory is freed, or
+``release_staging()`` to free only the staging buffers between syncs. Every rank
+of the group calls the sync and ``release()`` at the same points. The engine
+uses ZeRO over data parallelism alone, on every rank or on some of them. On some
+of them it needs an ``mpu`` with its data-parallel group, and a ZeRO-3 model built
+under ``zero.Init`` takes the same group as ``data_parallel_group``.
+
+A trainer and a rollout that each run in their own torch world, as RL frameworks
+run them, sync over a weight-update group that spans both, such as one built
+with ``_new_process_group_helper``. Both worlds number their ranks from 0, so
+pass ``ranks='group'``: ``replicas`` are then ranks of that group, and the
+engine's storage maps are keyed by each trainer rank's rank in it. There the
+trainer's world holds only the trainer, so its engine needs no ``mpu``.
+Maintenance contact: ``@Achyuthan-S``.
