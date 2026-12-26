@@ -7,7 +7,10 @@ import pytest
 import torch
 import deepspeed
 import deepspeed.comm as dist
+import deepspeed.runtime.utils as ds_utils
 from deepspeed.accelerator import get_accelerator
+from deepspeed.moe.layer import MoE
+from deepspeed.moe.utils import is_moe_param, split_params_into_different_moe_groups_for_optimizer
 from deepspeed.module_inject.layers import set_autotp_mode
 from unit.common import DistributedTest
 from unit.simple_model import SimpleModel
@@ -455,5 +458,354 @@ class TestFP32Zero0DataParallelNonFiniteGradNorm(DistributedTest):
                 gathered = [None] * self.world_size
                 dist.all_gather_object(gathered, p.detach().cpu())
                 assert torch.equal(gathered[0], gathered[1])
+        finally:
+            engine.destroy()
+
+
+class _DenseAndMoEModel(torch.nn.Module):
+
+    def __init__(self, hidden_dim, ep_size):
+        super().__init__()
+        self.dense = torch.nn.Linear(hidden_dim, hidden_dim)
+        expert = torch.nn.Linear(hidden_dim, hidden_dim)
+        num_experts = max(2, ep_size)
+        self.moe = MoE(hidden_size=hidden_dim,
+                       expert=expert,
+                       num_experts=num_experts,
+                       ep_size=ep_size,
+                       k=2,
+                       capacity_factor=2.0)
+
+    def forward(self, x):
+        out, _, _ = self.moe(self.dense(x))
+        return out.pow(2).mean()
+
+
+class TestClipGradNormReturnOverflowPreScaling(DistributedTest):
+    world_size = 1
+
+    @pytest.mark.parametrize("nonfinite_value", [float("inf"), float("nan")])
+    def test_return_overflow_skips_scaling_on_nonfinite_and_matches_torch_on_finite(self, nonfinite_value):
+        device = torch.device(get_accelerator().current_device_name())
+        max_norm = 0.1
+
+        p_finite = torch.nn.Parameter(torch.ones(4, device=device))
+        p_finite.grad = torch.full((4, ), 3.0, device=device)
+        p_bad = torch.nn.Parameter(torch.ones(4, device=device))
+        p_bad.grad = torch.tensor([1.0, 2.0, 3.0, nonfinite_value], device=device)
+        saved_finite_grad = p_finite.grad.detach().clone()
+
+        norm, overflow = ds_utils.clip_grad_norm_([p_finite, p_bad], max_norm=max_norm, return_overflow=True)
+        assert overflow is True
+        assert not math.isfinite(float(norm))
+        # Pre-scaling detection must leave finite peer gradients untouched instead of launching mul_(0).
+        assert torch.equal(p_finite.grad, saved_finite_grad)
+
+        p_ref = [torch.nn.Parameter(torch.ones(4, device=device)) for _ in range(2)]
+        p_plain = [torch.nn.Parameter(torch.ones(4, device=device)) for _ in range(2)]
+        p_act = [torch.nn.Parameter(torch.ones(4, device=device)) for _ in range(2)]
+        for idx, val in enumerate((3.0, 4.0)):
+            p_ref[idx].grad = torch.full((4, ), val, device=device)
+            p_plain[idx].grad = torch.full((4, ), val, device=device)
+            p_act[idx].grad = torch.full((4, ), val, device=device)
+
+        ref_norm = torch.nn.utils.clip_grad_norm_(p_ref, max_norm)
+        plain_norm = ds_utils.clip_grad_norm_(p_plain, max_norm=max_norm)
+        act_norm, act_overflow = ds_utils.clip_grad_norm_(p_act, max_norm=max_norm, return_overflow=True)
+        assert act_overflow is False
+        assert torch.equal(act_norm, plain_norm)
+        assert float(act_norm) == pytest.approx(float(ref_norm))
+        for expected_torch, expected_ds, actual in zip(p_ref, p_plain, p_act):
+            assert torch.equal(actual.grad, expected_ds.grad)
+            torch.testing.assert_close(actual.grad, expected_torch.grad)
+
+
+class TestFP32Zero0MoENonFiniteGradNorm(DistributedTest):
+    world_size = 2
+
+    @pytest.mark.parametrize("ep_size,target_kind,nonfinite_value", [
+        (2, "dense", float("inf")),
+        (2, "dense", float("nan")),
+        (1, "expert", float("inf")),
+        (1, "expert", float("nan")),
+    ])
+    def test_asymmetric_moe_nonfinite_grad_skips_across_all_ranks_and_recovers(self, ep_size, target_kind,
+                                                                               nonfinite_value):
+        rank = dist.get_rank()
+        device = torch.device(get_accelerator().current_device_name())
+        hidden_dim = 8
+        lr = 0.05
+
+        torch.manual_seed(21)
+        model = _DenseAndMoEModel(hidden_dim, ep_size=ep_size)
+        param_groups = split_params_into_different_moe_groups_for_optimizer({
+            "params": list(model.parameters()),
+            "name": "all"
+        })
+        opt = torch.optim.SGD(param_groups, lr=lr, momentum=0.9)
+        sched = torch.optim.lr_scheduler.StepLR(opt, step_size=1, gamma=0.5)
+        config = {
+            "train_micro_batch_size_per_gpu": 2,
+            "gradient_clipping": 0.1,
+            "zero_optimization": {
+                "stage": 0
+            },
+        }
+        engine, _, _, _ = deepspeed.initialize(model=model, optimizer=opt, lr_scheduler=sched, config=config)
+        try:
+            gen = torch.Generator().manual_seed(400 + rank)
+            x = torch.randn(2, 4, hidden_dim, generator=gen).to(device)
+
+            # Step 0: clean finite step.
+            engine.backward(engine(x))
+            engine.step()
+            step0_params = [p.detach().clone() for p in engine.module.parameters()]
+            step0_opt_state = _snapshot_optimizer_state(engine.optimizer)
+
+            # Step 1: inject non-finite gradient on rank 1 in either a dense or expert parameter.
+            engine.backward(engine(x))
+            if rank == 1:
+                candidates = [
+                    p for p in engine.module.parameters()
+                    if p.grad is not None and (is_moe_param(p) if target_kind == "expert" else not is_moe_param(p))
+                ]
+                assert candidates
+                candidates[0].grad.view(-1)[0] = nonfinite_value
+            engine.step()
+
+            step1_state = {
+                "norm":
+                float(engine.get_global_grad_norm()),
+                "applied":
+                engine.was_step_applied(),
+                "skipped":
+                engine.skipped_steps,
+                "lr":
+                engine.get_lr()[0],
+                "dense": [p.detach().cpu() for p in engine.module.parameters() if not is_moe_param(p)],
+                "grads_none":
+                all(p.grad is None for p in engine.module.parameters()),
+                "params_unchanged":
+                all(torch.equal(cur.detach(), saved) for cur, saved in zip(engine.module.parameters(), step0_params)),
+            }
+            step1_opt_state = _snapshot_optimizer_state(engine.optimizer)
+            gathered_step1 = [None] * self.world_size
+            dist.all_gather_object(gathered_step1, step1_state)
+
+            # Step 2: clean recovery step updates all ranks in lockstep.
+            engine.backward(engine(x))
+            engine.step()
+            step2_state = {
+                "norm":
+                float(engine.get_global_grad_norm()),
+                "applied":
+                engine.was_step_applied(),
+                "skipped":
+                engine.skipped_steps,
+                "lr":
+                engine.get_lr()[0],
+                "all_finite":
+                all(bool(torch.isfinite(p).all()) for p in engine.module.parameters()),
+                "replicated":
+                [p.detach().cpu() for p in engine.module.parameters() if not is_moe_param(p) or ep_size == 1],
+            }
+            gathered_step2 = [None] * self.world_size
+            dist.all_gather_object(gathered_step2, step2_state)
+
+            for r_state in gathered_step1:
+                assert not math.isfinite(r_state["norm"])
+                assert r_state["applied"] is False
+                assert r_state["skipped"] == 1
+                assert r_state["lr"] == pytest.approx(lr * 0.5)
+                assert r_state["grads_none"] is True
+                assert r_state["params_unchanged"] is True
+            for d0, d1 in zip(gathered_step1[0]["dense"], gathered_step1[1]["dense"]):
+                assert torch.equal(d0, d1)
+            for key, saved_state in step0_opt_state.items():
+                for state_key, saved_val in saved_state.items():
+                    if torch.is_tensor(saved_val):
+                        assert torch.equal(step1_opt_state[key][state_key], saved_val)
+
+            for r_state in gathered_step2:
+                assert math.isfinite(r_state["norm"])
+                assert r_state["applied"] is True
+                assert r_state["skipped"] == 1
+                assert r_state["lr"] == pytest.approx(lr * 0.25)
+                assert r_state["all_finite"] is True
+            for p0, p1 in zip(gathered_step2[0]["replicated"], gathered_step2[1]["replicated"]):
+                assert torch.equal(p0, p1)
+        finally:
+            engine.destroy()
+
+
+class TestFP32Zero0SequenceParallelMesh2RankNonFiniteGradNorm(DistributedTest):
+    world_size = 2
+
+    @pytest.mark.parametrize("nonfinite_value", [float("inf"), float("nan")])
+    def test_sp_mesh_single_rank_nonfinite_grad_skips_across_sp_peers_and_recovers(self, nonfinite_value):
+        rank = dist.get_rank()
+        device = torch.device(get_accelerator().current_device_name())
+        hidden_dim = 8
+        lr = 0.1
+
+        torch.manual_seed(77)
+        model = SimpleModel(hidden_dim)
+        opt = torch.optim.SGD(model.parameters(), lr=lr, momentum=0.9)
+        sched = torch.optim.lr_scheduler.StepLR(opt, step_size=1, gamma=0.5)
+        config = {
+            "train_micro_batch_size_per_gpu": 2,
+            "gradient_clipping": 0.1,
+            "zero_optimization": {
+                "stage": 0
+            },
+        }
+        engine, _, _, _ = deepspeed.initialize(model=model,
+                                               optimizer=opt,
+                                               lr_scheduler=sched,
+                                               config=config,
+                                               mesh_param=(1, 2))
+        try:
+            gen = torch.Generator().manual_seed(500 + rank)
+            x = torch.randn(2, hidden_dim, generator=gen).to(device)
+            y = torch.randint(0, hidden_dim, (2, ), generator=gen).to(device)
+
+            engine.backward(engine(x, y))
+            engine.step()
+            step0_params = [p.detach().clone() for p in engine.module.parameters()]
+
+            engine.backward(engine(x, y))
+            if rank == 1:
+                next(engine.module.parameters()).grad.view(-1)[0] = nonfinite_value
+            engine.step()
+
+            step1_state = {
+                "norm":
+                float(engine.get_global_grad_norm()),
+                "applied":
+                engine.was_step_applied(),
+                "skipped":
+                engine.skipped_steps,
+                "lr":
+                engine.get_lr()[0],
+                "unchanged":
+                all(torch.equal(cur.detach(), saved) for cur, saved in zip(engine.module.parameters(), step0_params)),
+            }
+            gathered_step1 = [None] * self.world_size
+            dist.all_gather_object(gathered_step1, step1_state)
+
+            engine.backward(engine(x, y))
+            engine.step()
+            step2_state = {
+                "norm": float(engine.get_global_grad_norm()),
+                "applied": engine.was_step_applied(),
+                "skipped": engine.skipped_steps,
+                "lr": engine.get_lr()[0],
+                "params": [p.detach().cpu() for p in engine.module.parameters()],
+            }
+            gathered_step2 = [None] * self.world_size
+            dist.all_gather_object(gathered_step2, step2_state)
+
+            for r_state in gathered_step1:
+                assert not math.isfinite(r_state["norm"])
+                assert r_state["applied"] is False
+                assert r_state["skipped"] == 1
+                assert r_state["lr"] == pytest.approx(lr * 0.5)
+                assert r_state["unchanged"] is True
+
+            for r_state in gathered_step2:
+                assert math.isfinite(r_state["norm"])
+                assert r_state["applied"] is True
+                assert r_state["skipped"] == 1
+                assert r_state["lr"] == pytest.approx(lr * 0.25)
+            for p0, p1 in zip(gathered_step2[0]["params"], gathered_step2[1]["params"]):
+                assert torch.isfinite(p0).all()
+                assert torch.equal(p0, p1)
+        finally:
+            engine.destroy()
+
+
+class TestFP32Zero0SequenceParallelMesh4RankNonFiniteGradNorm(DistributedTest):
+    world_size = 4
+
+    def test_2d_dp_sp_mesh_single_rank_inf_skips_all_four_ranks_and_recovers(self):
+        rank = dist.get_rank()
+        device = torch.device(get_accelerator().current_device_name())
+        hidden_dim = 8
+        lr = 0.1
+
+        torch.manual_seed(88)
+        model = SimpleModel(hidden_dim)
+        opt = torch.optim.SGD(model.parameters(), lr=lr, momentum=0.9)
+        sched = torch.optim.lr_scheduler.StepLR(opt, step_size=1, gamma=0.5)
+        config = {
+            "train_micro_batch_size_per_gpu": 2,
+            "gradient_clipping": 0.1,
+            "zero_optimization": {
+                "stage": 0
+            },
+        }
+        engine, _, _, _ = deepspeed.initialize(model=model,
+                                               optimizer=opt,
+                                               lr_scheduler=sched,
+                                               config=config,
+                                               mesh_param=(2, 2))
+        try:
+            gen = torch.Generator().manual_seed(600 + rank)
+            x = torch.randn(2, hidden_dim, generator=gen).to(device)
+            y = torch.randint(0, hidden_dim, (2, ), generator=gen).to(device)
+
+            engine.backward(engine(x, y))
+            engine.step()
+            step0_params = [p.detach().clone() for p in engine.module.parameters()]
+
+            engine.backward(engine(x, y))
+            if rank == 3:
+                next(engine.module.parameters()).grad.view(-1)[0] = float("inf")
+            engine.step()
+
+            step1_state = {
+                "norm":
+                float(engine.get_global_grad_norm()),
+                "applied":
+                engine.was_step_applied(),
+                "skipped":
+                engine.skipped_steps,
+                "lr":
+                engine.get_lr()[0],
+                "unchanged":
+                all(torch.equal(cur.detach(), saved) for cur, saved in zip(engine.module.parameters(), step0_params)),
+            }
+            gathered_step1 = [None] * self.world_size
+            dist.all_gather_object(gathered_step1, step1_state)
+
+            engine.backward(engine(x, y))
+            engine.step()
+            step2_state = {
+                "norm": float(engine.get_global_grad_norm()),
+                "applied": engine.was_step_applied(),
+                "skipped": engine.skipped_steps,
+                "lr": engine.get_lr()[0],
+                "params": [p.detach().cpu() for p in engine.module.parameters()],
+            }
+            gathered_step2 = [None] * self.world_size
+            dist.all_gather_object(gathered_step2, step2_state)
+
+            for r_state in gathered_step1:
+                assert not math.isfinite(r_state["norm"])
+                assert r_state["applied"] is False
+                assert r_state["skipped"] == 1
+                assert r_state["lr"] == pytest.approx(lr * 0.5)
+                assert r_state["unchanged"] is True
+
+            for r_state in gathered_step2:
+                assert math.isfinite(r_state["norm"])
+                assert r_state["applied"] is True
+                assert r_state["skipped"] == 1
+                assert r_state["lr"] == pytest.approx(lr * 0.25)
+            for idx in range(len(gathered_step2[0]["params"])):
+                p0 = gathered_step2[0]["params"][idx]
+                assert torch.isfinite(p0).all()
+                for peer in range(1, self.world_size):
+                    assert torch.equal(p0, gathered_step2[peer]["params"][idx])
         finally:
             engine.destroy()
