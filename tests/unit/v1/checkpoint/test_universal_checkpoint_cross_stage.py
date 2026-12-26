@@ -1567,7 +1567,8 @@ class TestUniversalCheckpointPipelineCombinedSchedulers(DistributedTest):
 
     @pytest.mark.parametrize("scheduler_kind", ["sequential", "chained"])
     @pytest.mark.parametrize("reverse_groups", [False, True])
-    def test_load_combined_scheduler(self, tmpdir, scheduler_kind, reverse_groups):
+    @pytest.mark.parametrize("empty_group", [False, True])
+    def test_load_combined_scheduler(self, tmpdir, scheduler_kind, reverse_groups, empty_group):
         hidden, steps_before_save = 6, 2
         stage_lrs = [0.01, 0.02]
 
@@ -1588,6 +1589,10 @@ class TestUniversalCheckpointPipelineCombinedSchedulers(DistributedTest):
                                topology=topology,
                                loss_fn=torch.nn.MSELoss(),
                                partition_method="parameters")
+        # An empty slot on each stage leaves more saved scheduler entries than target groups.
+        params = model.parameters()
+        if empty_group:
+            params = [{"params": []}, {"params": list(params)}]
         source, _, _, _ = deepspeed.initialize(config={
             "train_micro_batch_size_per_gpu": 2,
             "gradient_accumulation_steps": 1,
@@ -1600,8 +1605,7 @@ class TestUniversalCheckpointPipelineCombinedSchedulers(DistributedTest):
             },
         },
                                                model=model,
-                                               optimizer=torch.optim.Adam(model.parameters(),
-                                                                          lr=stage_lrs[coord.pipe]),
+                                               optimizer=torch.optim.Adam(params, lr=stage_lrs[coord.pipe]),
                                                lr_scheduler=make_scheduler)
 
         generator = torch.Generator().manual_seed(3)

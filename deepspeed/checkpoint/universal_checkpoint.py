@@ -558,24 +558,26 @@ def _known_scheduler(scheduler):
     return all(_known_scheduler(child) for child in getattr(scheduler, "_schedulers", ()))
 
 
-def restore_universal_scheduler_order(scheduler, group_order, saved_group_count):
-    """Put ``scheduler``'s per-group state, restored by position, in the order of the matched optimizer groups.
+def restore_universal_scheduler_order(scheduler, group_order, saved_group_count, *, saved_state=None):
+    """Restore per-group scheduler entries in the order of the matched optimizer groups.
 
-    A universal load matches optimizer parameter groups by parameter name; ``group_order[i]`` is the saved group
-    of target group ``i``, out of ``saved_group_count``. Nothing changes when the groups kept their order, except
-    checking known schedulers for stale per-group entry counts. Otherwise only schedulers whose per-group state is
-    known can follow; any other would silently keep the source's order.
+    group_order[i] is the saved group of target group i, out of saved_group_count.
+    Pass the original checkpoint state to map entries before the scheduler consumes them.
+    Without it, align the state of an already loaded scheduler.
     """
     if list(group_order) == list(range(saved_group_count)):
         if _known_scheduler(scheduler):
-            _validate_scheduler_group_counts(scheduler.state_dict(), saved_group_count)
+            state = scheduler.state_dict() if saved_state is None else saved_state
+            _validate_scheduler_group_counts(state, saved_group_count)
+        if saved_state is not None:
+            scheduler.load_state_dict(saved_state)
         return
     if not _known_scheduler(scheduler):
         raise ValueError(f"The optimizer parameter groups were matched to the checkpoint's in another order, which "
                          f"the state of {type(scheduler).__name__} cannot follow; load the checkpoint with "
                          "load_lr_scheduler_states=False, or keep the source's group order.")
-    scheduler.load_state_dict(reorder_universal_scheduler_state(scheduler.state_dict(), group_order,
-                                                                saved_group_count))
+    state = scheduler.state_dict() if saved_state is None else saved_state
+    scheduler.load_state_dict(reorder_universal_scheduler_state(state, group_order, saved_group_count))
 
 
 def load_hp_checkpoint_state(self, folder, tp_rank, tp_world_size, ep_rank=0, ep_size=1, load_optimizer_states=True):

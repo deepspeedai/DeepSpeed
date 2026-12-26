@@ -9,6 +9,7 @@ import sys
 from torch._utils import _unflatten_dense_tensors
 from deepspeed.runtime.utils import flatten_dense_tensors as _flatten_dense_tensors, set_tensor_data
 from deepspeed import comm as dist
+from deepspeed.accelerator import get_accelerator
 from deepspeed.runtime.constants import PIPE_REPLICATED
 from deepspeed.runtime.base_optimizer import ZeROOptimizer
 from packaging import version as pkg_version
@@ -398,6 +399,8 @@ class BF16_Optimizer(ZeROOptimizer):
             set_tensor_data(p, q)
 
     def _flatten_dense_tensors_aligned(self, tensor_list, alignment):
+        if not tensor_list:
+            return torch.empty(0, dtype=torch.bfloat16, device=get_accelerator().current_device_name())
         return self.flatten(align_dense_tensors(tensor_list, alignment))
 
     @torch.no_grad()
