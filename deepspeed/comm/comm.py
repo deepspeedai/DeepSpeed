@@ -229,9 +229,65 @@ def set_backend():
             cdb = hccl_backend
 
 
+# On a one-rank group a collective needs no communication: broadcast, barrier and the
+# reductions below leave the rank's data as it is, and all-gather and reduce-scatter copy
+# the input to the output. Running them locally keeps such a group from creating a
+# backend communicator (NCCL gives a one-rank communicator its full channel buffers).
+_LOCAL_REDUCE_OPS = (ReduceOp.SUM, ReduceOp.PRODUCT, ReduceOp.MIN, ReduceOp.MAX, ReduceOp.BAND, ReduceOp.BOR,
+                     ReduceOp.BXOR, ReduceOp.AVG)
+_LOCAL_TORCH_REDUCE_OPS = (torch.distributed.ReduceOp.SUM, torch.distributed.ReduceOp.PRODUCT,
+                           torch.distributed.ReduceOp.MIN, torch.distributed.ReduceOp.MAX,
+                           torch.distributed.ReduceOp.BAND, torch.distributed.ReduceOp.BOR,
+                           torch.distributed.ReduceOp.BXOR, torch.distributed.ReduceOp.AVG)
+
+
+class _LocalWork:
+    """The handle of a collective run locally on a one-rank group.
+
+    Like a backend's handle, wait() orders the waiting stream after the stream the
+    collective was issued on.
+    """
+
+    def __init__(self):
+        self._event = None
+        if not get_accelerator().is_synchronized_device():
+            self._event = get_accelerator().Event()
+            self._event.record()
+
+    def wait(self, timeout=None):
+        if self._event is not None:
+            get_accelerator().current_stream().wait_event(self._event)
+        return True
+
+    def is_completed(self):
+        return self._event is None or self._event.query()
+
+    def get_future(self):
+        future = torch.futures.Future()
+        future.set_result(None)
+        return future
+
+
+def _is_single_rank(group):
+    return cdb.get_world_size(group) == 1
+
+
+def _reduces_locally(op):
+    if isinstance(op, torch.distributed.ReduceOp):
+        return any(op == local_op for local_op in _LOCAL_TORCH_REDUCE_OPS)
+    return op in _LOCAL_REDUCE_OPS
+
+
+def _local_result(async_op):
+    return _LocalWork() if async_op else None
+
+
 @timed_op
 def broadcast(tensor, src, group=None, async_op=False, prof=False, log_name='broadcast', debug=get_caller_func()):
     global cdb
+    # A src that is not the group's one rank is left to the backend to reject.
+    if _is_single_rank(group) and src == cdb.get_rank():
+        return _local_result(async_op)
     return cdb.broadcast(tensor=tensor, src=src, group=group, async_op=async_op)
 
 
@@ -315,6 +371,10 @@ def reduce_scatter_tensor(output_tensor,
                           log_name='reduce_scatter_tensor',
                           debug=get_caller_func()):
     global cdb
+    if _is_single_rank(group) and _reduces_locally(op):
+        if output_tensor.data_ptr() != tensor.data_ptr():
+            output_tensor.view(-1).copy_(tensor.view(-1))
+        return _local_result(async_op)
     return cdb.reduce_scatter_tensor(output_tensor=output_tensor,
                                      input_tensor=tensor,
                                      op=op,
@@ -331,6 +391,10 @@ def all_gather_into_tensor(output_tensor,
                            log_name='all_gather_into_tensor',
                            debug=get_caller_func()):
     global cdb
+    if _is_single_rank(group):
+        if output_tensor.data_ptr() != tensor.data_ptr():
+            output_tensor.view(-1).copy_(tensor.view(-1))
+        return _local_result(async_op)
     return cdb.all_gather_into_tensor(output_tensor=output_tensor, input_tensor=tensor, group=group, async_op=async_op)
 
 
@@ -466,6 +530,8 @@ def scatter(tensor,
 @timed_op
 def barrier(group=None, async_op=False, device_ids=None, prof=False, log_name='barrier', debug=get_caller_func()):
     global cdb
+    if _is_single_rank(group):
+        return _local_result(async_op)
     return cdb.barrier(group=group, async_op=async_op, device_ids=device_ids)
 
 
@@ -694,6 +760,8 @@ def all_reduce(tensor,
                log_name='all_reduce',
                debug=get_caller_func()):
     global cdb
+    if _is_single_rank(group) and _reduces_locally(op):
+        return _local_result(async_op)
     return cdb.all_reduce(tensor, op, group, async_op)
 
 
