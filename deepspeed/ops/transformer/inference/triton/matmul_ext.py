@@ -367,7 +367,7 @@ class Fp16Matmul(TritonMatmul):
             output.stride(2),
             output.stride(3),
             scale=scale,
-            MASK=False,
+            MASK=input_mask,
         )
         return output
 
