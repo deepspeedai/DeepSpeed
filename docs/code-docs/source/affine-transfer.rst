@@ -23,6 +23,12 @@ from target locations::
                      TransferEndpoints(source_bindings, target_bindings),
                      dtype, StagingBudget(bytes_per_peer=8 << 20))
 
+The planner sweeps the axis with the most distinct source origins.
+``plan.statistics.pair_checks`` counts source regions and target pieces paired
+because their intervals overlap on that axis. Each such pair counts against
+``PlanBudget.max_pair_checks`` even if the boxes are disjoint on another axis.
+For a flat ZeRO partition, every candidate gives a nonempty intersection.
+
 Use ``execute_transfers`` with uniquely keyed ``TransferRequest`` objects to pack
 multiple parameters into peer messages. Each process supplies only its own
 contiguous buffers; strided plan regions and buffer storage offsets are retained.
@@ -535,6 +541,18 @@ tensor-parallel layout held by every replica, from
     engine.empty_partition_cache()  # ZeRO-3: release gathered copies first
     sync.sync({name: zero_param_storage_shard(params[name]) for name in names},
               dict(arena.items()))
+
+ZeRO-3 keeps a small parameter that ``stage3_param_persistence_threshold`` makes
+persistent gathered on every rank of its partition group, and gathers it again
+after every step, so such a parameter can be read from that copy instead of its
+partitions, without ``engine.empty_partition_cache()``: its source map is
+``zero3_gathered_copy_affine_map(param)``, in which every rank holds the whole
+parameter, and its buffer is ``zero3_gathered_copy_shard(param)``. A target on a
+rank of the group then copies from its own process. The copy is only ever read:
+the partitions remain the parameter, and a write to the copy would be lost at
+the next gather. It moves to new memory at every gather, so take its shard after
+each step, as ``run`` with fresh requests requires. A parameter that is not
+persistent is refused, since nothing gathers it again after a step.
 
 Plans are made once, when the sync is built, without communication.
 ``plan_transfers`` plans every parameter at once, with ``replica_policy``

@@ -503,7 +503,7 @@ def partition_grads(optimizer_z3, params_to_release: List[Parameter], grad_parti
 
             if optimizer_z3.is_gradient_accumulation_boundary():
                 optimizer_z3.norm_for_param_grads[optimizer_z3.get_param_id(
-                    param)] = optimizer_z3._constant_buffered_norm2(grad_buffer)
+                    param)] = optimizer_z3._param_partition_norm2(param, grad_buffer)
 
                 if optimizer_z3._swappable_optimizer_subgroup(i):
                     if not i in offload_fp32_gradients.keys():

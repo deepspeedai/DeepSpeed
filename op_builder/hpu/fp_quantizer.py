@@ -74,7 +74,3 @@ class FPQuantizer:
         out.copy_(quant)
 
         return out
-
-    @classmethod
-    def get_scales(cls, out, num_groups):
-        return out
