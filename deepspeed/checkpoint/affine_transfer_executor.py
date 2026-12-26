@@ -72,7 +72,7 @@ import sys
 import weakref
 import zlib
 from bisect import bisect_right
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import count, product
 from typing import AbstractSet, Callable, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
@@ -87,6 +87,9 @@ __all__ = [
     'plan_digest', 'execute_transfer', 'execute_transfers', 'prepare_transfers', 'PreparedTransfer', 'ScheduledRound',
     'ProcessSchedule', 'schedule_transfers', 'TransferWindow'
 ]
+
+# The host waits for the messages it has posted after this many rounds, and at the end of a move.
+ROUNDS_PER_WAIT = 32
 
 
 class AffineTransferExecutionError(ValueError):
@@ -852,6 +855,26 @@ def _mapped_direction(item: int,
     return 'push' if push else None
 
 
+def _window_copies(indexed,
+                   window_locations: Optional[_WindowLocations],
+                   both: str,
+                   hosts: Optional[Sequence[int]] = None,
+                   puts: Union[bool, FrozenSet[int]] = False) -> List[Tuple[int, _Operation, str, int]]:
+    """``(item, operation, direction, copier)`` of every operation a window moves, in plan order.
+
+    A pull is made by the target's process and a push or a put by the source's, identically on every process.
+    The arguments after ``indexed`` are ``_mapped_direction``'s.
+    """
+    copies = []
+    for item, operation in indexed:
+        direction = _mapped_direction(item, operation, window_locations, both, hosts, puts)
+        if direction is None:
+            continue
+        copier = operation.to_process if direction == 'pull' else operation.from_process
+        copies.append((item, operation, direction, copier))
+    return copies
+
+
 def _put_senders(indexed, window_locations: Optional[_WindowLocations], hosts: Optional[Sequence[int]],
                  puts: Union[bool, str]) -> Union[bool, FrozenSet[int]]:
     """A window's ``puts`` with ``'auto'`` resolved, from the whole batch, so identically on every process.
@@ -966,6 +989,16 @@ def _staggered(mapped_copies, rank: int):
     return sorted(mapped_copies, key=lambda entry: position[peer_of(entry)])
 
 
+def _own_copies(window_copies, process: int):
+    """``(item, operation, direction)`` of the window copies ``process`` makes, in the order it makes them.
+
+    ``window_copies`` are ``_window_copies``'s. Puts are left out, since a process sends all of its own in one call.
+    """
+    mine = [(item, operation, direction) for item, operation, direction, copier in window_copies
+            if copier == process and direction != 'put']
+    return _staggered(mine, process)
+
+
 @dataclass
 class _Lane:
     """One process's share of a batch schedule, before any buffer is touched."""
@@ -1061,6 +1094,18 @@ class ProcessSchedule:
     ``receive_arena_elements`` give the staging arena, in elements, that each peer direction
     allocates; peers whose rounds are all direct allocate none. ``rounds`` is the most rounds this
     process has with any one peer, which ``TransferStats.rounds`` reports.
+
+    ``window_reads`` and ``window_writes`` map each peer to the elements this process copies in place
+    through a window, read from that peer's shards or written into them, and ``window_copy_chunks``
+    counts those copies. Each copy is counted once, by the process that makes it. ``window_contiguous`` maps
+    ``(from process, to process)`` to the elements of those copies that are contiguous on both sides, in the order
+    this process reaches its peers; it finishes one peer's copies before it starts the next's.
+
+    ``window_puts`` maps each peer on another host to the elements this process puts into its window, packed
+    ones included, in ``window_put_runs`` puts. The executor may need fewer, since it also joins neighbouring
+    parameters where their shards lie next to each other in both windows. ``window_packs`` counts the regions this
+    process packs before its puts, of ``window_packed_elements`` elements, and ``window_unpacks`` and
+    ``window_unpacked_elements`` those it unpacks after its peers'.
     """
     process: int
     sends: Mapping[int, Tuple[ScheduledRound, ...]]
@@ -1070,6 +1115,16 @@ class ProcessSchedule:
     local_copy_chunks: int
     local_copy_elements: int
     rounds: int
+    window_reads: Mapping[int, int] = field(default_factory=dict)
+    window_writes: Mapping[int, int] = field(default_factory=dict)
+    window_copy_chunks: int = 0
+    window_contiguous: Mapping[Tuple[int, int], int] = field(default_factory=dict)
+    window_puts: Mapping[int, int] = field(default_factory=dict)
+    window_put_runs: int = 0
+    window_packs: int = 0
+    window_packed_elements: int = 0
+    window_unpacks: int = 0
+    window_unpacked_elements: int = 0
 
 
 def _scheduled_rounds(rounds_by_peer, direct_by_peer) -> Dict[int, Tuple[ScheduledRound, ...]]:
@@ -1091,6 +1146,7 @@ def schedule_transfers(plans: Sequence[TransferPlan],
                        window_registered: Optional[Dict[int, AbstractSet]] = None,
                        host_locations: Optional[Dict[int, Optional[AbstractSet]]] = None,
                        *,
+                       window_direction: str = 'pull',
                        window_hosts: Optional[Sequence[int]] = None,
                        window_puts: Union[bool, str] = False,
                        window_pack_bytes: int = 0) -> Dict[int, ProcessSchedule]:
@@ -1107,10 +1163,13 @@ def schedule_transfers(plans: Sequence[TransferPlan],
     A batch run with a ``TransferWindow`` copies some operations in place instead, which only the
     buffers can tell. ``window_locations`` gives, per plan, the source and the target locations
     whose shards lie in the window on any process; operations between two processes that touch one
-    are left out of the rounds, as the executor leaves them out. They are not messages, so this
-    schedule does not report them. For a window across hosts, ``window_hosts``, ``window_puts`` and
-    ``window_pack_bytes`` are its ``hosts``, ``puts`` and ``pack_bytes``: an operation between two hosts
-    is left out only when it is put, as it lies or packed, and otherwise stays in the rounds.
+    are left out of the rounds, as the executor leaves them out. They are not messages; the process
+    that copies each one reports it in ``window_reads``, ``window_writes`` and ``window_copy_chunks``.
+    ``window_direction`` is the window's ``direction``, which decides who copies an operation whose
+    source and target both lie in a window.
+    For a window across hosts, ``window_hosts``, ``window_puts`` and ``window_pack_bytes`` are its ``hosts``,
+    ``puts`` and ``pack_bytes``: an operation between two hosts is left out only when it is put, as it lies or
+    packed, and otherwise stays in the rounds. The process that puts it reports it in ``window_puts``.
 
     ``window_registered`` is, per process asked for, the set of ``(plan index, source side?,
     location)`` of that process's buffers that lie in a window -- pass ``_registered_locations``
@@ -1131,6 +1190,8 @@ def schedule_transfers(plans: Sequence[TransferPlan],
                 raise AffineTransferExecutionError(f'{segment!r} names a location with no endpoint binding')
     if window_locations is not None and len(window_locations) != len(plans):
         raise AffineTransferExecutionError('window_locations must name one pair of location sets per plan')
+    if window_direction not in ('pull', 'push'):
+        raise AffineTransferExecutionError("window direction must be 'pull' or 'push'")
     _check_window_options(window_puts, window_pack_bytes)
     named = set(endpoints.source.values()) | set(endpoints.target.values())
     if process is not None and process not in named:
@@ -1144,8 +1205,21 @@ def schedule_transfers(plans: Sequence[TransferPlan],
     packed = _pack_layout(indexed, window_locations, window_hosts, senders, window_pack_bytes, element_size)
     lanes = _lanes(indexed, processes, budget.bytes_per_peer // element_size, window_locations, window_hosts, senders,
                    set(packed), window_registered, host_locations)
+    window_copies = _window_copies(indexed, window_locations, window_direction, window_hosts, senders)
+    puts = _scheduled_puts(indexed, window_copies, packed, window_locations, window_hosts, senders)
     for member, lane in lanes.items():
         queues = list(lane.recv_rounds.values()) + list(lane.send_rounds.values())
+        reads, writes, contiguous = {}, {}, {}
+        own_copies = _own_copies(window_copies, member)
+        for _, operation, direction in own_copies:
+            if direction == 'pull':
+                reads[operation.from_process] = reads.get(operation.from_process, 0) + operation.elements
+            else:
+                writes[operation.to_process] = writes.get(operation.to_process, 0) + operation.elements
+            shape, segment = operation.chunk_shape, operation.segment
+            if _is_packed(shape, segment.source_strides) and _is_packed(shape, segment.target_strides):
+                pair = (operation.from_process, operation.to_process)
+                contiguous[pair] = contiguous.get(pair, 0) + operation.elements
         schedules[member] = ProcessSchedule(process=member,
                                             sends=_scheduled_rounds(lane.send_rounds, lane.send_direct),
                                             receives=_scheduled_rounds(lane.recv_rounds, lane.recv_direct),
@@ -1154,8 +1228,67 @@ def schedule_transfers(plans: Sequence[TransferPlan],
                                             local_copy_chunks=len(lane.local_copies),
                                             local_copy_elements=sum(operation.elements
                                                                     for _, operation in lane.local_copies),
-                                            rounds=max((len(queue) for queue in queues), default=0))
+                                            rounds=max((len(queue) for queue in queues), default=0),
+                                            window_reads=dict(sorted(reads.items())),
+                                            window_writes=dict(sorted(writes.items())),
+                                            window_copy_chunks=len(own_copies),
+                                            window_contiguous=contiguous,
+                                            **puts.get(member, {}))
     return schedules
+
+
+def _scheduled_puts(indexed, window_copies, packed: Mapping[Tuple[int, int], Tuple[int, int, int]],
+                    window_locations: Optional[_WindowLocations], hosts: Optional[Sequence[int]],
+                    puts: Union[bool, FrozenSet[int]]) -> Dict[int, Dict[str, object]]:
+    """Each process's ``window_put*`` and ``window_*packs`` fields, for the processes that have any."""
+    elements: Dict[Tuple[int, int], int] = {}
+    runs: Dict[int, int] = {}
+    packs: Dict[int, int] = {}
+    packed_elements: Dict[int, int] = {}
+    unpacks: Dict[int, int] = {}
+    unpacked_elements: Dict[int, int] = {}
+    # Without the buffers, only the chunks of one pair of shards are known to lie next to each other.
+    chunks: Dict[Tuple[int, int, int, int], List[Tuple[int, int, int]]] = {}
+    for item, operation, direction, sender in window_copies:
+        if direction != 'put' or not operation.elements:
+            continue
+        segment = operation.segment
+        pair = (sender, operation.to_process)
+        elements[pair] = elements.get(pair, 0) + operation.elements
+        chunks.setdefault((item, sender, segment.source_rank, segment.target_rank), []).append(
+            (operation.source_offset, operation.target_offset, operation.elements))
+    for (_, sender, _, _), pieces in chunks.items():
+        runs[sender] = runs.get(sender, 0) + len(_joined_runs(pieces))
+    for item, operation in indexed:
+        pair = (operation.from_process, operation.to_process)
+        if pair not in packed or not operation.elements:
+            continue
+        if _mapped_direction(item, operation, window_locations, 'pull', hosts, puts) == 'put':
+            continue
+        elements[pair] = elements.get(pair, 0) + operation.elements
+        sender, receiver = pair
+        packs[sender] = packs.get(sender, 0) + 1
+        packed_elements[sender] = packed_elements.get(sender, 0) + operation.elements
+        unpacks[receiver] = unpacks.get(receiver, 0) + 1
+        unpacked_elements[receiver] = unpacked_elements.get(receiver, 0) + operation.elements
+    for sender, _ in packed:
+        # Everything packed for one peer is one run.
+        runs[sender] = runs.get(sender, 0) + 1
+
+    fields: Dict[int, Dict[str, object]] = {}
+    for process in {sender for sender, _ in elements} | set(unpacks):
+        fields[process] = {
+            'window_puts': {
+                peer: count
+                for (sender, peer), count in sorted(elements.items()) if sender == process
+            },
+            'window_put_runs': runs.get(process, 0),
+            'window_packs': packs.get(process, 0),
+            'window_packed_elements': packed_elements.get(process, 0),
+            'window_unpacks': unpacks.get(process, 0),
+            'window_unpacked_elements': unpacked_elements.get(process, 0),
+        }
+    return fields
 
 
 @torch.no_grad()
@@ -1531,18 +1664,9 @@ def _mapped_share(indexed,
     """
     if window is None:
         return (), 0, 0
-    mine, total = [], 0
-    for item, operation in indexed:
-        direction = _mapped_direction(item, operation, window_locations, window.direction, hosts, puts)
-        if direction is None:
-            continue
-        total += 1
-        if direction == 'put':
-            continue
-        copier = operation.to_process if direction == 'pull' else operation.from_process
-        if copier == rank:
-            mine.append((item, operation, direction))
-    return tuple(_staggered(mine, rank)), sum(operation.payload_bytes for _, operation, _ in mine), total
+    copies = _window_copies(indexed, window_locations, window.direction, hosts, puts)
+    mine = tuple(_own_copies(copies, rank))
+    return mine, sum(operation.payload_bytes for _, operation, _ in mine), len(copies)
 
 
 def _put_share(indexed, window_locations: _WindowLocations, window: TransferWindow, rank: int, hosts: Sequence[int],
@@ -1569,17 +1693,23 @@ def _put_share(indexed, window_locations: _WindowLocations, window: TransferWind
         runs.setdefault(pair, []).append((source, target, operation.elements * element_size))
     outgoing, incoming = {}, {}
     for (from_process, to_process), pair_runs in runs.items():
-        merged = []
-        for source, target, nbytes in sorted(pair_runs):
-            if merged and merged[-1][0] + merged[-1][2] == source and merged[-1][1] + merged[-1][2] == target:
-                merged[-1] = (merged[-1][0], merged[-1][1], merged[-1][2] + nbytes)
-            else:
-                merged.append((source, target, nbytes))
+        merged = _joined_runs(pair_runs)
         if from_process == rank:
             outgoing[to_process] = merged
         else:
             incoming[from_process] = len(merged)
     return outgoing, incoming
+
+
+def _joined_runs(runs: Sequence[Tuple[int, int, int]]) -> List[Tuple[int, int, int]]:
+    """``(source, target, length)`` runs with those next to each other on both sides joined."""
+    merged = []
+    for source, target, length in sorted(runs):
+        if merged and merged[-1][0] + merged[-1][2] == source and merged[-1][1] + merged[-1][2] == target:
+            merged[-1] = (merged[-1][0], merged[-1][1], merged[-1][2] + length)
+        else:
+            merged.append((source, target, length))
+    return merged
 
 
 def _put_views(runs: Mapping[int, List[Tuple[int, int, int]]], window: TransferWindow, rank: int):
@@ -1925,7 +2055,7 @@ def _run_rounds(rounds,
                     handle.wait()
         # Stream ordering already protects arena reuse. Bound retained handles while avoiding
         # a host polling delay after every small group of rounds; all errors are observed on return.
-        if (round_index + 1) % 32 == 0 or round_index + 1 == round_count:
+        if (round_index + 1) % ROUNDS_PER_WAIT == 0 or round_index + 1 == round_count:
             for handle in pending:
                 handle.wait()
             pending.clear()
