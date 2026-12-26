@@ -446,8 +446,11 @@ def main(args=None):
     resource_pool = fetch_hostfile(args.hostfile)
 
     # respect VISIBLE_DEVICES for a single node and no explicit resource filters
-    visible_devices_env = get_accelerator().visible_devices_envs()[0]
+    visible_devices_envs = get_accelerator().visible_devices_envs()
+    visible_devices_env = next((env for env in visible_devices_envs if env in os.environ),
+                               visible_devices_envs[0])
     visible_devices = os.environ.get(visible_devices_env, "")
+    inherited_visible_devices = None
     if not resource_pool and len(visible_devices):
         detected_str = f"Detected VISIBLE_DEVICES={visible_devices}"
         if len(args.include) or len(args.exclude) or args.num_nodes > 1 or args.num_gpus > 0:
@@ -455,9 +458,20 @@ def main(args=None):
                 f"{detected_str} but ignoring it because one or several of --include/--exclude/--num_gpus/--num_nodes cl args were used. If you want to use CUDA_VISIBLE_DEVICES don't pass any of these arguments to deepspeed."
             )
         else:
-            args.include = f"localhost:{visible_devices}"
-            print(f"{detected_str}: setting --include={args.include}")
-        del os.environ[visible_devices_env]
+            if 'HIP_VISIBLE_DEVICES' in visible_devices_envs:
+                parsed_devices = _stable_remove_duplicates([
+                    int(d) if d.isdigit() else d for d in (v.strip() for v in visible_devices.split(",")) if d
+                ])
+                if parsed_devices:
+                    inherited_visible_devices = parsed_devices
+                    print(f"{detected_str}: preserving visible devices for localhost")
+            else:
+                args.include = f"localhost:{visible_devices}"
+                print(f"{detected_str}: setting --include={args.include}")
+
+        # Clear every alias
+        for env in visible_devices_envs:
+            os.environ.pop(env, None)
 
     if args.num_nodes >= 0 or args.num_gpus >= 0:
         if args.include != "" or args.exclude != "":
@@ -476,7 +490,10 @@ def main(args=None):
     if not multi_node_exec and args.num_nodes > 1:
         raise ValueError("Num nodes is >1 but no extra nodes available via hostfile")
 
-    active_resources = parse_inclusion_exclusion(resource_pool, args.include, args.exclude)
+    if inherited_visible_devices is not None:
+        active_resources = collections.OrderedDict([('localhost', inherited_visible_devices)])
+    else:
+        active_resources = parse_inclusion_exclusion(resource_pool, args.include, args.exclude)
     env = os.environ.copy()
 
     # validate that passwordless-ssh is workly properly with this hostfile
