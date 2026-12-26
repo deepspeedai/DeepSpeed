@@ -119,7 +119,7 @@ class LinearFunctionForZeroStage3(torch.autograd.Function):
         ctx._dtype = _get_autocast_dtype(device_type)
         ctx._fwd_used_autocast = _is_autocast_enabled(device_type)
         input, weight, bias = inputs[0], inputs[1], inputs[2] if len(inputs) > 2 else None
-        ctx.save_for_backward(input, weight, bias)
+        ctx.save_for_backward(input if ctx.needs_input_grad[1] else None, weight, bias)
 
     # This function has only a single output, so it gets only one gradient
     @staticmethod
