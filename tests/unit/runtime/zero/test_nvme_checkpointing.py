@@ -274,6 +274,23 @@ class TestNVMeCheckpointing(DistributedTest):
                     torch.save(checkpoint, model_path)
                 for param, before in zip(parameters, expected_masters):
                     torch.testing.assert_close(safe_get_full_fp32_param(param), before, rtol=0, atol=0)
+                train_step(target, batches[0])
+                masters = [safe_get_full_fp32_param(param).clone() for param in parameters]
+                assert any(not torch.equal(value, master) for value, master in zip(masters, expected_masters))
+                zero_path = target._get_zero_ckpt_name(checkpoint_dir, 'module-only')
+                zero_checkpoint = torch.load(zero_path, weights_only=False)
+                optimizer_state = zero_checkpoint['optimizer_state_dict']
+                # A checkpoint from another AutoEP placement must be refused before any master is copied.
+                optimizer_state['ds_zero_partition_groups'] = [{'partition_count': 2}]
+                torch.save(zero_checkpoint, zero_path)
+                try:
+                    with pytest.raises(RuntimeError, match='placement topology'):
+                        target.load_checkpoint(checkpoint_dir, tag='module-only', load_module_only=True)
+                finally:
+                    del optimizer_state['ds_zero_partition_groups']
+                    torch.save(zero_checkpoint, zero_path)
+                for param, master in zip(parameters, masters):
+                    torch.testing.assert_close(safe_get_full_fp32_param(param), master, rtol=0, atol=0)
             train_step(target, batches[0])
             after_step = [safe_get_full_fp32_param(param) for param in parameters]
             assert all(torch.isfinite(value).all() for value in after_step)
