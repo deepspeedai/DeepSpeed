@@ -667,6 +667,8 @@ def quantize_rows(x: torch.Tensor,
     storage_dtype, qmax, mantissa_bits, min_exp = FORMATS[fmt]
     batch, rows, k = x.shape
     grouped = group_ends is not None
+    if grouped:
+        group_ends = group_ends.to(torch.int32).contiguous()
     num_groups = group_ends.shape[0] if grouped else 1
     q = torch.empty((batch, rows, k), dtype=storage_dtype, device=x.device)
     amax_bits = torch.zeros((batch, rows, num_groups), dtype=torch.int32, device=x.device)
@@ -715,6 +717,11 @@ def row_scaled_grouped_mm(a_q, a_amax, b_q, b_amax, group_ends, out_dtype: torch
 
     ``a_q`` is ``[M, K]`` with ``a_amax`` ``[M]``; ``b_q`` is ``[E, N, K]`` with ``b_amax`` ``[E, N]``.
     """
+    a_q = a_q.contiguous()
+    a_amax = a_amax.contiguous()
+    b_q = b_q.contiguous()
+    b_amax = b_amax.contiguous()
+    group_ends = group_ends.to(torch.int32).contiguous()
     m, k = a_q.shape
     num_groups, n, _ = b_q.shape
     out = torch.empty((m, n), dtype=out_dtype, device=a_q.device)
@@ -748,6 +755,12 @@ def row_scaled_grouped_wgrad(a_q, a_amax, b_q, b_amax, group_ends, out_dtype: to
     ``a_q`` is ``[M, K]`` with ``a_amax`` ``[M, E]``; ``b_q`` is ``[N, K]`` with ``b_amax`` ``[N, E]``.
     ``group_ends=None`` is the single-group case.
     """
+    a_q = a_q.contiguous()
+    a_amax = a_amax.contiguous()
+    b_q = b_q.contiguous()
+    b_amax = b_amax.contiguous()
+    if group_ends is not None:
+        group_ends = group_ends.to(torch.int32).contiguous()
     m, k = a_q.shape
     n = b_q.shape[0]
     grouped = group_ends is not None
