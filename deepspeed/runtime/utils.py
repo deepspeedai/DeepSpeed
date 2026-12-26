@@ -514,7 +514,7 @@ def _nan_to_inf(local_max):
     return torch.where(torch.isnan(local_max), torch.full_like(local_max, float('inf')), local_max)
 
 
-def clip_grad_norm_(parameters, max_norm, norm_type=2, mpu=None, data_parallel_group=None):
+def clip_grad_norm_(parameters, max_norm, norm_type=2, mpu=None, data_parallel_group=None, return_overflow=False):
     """Clips gradient norm of an iterable of parameters.
 
     This has been adapted from Nvidia megatron. We add norm averaging
@@ -651,6 +651,15 @@ def clip_grad_norm_(parameters, max_norm, norm_type=2, mpu=None, data_parallel_g
             dist.all_reduce(total_norm, op=dist.ReduceOp.SUM, group=mpu.get_model_parallel_group())
         total_norm = total_norm.pow(1. / norm_type)
 
+    # An engine's own TP/DP groups or explicit mpu may differ from the process-wide ones (#9081).
+    if data_parallel_group is not None:
+        pg = data_parallel_group
+    elif mpu is not None and mpu is not groups and not hasattr(mpu, 'initialize_sequence_parallel') \
+            and hasattr(mpu, 'get_data_parallel_group'):
+        pg = mpu.get_data_parallel_group()
+    else:
+        pg = groups._get_data_parallel_group()
+
     if expert_tensors:
         # `total_norm` now covers only the replicated parameters, so it is already the
         # same on every rank. Fold the experts in over their own group, counting each
@@ -661,17 +670,19 @@ def clip_grad_norm_(parameters, max_norm, norm_type=2, mpu=None, data_parallel_g
         # behaviour the averaging path already had, which is to scale them to zero.
         if moe_norm == -1:
             moe_norm = float('inf')
+        if dist.is_initialized() and (pg is None or dist.get_world_size(group=pg) > 1):
+            # Dense norms stay local here and expert norms reduce only within each EP group,
+            # so propagate an asymmetric non-finite norm across data/sequence-parallel peers.
+            invalid = torch.tensor([float(is_invalid_grad_norm(moe_norm))],
+                                   device=total_norm.device,
+                                   dtype=torch.float)
+            dist.all_reduce(invalid, op=dist.ReduceOp.MAX, group=pg)
+            if invalid.item() > 0:
+                moe_norm = float('inf')
         total_norm = torch.tensor([float(moe_norm)], device=total_norm.device, dtype=torch.float)
+        overflow = is_invalid_grad_norm(moe_norm)
     else:
         # Need to average total_norm across different GPUs due to the presence of moe params
-        # An engine's own TP/DP groups or explicit mpu may differ from the process-wide ones (#9081).
-        if data_parallel_group is not None:
-            pg = data_parallel_group
-        elif mpu is not None and mpu is not groups and not hasattr(mpu, 'initialize_sequence_parallel') \
-                and hasattr(mpu, 'get_data_parallel_group'):
-            pg = mpu.get_data_parallel_group()
-        else:
-            pg = groups._get_data_parallel_group()
         scaled_norm = total_norm * 1.0 / float(dist.get_world_size(group=pg))
         scaled_norm_tensor = scaled_norm
 
@@ -679,6 +690,10 @@ def clip_grad_norm_(parameters, max_norm, norm_type=2, mpu=None, data_parallel_g
         total_norm = scaled_norm_tensor
         if parameters:
             total_norm = total_norm.to(parameters[0].device)
+        overflow = is_invalid_grad_norm(total_norm) if return_overflow else False
+
+    if return_overflow and overflow:
+        return total_norm, True
 
     max_norm = torch.tensor([float(max_norm)], device=total_norm.device)
     clip_coef = max_norm / (total_norm + 1e-6)
@@ -686,6 +701,8 @@ def clip_grad_norm_(parameters, max_norm, norm_type=2, mpu=None, data_parallel_g
     clip_coef = torch.min(tmp_tensor, clip_coef)
     for p in parameters:
         p.grad.data.mul_(clip_coef)
+    if return_overflow:
+        return total_norm, False
     return total_norm
 
 
