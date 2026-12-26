@@ -410,12 +410,10 @@ class BF16_Optimizer(ZeROOptimizer):
         non_expert_groups_norm = get_global_norm_of_tensors(input_tensors=non_expert_grads_for_norm,
                                                             mpu=self.mpu,
                                                             norm_type=self.norm_type)
-        all_groups_norm = non_expert_groups_norm
-        if self.has_moe_layers:
-            all_groups_norm = get_norm_with_moe_layers(non_expert_groups_norm,
-                                                       mpu=self.mpu,
-                                                       expert_tensors=expert_grads_for_norm,
-                                                       norm_type=self.norm_type)
+        all_groups_norm = get_norm_with_moe_layers(non_expert_groups_norm,
+                                                   mpu=self.mpu,
+                                                   expert_tensors=expert_grads_for_norm,
+                                                   norm_type=self.norm_type)
 
         self._global_grad_norm = all_groups_norm
 
