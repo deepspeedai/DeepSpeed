@@ -1,11 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # DeepSpeed Team
 
+import pickle
+
 import numpy as np
 import pytest
 import torch
 
-from deepspeed.runtime.data_pipeline.data_sampling.indexed_dataset import make_builder, make_dataset
+from deepspeed.runtime.data_pipeline.data_sampling.indexed_dataset import (MMapIndexedDataset,
+                                                                           MMapIndexedDatasetBuilder, data_file_path,
+                                                                           index_file_path, make_builder, make_dataset)
 
 
 @pytest.mark.parametrize("impl", ["lazy", "cached", "mmap"])
@@ -24,3 +28,19 @@ def test_numpy_indices_through_subset_dataloader(tmp_path, impl, index_dtype):
     subset = torch.utils.data.Subset(dataset, indices)
     batch = next(iter(torch.utils.data.DataLoader(subset, batch_size=2)))
     torch.testing.assert_close(batch.long(), torch.stack([rows[2], rows[0]]))
+
+
+def test_mmap_indexed_dataset_pickle_round_trip(tmpdir):
+    prefix = str(tmpdir.join("dataset"))
+    builder = MMapIndexedDatasetBuilder(data_file_path(prefix), dtype=np.int64)
+    builder.add_item(torch.tensor([1, 2, 3]))
+    builder.add_item(torch.tensor([4, 5]))
+    builder.end_document()
+    builder.finalize(index_file_path(prefix))
+
+    dataset = MMapIndexedDataset(prefix, skip_warmup=True)
+    restored = pickle.loads(pickle.dumps(dataset))
+
+    assert len(restored) == 2
+    assert restored[0].tolist() == [1, 2, 3]
+    assert restored[1].tolist() == [4, 5]
