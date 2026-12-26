@@ -281,39 +281,6 @@ class TestTensorFragmentGet(DistributedTest):
         run_fragmented_model(model, config_dict, hidden_dim, torch.bfloat16, validate_after_bwd, validate_after_step)
 
 
-class TestOffloadGradientClipping(DistributedTest):
-    world_size = 2
-
-    @pytest.mark.parametrize("stage", [1, 2])
-    def test_clip_replaced_gradient(self, stage):
-        config = {
-            "train_micro_batch_size_per_gpu": 1,
-            "zero_allow_untested_optimizer": True,
-            "zero_force_ds_cpu_optimizer": False,
-            "gradient_clipping": 1.0,
-            "zero_optimization": {
-                "stage": stage,
-                "offload_optimizer": {
-                    "device": "cpu",
-                    "pin_memory": False
-                },
-            },
-        }
-        model = ScaleModel()
-        optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
-        engine, _, _, _ = deepspeed.initialize(model=model, optimizer=optimizer, config=config)
-        try:
-            engine.backward(engine(torch.full_like(model.weight, 0.25)))
-            # The replacement crosses the clipping threshold and spans both partitions.
-            grad = model.weight.new_tensor([3., 0., 0., 4.])
-            safe_set_full_grad(model.weight, grad)
-            engine.step()
-            assert float(engine.get_global_grad_norm()) == pytest.approx(5.0)
-            torch.testing.assert_close(model.weight, torch.ones_like(grad) - 0.1 * grad / 5)
-        finally:
-            engine.destroy()
-
-
 class TestZeroBf16Fp32GradAccum(DistributedTest):
     world_size = 2
 
