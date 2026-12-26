@@ -86,6 +86,8 @@ def configure(block_size=None, queue_depth=None, intra_op_parallelism=None, enab
                                                                                    intra_op_parallelism)):
         if value is not None and value < 1:
             raise ValueError(f"aio {name} must be positive, got {value}")
+    if block_size is not None and block_size % BLOCK != 0:
+        raise ValueError(f"aio block_size must be a multiple of {BLOCK} bytes, got {block_size}")
     _settings.update(block_size=block_size,
                      queue_depth=queue_depth,
                      intra_op_parallelism=intra_op_parallelism,

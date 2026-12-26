@@ -111,6 +111,20 @@ def test_fp16_hidden_gradient_blocks_that_cancel_stay_finite():
     torch.testing.assert_close(hidden.grad, reference.grad)
 
 
+def test_fp16_projection_preserves_large_fp32_bias():
+    hidden = torch.ones(1, 1, dtype=torch.float16)
+    weight = torch.zeros(2, 1, dtype=torch.float16)
+    bias = _leaf(torch.full((2, ), 1e5))
+    target = torch.tensor([0])
+    loss = vocab_parallel_linear_cross_entropy(hidden, weight, target, bias=bias)
+    ref_bias = _leaf(bias)
+    expected = _reference(hidden, weight, ref_bias, target, "mean")
+    torch.testing.assert_close(loss, expected)
+    loss.backward()
+    expected.backward()
+    torch.testing.assert_close(bias.grad, ref_bias.grad)
+
+
 def test_fp16_product_cancelled_by_bias_stays_finite():
     # The product 256 * 256 overflows fp16 but the bias brings the logits back to 32, as in F.linear.
     hidden = _leaf(torch.tensor([[256.0]], dtype=torch.float16))

@@ -23,6 +23,12 @@ from target locations::
                      TransferEndpoints(source_bindings, target_bindings),
                      dtype, StagingBudget(bytes_per_peer=8 << 20))
 
+The planner sweeps the axis with the most distinct source origins.
+``plan.statistics.pair_checks`` counts source regions and target pieces paired
+because their intervals overlap on that axis. Each such pair counts against
+``PlanBudget.max_pair_checks`` even if the boxes are disjoint on another axis.
+For a flat ZeRO partition, every candidate gives a nonempty intersection.
+
 Use ``execute_transfers`` with uniquely keyed ``TransferRequest`` objects to pack
 multiple parameters into peer messages. Each process supplies only its own
 contiguous buffers; strided plan regions and buffer storage offsets are retained.
@@ -115,6 +121,62 @@ another copies it, and ``TransferStats.mapped_bytes`` reports what this process
 copied. ``schedule_transfers`` cannot see buffers, so pass the window's
 locations per plan as ``window_locations`` to leave those operations out of the
 rounds it reports.
+
+Every process in the group must choose the same ``puts`` mode. The window
+takes the largest ``nbytes`` and the largest ``pack_bytes`` requested by any
+process, rounding each up to a multiple of 512 bytes. Their sum must fit in a
+signed 64-bit integer. A zero-capacity window keeps one byte for registration
+and probing. That byte is unavailable to shards.
+
+A window whose group spans hosts needs torch symmetric memory from the
+accelerator's communication backend (NCCL on CUDA), since its puts go through
+the group's communicator; elsewhere such a window is refused on every process.
+With ``puts=True`` or ``puts='auto'``, each process probes the backend by
+sending one byte to its neighbour during construction. If the probe returns
+an error on any process, ``True`` rejects the window and ``'auto'`` sets
+``window.puts`` to ``False`` on every process. Inspect
+``window.puts_degraded_reason`` for the cause. This fallback requires all
+processes to finish the probe. A process that never reaches the first
+collective put can leave its peers waiting. The default ``puts=False``
+skips the probe.
+
+That backend is process-wide, so create the window before any other symmetric
+memory in the process. The backend then reports which windows each process has mapped:
+processes that map each other -- on one host, or on hosts that share a
+device-link domain such as NVLink -- still copy in place, and the window's ``hosts`` names
+the first process of each such domain. Operations between domains are staged.
+With ``TransferWindow(..., puts=True)``, an operation between domains whose
+source and target are both packed regions of window shards is instead a
+one-sided \*CCL put from the source. Chunks adjacent on both sides are coalesced
+into one put, all of a process's puts are issued in one \*CCL group call so they
+proceed to every peer at once, and the target waits for one signal per put
+before the closing barrier. Puts are faster than staging when a process sends
+a large volume, or many small parameters, to one peer on another domain, since
+one put covers parameters that lie next to each other in both windows while
+staging packs each. Sending little to one peer, staging is faster, because a
+run with puts pays group barriers that a staged run does not; when every process
+sends to many peers, neither wins consistently. This is why puts are opt-in. Issuing the puts in one
+group call rather than one by one matters most when a process puts to many
+peers. ``puts='auto'`` therefore puts only from
+a process whose operations between domains all go to one peer and carry at
+least ``TransferWindow.AUTO_PUT_BYTES`` (256 MiB) or
+``TransferWindow.AUTO_PUT_PARAMETERS`` (64) parameters, and stages everything
+else; every process decides from the whole batch, so they agree. A put cannot
+be rolled back: an error after one is issued may leave its target partly
+written, and \*CCL treats it as fatal to the communicator.
+
+Operations between domains that are not direct puts -- typically a strided
+region such as rows sent to a column split -- can also skip the staged rounds
+with ``TransferWindow(..., puts=True, pack_bytes=N)``. The aligned reserve
+follows the shards at the same offset on every process. Each pair of
+processes on different domains gets one slot in both reserves while they fit:
+the sender packs all its operations to that peer into its slot, puts the slot
+in one piece into the receiver's slot, and the receiver unpacks it after the
+signal. Pairs that do not fit are staged. Packing a strided transfer into one
+put per pair is usually faster than staging it, and faster than putting only
+the packed pieces and staging the rest. Pass the window's ``hosts``,
+``puts`` and ``pack_bytes`` to ``schedule_transfers`` as ``window_hosts``,
+``window_puts`` and ``window_pack_bytes``.
 
 Planning a sync with replica policies
 -------------------------------------
@@ -479,6 +541,18 @@ tensor-parallel layout held by every replica, from
     engine.empty_partition_cache()  # ZeRO-3: release gathered copies first
     sync.sync({name: zero_param_storage_shard(params[name]) for name in names},
               dict(arena.items()))
+
+ZeRO-3 keeps a small parameter that ``stage3_param_persistence_threshold`` makes
+persistent gathered on every rank of its partition group, and gathers it again
+after every step, so such a parameter can be read from that copy instead of its
+partitions, without ``engine.empty_partition_cache()``: its source map is
+``zero3_gathered_copy_affine_map(param)``, in which every rank holds the whole
+parameter, and its buffer is ``zero3_gathered_copy_shard(param)``. A target on a
+rank of the group then copies from its own process. The copy is only ever read:
+the partitions remain the parameter, and a write to the copy would be lost at
+the next gather. It moves to new memory at every gather, so take its shard after
+each step, as ``run`` with fresh requests requires. A parameter that is not
+persistent is refused, since nothing gathers it again after a step.
 
 Plans are made once, when the sync is built, without communication.
 ``plan_transfers`` plans every parameter at once, with ``replica_policy``

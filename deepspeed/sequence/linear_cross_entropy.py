@@ -76,6 +76,13 @@ def _accumulate_matmul(accumulator, mat1, mat2):
     accumulator.addmm_(mat1.to(accumulator.dtype), mat2.to(accumulator.dtype))
 
 
+def _projection_bias(bias, compute_dtype):
+    # FP16 projections accumulate in FP32. Narrowing the bias first can turn finite logits into infinities.
+    if bias is None:
+        return None
+    return bias.to(torch.float32 if compute_dtype == torch.float16 else compute_dtype)
+
+
 def _fp32_logits(hidden, weight, bias=None, row_offset=None):
     """``hidden @ weight.T + bias + row_offset`` in fp32; ``row_offset`` has shape ``[tokens, 1]``.
 
@@ -88,6 +95,10 @@ def _fp32_logits(hidden, weight, bias=None, row_offset=None):
         else:
             logits = torch.mm(hidden, weight.t(), out_dtype=torch.float32)
         return logits if row_offset is None else logits.add_(row_offset)
+    if hidden.dtype == torch.float16:
+        # Without an fp32-output GEMM, fp16 products past 65504 would round to inf before the upcast.
+        hidden, weight = hidden.float(), weight.float()
+        bias = None if bias is None else bias.float()
     # Add the bias inside the GEMM as F.linear does, so a large product that the bias cancels
     # does not overflow a low-precision output first.
     logits = torch.nn.functional.linear(hidden, weight, bias).float()
@@ -124,7 +135,7 @@ class _VocabParallelLinearCrossEntropy(torch.autograd.Function):
         # when activations and parameters differ (e.g. bf16 activations with fp32 weights).
         hidden_compute = hidden.to(compute_dtype)
         weight_compute = weight.to(compute_dtype)
-        bias_compute = None if bias is None else bias.to(compute_dtype)
+        bias_compute = _projection_bias(bias, compute_dtype)
 
         valid = target != ignore_index
         in_shard = valid & (target >= vocab_start_index) & (target < vocab_end_index)
@@ -185,7 +196,7 @@ class _VocabParallelLinearCrossEntropy(torch.autograd.Function):
         for start in range(0, local_vocab_size, ctx.block_cols):
             end = min(start + ctx.block_cols, local_vocab_size)
             weight_block = weight[start:end].to(compute_dtype)
-            bias_block = None if bias is None else bias[start:end].to(compute_dtype)
+            bias_block = None if bias is None else _projection_bias(bias[start:end], compute_dtype)
             logits = _fp32_logits(hidden_compute, weight_block, bias_block, neg_row_max)
 
             # d(loss) / d(logits) = (softmax - onehot) * upstream gradient, one block at a time.
