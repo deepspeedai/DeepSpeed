@@ -334,6 +334,14 @@ class ZenFlowSelectiveAdamW_stage3(torch.optim.AdamW):
                     state["exp_avg"].zero_()
                     state["exp_avg_sq"].zero_()
 
+    def resize_selected_mv(self, param):
+        """Size ``param``'s moments for the rows just selected, whose number on this rank can change with each selection.
+        They start from zero again, as after ``clear_selected_mv``."""
+        state = self.state.get(param, {})
+        for name in ("exp_avg", "exp_avg_sq", "max_exp_avg_sq"):
+            if name in state:
+                state[name] = state[name].new_zeros(param.selected_indices.numel(), param.ds_shape[1])
+
     @torch.no_grad()
     def _step_without_offload(self):
         for group in self.param_groups:
