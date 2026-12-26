@@ -480,11 +480,9 @@ capacity fallback, assume its AWS role. The trust boundary is:
   GitHub, package indexes, PyTorch wheels, and optionally Transformers. Those
   services do not have stable CIDRs suitable for the SDK's CIDR allowlist, so
   the containment control is the absence of secrets, identities, and mounts.
-- The `pull_request_target` trigger types are `review_requested`,
-  `ready_for_review`, and `synchronize`. Because `synchronize` re-runs on every
-  push to an open PR (not just on a maintainer action), the maintainer review is a
-  mitigation, **not** the trust boundary. Exact trusted base code plus backend
-  isolation is the primary protection.
+- The `pull_request_target` trigger types are `opened`, `reopened`,
+  `ready_for_review`, and `synchronize`. None of them waits for a maintainer
+  action, so exact trusted base code plus backend isolation is the protection.
 
 **`merge_group` runs are a separate trust context.** GitHub runs a queued
 entry's workflows from the merge-group commit — the PR's merged tree — so the
