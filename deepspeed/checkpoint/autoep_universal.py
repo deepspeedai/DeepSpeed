@@ -9,7 +9,6 @@ topology-agnostic universal format for EP resharding support.
 """
 
 import os
-import glob
 import pickle
 import re
 import zipfile
@@ -55,7 +54,7 @@ from .constants import (
     FOLDING_PARAM_FAMILIES,
 )
 from .autoep_affine import autoep_metadata_to_affine_map, validate_autoep_placement_descriptor
-from .utils import torch_load_mmap
+from .utils import glob_checkpoint_files, torch_load_mmap
 
 
 def make_folding_metadata(*,
@@ -144,8 +143,8 @@ def resolve_expert_ckpt_path(checkpoint_dir, moe_layer_id, global_expert_id):
         FileNotFoundError: No matching file found.
         NotImplementedError: Multiple matching files found (multi-mp_rank).
     """
-    pattern = os.path.join(checkpoint_dir, f'layer_{moe_layer_id}_expert_{global_expert_id}_mp_rank_*_model_states.pt')
-    matches = glob.glob(pattern)
+    pattern = f'layer_{moe_layer_id}_expert_{global_expert_id}_mp_rank_*_model_states.pt'
+    matches = glob_checkpoint_files(checkpoint_dir, pattern)
     if len(matches) == 0:
         raise FileNotFoundError(f"Expert checkpoint file not found: layer_{moe_layer_id} "
                                 f"expert_{global_expert_id} in {checkpoint_dir}")

@@ -1675,7 +1675,15 @@ class fused_LinearLayer(SubParamColumnParallel):
         # The tensor hook handles the common path before accumulation; the post-accumulate
         # fallback covers torch_npu, which skipped it under ZeRO 1/2 in our tests.
         for param in (self.weight, self.bias):
-            if param is not None and param.requires_grad:
+            if param is None:
+                continue
+            param_shape = getattr(param, "ds_shape", param.shape)
+            param_numel = getattr(param, "ds_numel", param.numel())
+            if len(param_shape) >= 1 and 0 <= kv_start < param_shape[0]:
+                # Row-major 1D flat range so ZeRO/BF16 flattened slices stay exact.
+                row_stride = param_numel // param_shape[0]
+                param.ds_tp_replicated_flat_range = (kv_start * row_stride, param_numel)
+            if param.requires_grad:
                 reducer = _ReplicatedKvGradReducer(param, kv_start, group)
                 param.register_hook(reducer.tensor_hook)
                 register_grad_hook(param, reducer.post_accumulate_hook)

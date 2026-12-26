@@ -285,7 +285,7 @@ def _flash_packed_kernel(
         k = tl.load(k_ptrs + start_n * stride_qn, mask=(start_n + offs_n)[:, None] < N_CTX, other=0.0)
         v = tl.load(v_ptrs + start_n * stride_qn, mask=(start_n + offs_n)[:, None] < N_CTX, other=0.0)
         # -- compute qk ---
-        qk = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float16)
+        qk = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
 
         if ADD_MASK:
             mask_val = tl.load(mask_ptrs, mask=(start_n + offs_n)[None, :] < N_CTX, other=0.0)
@@ -296,7 +296,7 @@ def _flash_packed_kernel(
         if IS_CAUSAL:
             qk = tl.where(P_SEQ + offs_m[:, None] >= (start_n + offs_n[None, :]), qk, float("-inf"))
 
-        qk += tl.dot(q, tl.trans(k), out_dtype=tl.float16)
+        qk += tl.dot(q, tl.trans(k), out_dtype=tl.float32)
         qk += tl.where((start_n + offs_n)[None, :] < N_CTX, 0, -10000.0)
         # -- compute scaling constant ---
         m_i_new = tl.maximum(m_i, tl.max(qk, 1))

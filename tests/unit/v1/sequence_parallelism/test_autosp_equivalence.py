@@ -38,6 +38,16 @@ class _IdentityAttn(nn.Module):
         return hidden_states
 
 
+class _TokenMixingAttention(nn.Module):
+
+    def __init__(self, sequence_length):
+        super().__init__()
+        self.mix_tokens = nn.Linear(sequence_length, sequence_length, bias=False)
+
+    def forward(self, hidden_states):
+        return self.mix_tokens(hidden_states.transpose(1, 2)).transpose(1, 2)
+
+
 # ---------------------------------------------------------------------------
 # UlyssesSPViTAttention equivalence
 # ---------------------------------------------------------------------------
@@ -141,6 +151,43 @@ class TestViTSPEquivalence(DistributedTest):
         assert torch.allclose(sp_out, ref_slice,
                               atol=1e-5), (f"rank={rank} non-even patches: sp_out differs from reference: "
                                            f"max_diff={(sp_out - ref_slice).abs().max().item():.2e}")
+
+    @pytest.mark.parametrize("has_cls_token", [True, False])
+    def test_uneven_patches_backward(self, has_cls_token):
+        sp_group = dist.new_group(ranks=list(range(self.world_size)))
+        rank = dist.get_rank(sp_group)
+        device = get_accelerator().device_name()
+        cls_len = int(has_cls_token)
+        patch_offsets = (0, 3, 5)
+        start, end = patch_offsets[rank:rank + 2]
+        patch_slice = slice(cls_len + start, cls_len + end)
+
+        torch.manual_seed(8)
+        full_input = torch.randn(2, 5 + cls_len, 4).to(device).requires_grad_()
+        local_input = torch.cat((full_input[:, :cls_len], full_input[:, patch_slice]), dim=1).detach().requires_grad_()
+        ref_attention = _TokenMixingAttention(full_input.size(1)).to(device)
+        attention = _TokenMixingAttention(full_input.size(1)).to(device)
+        attention.load_state_dict(ref_attention.state_dict())
+        wrapper = UlyssesSPViTAttention(attention, sp_group, has_cls_token=has_cls_token)
+
+        ref_token_losses = ref_attention(full_input).square().sum(dim=(0, 2))
+        ref_local_loss = ref_token_losses[patch_slice].sum()
+        local_out = wrapper(local_input)
+        local_loss = local_out[:, cls_len:].square().sum()
+        # Count the replicated CLS output once in the global loss.
+        if has_cls_token and rank == 0:
+            ref_local_loss = ref_local_loss + ref_token_losses[0]
+            local_loss = local_loss + local_out[:, 0].square().sum()
+        if has_cls_token:
+            # Each CLS input replica contributes only to its own rank's loss.
+            ref_local_grad, = torch.autograd.grad(ref_local_loss, full_input, retain_graph=True)
+        ref_token_losses.sum().backward()
+        local_loss.backward()
+
+        assert local_input.grad is not None
+        torch.testing.assert_close(local_input.grad[:, cls_len:], full_input.grad[:, patch_slice])
+        if has_cls_token:
+            torch.testing.assert_close(local_input.grad[:, :1], ref_local_grad[:, :1])
 
 
 # ---------------------------------------------------------------------------
@@ -428,3 +475,59 @@ class TestQwen2VLFusionEquivalence(DistributedTest):
         assert torch.allclose(full_sp_out, ref_fused,
                               atol=1e-5), (f"rank={rank} Qwen2VL no-vision path differs from reference: "
                                            f"max_diff={( full_sp_out - ref_fused).abs().max().item():.2e}")
+
+
+class TestFusionBackwardEquivalence(DistributedTest):
+
+    world_size = 2
+
+    @pytest.mark.parametrize(
+        "adapter_cls,adapter_kwargs,token_ids",
+        [
+            (LlavaFusionAdapter, {
+                "image_token_id": _IMAGE_TOKEN_ID
+            }, [1, _IMAGE_TOKEN_ID, 2, 3]),
+            (InternVLFusionAdapter, {
+                "image_token_id": _INTERNVL_CONTEXT_TOKEN_ID
+            }, [1] + [_INTERNVL_CONTEXT_TOKEN_ID] * 4 + [2, 3]),
+            (Qwen2VLFusionAdapter, {
+                "vision_start_token_id": _QWEN2VL_START_ID,
+                "vision_end_token_id": _QWEN2VL_END_ID
+            }, [_QWEN2VL_START_ID, 1, 1, 1, 1, _QWEN2VL_END_ID, 3]),
+        ],
+        ids=["llava", "internvl", "qwen2vl"],
+    )
+    def test_projection_backward(self, adapter_cls, adapter_kwargs, token_ids):
+        sp_group = dist.new_group(ranks=list(range(self.world_size)))
+        rank = dist.get_rank(sp_group)
+        device = get_accelerator().device_name()
+        torch.manual_seed(9)
+        full_visual = torch.randn(1, 4, 3).to(device).requires_grad_()
+        local_visual = full_visual.detach().chunk(self.world_size, dim=1)[rank].clone().requires_grad_()
+        text = torch.randn(1, len(token_ids), 4).to(device)
+        input_ids = torch.tensor([token_ids], device=device)
+        ref_projection = nn.Linear(3, 4).to(device)
+        projection = nn.Linear(3, 4).to(device)
+        projection.load_state_dict(ref_projection.state_dict())
+        adapter = adapter_cls(projection, sp_group, **adapter_kwargs)
+
+        # Three visual tokens land in rank 0's fused shard, including one from rank 1.
+        ref_fused = torch.cat((text[:, :1], ref_projection(full_visual), text[:, -2:]), dim=1)
+        ref_fused = F.pad(ref_fused, (0, 0, 0, 1))
+        loss_weights = torch.arange(1, ref_fused.numel() + 1, dtype=ref_fused.dtype, device=device)
+        loss_weights = loss_weights.reshape_as(ref_fused)
+        (ref_fused * loss_weights).sum().backward()
+
+        # The text path keeps backward valid even if the visual gather disconnects the projection.
+        text.requires_grad_()
+        local_out = adapter(local_visual, text, input_ids)
+        local_weights = loss_weights.chunk(self.world_size, dim=1)[rank]
+        (local_out * local_weights).sum().backward()
+
+        assert local_visual.grad is not None
+        for parameter in projection.parameters():
+            assert parameter.grad is not None
+            dist.all_reduce(parameter.grad, op=dist.ReduceOp.SUM, group=sp_group)
+        torch.testing.assert_close(local_visual.grad, full_visual.grad.chunk(self.world_size, dim=1)[rank])
+        torch.testing.assert_close(projection.weight.grad, ref_projection.weight.grad)
+        torch.testing.assert_close(projection.bias.grad, ref_projection.bias.grad)

@@ -7,11 +7,11 @@ name: modal-torch-latest
 # configured AWS regions. Under
 # pull_request_target, every GitHub-side checkout and Python entrypoint comes
 # from the trusted base commit; merge queue runs resolve that trusted base from
-# merge_group.base_sha. A GPU backend runs only for opted-in merge queue
-# entries, the nightly scheduled full run, and manual runs, so plain PR events
-# never spend GPU quota. Master receives no direct pushes, and the merge queue
-# evaluates every entry before landing, so there is no push trigger. Cross-entry
-# interaction regressions are covered by the
+# merge_group.base_sha. A GPU backend runs only for merge queue entries without
+# the skip-gpu-test label, the nightly scheduled full run, and manual runs, so
+# plain PR events never spend GPU quota. Master receives no direct pushes, and
+# the merge queue evaluates every entry before landing, so there is no push
+# trigger. Cross-entry interaction regressions are covered by the
 # nightly full suite, which feeds regression triage
 # (.github/workflows/nightly-triage.yml). See .github/workflows/TEST_SELECTION.md.
 
@@ -33,6 +33,7 @@ on:
           - '2.8.0-cuda12.8'
           - '2.9.1-cuda12.8'
           - '2.10.0-cuda12.8'
+          - '2.10.0-cuda13.0'
           - '2.11.0-cuda12.8'
       transformers_source:
         description: Hugging Face Transformers source for manual runs
@@ -59,8 +60,8 @@ on:
 
   # Required checks must also trigger on merge queue entries, otherwise the
   # merge fails waiting for a status that is never reported. This is the only
-  # PR-related event eligible to spend GPU quota; the entry PR must carry the
-  # exact needs-gpu-test label.
+  # PR-related event eligible to spend GPU quota; it does so unless the entry PR
+  # carries the exact skip-gpu-test label.
   merge_group:
     types: [checks_requested]
     branches:
@@ -209,7 +210,7 @@ jobs:
           lfs: false
           submodules: false
 
-      - name: Read merge queue entry GPU opt-in
+      - name: Read merge queue entry GPU opt-out
         id: gpu-gate
         if: github.event_name == 'merge_group'
         env:
@@ -231,7 +232,7 @@ jobs:
             if type == "object"
               and (.labels | type) == "array"
               and all(.labels[]; type == "object" and (.name | type) == "string")
-            then any(.labels[]; .name == "needs-gpu-test")
+            then all(.labels[]; .name != "skip-gpu-test")
             else error("invalid pull-request labels payload")
             end
           ' <<< "$response")"; then
@@ -240,10 +241,10 @@ jobs:
           fi
           case "$run_gpu" in
             true|false) ;;
-            *) echo "::error::GPU opt-in decision was not boolean"; exit 1 ;;
+            *) echo "::error::GPU opt-out decision was not boolean"; exit 1 ;;
           esac
           echo "run_gpu=$run_gpu" >> "$GITHUB_OUTPUT"
-          echo "Merge queue entry PR #$pull_number: needs-gpu-test=$run_gpu"
+          echo "Merge queue entry PR #$pull_number: run_gpu=$run_gpu"
 
       - name: Fetch candidate tree as data
         if: github.event_name == 'pull_request_target' || github.event_name == 'merge_group'
@@ -309,7 +310,7 @@ jobs:
 
     # Preserve the Required check on failures and no-test selections. A selector
     # failure enters this job and fails explicitly; mode=none skips GPU execution.
-    # Merge queue GPU execution is opt-in through the entry PR's exact label.
+    # Merge queue entries run on GPU unless the entry PR has the skip-gpu-test label.
     # pull_request_target runs skip the backend entirely (a skipped dependent
     # job still satisfies the Required check), so the tests gate the merge queue
     # entry instead of every PR update.
@@ -318,7 +319,7 @@ jobs:
       - name: Fail if collection failed
         if: needs.collect-tests.result != 'success'
         run: |
-          echo "::error::GPU opt-in evaluation or test selection failed; inspect the collect-tests job"
+          echo "::error::GPU opt-out evaluation or test selection failed; inspect the collect-tests job"
           exit 1
 
       - name: Checkout trusted controller code
