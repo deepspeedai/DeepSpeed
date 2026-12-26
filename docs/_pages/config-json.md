@@ -899,14 +899,15 @@ The `reflow` block enables it, so an empty block is enough to run with the defau
 
 
 ### Asynchronous I/O
-Configuring the asynchronous I/O module for offloading parameter and optimizer states to persistent (NVMe) storage. This module uses Linux native asynchronous I/O (libaio).
+Configuring the asynchronous I/O module for offloading parameter and optimizer states to persistent (NVMe) storage. This module uses Linux native asynchronous I/O (libaio) by default. Omitted options use the defaults shown below.
 ```json
   "aio": {
     "block_size": 1048576,
     "queue_depth": 8,
     "intra_op_parallelism": 1,
     "single_submit": false,
-    "overlap_events": true
+    "overlap_events": true,
+    "use_gds": false
   }
 ```
 ***block_size***: [integer]
@@ -938,6 +939,12 @@ Configuring the asynchronous I/O module for offloading parameter and optimizer s
 | Description                                                                                                    | Default |
 | -------------------------------------------------------------------------------------------------------------- | ------- |
 | Submit requests to storage device in an overlapped fashion without waiting for completion of earlier requests. | `true`  |
+
+***use_gds***: [boolean]
+
+| Description                                                                                                                                                                                                 | Default |
+| ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- |
+| Use GDS for ZeRO-3 parameter offloading to NVMe and for the `FAST` checkpoint writer. Requires a supported CUDA system and the `gds` operator. ZeRO-3 NVMe optimizer-state offloading continues to use AIO. | `false` |
 
 ### Tensor Parallel (AutoTP)
 Configure AutoTP tensor parallelism for training via the DeepSpeed config and hybrid TP + ZeRO. AutoTP supports ZeRO stages 0, 1, 2, and 3, including checkpoint save/load and universal checkpoint conversion. `deepspeed.tp_model_init()` remains supported for backward compatibility but is not required when `tensor_parallel` is set in the config.
@@ -1447,7 +1454,9 @@ Per-GEMM settings:
 
 | Description                                                                                                                                                                                                                             | Default |
 | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- |
-| Print progress report every N training steps. The report includes the number of training steps, number of skipped optimizer updates (likely due to overflows in mixed-precision training), current learning rate, and current momentum. | `10`    |
+| Print a progress report every N optimizer steps, including the step count, skipped updates, learning rate, and momentum. When unset, DeepSpeed does not print periodic reports. | `None` |
+
+The throughput timer is enabled by default and reports only when `steps_per_print` is set. Each report covers the window since the previous report, starting after the first two optimizer steps: `CurrSamplesPerSec` covers that window and `RunningAvgSamplesPerSec` all completed windows. A window is wall-clock time, so evaluation, checkpointing and data loading between steps count toward it. Windows are timed with device events where the accelerator supports them, so the reporting rank waits for the device once per report rather than on each micro-batch. `engine.tput_timer.avg_samples_per_sec()` returns the running average, or `-inf` before the first report. Set `timers.throughput.synchronized` to `false` to time on the host without waiting for the device, or `timers.throughput.enabled` to `false` to disable the timer.
 
 <i>**wall_clock_breakdown**</i>: [boolean]
 

@@ -20,12 +20,20 @@ from unit.common import DistributedTest, preferred_dtype
 from unit.simple_model import SimpleModel, random_dataloader
 
 
+def _active_pin_manager():
+    accelerator = get_accelerator()
+    get_manager = getattr(accelerator, "get_active_pin_manager", None)
+    if get_manager is not None:
+        return get_manager()
+    return get_active_native_pinned_memory()
+
+
 def _require_native():
     os.environ["DS_PIN_MEMORY_BACKEND"] = "native"
     try:
-        native = get_active_native_pinned_memory()
+        native = _active_pin_manager()
     except Exception:
-        pytest.skip("pin_memory op could not be built; native pinning unavailable")
+        pytest.skip("native pinning unavailable")
     if native is None:
         pytest.skip("native backend not selected")
     return native
@@ -216,6 +224,6 @@ class TestDestroyUnpinsNativeBuffers(DistributedTest):
             _run_one_step(engine, hidden_dim, dtype)
             engine.destroy()
             # Sanity: torch path never activates the native manager.
-            assert get_active_native_pinned_memory() is None
+            assert _active_pin_manager() is None
         finally:
             _restore_pin_backend(prev)
