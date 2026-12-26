@@ -363,7 +363,8 @@ no ``ds_config`` field for the backend.
 The ``torch`` backend page-locks host memory for **accelerator DMA**
 (device-specific allocator/pin). On CPU/CUDA/XPU, the ``native`` backend
 page-locks via ``posix_memalign`` + ``mlock`` for AIO/GDS (DeepNVMe can skip
-bounce buffers) and registers the host range with the accelerator runtime by
+bounce buffers, as it also does for pageable CPU buffers that are contiguous
+and aligned) and registers the host range with the accelerator runtime by
 default (see below). On Ascend NPUs, ``native`` (also ``aclrt`` or
 ``aclrt_mapped``) uses the NPU accelerator's ``aclrtMallocHost`` backend
 instead of the DeepNVMe allocator and registers with ``ACL_HOST_REG_MAPPED``

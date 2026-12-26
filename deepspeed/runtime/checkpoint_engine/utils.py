@@ -20,7 +20,8 @@ def create_checkpoint_engine(config_params, groups, zero_stage, has_moe_layers, 
                 groups=groups,
                 parallel_unit=writer_config[CHECKPOINT_DATA_PARALLEL],
                 zero_stage=zero_stage,
-                has_moe_layers=has_moe_layers)
+                has_moe_layers=has_moe_layers,
+                use_node_local_storage=config_params.use_node_local_storage)
             if writer_config[CHECKPOINT_WRITER_DECOUPLED]:
                 return DecoupledCheckpointEngine(config_params, dp_writer_config, optimize_dp_state)
             else:

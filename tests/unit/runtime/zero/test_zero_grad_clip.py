@@ -6,6 +6,7 @@
 import torch
 import pytest
 import deepspeed
+from unittest.mock import patch
 from deepspeed.runtime.zero.stage3 import DeepSpeedZeroOptimizer_Stage3
 from deepspeed.utils import safe_get_local_grad, safe_set_local_grad
 from deepspeed.accelerator import get_accelerator
@@ -165,3 +166,39 @@ class TestZeroGradClip():
         if pre_clip_global_norm.item() > clip_value:
             assert post_clip_global_norm.item() < pre_clip_global_norm.item(
             ), "Global norm should be reduced after clipping when pre-clip norm > clip_value"
+
+
+class TestZeroGradNormForeachFallback(DistributedTest):
+    world_size = 1
+
+    def test_batched_norm_failure_falls_back(self):
+        # A batched-norm kernel that rejects the call (e.g. an unsupported dtype on an older torch) must fall
+        # back to the per-tensor loop instead of failing the optimizer step.
+        config = {
+            "train_batch_size": 1,
+            "optimizer": {
+                "type": "Adam",
+                "params": {
+                    "lr": 1e-4
+                }
+            },
+            "zero_optimization": {
+                "stage": 2
+            },
+        }
+        model = SimpleModel(hidden_dim=4, nlayers=2)
+        _, optimizer, _, _ = deepspeed.initialize(model=model, model_parameters=model.parameters(), config=config)
+
+        device = get_accelerator().device_name()
+        gradients = [
+            torch.Tensor([3.0, -4.0]).to(device),
+            torch.empty(0, device=device),
+            torch.Tensor([2.0]).to(device)
+        ]
+        params = list(model.parameters())[:len(gradients)]
+        expected = torch.cat([g.reshape(-1) for g in gradients]).norm()
+
+        for error in (TypeError, NotImplementedError, RuntimeError):
+            with patch.object(torch, "_foreach_norm", side_effect=error("_foreach_norm does not support this call")):
+                actual = optimizer.get_grad_norm_direct(gradients, params)
+            assert torch.allclose(torch.as_tensor(actual).float().cpu(), expected.float().cpu()), error.__name__
