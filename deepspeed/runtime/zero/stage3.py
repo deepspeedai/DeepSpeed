@@ -4426,7 +4426,12 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
                 else:
                     tp_group = bwc_tensor_model_parallel_group(self._tensor_parallel_mpu)
                     tp_rank, tp_world_size = dist.get_rank(tp_group), dist.get_world_size(tp_group)
-                tp_shard = _resolve_autotp_partition(param, ckpt_dict, loaded_checkpoint_state, tp_rank, tp_world_size)
+                tp_shard = _resolve_autotp_partition(param,
+                                                     ckpt_dict,
+                                                     loaded_checkpoint_state,
+                                                     tp_rank,
+                                                     tp_world_size,
+                                                     state_key=key)
                 if tp_shard is not None:
                     loaded_checkpoint_state = tp_shard
             if loaded_checkpoint_state.numel() != param.ds_numel:
