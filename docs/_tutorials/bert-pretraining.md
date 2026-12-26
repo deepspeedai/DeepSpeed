@@ -220,7 +220,6 @@ parameters, and whether enabling training with FP16.
     "type": "Adam",
     "params": {
       "lr": 2e-4,
-      "max_grad_norm": 1.0,
       "weight_decay": 0.01,
       "bias_correction": false
     }
@@ -229,7 +228,8 @@ parameters, and whether enabling training with FP16.
     "enabled": true,
     "loss_scale": 0,
     "initial_scale_power": 16
-  }
+  },
+  "gradient_clipping": 1.0
 }
 ```
 
@@ -239,6 +239,7 @@ In particular, this sample json is specifying the following configuration parame
 2. `train_micro_batch_size_per_gpu`: each GPU has enough memory to fit batch size of 64 instantaneously
 3. `optimizer`: use Adam training optimizer
 4. `fp16`: enable FP16 mixed precision training with an initial loss scale factor 2^16.
+5. `gradient_clipping`: clip the gradient norm to 1.0 before the optimizer step.
 
 That's it! That's all you need do in order to use DeepSpeed in terms of
 modifications. We have included a modified `train.py` file called
