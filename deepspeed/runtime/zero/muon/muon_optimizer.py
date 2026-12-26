@@ -4,6 +4,7 @@
 # DeepSpeed Team
 
 import torch
+from deepspeed.runtime.utils import validate_muon_tp_replicated_param
 from deepspeed.utils import logger
 try:
     from deepspeed.runtime.zero.muon.original_muon import MuonWithAuxAdam as BaseMuonWithAuxAdam
@@ -62,6 +63,13 @@ class MuonWithAuxAdam(BaseMuonWithAuxAdam):
         for group in self.param_groups:
             if group["use_muon"]:
                 for p in group["params"]:
+                    if p.dim() >= 2 and p.requires_grad:
+                        validate_muon_tp_replicated_param(p)
+        for group in self.param_groups:
+            if group["use_muon"]:
+                for p in group["params"]:
+                    if p.dim() >= 2 and not p.requires_grad:
+                        continue
                     if p.grad is None:
                         p.grad = torch.zeros_like(p)  # force synchronization
                     if p.dim() < 2:
