@@ -15,7 +15,7 @@ import pytest
 import torch
 
 import deepspeed
-from deepspeed.utils import safe_get_full_grad
+from deepspeed.utils import safe_get_full_grad, safe_set_full_grad
 
 from unit.common import DistributedTest
 from deepspeed.accelerator import get_accelerator
@@ -117,7 +117,6 @@ def _set_grad_error(scenario, stage=2):
     were kept and accumulated into: scenario "mid_window" sets while the GPU partition is resident (after the
     first backward of a window); "after_boundary" sets after a boundary freed the partition.
     """
-    from deepspeed.utils import safe_set_full_grad
     torch.manual_seed(0)
     model = Weighted(NUMEL)
     engine, _, _, _ = deepspeed.initialize(model=model,
@@ -166,6 +165,37 @@ class TestZeroOffloadSetFullGrad(DistributedTest):
         else:
             # Characterizes the resident case: the boundary overwrites the set value (not kept).
             assert err_overwritten < 1e-2, "mid-window set is no longer overwritten at the boundary"
+
+    @pytest.mark.world_size(2)
+    @pytest.mark.parametrize("stage", [1, 2])
+    def test_clip_replaced_gradient(self, stage):
+        config = {
+            "train_micro_batch_size_per_gpu": 1,
+            "zero_allow_untested_optimizer": True,
+            "zero_force_ds_cpu_optimizer": False,
+            "gradient_clipping": 1.0,
+            "zero_optimization": {
+                "stage": stage,
+                "offload_optimizer": {
+                    "device": "cpu",
+                    "pin_memory": False
+                },
+            },
+        }
+        model = Weighted(4)
+        torch.nn.init.ones_(model.w)
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+        engine, _, _, _ = deepspeed.initialize(model=model, optimizer=optimizer, config=config)
+        try:
+            engine.backward(engine(torch.full_like(model.w, 0.25)))
+            # The replacement crosses the clipping threshold and spans both partitions.
+            grad = model.w.new_tensor([3., 0., 0., 4.])
+            safe_set_full_grad(model.w, grad)
+            engine.step()
+            assert float(engine.get_global_grad_norm()) == pytest.approx(5.0)
+            torch.testing.assert_close(model.w, torch.ones_like(grad) - 0.1 * grad / 5)
+        finally:
+            engine.destroy()
 
 
 def _retain_option_run(retain):

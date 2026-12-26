@@ -130,6 +130,7 @@ def set_full_hp_grad(self, value):
         lp_grad_fragment.data.copy_(value_fragment.data.reshape_as(lp_grad_fragment.data))
         if hasattr(self, '_zero_optimizer'):
             self._zero_optimizer.update_offload_overflow_tracker(value)
+            self._zero_optimizer.update_offload_grad_norm(self, lp_grad_fragment, lp_frag_address.start)
 
 
 def safe_get_full_fp32_param(param):
