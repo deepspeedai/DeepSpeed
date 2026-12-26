@@ -34,8 +34,10 @@ class _FakeProcessGroup:
 class _InMemoryParamSwapper:
     """Protocol double for AsyncPartitionedParameterSwapper without requiring libaio."""
 
-    def __init__(self, dtype=torch.float32, buffer_count=2, buffer_size=64):
+    def __init__(self, dtype=torch.float32, buffer_count=2, buffer_size=64, min_aio_bytes=1):
         self.dtype = dtype
+        self.swap_element_size = torch.tensor([], dtype=dtype).element_size()
+        self.min_aio_bytes = min_aio_bytes
         self.elements_per_buffer = buffer_size
         self.available_buffer_ids = list(range(buffer_count))
         self.param_id_to_buffer_id = {}
@@ -44,20 +46,19 @@ class _InMemoryParamSwapper:
         self.invalid_buffer = torch.tensor(1, dtype=dtype)
         self.release_calls = []
         self.swap_out_calls = []
+        self.ensure_buffer_size_calls = []
 
     def available_swap_in_buffers(self):
         return len(self.available_buffer_ids)
 
     def ensure_buffer_size(self, numel):
+        self.ensure_buffer_size_calls.append(numel)
         if numel <= self.elements_per_buffer:
             return
         assert not self.param_id_to_buffer_id, "Cannot resize swap buffers while in use"
         self.elements_per_buffer = numel
 
-    def swappable_tensor(self, param=None, numel=None):
-        if numel is None:
-            numel = param.ds_tensor.ds_numel
-        return numel > 0
+    swappable_tensor = AsyncPartitionedParameterSwapper.swappable_tensor
 
     def get_buffer(self, param, numel):
         assert self.available_swap_in_buffers() > 0, "Swap buffer pool exhausted"
@@ -100,16 +101,29 @@ def _patch_dist(monkeypatch):
         monkeypatch.setattr(mod.dist, "get_all_ranks_from_group", lambda group: group.ranks)
 
 
-@pytest.mark.parametrize("buffer_size", [64, 8], ids=["fits-initial", "grows-for-singleton"])
-def test_unshard_param_for_singleton_dp_preserves_nvme_backing(monkeypatch, buffer_size):
-    """Unsharding an NVMe-backed param for singleton DP must release the pre-unshard swap-in
-    buffer, grow the pool when the full singleton shard exceeds the initial buffer size,
-    and swap the full singleton shard back out to NVMe without leaking buffers."""
+@pytest.mark.parametrize(
+    "param_numel,buffer_size,min_aio_bytes,initially_nvme,target_nvme",
+    [
+        (16, 64, 1, True, True),
+        (16, 8, 1, True, True),
+        (393216, 300000, 1 << 20, False, True),
+        (16, 8, 1 << 20, False, False),
+    ],
+    ids=["fits-initial", "grows-for-singleton", "cpu-to-nvme-grows", "stays-below-threshold"],
+)
+def test_unshard_param_for_singleton_dp_preserves_nvme_backing(monkeypatch, param_numel, buffer_size, min_aio_bytes,
+                                                               initially_nvme, target_nvme):
+    """Unsharding a param for singleton DP must release any pre-unshard NVMe swap-in buffer,
+    grow the pool whenever the full singleton shard becomes swappable (including CPU-to-NVMe
+    transitions), and swap the full singleton shard out to NVMe without leaking buffers."""
     _patch_dist(monkeypatch)
 
     world_group = _FakeProcessGroup(ranks=[0, 1], rank=0)
     singleton_dp_group = _FakeProcessGroup(ranks=[0], rank=0)
-    swapper = _InMemoryParamSwapper(dtype=torch.float32, buffer_count=2, buffer_size=buffer_size)
+    swapper = _InMemoryParamSwapper(dtype=torch.float32,
+                                    buffer_count=2,
+                                    buffer_size=buffer_size,
+                                    min_aio_bytes=min_aio_bytes)
 
     # Bind real Init._partition/_partition_param to a lightweight Init instance using the NVMe swapper.
     init_stub = object.__new__(Init)
@@ -120,7 +134,7 @@ def test_unshard_param_for_singleton_dp_preserves_nvme_backing(monkeypatch, buff
     init_stub.quantized_nontrainable_weights = False
     init_stub.param_swapper = swapper
 
-    full = torch.arange(16, dtype=torch.float32)
+    full = torch.arange(param_numel, dtype=torch.float32)
     param = nn.Parameter(full.clone())
     param.ds_id = 7
     param.ds_numel = full.numel()
@@ -135,11 +149,18 @@ def test_unshard_param_for_singleton_dp_preserves_nvme_backing(monkeypatch, buff
     param.partition = lambda param_list=None, hierarchy=0, has_been_updated=False, free_data=True: init_stub._partition(
         [param] if param_list is None else param_list, has_been_updated=has_been_updated, free_data=free_data)
 
-    # Initial partition over the 2-rank world group writes the 8-element shard to NVMe.
+    # Initial partition over the 2-rank world group.
     param.partition()
-    assert param.ds_tensor.final_location == OffloadDeviceEnum.nvme
-    assert param.ds_tensor.status == PartitionedParamStatus.NOT_AVAILABLE
-    assert param.ds_tensor.ds_numel == 8
+    if initially_nvme:
+        assert param.ds_tensor.final_location == OffloadDeviceEnum.nvme
+        assert param.ds_tensor.status == PartitionedParamStatus.NOT_AVAILABLE
+        assert swapper.swap_out_calls == [(7, param_numel // 2)]
+    else:
+        assert param.ds_tensor.final_location is None
+        assert param.ds_tensor.device.type == "cpu"
+        assert param.ds_tensor.status == PartitionedParamStatus.AVAILABLE
+        assert swapper.swap_out_calls == []
+    assert param.ds_tensor.ds_numel == param_numel // 2
     assert swapper.available_swap_in_buffers() == 2
 
     def _all_gather():
@@ -164,15 +185,27 @@ def test_unshard_param_for_singleton_dp_preserves_nvme_backing(monkeypatch, buff
     assert param.ds_process_group is singleton_dp_group
     assert param.ds_zero_partition_world_size == 1
     assert param.ds_status == ZeroParamStatus.NOT_AVAILABLE
-    assert param.ds_tensor.final_location == OffloadDeviceEnum.nvme
-    assert param.ds_tensor.status == PartitionedParamStatus.NOT_AVAILABLE
-    assert param.ds_tensor.ds_numel == full.numel()
-    assert param.ds_numel_aligned == full.numel()
-    # Both the pre-unshard swap-in buffer and the post-unshard swap-out buffer must be returned.
-    assert swapper.elements_per_buffer >= full.numel()
+    assert param.ds_tensor.ds_numel == param_numel
+    assert param.ds_numel_aligned == param_numel
     assert swapper.available_swap_in_buffers() == 2
-    assert swapper.swap_out_calls == [(7, 8), (7, 16)]
-    assert torch.equal(swapper.disk_storage[7], full)
+    if target_nvme:
+        assert param.ds_tensor.final_location == OffloadDeviceEnum.nvme
+        assert param.ds_tensor.status == PartitionedParamStatus.NOT_AVAILABLE
+        assert swapper.elements_per_buffer >= param_numel
+        assert swapper.ensure_buffer_size_calls == [param_numel]
+        assert swapper.release_calls == ([7, 7, 7] if initially_nvme else [7])
+        assert swapper.swap_out_calls == ([(7, param_numel // 2), (7, param_numel)]
+                                          if initially_nvme else [(7, param_numel)])
+        assert torch.equal(swapper.disk_storage[7], full)
+    else:
+        assert param.ds_tensor.final_location is None
+        assert param.ds_tensor.device.type == "cpu"
+        assert param.ds_tensor.status == PartitionedParamStatus.AVAILABLE
+        assert swapper.elements_per_buffer == buffer_size
+        assert swapper.ensure_buffer_size_calls == []
+        assert swapper.release_calls == []
+        assert swapper.swap_out_calls == []
+        assert torch.equal(param.ds_tensor, full)
 
 
 @pytest.mark.parametrize("use_gds", [False, True], ids=["cpu-aio", "gds"])

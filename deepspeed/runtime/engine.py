@@ -2474,8 +2474,9 @@ class DeepSpeedEngine(Module):
         from deepspeed.runtime.zero.partition_parameters import _quantize_nontrainable_partition
 
         old_ds_tensor = getattr(param, "ds_tensor", None)
+        nvme_swapper = getattr(param, "nvme_swapper", None)
         was_nvme = (getattr(old_ds_tensor, "final_location", None) == OffloadDeviceEnum.nvme
-                    and getattr(param, "nvme_swapper", None) is not None)
+                    and nvme_swapper is not None)
         was_quantized = is_quantized_partition(old_ds_tensor)
 
         with torch.no_grad():
@@ -2483,9 +2484,12 @@ class DeepSpeedEngine(Module):
         if was_nvme:
             # Release the swap-in buffer holding the pre-unshard partition before
             # rebuilding a full-size NVMe shard under the singleton group.
-            param.nvme_swapper.remove_partition_and_release_buffers([param])
-            ensure_buffer_size = getattr(param.nvme_swapper, "ensure_buffer_size", None)
-            if ensure_buffer_size is not None:
+            nvme_swapper.remove_partition_and_release_buffers([param])
+        if nvme_swapper is not None:
+            swappable_tensor = getattr(nvme_swapper, "swappable_tensor", None)
+            ensure_buffer_size = getattr(nvme_swapper, "ensure_buffer_size", None)
+            target_is_nvme = swappable_tensor(numel=param.ds_numel) if swappable_tensor is not None else was_nvme
+            if target_is_nvme and ensure_buffer_size is not None:
                 ensure_buffer_size(param.ds_numel)
         param.ds_process_group = partition_group
         param.ds_tensor = None
