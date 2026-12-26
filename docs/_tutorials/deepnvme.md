@@ -226,6 +226,8 @@ It takes the same arguments as `FastTorchWriter`, and does not need the `safeten
 
 It takes the same arguments as `FastTorchReader`, and reads every tensor with one `FastFileReader.batch`: host tensors of 16 MiB or more straight into their memory, the others through the page-locked buffer of `window_bytes`. Each tensor gets a storage of its own. Unsupported inputs raise before anything is read, instead of falling back to `load_file`: a `device` that is not a device string or a `torch.device` (`TypeError`), a malformed header, the `F6_E2M3` and `F6_E3M2` dtypes, which torch does not have, and `F4` tensors of odd last dimension (`ValueError`), a big-endian machine (`NotImplementedError`) and a file system without O_DIRECT (`OSError`). It needs Linux.
 
+Every thread of a reader's handles has an AIO context of `queue_depth` events, which the kernel counts against `fs.aio-max-nr` (65536 by default) for the whole machine. With the defaults a reader that has read a host tensor holds about 2,400 events, so eight processes with two readers each use about 38,000. A reader that cannot get its contexts raises `RuntimeError: io_queue_init(...) failed: Resource temporarily unavailable`; free the readers you no longer need (they release their contexts when they are deleted), lower `queue_depth` or `par`, or raise the limit with `sysctl fs.aio-max-nr`.
+
 
 ## Putting it together
 We hope that the above material helps you to get started with DeepNVMe. You can also use the following links to see DeepNVMe usage in real-world Deep Learning applications.
