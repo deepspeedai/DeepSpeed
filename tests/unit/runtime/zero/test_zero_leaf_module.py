@@ -473,6 +473,54 @@ class TestSetZ3LeafModule(DistributedTest):
         assert z3_leaf_module(modules_by_name["linears"])
 
 
+class TestZ3LeafOverlap(DistributedTest):
+    world_size = 1
+
+    def test_offloaded_leaf_weights_survive_overlapped_fetch(self):
+        if get_accelerator().is_synchronized_device():
+            pytest.skip("Requires asynchronous streams")
+
+        width = 4096
+
+        class Block(nn.Module):
+
+            def __init__(self, slope):
+                super().__init__()
+                self.activation = nn.PReLU(width, init=slope)
+
+            def forward(self, x):
+                # Queue work before the weight read so the next fetch can overlap it.
+                return self.activation(-torch.mm(x, x))
+
+        config = {
+            "train_micro_batch_size_per_gpu": 1,
+            "zero_optimization": {
+                "stage": 3,
+                "overlap_comm": True,
+                "offload_param": {
+                    "device": "cpu",
+                    "pin_memory": True
+                },
+                "stage3_module_granularity_threshold": width,
+                "stage3_param_persistence_threshold": 0,
+                "stage3_prefetch_bucket_size": 0,
+                "stage3_max_reuse_distance": 0
+            }
+        }
+        model = nn.Sequential(Block(2.), Block(3.))
+        engine, _, _, _ = deepspeed.initialize(model=model, config=config)
+        try:
+            with torch.no_grad():
+                x = torch.eye(width, device=engine.device)
+                # The first block produces -2I. The second produces -3 * (-2I)^2.
+                expected = -12 * x
+                # Exercise both the initial trace and cached execution with reusable allocations.
+                for _ in range(3):
+                    torch.testing.assert_close(engine(x), expected)
+        finally:
+            engine.destroy()
+
+
 @pytest.mark.parametrize("module_granularity_threshold", [0, 100, 12100, 10000000])
 class TestZ3LeafOptimization(DistributedTest):
     world_size = 2
