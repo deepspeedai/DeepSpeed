@@ -8,6 +8,7 @@ import os
 import pytest
 
 from deepspeed.accelerator import get_accelerator
+from deepspeed.checkpoint.utils import fast_writer_files
 from deepspeed.ops.op_builder import AsyncIOBuilder
 from deepspeed.runtime.model_checkpointing.data_parallel_writer_factory import DataParallelWriterFactory
 from deepspeed.runtime.model_checkpointing.utils import MPUInfo, UniversalParallelInfo
@@ -82,8 +83,9 @@ def test_data_parallel_unset_with_node_local_storage_writes_the_model_states_on_
 class TestFastWriterCheckpointLoads(DistributedTest):
     world_size = 2
 
-    def test_checkpoint_saved_by_the_fast_writer_loads(self, tmpdir, zero_stage):
-        """A FAST writer without ``data_parallel`` saves every file under the name ``load_checkpoint`` reads."""
+    @pytest.mark.parametrize("data_parallel", [None, "replica"])
+    def test_checkpoint_saved_by_the_fast_writer_loads(self, tmpdir, zero_stage, data_parallel):
+        """Restore both the model and optimizer with one writer or one writer per replica."""
         # The deepspeed launcher sets these; the writer factory reads them to place the rank on a machine.
         os.environ.setdefault("CROSS_SIZE", "1")
         os.environ.setdefault("CROSS_RANK", "0")
@@ -105,9 +107,34 @@ class TestFastWriterCheckpointLoads(DistributedTest):
                 }
             },
         }
+        if data_parallel is not None:
+            config_dict["checkpoint"]["writer"]["data_parallel"] = data_parallel
         if get_accelerator().is_bf16_supported():
             config_dict["bf16"] = {"enabled": True}
         else:
             config_dict["fp16"] = {"enabled": True}
         models = [SimpleModel(hidden_dim=hidden_dim) for _ in range(2)]
         checkpoint_correctness_verification(config_dict, models, hidden_dim, tmpdir, load_optimizer_states=True)
+
+
+def test_fast_writer_files_select_one_complete_copy_per_model_shard(tmp_path):
+    directory = tmp_path / "step[1]"
+    directory.mkdir()
+    first = directory / "mp_rank_00_model_states.pt"
+    second = directory / "mp_rank_01_model_states.pt"
+    for suffix in ("-10.12", "-2.12", "-0.12.tmp", "-12.12"):
+        (directory / (first.name + suffix)).touch()
+    (directory / (second.name + "-1.2")).touch()
+    (directory / "mp_rank_copy_model_states.pt-0.2").touch()
+
+    assert fast_writer_files(directory / "mp_rank_*_model_states.pt") == {
+        str(first): str(first) + "-2.12",
+        str(second): str(second) + "-1.2",
+    }
+
+
+def test_fast_writer_files_reject_conflicting_counts_for_the_same_shard(tmp_path):
+    for suffix in ("-0.2", "-1.4"):
+        (tmp_path / ("mp_rank_00_model_states.pt" + suffix)).touch()
+    with pytest.raises(ValueError):
+        fast_writer_files(tmp_path / "mp_rank_*_model_states.pt")

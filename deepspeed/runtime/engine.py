@@ -99,7 +99,8 @@ from deepspeed.checkpoint.autoep_zero3_metadata import (
 )
 from deepspeed.checkpoint.affine import AFFINE_MAP_FORMAT_VERSION
 from deepspeed.checkpoint.autoep_affine import autoep_experts_for_rank
-from deepspeed.checkpoint.utils import clone_tensors_for_torch_save, copy_state_except, detach_tensors
+from deepspeed.checkpoint.utils import (clone_tensors_for_torch_save, copy_state_except, detach_tensors,
+                                        fast_writer_files, glob_checkpoint_files)
 from deepspeed.checkpoint.ds_to_universal import dp_index_to_str
 from deepspeed.runtime.sparse_tensor import SparseTensor
 
@@ -5077,14 +5078,8 @@ class DeepSpeedEngine(Module):
                                                 tag,
                                                 mp_placeholder="*",
                                                 pp_placeholder="0" if self.load_universal_checkpoint() else None)
-        import glob
 
-        def matching_files(pattern):
-            # Only the generated filename contains wildcards. A tag like run[1] must never select run1.
-            directory, filename = os.path.split(pattern)
-            return glob.glob(os.path.join(glob.escape(directory), filename))
-
-        ckpt_files = matching_files(ckpt_file_pattern)
+        ckpt_files = glob_checkpoint_files(*os.path.split(ckpt_file_pattern))
         if self.load_universal_checkpoint():
             # The source's ZeRO stage named these files, and it may differ from ours. A universal load reads
             # only metadata from them, so the other stage's naming serves as well, unless both exist together.
@@ -5093,7 +5088,7 @@ class DeepSpeedEngine(Module):
                                                 mp_placeholder="*",
                                                 pp_placeholder="0",
                                                 partition_weights=not self.zero_optimization_partition_weights())
-            other_files = matching_files(other_pattern)
+            other_files = glob_checkpoint_files(*os.path.split(other_pattern))
             if ckpt_files and other_files:
                 raise ValueError(
                     f"Universal checkpoint directory {os.path.join(checkpoints_path, str(tag))} contains "
@@ -5101,6 +5096,8 @@ class DeepSpeedEngine(Module):
                     "model state files; reconvert into a clean directory.")
             if not ckpt_files:
                 ckpt_files = other_files
+        elif not ckpt_files and not self.zero_optimization_partition_weights():
+            ckpt_files = list(fast_writer_files(ckpt_file_pattern).values())
         ckpt_files.sort()
         return ckpt_files
 
@@ -5588,15 +5585,26 @@ class DeepSpeedEngine(Module):
                                                                   mp_rank=self.checkpoint_mp_rank,
                                                                   dp_world_size=self.loaded_checkpoint_dp_world_size,
                                                                   bf16_mode=bf16_mode)
+        fast_files = None
         for i, ckpt_name in enumerate(zero_ckpt_names):
-            if not os.path.exists(ckpt_name):
-                # transparently handle the old file pattern for optim_states
-                if "optim_states.pt" in ckpt_name:
-                    ckpt_name_try = ckpt_name.replace("_optim_states.pt", "optim_states.pt")
-                    if os.path.exists(ckpt_name_try):
-                        zero_ckpt_names[i] = ckpt_name_try
-                        continue
+            if os.path.exists(ckpt_name):
+                continue
+            # Legacy names omitted the underscore before optim_states. Keep the tag literal.
+            directory, filename = os.path.split(ckpt_name)
+            legacy = os.path.join(directory, filename.replace("_optim_states.pt", "optim_states.pt"))
+            if os.path.exists(legacy):
+                zero_ckpt_names[i] = legacy
+                continue
+            if self.zero_optimization_partition_weights():
                 return None
+            # Some ranks write only their own optimizer state, without a writer suffix.
+            # Scan once for FAST files, only when a partition is missing.
+            if fast_files is None:
+                pattern = self._get_rank_zero_ckpt_name(load_dir, tag, self.checkpoint_mp_rank, '*', bf16_mode)
+                fast_files = fast_writer_files(pattern)
+            if ckpt_name not in fast_files:
+                return None
+            zero_ckpt_names[i] = fast_files[ckpt_name]
 
         return zero_ckpt_names
 
