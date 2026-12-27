@@ -114,13 +114,11 @@ class MoE(nn.Module):
         Every process has to create every process group, in the same order, but a pipeline stage only holds its own
         layers. If the stages differ, a subclass gets these groups too, even if it would create other ones itself.
         """
-        own = {}
-        for module in stage.modules():
-            if isinstance(module, cls):
-                # The first layer with an ep_size creates the groups, see _create_process_groups
-                own.setdefault(module.ep_size, module.enable_expert_tensor_parallelism)
+        own = list(
+            dict.fromkeys((module.ep_size, module.enable_expert_tensor_parallelism) for module in stage.modules()
+                          if isinstance(module, cls)))
         every_rank = [None] * dist.get_world_size()
-        dist.all_gather_object(every_rank, list(own.items()))
+        dist.all_gather_object(every_rank, own)
         if all(layers == every_rank[0] for layers in every_rank):
             return  # the layers create the same groups in the same order on every rank
 
@@ -133,14 +131,14 @@ class MoE(nn.Module):
         for ep_size, expert_tp in all_layers:
             expert_group_name = f"ep_size_{ep_size}"
             if expert_group_name in groups._get_expert_parallel_group_dict():
-                continue
+                continue  # the first layer with an ep_size creates the groups, see _create_process_groups
             if expert_tp:
                 groups._create_expert_data_and_model_parallel(
                     ep_size, mpu=groups.mpu, use_data_before_expert_parallel_=use_data_before_expert_parallel_)
             else:
                 groups._create_expert_and_data_parallel(
                     ep_size, use_data_before_expert_parallel_=use_data_before_expert_parallel_)
-            if ep_size not in own:
+            if ep_size not in dict(own):
                 groups._OTHER_STAGES_EXPERT_GROUPS.add(expert_group_name)
 
     def forward(self,

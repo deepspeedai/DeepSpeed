@@ -739,31 +739,58 @@ class TestMoEPipeline(DistributedTest):
         }
 
     def _initialize(self, model, mpu=None):
-        config = {"train_micro_batch_size_per_gpu": 2, "optimizer": {"type": "AdamW", "params": {"torch_adam": True}}}
+        config = {
+            "train_micro_batch_size_per_gpu": 2,
+            "gradient_clipping": 0.1,
+            "optimizer": {
+                "type": "SGD",
+                "params": {
+                    "lr": 1.0
+                }
+            }
+        }
         return deepspeed.initialize(config=config, model=model, model_parameters=model.parameters(), mpu=mpu)[0]
 
     def _initialize_with_tensor_parallelism(self, layers):
-        topology = PipeModelDataParallelTopology(num_pp=2, num_mp=2, num_dp=1)
-        return self._initialize(PipelineModule(layers, topology=topology, partition_method="uniform"))
+        torch.manual_seed(0)  # the tensor-parallel ranks hold copies here
+        model = PipelineModule(layers,
+                               topology=PipeModelDataParallelTopology(num_pp=2, num_mp=2, num_dp=1),
+                               loss_fn=torch.nn.functional.mse_loss,
+                               partition_method="uniform")
+        return self._initialize(model)
 
     @pytest.mark.world_size(4)
-    @pytest.mark.parametrize("same_on_every_stage", [False, True])
-    def test_mixed_expert_tensor_parallelism(self, same_on_every_stage):
-        layers = [
-            LayerSpec(_MoEBlock, 8, ep_size=2),
-            LayerSpec(_MoEBlock, 8, ep_size=1, enable_expert_tensor_parallelism=True),
-        ]
-        refused = pytest.raises(ValueError, match="enable_expert_tensor_parallelism")
-        with nullcontext() if same_on_every_stage else refused:
-            self._initialize_with_tensor_parallelism(layers * 2 if same_on_every_stage else layers)
-
-    @pytest.mark.world_size(4)
-    def test_expert_tensor_parallelism_on_one_stage(self):
-        self._initialize_with_tensor_parallelism([
-            LayerSpec(torch.nn.Linear, 8, 8),
-            LayerSpec(_MoEBlock, 8, ep_size=1, enable_expert_tensor_parallelism=True),
+    @pytest.mark.parametrize(
+        "layers, refused",
+        [
+            ([(2, False), (1, True)] * 2, False),  # the same on both stages
+            ([(2, False), (1, True)], True),
+            ([(1, False), (1, True), (1, False), (2, False)], True),  # one stage has both settings for one ep_size
         ])
-        assert groups._get_expert_model_parallel_world_size() == 2
+    def test_mixed_expert_tensor_parallelism(self, layers, refused):
+        layers = [LayerSpec(_MoEBlock, 8, ep_size, enable_expert_tensor_parallelism=tp) for ep_size, tp in layers]
+        with pytest.raises(ValueError, match="enable_expert_tensor_parallelism") if refused else nullcontext():
+            self._initialize_with_tensor_parallelism(layers)
+
+    @pytest.mark.world_size(4)
+    @pytest.mark.parametrize("expert_tp", [False, True])
+    def test_tensor_parallelism_with_experts_on_one_stage(self, expert_tp):
+        engine = self._initialize_with_tensor_parallelism([
+            LayerSpec(torch.nn.Linear, 8, 8),
+            LayerSpec(_MoEBlock, 8, ep_size=1, enable_expert_tensor_parallelism=expert_tp),
+        ])
+        before = [param.detach().clone() for param in engine.module.parameters()]
+        generator = torch.Generator().manual_seed(0)
+        batch = tuple(torch.randn(2, 4, 8, generator=generator).to(engine.device) for _ in range(2))
+        engine.train_batch(data_iter=iter([batch]))
+
+        # A clipped SGD step with a learning rate of 1 moves the model by gradient_clipping, if the norm was right.
+        # Both tensor-parallel ranks hold a copy of every parameter, only tensor-parallel experts count as two halves.
+        moved = torch.zeros(1, device=engine.device)
+        for param, old in zip(engine.module.parameters(), before):
+            moved += (param.detach() - old).pow(2).sum() / (1 if expert_tp and is_moe_param(param) else 2)
+        dist.all_reduce(moved)
+        allclose_on_all_ranks(moved.sqrt().cpu(), torch.tensor([0.1]), rtol=1e-3, atol=0)
 
     @pytest.mark.world_size(4)
     def test_later_engine_with_experts_on_every_rank(self):
