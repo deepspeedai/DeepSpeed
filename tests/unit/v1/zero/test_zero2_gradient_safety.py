@@ -19,7 +19,9 @@ from deepspeed.accelerator import get_accelerator
 from deepspeed.ops import __compatible_ops__
 from deepspeed.runtime.zero import stage_1_and_2 as zero
 from deepspeed.runtime.zero.offload_config import DeepSpeedZeroOffloadOptimizerConfig
+from deepspeed.utils import safe_get_full_grad, safe_set_full_grad
 from deepspeed.utils.timer import NoopTimer
+from unit.common import DistributedTest
 
 
 def make_optimizer(dtype=torch.bfloat16, device=None, low_precision=False, cpu_offload=True):
@@ -987,3 +989,62 @@ def test_cuda_bucket_rewrite_waits_for_reduction(cpu_offload):
         opt.reduce_independent_p_g_buckets_and_remove_grads(later, 0)
     reducer.synchronize()
     assert torch.equal(result[0].cpu(), torch.full((8, ), 7, dtype=torch.bfloat16))
+
+
+@pytest.mark.skipif(get_accelerator().device_name() != "cuda" or not get_accelerator().is_available(),
+                    reason="CUDA required for actual stream ordering")
+@pytest.mark.parametrize("zero_stage", [1, 2])
+class TestFullGradAccessAfterOffloadBackward(DistributedTest):
+    world_size = 1
+
+    @pytest.mark.parametrize("access", ["get", "set"])
+    def test_waits_for_host_gradient_copies(self, zero_stage, access):
+        if not __compatible_ops__[deepspeed.ops.op_builder.CPUAdamBuilder.NAME]:
+            pytest.skip("CPUAdam is required for offloaded low-precision masters")
+        if not get_accelerator().is_bf16_supported():
+            pytest.skip("BF16 is not supported")
+        device = get_accelerator().current_device_name()
+        torch.manual_seed(42)
+        model = torch.nn.Linear(4, 4)
+        reference = copy.deepcopy(model).to(device=device, dtype=torch.bfloat16)
+        config = {
+            "train_micro_batch_size_per_gpu": 2,
+            "optimizer": {
+                "type": "Adam",
+                "params": {
+                    "lr": 0.01
+                }
+            },
+            # The host converts a bf16 host gradient on read, outside the copy's stream order.
+            "bf16": {
+                "enabled": True,
+                "bf16_master_weights_and_grads": True
+            },
+            "zero_optimization": {
+                "stage": zero_stage,
+                "offload_optimizer": {
+                    "device": "cpu"
+                }
+            },
+        }
+        engine, _, _, _ = deepspeed.initialize(model=model, model_parameters=model.parameters(), config=config)
+        inputs = torch.randn(2, 2, 4, device=device, dtype=torch.bfloat16)
+        # The first backward initializes cuBLAS on the autograd thread, which synchronizes the device.
+        engine.backward(engine(inputs[0]).float().pow(2).mean())
+        engine.step()
+        reference.load_state_dict(engine.module.state_dict())
+        reference(inputs[1]).float().pow(2).mean().backward()
+
+        loss = engine(inputs[1]).float().pow(2).mean()
+        # Hold back the boundary copies to the host, as a collective waiting for a slower rank does.
+        torch.cuda._sleep(200_000_000)  #ignore-cuda
+        engine.backward(loss)
+        if access == "get":
+            for param, ref in zip(engine.module.parameters(), reference.parameters()):
+                torch.testing.assert_close(safe_get_full_grad(param).to(ref.dtype), ref.grad)
+        else:
+            value = torch.full((4, 4), 0.5)
+            safe_set_full_grad(engine.module.weight, value)
+            get_accelerator().synchronize()
+            torch.testing.assert_close(safe_get_full_grad(engine.module.weight).cpu(), value)
+        engine.destroy()

@@ -350,8 +350,13 @@ class DistributedExec(ABC):
                     skip_msg.put(e.msg)
                 else:
                     skip_msg = e.msg
-            else:
+            elif isinstance(e, Exception):
                 raise e
+            else:
+                # pytest.fail, and a pytest.raises that saw nothing raised, raise pytest's Failed, which is not an
+                # Exception. A pool worker hands only an Exception back to the test; anything else ends the worker
+                # with its task unfinished, and closing the pool then waits for that task forever.
+                raise AssertionError(f'{type(e).__name__}: {e}') from None
 
         return skip_msg
 
