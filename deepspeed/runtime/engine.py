@@ -5830,6 +5830,7 @@ class DeepSpeedEngine(Module):
                 universal_checkpoint_info['ds_autoep_layers'] = autoep_layer_info
 
             state = self._common_checkpoint_state(model_state_dict, zero_optimizer_state, save_frozen_param)
+            self._save_native_zero3_empty_parameter_shapes(state)
             state['num_experts'] = self.num_experts
             state['ds_autoep_layers'] = autoep_layer_info if autoep_layer_info else None
             if universal_checkpoint_info is not None:
@@ -5968,7 +5969,9 @@ class DeepSpeedEngine(Module):
             module._metadata = metadata
             shapes = empty_metadata["shapes"]
         else:
-            shapes = checkpoint.get('frozen_param_shapes')
+            shapes = dict(checkpoint.get('frozen_param_shapes') or {})
+            for group in checkpoint.get('param_shapes') or []:
+                shapes.update(group)
         aliases = checkpoint.get('shared_params') or {}
         # Actual buffers are stored as values, not partition placeholders.
         # Optimizer-owned and frozen nonempty source parameters also must keep
@@ -5976,8 +5979,8 @@ class DeepSpeedEngine(Module):
         # empty parameter. Classify source names before destination identity.
         source_other_names = set(checkpoint.get('buffer_names') or ())
         source_other_names.update(name for group in checkpoint.get('param_shapes') or []
-                                  for name, shape in group.items() if shape.numel() != 0)
-        source_other_names.update(name for name, shape in (shapes or {}).items() if shape.numel() != 0)
+                                  for name, shape in group.items() if torch.Size(shape).numel() != 0)
+        source_other_names.update(name for name, shape in (shapes or {}).items() if torch.Size(shape).numel() != 0)
 
         def source_has_other_kind(name):
             return name in source_other_names or aliases.get(name, name) in source_other_names
@@ -6002,7 +6005,8 @@ class DeepSpeedEngine(Module):
                     continue
                 canonical = aliases.get(name, name)
                 shape = shapes.get(name, shapes.get(canonical))
-                if shape is not None and shape.numel() == 0 and torch.is_tensor(saved) and tuple(saved.shape) == (0, ):
+                if shape is not None and torch.Size(shape).numel() == 0 and torch.is_tensor(saved) and tuple(
+                        saved.shape) == (0, ):
                     target = legacy_targets.get(name)
                     if (target is not None and not hasattr(target, "ds_id") and target.numel() == 0 and len(shape) == 2
                             and tuple(target.shape) == tuple(reversed(shape))):

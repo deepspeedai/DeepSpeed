@@ -104,7 +104,10 @@ def clone_tensors_for_torch_save(item, device=torch.device('cpu')):
     elif isinstance(item, tuple):
         return tuple([clone_tensors_for_torch_save(v, device) for v in item])
     elif isinstance(item, dict):
-        return type(item)({k: clone_tensors_for_torch_save(v, device) for k, v in item.items()})
+        cloned = type(item)({k: clone_tensors_for_torch_save(v, device) for k, v in item.items()})
+        if hasattr(item, "_metadata"):
+            cloned._metadata = clone_tensors_for_torch_save(item._metadata, device)
+        return cloned
     else:
         return item
 

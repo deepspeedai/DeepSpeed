@@ -142,8 +142,9 @@ class LinearFunctionForZeroStage3(torch.autograd.Function):
                     grad_input = grad_output.matmul(weight)
                 if ctx.needs_input_grad[1]:
                     if dim > 2:
-                        grad_weight = grad_output.reshape(-1, grad_output.shape[-1]).t().matmul(
-                            input.reshape(-1, input.shape[-1]))
+                        rows = math.prod(grad_output.shape[:-1])
+                        grad_weight = grad_output.reshape(rows, grad_output.shape[-1]).t().matmul(
+                            input.reshape(rows, input.shape[-1]))
                     elif dim == 1:
                         grad_weight = grad_output.unsqueeze(-1) * input.unsqueeze(0)
                     else:

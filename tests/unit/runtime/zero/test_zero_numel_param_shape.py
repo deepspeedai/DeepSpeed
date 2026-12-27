@@ -240,10 +240,94 @@ class TestZero3EmptyParameter(DistributedTest):
         engine.destroy()
 
 
+@pytest.mark.parametrize("use_zero_init", [False, True])
+class TestZero3EmptyParameterMultidimensionalTraining(DistributedTest):
+    world_size = [1, 2]
+
+    def test_multidimensional_empty_linear_training(self, use_zero_init):
+
+        class Model(EmptyTailModel):
+
+            def __init__(self):
+                super().__init__()
+                self.empty_input = torch.nn.Linear(0, HIDDEN, bias=False)
+
+            def forward(self, x):
+                hidden = self.dense(x)
+                return hidden.sum() + self.empty(hidden).sum() + self.empty_input(hidden[..., :0]).sum()
+
+        config = {
+            "train_micro_batch_size_per_gpu": 1,
+            "zero_optimization": {
+                "stage": 3,
+                "reduce_bucket_size": 256,
+                "stage3_prefetch_bucket_size": 256,
+                "enable_sanity_checks": True,
+            },
+            "zero_allow_untested_optimizer": True,
+        }
+        if use_zero_init:
+            with deepspeed.zero.Init(config_dict_or_path=config):
+                model = Model()
+        else:
+            model = Model()
+        optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
+        engine = deepspeed.initialize(model=model, optimizer=optimizer, config=config)[0]
+        try:
+            before = model.dense.weight.ds_tensor.detach().clone()
+            for _ in range(2):
+                x = torch.randn(2, 3, HIDDEN, device=engine.device)
+                loss = engine(x)
+                assert torch.isfinite(loss)
+                engine.backward(loss)
+                engine.step()
+            assert engine.global_steps == 2
+            assert model.empty.weight.shape == (0, HIDDEN)
+            assert model.empty_input.weight.shape == (HIDDEN, 0)
+            assert not torch.equal(model.dense.weight.ds_tensor, before)
+        finally:
+            engine.destroy()
+
+
+@pytest.mark.parametrize("batch_shape,in_features,out_features", [
+    ((2, 3), 8, 0),
+    ((2, 3), 0, 8),
+    ((0, 3), 8, 0),
+    ((2, 3), 8, 4),
+])
+def test_zero3_linear_multidimensional_backward(batch_shape, in_features, out_features):
+    from deepspeed.runtime.zero.linear import zero3_linear_wrap
+
+    x = torch.randn((*batch_shape, in_features), requires_grad=True)
+    w = torch.randn(out_features, in_features, requires_grad=True)
+    x_ref = x.detach().clone().requires_grad_()
+    w_ref = w.detach().clone().requires_grad_()
+    zero3_linear_wrap(x, w).sum().backward()
+    torch.nn.functional.linear(x_ref, w_ref).sum().backward()
+    torch.testing.assert_close(x.grad, x_ref.grad)
+    torch.testing.assert_close(w.grad, w_ref.grad)
+
+
+def test_empty_parameter_checkpoint_clone_metadata():
+    from deepspeed.checkpoint.utils import clone_tensors_for_torch_save
+
+    source = EmptyTailModel().state_dict()
+    source._metadata[""][ZERO3_EMPTY_PARAM_METADATA] = {
+        "shapes": {
+            "empty.weight": torch.Size([0, HIDDEN])
+        },
+        "trainable": ["empty.weight"],
+    }
+    cloned = clone_tensors_for_torch_save({"module": source})["module"]
+    assert cloned._metadata == source._metadata
+    assert cloned._metadata is not source._metadata
+
+
 class TestZero3EmptyParameterOffload(DistributedTest):
     world_size = 1
 
-    def test_lp_params_offload_and_reload(self):
+    @pytest.mark.parametrize("pin_memory", [False, True])
+    def test_lp_params_offload_and_reload(self, pin_memory):
         if get_accelerator().device_name() == "cpu":
             pytest.skip("requires an accelerator distinct from CPU")
         config = {
@@ -256,24 +340,125 @@ class TestZero3EmptyParameterOffload(DistributedTest):
             "zero_allow_untested_optimizer": True,
         }
         model = EmptyTailModel()
-        optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
-        engine = deepspeed.initialize(model=model,
-                                      model_parameters=model.parameters(),
-                                      optimizer=optimizer,
-                                      config=config)[0]
+        model.frozen = torch.nn.Parameter(torch.randn(2, HIDDEN), requires_grad=False)
+        model.excluded = torch.nn.Parameter(torch.randn(2, HIDDEN))
+        params = [p for name, p in model.named_parameters() if name != "excluded"]
+        optimizer = torch.optim.Adam(params, lr=1e-3)
+        engine = deepspeed.initialize(model=model, model_parameters=params, optimizer=optimizer, config=config)[0]
         device = engine.device
         state = OffloadStateTypeEnum.lp_params
+        saved = {name: p.ds_tensor.clone() for name, p in model.named_parameters() if hasattr(p, "ds_id")}
         assert get_state_devices(engine, state) == {device}
-        engine.offload_states(include=[state], pin_memory=False)
+        engine.offload_states(include=[state], pin_memory=pin_memory)
         assert get_state_devices(engine, state) == {torch.device("cpu")}
         engine.reload_states()
         assert get_state_devices(engine, state) == {device}
+        for name, p in model.named_parameters():
+            if name in saved:
+                torch.testing.assert_close(p.ds_tensor, saved[name])
         loss = engine(torch.randn(1, HIDDEN, device=device, dtype=model.empty.weight.dtype))
         engine.backward(loss)
         engine.step()
         assert engine.global_steps == 1
         assert model.empty.weight.shape == torch.Size([0, HIDDEN])
+        assert get_state_devices(engine, OffloadStateTypeEnum.hp_params) == {device}
+        assert get_state_devices(engine, OffloadStateTypeEnum.optim_states) == {device}
         engine.destroy()
+
+
+class TestZero3IndependentPartitionOffload(DistributedTest):
+    world_size = 1
+
+    @pytest.mark.parametrize("quantized", [False, True])
+    def test_hpz_secondary_partition_offload_and_reload(self, quantized):
+        from deepspeed.runtime.zero.utils import QUANT_SCALE_ATTR, is_quantized_partition
+
+        if get_accelerator().device_name() == "cpu":
+            pytest.skip("requires an accelerator distinct from CPU")
+        if quantized:
+            from deepspeed.ops.op_builder import QuantizerBuilder
+            if (get_accelerator().device_name() != "cuda"
+                    or not deepspeed.ops.__compatible_ops__[QuantizerBuilder.NAME]):
+                pytest.skip("requires native CUDA weight quantization")
+
+        class Model(EmptyTailModel):
+
+            def __init__(self):
+                super().__init__()
+                self.frozen = torch.nn.Linear(HIDDEN, HIDDEN, bias=False)
+                self.frozen.requires_grad_(False)
+                self.excluded = torch.nn.Parameter(torch.randn(2, HIDDEN))
+
+            def forward(self, x):
+                return super().forward(x) + self.frozen(x).sum()
+
+        model = Model()
+        params = [p for name, p in model.named_parameters() if name != "excluded"]
+        config = {
+            "train_micro_batch_size_per_gpu": 1,
+            "zero_allow_untested_optimizer": True,
+            "zero_optimization": {
+                "stage": 3,
+                "reduce_bucket_size": 256,
+                "stage3_prefetch_bucket_size": 256,
+                # The one-rank group still allocates real secondary partitions.
+                "zero_hpz_partition_size": 2,
+                "zero_quantized_nontrainable_weights": quantized,
+            },
+        }
+        optimizer = torch.optim.Adam(params, lr=1e-3)
+        engine = deepspeed.initialize(model=model, model_parameters=params, optimizer=optimizer, config=config)[0]
+        frozen = model.frozen.weight
+
+        def active_storage():
+            tensors = {}
+            for name, param in [("owned", model.dense.weight), ("excluded", model.excluded), ("frozen", frozen)]:
+                for kind, tensor in [("primary", param.ds_tensor), ("secondary", param.ds_secondary_tensor)]:
+                    if tensor is not None:
+                        tensors[name, kind] = tensor
+                        if is_quantized_partition(tensor):
+                            assert tensor.dtype == torch.int8
+                            tensors[name, kind, "scale"] = getattr(tensor, QUANT_SCALE_ATTR)
+            return tensors
+
+        try:
+            assert all(p.ds_secondary_tensor is not None for p in (model.dense.weight, model.excluded, frozen))
+            if quantized:
+                assert is_quantized_partition(frozen.ds_tensor)
+                assert is_quantized_partition(frozen.ds_secondary_tensor)
+
+            # Alternate pinning while also exercising both blocking modes.
+            for pin_memory, non_blocking in [(False, False), (True, False), (False, True), (True, True),
+                                             (False, False)]:
+                with deepspeed.zero.GatheredParameters([frozen]):
+                    gathered_before = frozen.detach().clone()
+                # Training invalidates trainable secondary partitions; read
+                # the currently active storage rather than retaining stale views.
+                tensors = active_storage()
+                assert all(t.device == engine.device for t in tensors.values())
+                saved = {name: tensor.clone() for name, tensor in tensors.items()}
+
+                engine.offload_states(include=[OffloadStateTypeEnum.lp_params],
+                                      pin_memory=pin_memory,
+                                      non_blocking=non_blocking)
+                get_accelerator().synchronize()
+                assert all(t.device.type == "cpu" for t in tensors.values())
+                for name, tensor in tensors.items():
+                    torch.testing.assert_close(tensor, saved[name].cpu(), rtol=0, atol=0)
+
+                engine.reload_states(non_blocking=non_blocking)
+                assert all(t.device == engine.device for t in tensors.values())
+                for name, tensor in tensors.items():
+                    torch.testing.assert_close(tensor, saved[name], rtol=0, atol=0)
+                with deepspeed.zero.GatheredParameters([frozen]):
+                    torch.testing.assert_close(frozen, gathered_before, rtol=0, atol=0)
+
+                loss = engine(torch.randn(1, HIDDEN, device=engine.device))
+                engine.backward(loss)
+                engine.step()
+            assert engine.global_steps == 5
+        finally:
+            engine.destroy()
 
 
 class TestZero3EmptyParameterDeepCompileRegistration(DistributedTest):
@@ -329,8 +514,203 @@ class TestZero3EmptyParameterDeepCompileRegistration(DistributedTest):
             assert partition is model.dense.weight.ds_tensor
             assert grad_buffer.numel() == partition.numel()
             assert grad_dtype == model.dense.weight.dtype
+
+            from deepspeed.compile.backend import _graph_parameter_indices
+            dense = model.dense.weight
+            empty = model.empty.weight
+            z3_partition, indices, parameters = _graph_parameter_indices([dense, empty], zero3=True)
+            assert z3_partition
+            assert indices == [(0, dense.ds_id, dense.ds_shape)]
+            assert parameters.keys() == {dense.ds_id}
+            assert _graph_parameter_indices([empty], zero3=True) == (False, [], {})
+            stage2_param = torch.nn.Parameter(torch.randn(2, HIDDEN))
+            stage2_param.param_id = 42
+            assert _graph_parameter_indices([stage2_param]) == (False, [(0, 42, stage2_param.shape)], {})
+            with pytest.raises(AssertionError, match="All param inputs"):
+                _graph_parameter_indices([empty])
         finally:
             engine.destroy()
+
+
+class TestZero3EmptyParameterEagerBackend(DistributedTest):
+    world_size = 1
+
+    @pytest.mark.parametrize("mixed", [False, True])
+    def test_eager_backend_input_gradient(self, monkeypatch, mixed):
+        from deepspeed.compile import backend as backend_module
+        from deepspeed.compile import util as compile_util
+        from deepspeed.compile.config import CompileConfig
+
+        # This regression tests Dynamo/AOTAutograd parameter classification
+        # with no communication passes. Native ops are not executed.
+        monkeypatch.setattr(backend_module, "register_custom_ops", lambda: None)
+        monkeypatch.setattr(compile_util, "get_deepcompile_handle", lambda: None)
+        monkeypatch.setattr(backend_module, "next_passes", [])
+        native_schema = None
+        if not hasattr(torch.ops.dc, "wait_allgather"):
+            native_schema = torch.library.Library("dc", "FRAGMENT")
+            native_schema.define("wait_allgather(Tensor(a) a, int graph_id, int id) -> Tensor(a)")
+
+        config = {
+            "train_micro_batch_size_per_gpu": 1,
+            "zero_optimization": {
+                "stage": 3,
+                "reduce_bucket_size": 256
+            },
+            "zero_allow_untested_optimizer": True,
+        }
+        model = EmptyTailModel()
+        optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
+        engine = deepspeed.initialize(model=model, optimizer=optimizer, config=config)[0]
+
+        def empty_only(x, empty):
+            return torch.nn.functional.linear(x, empty).sum() + x.square().sum()
+
+        def mixed_parameters(x, empty, dense):
+            return torch.nn.functional.linear(x, dense).sum() + torch.nn.functional.linear(x, empty).sum()
+
+        try:
+            with deepspeed.zero.GatheredParameters([model.dense.weight]):
+                fn = mixed_parameters if mixed else empty_only
+                args = [torch.randn(2, HIDDEN, device=engine.device, requires_grad=True), model.empty.weight]
+                if mixed:
+                    args.append(model.dense.weight)
+                refs = [arg.detach().clone().requires_grad_() for arg in args]
+                expected = fn(*refs)
+                expected.backward()
+                backend = backend_module.make_backend("eager", CompileConfig(free_activation=False), zero3=True)
+                actual = torch.compile(fn, backend=backend, fullgraph=True)(*args)
+                actual.backward()
+                torch.testing.assert_close(actual, expected)
+                for arg, ref in zip(args, refs):
+                    torch.testing.assert_close(arg.grad, ref.grad)
+        finally:
+            torch._dynamo.reset()
+            backend_module.cleanup_compiled_backward_state()
+            backend_module.graph_order_with_frame_id.clear()
+            backend_module.frames_partitioned.clear()
+            backend_module.profiling_results.clear()
+            backend_module.param_manager.clear()
+            engine.destroy()
+            del native_schema
+
+
+class TestZero3EmptyParameterNativeDeepCompile(DistributedTest):
+    world_size = 1
+
+    @pytest.mark.parametrize("split", [False, True])
+    def test_native_gather_release_and_step(self, split):
+        from deepspeed.compile.backend import profiling_results
+        from deepspeed.compile.util import is_deepcompile_supported
+
+        if not is_deepcompile_supported() or not torch.distributed.is_nccl_available():
+            pytest.skip("requires CUDA and NCCL for native DeepCompile")
+
+        class Model(EmptyTailModel):
+
+            def forward(self, x):
+                hidden = self.dense(x)
+                if split:
+                    # Capture the ordinary unpartitioned empty parameter in
+                    # a separate graph without any ZeRO parameter indices.
+                    torch._dynamo.graph_break()
+                return hidden.sum() + self.empty(hidden).sum()
+
+        config = {
+            "train_micro_batch_size_per_gpu": 1,
+            "zero_allow_untested_optimizer": True,
+            "zero_optimization": {
+                "stage": 3,
+                "reduce_bucket_size": 256,
+                "stage3_prefetch_bucket_size": 256,
+            },
+            "compile": {
+                "deepcompile": True
+            },
+        }
+        torch.manual_seed(123)
+        x = torch.randn(2, HIDDEN, device=get_accelerator().current_device_name())
+
+        def train(compiled):
+            torch.manual_seed(456)
+            model = Model()
+            optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
+            engine = deepspeed.initialize(model=model, optimizer=optimizer, config=config)[0]
+            try:
+                if compiled:
+                    # Executes the real native register/gather/release/reduce
+                    # path while avoiding an additional Inductor kernel build.
+                    engine.compile(backend="eager", schedule=[(0, ["zero3_compile"])])
+                    assert engine.is_deepcompile_active()
+                losses = []
+                for _ in range(2):
+                    loss = engine(x)
+                    losses.append(loss.detach().clone())
+                    engine.backward(loss)
+                    engine.step()
+                assert engine.global_steps == 2
+                assert model.empty.weight.shape == (0, HIDDEN)
+                assert not hasattr(model.empty.weight, "ds_id")
+                if compiled:
+                    assert any(model.dense.weight.ds_id in [ds_id for _, ds_id, _ in result.param_indices]
+                               for result in profiling_results.values())
+                    if split:
+                        assert any(not result.param_indices for result in profiling_results.values())
+                return losses, model.dense.weight.ds_tensor.detach().clone()
+            finally:
+                engine.destroy()
+
+        eager_losses, eager_weight = train(False)
+        compiled_losses, compiled_weight = train(True)
+        torch.testing.assert_close(compiled_losses, eager_losses)
+        torch.testing.assert_close(compiled_weight, eager_weight)
+
+
+class TestZero3LegacyRecordedOptimizerShape(DistributedTest):
+    world_size = 1
+
+    def test_legacy_trainable_empty_checkpoint_source_shape(self, tmpdir):
+        config = {
+            "train_micro_batch_size_per_gpu": 1,
+            "zero_optimization": {
+                "stage": 3,
+                "reduce_bucket_size": 256
+            },
+            "zero_allow_untested_optimizer": True,
+        }
+
+        def create(width):
+            model = EmptyTailModel()
+            model.empty = torch.nn.Linear(width, 0, bias=False)
+            optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
+            return deepspeed.initialize(model=model, optimizer=optimizer, config=config)[0]
+
+        source = create(HIDDEN // 2)
+        try:
+            assert source.save_checkpoint(tmpdir, tag="legacy", exclude_frozen_parameters=True)
+            path = source._get_ckpt_name(tmpdir, "legacy")
+            legacy = torch.load(path, map_location="cpu", weights_only=False)
+            legacy["module"]._metadata[""].pop(ZERO3_EMPTY_PARAM_METADATA)
+            legacy["param_shapes"][0]["empty.weight"] = torch.Size([0, HIDDEN // 2])
+            torch.save(legacy, path)
+        finally:
+            source.destroy()
+
+        target = create(HIDDEN)
+        try:
+            for strict in (True, False):
+                with pytest.raises(RuntimeError, match="size mismatch"):
+                    target.load_checkpoint(tmpdir, tag="legacy", load_module_only=True, load_module_strict=strict)
+
+            def adapt_shape(src, dst):
+                assert src["empty.weight"].shape == (0, HIDDEN // 2)
+                src["empty.weight"] = src["empty.weight"].reshape(0, HIDDEN)
+                dst.load_state_dict(src)
+
+            assert target.load_checkpoint(tmpdir, tag="legacy", load_module_only=True, custom_load_fn=adapt_shape)[0]
+            assert target.module.empty.weight.shape == (0, HIDDEN)
+        finally:
+            target.destroy()
 
 
 @pytest.mark.parametrize("exclude_frozen", [False, True])

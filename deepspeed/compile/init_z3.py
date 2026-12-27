@@ -222,4 +222,5 @@ def init_z3(engine, backend, compile_config, compile_kwargs, schedule=None):
                         compile_config,
                         compile_kwargs=compile_kwargs,
                         process_group=engine.data_parallel_group,
-                        owned_frames=engine._deepcompile_owned_frames)
+                        owned_frames=engine._deepcompile_owned_frames,
+                        zero3=True)
