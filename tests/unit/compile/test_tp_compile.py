@@ -893,6 +893,97 @@ def test_apply_autotp_preserves_the_two_argument_pass_contract():
 
     apply_autotp(gm, (),
                  passes=[two_argument_pass, context_aware_pass, var_keyword_pass],
-                 deferred_names={"layers.0.down_proj"})
+                 deferred_names={"layers.0.down_proj"},
+                 tp_group_name="tp_group_42")
 
     assert seen == ["two", ("context", {"layers.0.down_proj"}), ("kwargs", {"layers.0.down_proj"})]
+
+
+def test_tp_collectives_threads_explicit_group_name_through_autograd():
+    resolved = []
+    fallbacks = []
+
+    def fake_resolve(name):
+        resolved.append(name)
+        return "mock_explicit"
+
+    def fake_global_group():
+        fallbacks.append("")
+        return "mock_global"
+
+    def fake_all_gather(out, inp, group):
+        out.copy_(torch.cat([inp, inp]))
+
+    with patch.object(dist, "resolve_process_group", side_effect=fake_resolve), \
+         patch.object(groups, "get_tensor_model_parallel_group", side_effect=fake_global_group), \
+         patch.object(dist, "all_reduce", side_effect=lambda out, group: None), \
+         patch.object(dist, "all_gather_into_tensor", side_effect=fake_all_gather), \
+         patch.object(dist, "get_world_size", return_value=2), \
+         patch.object(dist, "get_rank", return_value=1):
+
+        def fn(x):
+            y = torch.ops.autotp.copy_to_tp_region(x, "tp_group_42")
+            y = torch.ops.autotp.reduce_from_tp_region(y, "tp_group_42")
+            y = torch.ops.autotp.gather_from_tp_region(y, [2, 2], "tp_group_42")
+            z = torch.ops.autotp.copy_to_tp_region(x)
+            z = torch.ops.autotp.reduce_from_tp_region(z)
+            z = torch.ops.autotp.gather_from_tp_region(z, [2, 2])
+            return (y + z).sum()
+
+        torch._dynamo.reset()
+        torch.compile(fn, backend="eager", fullgraph=True)(torch.randn(1, 2, requires_grad=True)).backward()
+
+    assert resolved == ["tp_group_42"] * 4
+    assert len(fallbacks) == 4
+
+
+class TestAutoTPCompileMultipleLayouts(DistributedTest):
+    world_size = 4
+    non_daemonic_procs = True
+    reuse_dist_env = False
+
+    @pytest.mark.sequential
+    @pytest.mark.parametrize("first_tp, second_tp", [(2, 4), (4, 2)])
+    def test_two_layouts_coexist_with_compile_autotp(self, first_tp, second_tp):
+        device = torch.device(get_accelerator().current_device_name())
+
+        def make_engine(tp_size, use_compile_pass):
+            torch.manual_seed(42)
+            model = MLPModel().to(device)
+            config = build_config(tp_size, use_compile_pass, gather_output_head=True)
+            config.pop("optimizer", None)
+            engine, _, _, _ = deepspeed.initialize(model=model,
+                                                   optimizer=torch.optim.SGD(model.parameters(), lr=1e-3),
+                                                   config=config)
+            if use_compile_pass:
+                engine.compile()
+            return engine
+
+        first_ref = make_engine(first_tp, False)
+        first_compiled = make_engine(first_tp, True)
+        second_ref = make_engine(second_tp, False)
+        second_compiled = make_engine(second_tp, True)
+
+        assert first_compiled.mpu.process_wide and not second_compiled.mpu.process_wide
+        assert groups.get_tensor_model_parallel_world_size() == first_tp
+        assert second_compiled.mpu.get_tensor_model_parallel_world_size() == second_tp
+
+        for tp_size, ref_engine, compiled_engine in ((second_tp, second_ref, second_compiled), (first_tp, first_ref,
+                                                                                                first_compiled)):
+            torch.manual_seed(1234 + tp_size)
+            x = torch.randn(1, 8, HIDDEN_DIM, device=device, requires_grad=True)
+            compiled_x = x.detach().clone().requires_grad_(True)
+            ref_out, compiled_out = ref_engine(x), compiled_engine(compiled_x)
+            assert compiled_out.shape[-1] == HIDDEN_DIM
+            torch.testing.assert_close(compiled_out, ref_out, atol=1e-5, rtol=1e-5)
+
+            ref_engine.backward(ref_out.sum())
+            compiled_engine.backward(compiled_out.sum())
+            for (name, ref_p), (_, comp_p) in zip(ref_engine.module.named_parameters(),
+                                                  compiled_engine.module.named_parameters()):
+                torch.testing.assert_close(comp_p.grad,
+                                           ref_p.grad,
+                                           atol=1e-5,
+                                           rtol=1e-5,
+                                           msg=lambda m: f"TP{tp_size} grad mismatch on {name}: {m}")
+            torch.testing.assert_close(compiled_x.grad, x.grad, atol=1e-5, rtol=1e-5)

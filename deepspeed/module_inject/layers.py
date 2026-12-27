@@ -407,6 +407,8 @@ class TensorParallel_Layer(nn.Module, ABC):
         self.support_training: bool = False
         self.defer_collectives_to_compiler: bool = False
         self.mp_group = mp_group
+        mp_group_name = getattr(mp_group, "group_name", None)
+        self._mp_group_name: str = mp_group_name if isinstance(mp_group_name, str) else ""
         if mp_group is not None:
             self.tp_world_size: int = dist.get_world_size(self.mp_group)
             self.tp_index: int = dist.get_rank(self.mp_group)
@@ -1030,7 +1032,8 @@ class LinearLayer(TensorParallel_Layer):
                 # custom op is graph-capturable, unlike GatherFromTensorParallelRegion, which
                 # reads gathered shard sizes back into Python. Pass the frozen shard widths so the
                 # compiled custom op supports uneven TP partitions too.
-                output = torch.ops.autotp.gather_from_tp_region(output, self._partition_sizes)
+                group_name = getattr(self, "_mp_group_name", "")
+                output = torch.ops.autotp.gather_from_tp_region(output, self._partition_sizes, group_name)
             else:
                 output = GatherFromTensorParallelRegion.apply(self.mp_group, output, self._partition_sizes)
 

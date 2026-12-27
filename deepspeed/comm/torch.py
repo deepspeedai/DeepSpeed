@@ -615,6 +615,9 @@ class TorchBackend(Backend):
         _ensure_gloo_subgroup_split()
         return torch.distributed.new_group(ranks)
 
+    def resolve_process_group(self, group_name: str):
+        return torch.distributed.distributed_c10d._resolve_process_group(group_name)
+
     def get_global_rank(self, group, group_rank):
         if hasattr(torch.distributed.distributed_c10d, "get_global_rank"):
             from torch.distributed.distributed_c10d import get_global_rank as _get_global_rank

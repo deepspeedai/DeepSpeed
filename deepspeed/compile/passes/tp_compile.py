@@ -14,6 +14,7 @@ from deepspeed.module_inject.layers import (LinearAllreduce, LinearLayer, LmHead
                                             SubParamLinearAllreduce, SubParamLinearLayer, TensorParallel_Layer)
 
 from ..custom_ops import tp_collectives  # noqa: F401
+from ..custom_ops.tp_collectives import get_tp_group_name
 from ..fx import is_impure_for_dce
 
 COLUMN_PARALLEL_OP = torch.ops.autotp.copy_to_tp_region.default
@@ -79,6 +80,7 @@ def defer_collectives_to_compiler(model) -> None:
 
     for module in tp_modules:
         module.defer_collectives_to_compiler = True
+        module._mp_group_name = get_tp_group_name(module.mp_group)
     setattr(model, DEFERRED_NAMES_ATTR, deferred_names)
 
 
@@ -130,14 +132,14 @@ def iter_graphs(gm: GraphModule) -> Iterator[Graph]:
             yield module.graph
 
 
-def _insert_row_collective(graph: Graph, matmul: Node) -> Node:
+def _insert_row_collective(graph: Graph, matmul: Node, group_name: str = "") -> Node:
     """Insert g after a row-parallel matmul.
 
     Every consumer has to read the reduced value, which is also what the module-level
     RowParallel.apply this replaces produces.
     """
     with graph.inserting_after(matmul):
-        collective_node = graph.call_function(ROW_PARALLEL_OP, args=(matmul, ))
+        collective_node = graph.call_function(ROW_PARALLEL_OP, args=(matmul, group_name))
     collective_node.meta["val"] = matmul.meta.get("val")
     collective_node.meta["nn_module_stack"] = matmul.meta.get("nn_module_stack")
     matmul.replace_all_uses_with(collective_node)
@@ -145,10 +147,10 @@ def _insert_row_collective(graph: Graph, matmul: Node) -> Node:
     return collective_node
 
 
-def _insert_column_collective(graph: Graph, activation: Node, consumers: List[Node]) -> Node:
+def _insert_column_collective(graph: Graph, activation: Node, consumers: List[Node], group_name: str = "") -> Node:
     """Insert f in front of the column-parallel matmuls that share activation."""
     with graph.inserting_before(consumers[0]):
-        collective_node = graph.call_function(COLUMN_PARALLEL_OP, args=(activation, ))
+        collective_node = graph.call_function(COLUMN_PARALLEL_OP, args=(activation, group_name))
     collective_node.meta["val"] = activation.meta.get("val")
     collective_node.meta["nn_module_stack"] = consumers[0].meta.get("nn_module_stack")
     for consumer in consumers:
@@ -156,7 +158,7 @@ def _insert_column_collective(graph: Graph, activation: Node, consumers: List[No
     return collective_node
 
 
-def _rewrite_graph(graph: Graph) -> Tuple[Set[str], Set[str]]:
+def _rewrite_graph(graph: Graph, group_name: str = "") -> Tuple[Set[str], Set[str]]:
     """Insert f/g into one graph. Returns (layer names reached, layer names given a collective)."""
     reached: Set[str] = set()
     handled: Set[str] = set()
@@ -185,15 +187,15 @@ def _rewrite_graph(graph: Graph) -> Tuple[Set[str], Set[str]]:
             handled.add(name)
 
     for matmul in row_matmuls:
-        _insert_row_collective(graph, matmul)
+        _insert_row_collective(graph, matmul, group_name=group_name)
 
     for activation, consumers in column_consumers.items():
-        _insert_column_collective(graph, activation, consumers)
+        _insert_column_collective(graph, activation, consumers, group_name=group_name)
 
     return reached, handled
 
 
-def pass_insert_tp_collectives(gm: GraphModule, real_inputs, deferred_names=None, **kwargs):
+def pass_insert_tp_collectives(gm: GraphModule, real_inputs, deferred_names=None, tp_group_name="", **kwargs):
     """Insert the tensor-parallel collectives around the matmuls of the injected AutoTP layers.
 
     Only f and g are inserted here. The output gather of a gather_output layer is emitted by the
@@ -209,7 +211,7 @@ def pass_insert_tp_collectives(gm: GraphModule, real_inputs, deferred_names=None
     handled: Set[str] = set()
 
     for graph in iter_graphs(gm):
-        graph_reached, graph_handled = _rewrite_graph(graph)
+        graph_reached, graph_handled = _rewrite_graph(graph, group_name=tp_group_name)
         reached |= graph_reached
         handled |= graph_handled
 
@@ -260,8 +262,8 @@ def _run_pass(opt_pass, gm: GraphModule, real_inputs, **context):
     return opt_pass(gm, real_inputs, **accepted)
 
 
-def apply_autotp(gm: GraphModule, real_inputs, passes=None, deferred_names=None):
+def apply_autotp(gm: GraphModule, real_inputs, passes=None, deferred_names=None, tp_group_name=""):
     """Apply the AutoTP transformation passes to the graph."""
     for opt_pass in passes or AUTOTP_PASSES:
-        _run_pass(opt_pass, gm, real_inputs, deferred_names=deferred_names)
+        _run_pass(opt_pass, gm, real_inputs, deferred_names=deferred_names, tp_group_name=tp_group_name)
     return gm

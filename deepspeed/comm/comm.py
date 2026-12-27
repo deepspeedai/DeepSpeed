@@ -196,6 +196,13 @@ def new_group(ranks):
     return cdb.new_group(ranks)
 
 
+def resolve_process_group(group_name: str):
+    global cdb
+    assert cdb is not None and cdb.is_initialized(
+    ), 'DeepSpeed backend not set, please initialize it using init_process_group()'
+    return cdb.resolve_process_group(group_name)
+
+
 def is_available() -> bool:
 
     # Returns ``True`` if the deepspeed comm package is available.
