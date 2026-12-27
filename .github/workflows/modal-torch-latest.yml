@@ -53,8 +53,10 @@ on:
   schedule:
     - cron: '0 10 * * *'
 
+  # No review_requested: it fires once per reviewer with `opened`, and the runs
+  # cancel each other; a cancelled newest run keeps the PR blocked.
   pull_request_target:
-    types: [opened, reopened, review_requested, ready_for_review, synchronize]
+    types: [opened, reopened, ready_for_review, synchronize]
     branches:
       - master
 
