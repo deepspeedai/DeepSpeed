@@ -416,11 +416,12 @@ class CheckOverflow(object):
 
             # Only need to check groups.get_largest_expert_parallel_group()
             dist.all_reduce(overflow_gpu, op=dist.ReduceOp.MAX, group=groups._get_max_expert_parallel_group())
-        if self.mpu is not None:
+        if self.mpu is not None and not groups._is_dense_data_parallel(self.mpu):
             dist.all_reduce(overflow_gpu, op=dist.ReduceOp.MAX, group=self.mpu.get_model_parallel_group())
         elif reduce_overflow:
-            dist.all_reduce(overflow_gpu, op=dist.ReduceOp.MAX)
-            dist.barrier()
+            dp_group = self.mpu.get_data_parallel_group() if self.mpu is not None else None
+            dist.all_reduce(overflow_gpu, op=dist.ReduceOp.MAX, group=dp_group)
+            dist.barrier(group=dp_group)
         overflow = overflow_gpu[0].item()
         return bool(overflow)
 
@@ -513,7 +514,7 @@ def _nan_to_inf(local_max):
     return torch.where(torch.isnan(local_max), torch.full_like(local_max, float('inf')), local_max)
 
 
-def clip_grad_norm_(parameters, max_norm, norm_type=2, mpu=None):
+def clip_grad_norm_(parameters, max_norm, norm_type=2, mpu=None, data_parallel_group=None):
     """Clips gradient norm of an iterable of parameters.
 
     This has been adapted from Nvidia megatron. We add norm averaging
@@ -663,7 +664,14 @@ def clip_grad_norm_(parameters, max_norm, norm_type=2, mpu=None):
         total_norm = torch.tensor([float(moe_norm)], device=total_norm.device, dtype=torch.float)
     else:
         # Need to average total_norm across different GPUs due to the presence of moe params
-        pg = groups._get_data_parallel_group()
+        # An engine's own TP/DP groups or explicit mpu may differ from the process-wide ones (#9081).
+        if data_parallel_group is not None:
+            pg = data_parallel_group
+        elif mpu is not None and mpu is not groups and not hasattr(mpu, 'initialize_sequence_parallel') \
+                and hasattr(mpu, 'get_data_parallel_group'):
+            pg = mpu.get_data_parallel_group()
+        else:
+            pg = groups._get_data_parallel_group()
         scaled_norm = total_norm * 1.0 / float(dist.get_world_size(group=pg))
         scaled_norm_tensor = scaled_norm
 

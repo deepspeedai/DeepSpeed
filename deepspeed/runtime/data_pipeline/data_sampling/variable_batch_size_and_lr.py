@@ -370,7 +370,6 @@ def get_dataloader_and_lr_scheduler_for_variable_batch_size_deepspeed(dataset,
 
     if dataset_seqlens is None:
         # In seqlen provided by user, look for the seqlen metric that was output by the Data Analyzer
-        # (see the main in deepspeed/runtime/data_pipeline/data_sampling/data_analyzer.py for an example)
         metrics_path = batching_config[DYNAMIC_BATCHING_METRICS_PATH]
         sample_to_seqlen_path = os.path.join(metrics_path, "seqlen/seqlen_sample_to_metric")
         if not (os.path.exists(f"{sample_to_seqlen_path}.bin") and os.path.exists(f"{sample_to_seqlen_path}.idx")):

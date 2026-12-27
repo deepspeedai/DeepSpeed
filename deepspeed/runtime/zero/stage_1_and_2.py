@@ -284,7 +284,8 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
         self.device = get_accelerator().current_device_name() if not self.cpu_offload else 'cpu'
 
         self.dp_process_group = dp_process_group
-        self.sequence_parallel_size = groups._get_sequence_parallel_world_size()
+        self.sequence_parallel_size = (1 if isinstance(mpu, groups.TensorParallelGroups) else
+                                       groups._get_sequence_parallel_world_size())
         #expert parallel group
         self.ep_process_group = expert_parallel_group
 
@@ -658,7 +659,7 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
             # Allocated on the first non-boundary accumulation so GAS=1 training pins no extra host memory.
             self.accumulated_grads_in_cpu = [None] * len(self.partition_size)
             self.norm_for_param_grads = {}
-            self.local_overflow = False
+            self.local_overflow = torch.zeros(1, dtype=torch.bool, device=get_accelerator().current_device_name())
             self.grad_position = {}
             # Param ids reduced since the last step(); used to finalize only active params in unmanaged mode.
             self._offload_accumulated_param_ids = set()
@@ -1856,6 +1857,14 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
             event.synchronize()
         self._pending_offload_events.clear()
 
+    def _wait_for_offload_copies_on_stream(self):
+        if self._offload_gradient_safety_enabled:
+            stream = get_accelerator().current_stream()
+            # Both the overflow flag and host gradient buffers are shared across backward streams.
+            for producer, event in self._pending_offload_events.items():
+                if producer != stream:
+                    stream.wait_event(event)
+
     def get_grad_position(self, group_id, tensor_list, first_offset, partition_size):
         if not any(self.round_robin_bit16_padding[group_id]):
             current_offset = 0
@@ -1908,8 +1917,9 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
             ]
 
     def update_offload_overflow_tracker(self, grad):
-        if grad is not None and self._has_inf_or_nan(grad.data):
-            self.local_overflow = True
+        if grad is not None:
+            self._wait_for_offload_copies_on_stream()
+            self.local_overflow.logical_or_(self._has_inf_or_nan(grad.data))
 
     def update_offload_overflow_tracker_for_param_grad(self, param):
         grad_accum = self.get_param_gradient_attribute(param)
@@ -2000,13 +2010,6 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
         src_tensor = grad_accum.view(-1).narrow(0, source_offset, num_elements)
         if src_tensor.dtype != self.master_weights_and_grads_dtype:
             src_tensor = src_tensor.to(self.master_weights_and_grads_dtype)
-
-        if self._offload_gradient_safety_enabled:
-            stream = get_accelerator().current_stream()
-            # Successive backwards can overwrite the same CPU fragment from different streams.
-            for producer, event in self._pending_offload_events.items():
-                if producer != stream:
-                    stream.wait_event(event)
 
         dest_tensor.copy_(src_tensor, non_blocking=True)
         self._record_gradient_stream(grad_accum, get_accelerator().current_stream())
@@ -2807,6 +2810,14 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
             else:
                 dist.all_reduce(total_norm, op=dist.ReduceOp.MAX, group=expert_parallel_group)
         else:
+            norm_dtype = get_norm_dtype()
+            norm_device = get_accelerator().current_device_name()
+            norm_tensors = []
+            norm_indices = []
+            # Batch only where _foreach_norm is validated: some XPU builds return wrong norms without raising
+            # (intel/torch-xpu-ops#6035). ZenFlow can generate masked chunks; keep those streaming rather than
+            # retaining a full gradient.
+            use_foreach = norm_type == 2.0 and not self.zenflow and get_accelerator()._name in ("cuda", "cpu")
             param_gradients = (g for g in gradients if not getattr(g, "_zero_padding", False))
             for g, p in zip(param_gradients, params):
                 # Pipeline parallelism may replicate parameters. Avoid multi-counting.
@@ -2834,16 +2845,31 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
                                                                transposed_shape=self._zenflow_transposed_shape(p))
                     for norm_slices, excluded_slices in slice_iter:
                         for sub in norm_slices:
-                            all_norms.append(
-                                torch.linalg.vector_norm(sub.to(get_norm_dtype()),
-                                                         ord=norm_type).to(get_accelerator().current_device_name()))
-                        sentinel = nonfinite_sentinel_for_slices(excluded_slices,
-                                                                 dtype=get_norm_dtype(),
-                                                                 device=get_accelerator().current_device_name())
+                            # Before torch 2.6, empty tensors corrupt the other norms on CUDA (pytorch/pytorch#140066).
+                            if use_foreach and sub.numel() > 0:
+                                norm_indices.append(len(all_norms))
+                                norm_tensors.append(sub)
+                                all_norms.append(None)
+                            else:
+                                all_norms.append(
+                                    torch.linalg.vector_norm(sub.to(norm_dtype), ord=norm_type).to(norm_device))
+                        sentinel = nonfinite_sentinel_for_slices(excluded_slices, dtype=norm_dtype, device=norm_device)
                         if sentinel is not None:
                             all_norms.append(sentinel.squeeze(0))
+            if norm_tensors:
+                norms = None
+                try:
+                    norms = torch._foreach_norm(norm_tensors, 2.0, dtype=norm_dtype)
+                except (TypeError, NotImplementedError, RuntimeError):
+                    # torch < 2.4 has no dtype=; a kernel without this dtype raises RuntimeError before torch 2.8
+                    # and NotImplementedError from 2.8.
+                    pass
+                if norms is None:
+                    norms = (torch.linalg.vector_norm(sub.to(norm_dtype), ord=norm_type) for sub in norm_tensors)
+                for index, norm in zip(norm_indices, norms):
+                    all_norms[index] = norm.to(norm_device)
             if len(all_norms) > 0:
-                # vector_norm above already gives each ||g||_norm_type, and the 1/norm_type
+                # Each entry already gives ||g||_norm_type, and the 1/norm_type
                 # root is taken below, so the exponent here has to be norm_type too.
                 total_norm = torch.stack(all_norms).pow(norm_type).sum().float()
             else:
@@ -3090,7 +3116,7 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
     def reset_cpu_buffers(self):
         self._wait_for_offload_copies()
         self.norm_for_param_grads = {}
-        self.local_overflow = False
+        self.local_overflow.zero_()
         self._host_owned_compact_partitions.clear()
         # Adam consumes the partition gradient; a parameter idle in the next window must not reuse it.
         for fp32_partition in self.single_partition_of_fp32_groups:
@@ -3427,8 +3453,7 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
 
     def has_overflow(self, partition_gradients=True):
         overflow = self.local_overflow if self.cpu_offload else self.has_overflow_partitioned_grads_serial()
-        overflow_gpu = get_accelerator().ByteTensor([overflow]) if self.cpu_offload else overflow.byte().to(
-            get_accelerator().current_device_name())
+        overflow_gpu = overflow.byte().to(get_accelerator().current_device_name())
 
         dist.all_reduce(overflow_gpu, op=dist.ReduceOp.MAX, group=self.dp_process_group)
 
