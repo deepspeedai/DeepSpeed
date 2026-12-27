@@ -237,6 +237,7 @@ class Zero3Repartition:
     MiCS, Muon, ZenFlow, quantized weights or gradients, fp16 ``torch_autocast`` and tensor, pipeline or sequence
     parallelism are refused. An engine can use ``offload_states`` before and after a move, but not across one: a move
     between ``offload_states`` and ``reload_states`` is refused too.
+    ``zero_optimizer_replicas`` must be 1 even when hpZ is disabled.
 
     Not moved, and up to the caller: module buffers (e.g. BatchNorm's running statistics), which a rank that comes back
     has as it left them; and a training loader the engine built, whose sampler still splits the data over the old ranks.
@@ -281,6 +282,7 @@ class Zero3Repartition:
             'pipeline parallelism': any(bwc_pipeline_parallel_world_size(mpu) > 1 for mpu in mpus),
             'sequence parallelism': max(sequence_sizes) > 1,
             'hpZ': opt.zero_hpz_partition_size > 1,
+            'zero_optimizer_replicas > 1': opt.optimizer_replication_enabled,
             'Muon': opt.use_muon,
             # Its selective optimizer keeps state of its own, sized by the partitions.
             'ZenFlow': opt.zenflow,
