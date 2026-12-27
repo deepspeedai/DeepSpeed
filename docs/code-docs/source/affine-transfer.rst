@@ -604,6 +604,11 @@ uses ZeRO over data parallelism alone, on every rank or on some of them. On some
 of them it needs an ``mpu`` with its data-parallel group, and a ZeRO-3 model built
 under ``zero.Init`` takes the same group as ``data_parallel_group``.
 
+``Zero3Repartition``, described below, can move the engine between sets of ranks.
+Make one sync for each set: while the engine is on other ranks than a sync was
+made for, every rank refuses that sync. Call its ``release()`` before the move
+too, so that the old partitions are freed.
+
 A trainer and a rollout that each run in their own torch world, as RL frameworks
 run them, sync over a weight-update group that spans both, such as one built
 with ``_new_process_group_helper``. Both worlds number their ranks from 0, so

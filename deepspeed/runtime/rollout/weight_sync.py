@@ -16,10 +16,12 @@ import torch
 
 import deepspeed.comm as dist
 from deepspeed.checkpoint.affine import AffinePiece, ParamAffineMap
-from deepspeed.checkpoint.affine_transfer_executor import AffineTransferExecutionError, PreparedTransfer, TransferStats
+from deepspeed.checkpoint.affine_transfer_executor import (AffineTransferExecutionError, PreparedTransfer,
+                                                           TransferRequest, TransferStats)
 from deepspeed.checkpoint.zero_affine import zero_param_storage_shard
 from deepspeed.runtime.rollout.affine_weight_sync import (AffineWeightSync, replicated_layout_map,
                                                           zero_param_shaped_storage_map)
+from deepspeed.runtime.rollout.zero3_repartition import Zero3Repartition
 
 __all__ = ['weight_sync', 'WeightSync']
 
@@ -35,7 +37,8 @@ def weight_sync(engine,
 
     Args:
         engine: the DeepSpeed engine on the ranks that hold it, ``None`` on the other ranks of ``group``. ZeRO
-            partitions its parameters over data parallelism alone, with no tensor or pipeline parallelism.
+            partitions its parameters over data parallelism alone, with no tensor or pipeline parallelism. A rank that
+            ``Zero3Repartition`` took out of the engine may pass either.
         target_layouts: ``{name: map}``, how one inference replica splits each of the engine's parameters, keyed by
             tensor-parallel rank ``0 .. tp - 1`` as for :func:`replicated_layout_map`. Every parameter must be named,
             so that none is left stale.
@@ -51,6 +54,8 @@ def weight_sync(engine,
         raise ValueError(f"ranks must be 'global' or 'group', not {ranks!r}.")
     if ranks == 'group' and group is None:
         raise ValueError("ranks='group' keys the maps by the ranks of group, so it needs a group.")
+    if not Zero3Repartition.holds_state(engine):
+        engine = None  # Zero3Repartition freed the weights of a rank that left the engine.
     described = None
     if engine is not None:
         params = dict(engine.module.named_parameters())
@@ -125,7 +130,12 @@ class WeightSync:
         ``replicas`` pass ``{}``. Pass the same buffers at every call, such as a ``WeightArena``'s: other buffers make
         the call prepare again.
         """
-        requests = self._sync.requests(self._sources(), target_buffers)
+        try:
+            requests = self._sync.requests(self._sources(), target_buffers)
+        except Exception as error:
+            # Raising here would leave the other ranks waiting in the batch's preflight, so it raises on all of them.
+            reason = f'{type(error).__name__}: {error}'
+            requests = [TransferRequest('weight_sync', None, {}, {}, preflight_error=reason)]
         if self._prepared is not None:
             try:
                 return self._prepared.run(requests)

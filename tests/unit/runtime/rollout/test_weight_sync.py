@@ -14,9 +14,11 @@ import deepspeed
 import deepspeed.comm as dist
 from deepspeed.accelerator import get_accelerator
 from deepspeed.checkpoint.affine import contiguous_split_map, replicated_map
+from deepspeed.checkpoint.affine_transfer_executor import AffineTransferExecutionError
 from deepspeed.checkpoint.zero_affine import zero_param_storage_shard
 from deepspeed.runtime.rollout.affine_weight_sync import WeightArena
 from deepspeed.runtime.rollout.weight_sync import weight_sync
+from deepspeed.runtime.rollout.zero3_repartition import TrainerMPU, Zero3Repartition
 from deepspeed.runtime.zero.offload_config import OffloadStateTypeEnum
 from unit.common import DistributedTest
 from unit.simple_model import SimpleModel, random_dataloader
@@ -58,9 +60,10 @@ def _dtype():
     return torch.bfloat16 if get_accelerator().is_bf16_supported() else torch.float32
 
 
-def _engine(zero_stage, trainer_ranks, dtype):
+def _engine(zero_stage, trainer_ranks, dtype, mpu=None):
     """A ZeRO engine of a two-layer ``SimpleModel`` on ``trainer_ranks``, and ``None`` on the other ranks."""
-    mpu = _DataParallelMPU(trainer_ranks) if len(trainer_ranks) < dist.get_world_size() else None
+    if mpu is None and len(trainer_ranks) < dist.get_world_size():
+        mpu = _DataParallelMPU(trainer_ranks)
     if dist.get_rank() not in trainer_ranks:
         return None
     config = {
@@ -233,6 +236,47 @@ class TestWeightSync(DistributedTest):
         _train_step(engine, dtype)
         sync(dict(arena.items()))
 
+        _check(arena, layouts, tp_rank, _full_params(engine))
+        engine.destroy()
+
+    def test_an_engine_that_moved_to_other_ranks_needs_a_sync_of_its_own(self):
+        # Zero3Repartition changes the partitions of ranks 2 and 3 and frees those of ranks 0 and 1, which keep the
+        # engine. All of them have to refuse the sync planned before the move: one that raised alone would leave the
+        # others waiting in the transfer. And a new sync must not take the layout from rank 0, which left.
+        dtype = _dtype()
+        replicas = [[0, 1], [2, 3]]
+        all_ranks, half = TrainerMPU([0, 1, 2, 3]), TrainerMPU([2, 3])
+        engine = _engine(3, all_ranks.ranks, dtype, all_ranks)
+        to_half, to_all = Zero3Repartition(engine, half), Zero3Repartition(engine, all_ranks)
+        layouts = _layouts(2)
+        tp_rank = _tp_rank(replicas, dist.get_rank())
+        arena = _arena(layouts, tp_rank, dtype)
+        targets = dict(arena.items())
+        sync = weight_sync(engine, layouts, replicas)
+        sync(targets)
+        synced = arena.buffer.clone()
+
+        to_half.execute()
+        with pytest.raises(AffineTransferExecutionError):
+            sync(targets)
+        assert torch.equal(arena.buffer, synced)
+
+        holds_state = Zero3Repartition.holds_state(engine)
+        assert holds_state == (dist.get_rank() in half.ranks)
+        if holds_state:
+            # The global batch is kept, so half the ranks take twice the micro-batches per step.
+            for _ in range(2):
+                _train_step(engine, dtype)
+        half_sync = weight_sync(engine, layouts, replicas)
+        half_sync(targets)
+        _check(arena, layouts, tp_rank, _full_params(engine if holds_state else None))
+        assert not torch.equal(arena.buffer, synced)
+
+        to_all.execute()
+        with pytest.raises(AffineTransferExecutionError):
+            half_sync(targets)
+        _train_step(engine, dtype)
+        sync(targets)
         _check(arena, layouts, tp_rank, _full_params(engine))
         engine.destroy()
 
