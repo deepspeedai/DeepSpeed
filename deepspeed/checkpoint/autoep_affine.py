@@ -9,6 +9,7 @@ ZeRO layer on top: it describes what each global rank actually stores.
 """
 
 from deepspeed.checkpoint.affine import AFFINE_MAP_FORMAT_VERSION, AffinePiece, ParamAffineMap, nest_affine_maps
+from deepspeed.checkpoint.affine_geometry import product as _product, row_major_strides as _row_major_strides
 from deepspeed.checkpoint.affine_transfer import plan_transfer
 from deepspeed.checkpoint.zero_affine import zero_storage_affine_map
 from deepspeed.checkpoint.constants import (AFFINE_MAP, AFFINE_MAP_PARAMS, AFFINE_MAP_VERSION, AUTOEP_AFFINE_MAPS,
@@ -138,8 +139,12 @@ def autoep_placements_equal(descriptor, other):
     return True
 
 
-def autoep_placement_to_affine_map(descriptor, logical_shape):
-    """Lower one ``[num_experts, ...]`` parameter to a :class:`ParamAffineMap`."""
+def autoep_placement_to_affine_map(descriptor, logical_shape, *, partition_dim=None, shard_widths=None):
+    """Lower one ``[num_experts, ...]`` parameter to a :class:`ParamAffineMap`.
+
+    For expert tensor parallelism, supply positive shard widths covering a non-expert axis.
+    Logical location ``ep_rank * len(shard_widths) + etp_rank`` packs that slice of each local expert.
+    """
     validate_autoep_placement_descriptor(descriptor)
     logical_shape = tuple(int(dim) for dim in logical_shape)
     num_experts = descriptor[AUTOEP_PLACEMENT_NUM_EXPERTS]
@@ -165,11 +170,45 @@ def autoep_placement_to_affine_map(descriptor, logical_shape):
         pieces_by_rank[rank] = _pieces_for_rank(experts, holders, expert_shape, expert_numel, source_strides,
                                                 dest_strides)
 
+    if partition_dim is not None or shard_widths is not None:
+        _positive_int(partition_dim, 'partition_dim')
+        if partition_dim >= len(logical_shape):
+            raise ValueError('partition_dim must index a dimension within each expert.')
+        if not shard_widths:
+            raise ValueError('shard_widths must specify at least one slice.')
+        widths = [_positive_int(width, 'shard width') for width in shard_widths]
+        if sum(widths) != logical_shape[partition_dim]:
+            raise ValueError('shard_widths must cover the partition dimension exactly.')
+        shard_shapes, pieces_by_rank = _split_experts(shard_shapes, pieces_by_rank, partition_dim, widths)
+
     affine_map = ParamAffineMap(logical_shape=logical_shape, shard_shapes=shard_shapes, pieces_by_rank=pieces_by_rank)
     # Descriptor validation already proves expert-level coverage. Expanding that
     # check to every tensor element is prohibitively expensive for expert weights.
     affine_map.validate()
     return affine_map
+
+
+def _split_experts(shapes, pieces, axis, widths):
+    shard_shapes = {}
+    shards = {}
+    for rank, shape in shapes.items():
+        start = 0
+        for lane, width in enumerate(widths):
+            location = rank * len(widths) + lane
+            local_shape = shape[:axis] + (width, ) + shape[axis + 1:]
+            shard_shapes[location] = local_shape
+            strides = _row_major_strides(local_shape)
+            shards[location] = []
+            offset = 0
+            for piece in pieces[rank]:
+                # Preserve packed expert order. Replicas share only the corresponding slice.
+                holders = {holder * len(widths) + lane for holder in piece.locations}
+                source = piece.source_offset + start * piece.source_strides[axis]
+                extent = (piece.shape[0], ) + local_shape[1:]
+                shards[location].append(AffinePiece(extent, source, piece.source_strides, offset, strides, holders))
+                offset += _product(extent)
+            start += width
+    return shard_shapes, shards
 
 
 def autoep_storage_affine_map(descriptor, logical_shape, holders_by_ep_rank, partition_numel_by_ep_rank=None):
@@ -334,17 +373,3 @@ def _positive_int(value, name):
     if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
         raise ValueError(f'{name} must be a positive integer; got {value!r}.')
     return value
-
-
-def _product(shape):
-    count = 1
-    for dim in shape:
-        count *= dim
-    return count
-
-
-def _row_major_strides(shape):
-    strides = [1] * len(shape)
-    for axis in range(len(shape) - 2, -1, -1):
-        strides[axis] = strides[axis + 1] * shape[axis + 1]
-    return tuple(strides)

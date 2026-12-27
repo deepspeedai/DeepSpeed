@@ -20,8 +20,42 @@ If `async_io` operator is unavailable, you will need to install the appropriate 
 To enable `gds` operator, you will need to install NVIDIA GDS by consulting the appropriate guide for [bare-metal systems](https://docs.nvidia.com/gpudirect-storage/troubleshooting-guide/index.html) or Azure VMs (coming soon).
 
 
+## Using DeepNVMe with ZeRO-3 Offload
+
+ZeRO-3 creates and manages DeepNVMe handles internally when NVMe offloading is configured.
+For example, add the following settings to an AdamW training configuration to offload
+optimizer states to NVMe while keeping offloaded model parameters in CPU memory.
+
+```json
+{
+  "zero_optimization": {
+    "stage": 3,
+    "offload_param": {
+      "device": "cpu",
+      "pin_memory": true
+    },
+    "offload_optimizer": {
+      "device": "nvme",
+      "nvme_path": "/local_nvme",
+      "pin_memory": true,
+      "buffer_count": 4
+    }
+  }
+}
+```
+
+Replace `/local_nvme` with a writable directory on the NVMe device.
+
+The `aio` section is optional. Omitted options use the defaults documented in the
+[asynchronous I/O configuration guide](/docs/config-json/#asynchronous-io).
+
+To use GDS for ZeRO-3 parameter offloading, set `offload_param.device` to `nvme`,
+provide its `nvme_path`, and set `aio.use_gds` to `true` on a supported CUDA system
+with GDS available. NVMe optimizer-state offloading continues to use AIO.
+The `aio.use_gds` option also applies to the `FAST` checkpoint writer when selected through `checkpoint.writer`.
+
 ## Creating DeepNVMe Handles
-DeepNVMe functionality can be accessed through two abstractions: `aio_handle` and `gds_handle`. The `aio_handle` is usable on both host and device tensors. while `gds_handle` works only on CUDA tensors, but is more efficient. The first step to use DeepNVMe is to create a desired handle. `aio_handle` requires `async_io` operator, while `gds_handle` requires both `async_io` and `gds` operators. The following snippets illustrate `aio_handle` and `gds_handle` creation respectively.
+DeepNVMe functionality can be accessed through two abstractions: `aio_handle` and `gds_handle`. The `aio_handle` is usable on both host and device tensors. while `gds_handle` works only on CUDA tensors, but is more efficient. For direct tensor I/O, first create the desired handle. `aio_handle` requires `async_io` operator, while `gds_handle` requires both `async_io` and `gds` operators. The following snippets illustrate `aio_handle` and `gds_handle` creation respectively.
 
 ```python
 ### Create aio_handle
@@ -146,7 +180,7 @@ True
 1073741824
 ```
 
-You can also allocate page-locked host tensors directly through the standalone `pin_memory` operator, which pins CPU memory (`posix_memalign` + `mlock`). This is useful on CPU-only hosts or when you want a pinned buffer without starting an I/O handle. Buffers allocated this way are recognized by DeepNVMe I/O handles (they share one process-wide pin manager), so DeepNVMe can still skip bounce buffers for them.
+You can also allocate page-locked host tensors directly through the standalone `pin_memory` operator, which pins CPU memory (`posix_memalign` + `mlock`). This is useful on CPU-only hosts or when you want a pinned buffer without starting an I/O handle. Buffers allocated this way are recognized by DeepNVMe I/O handles (they share one process-wide pin manager), so DeepNVMe can still skip bounce buffers for them. Page-locking is not required for that: DeepNVMe also reads into and writes from pageable CPU tensors directly, with no bounce buffer, when they are contiguous and aligned to the file's I/O alignment (4096 bytes always suffices). Page-locked buffers still avoid page faults on first use and the cost of pinning the pages of each request. As with any asynchronous I/O, do not modify, resize or free a buffer between submitting an operation and the `wait()` that completes it.
 
 ```bash
 >>> import torch
@@ -181,6 +215,28 @@ True
 1073741824
 >>> h.unpin_device_tensor(t)
 ```
+
+### Loading Checkpoints
+`FastTorchReader.load` is a drop-in for `torch.load` that reads the tensor bytes with DeepNVMe. It returns what `torch.load` returns, for checkpoints in the zipfile format, with torch 2.9 or later on Linux:
+
+```python
+>>> from deepspeed.io import FastTorchReader
+>>> with FastTorchReader(par=4) as reader:
+...     state = reader.load('/local_nvme/ckpt.pt', map_location='cuda:0')
+```
+
+Host tensors of 16 MiB or more are read straight into their memory; the others go through a page-locked buffer of `window_bytes` (512 MiB by default). Unsupported inputs (another `map_location` than None, a device string or a `torch.device`, a legacy-format file, another byte order, a file system without O_DIRECT) raise instead of falling back to `torch.load`. The reads themselves are done by `FastFileReader.batch`, which reads byte ranges of any file into new host or accelerator storages.
+
+### Saving Checkpoints
+`FastTorchWriter.save` is a drop-in for `torch.save` that writes the file with DeepNVMe. It writes the bytes that `torch.save` writes to a file object, and the file is synced and closed when it returns:
+
+```python
+>>> from deepspeed.io import FastTorchWriter
+>>> with FastTorchWriter(par=4) as writer:
+...     writer.save(model.state_dict(), '/local_nvme/ckpt.pt')
+```
+
+The file is written through a page-locked buffer of `window_bytes` (512 MiB by default), allocated by the first `save` and freed by `close`. To share a handle and buffer with other writers, pass `config=FastFileWriterConfig(dnvme_handle=h, pinned_tensor=buffer)` instead. There is no fallback to `torch.save`: `save` writes the zipfile format only, and raises (a `TypeError`, `ValueError` or `RuntimeError`, before it opens the file, so an existing file is left as it was) for a torch that does not support the zip fast path (2.6 or later), an object whose zip layout cannot be planned, or a page-locked buffer that is not in host memory or is too small. Each `save` writes through a `FastFileWriter`, which writes one object to one open file.
 
 
 ## Putting it together
@@ -232,8 +288,8 @@ Running DeepNVMe performance tuning on ['/local_nvme/']
 Best performance (GB/sec): read =  3.69, write =  3.18
 {
    "aio": {
-      "single_submit": "false",
-      "overlap_events": "true",
+      "single_submit": false,
+      "overlap_events": true,
       "intra_op_parallelism": 8,
       "queue_depth": 32,
       "block_size": 1048576
@@ -272,6 +328,15 @@ options:
   --loops LOOPS         Count of operation repetitions
   --verbose             Print debugging information.
 ```
+
+#### Tuning checkpoint writes
+`FastFileWriter.save` writes a checkpoint in the `torch.save` zip format, so every tensor record needs a CRC-32 checksum, and the tensor bytes pass through a page-locked buffer on the way to the drive. Besides the handle settings above, a save is shaped by three things:
+
+* **Checksum.** DeepNVMe computes the CRC-32 together with the copy into the page-locked buffer, with the PCLMULQDQ instruction on x86-64 CPUs that have it (`pclmul` and `sse4.1`). This takes about a third of the CPU time of `zlib.crc32`, which the writer falls back to on other CPUs or with a DeepNVMe build that predates it. The bytes written are the same either way. `AsyncIOBuilder().load().has_fast_crc32()` tells whether the fast path is available.
+* **Threads.** The pieces of the next window are copied and checksummed by `num_threads` threads of `FastFileWriter` (default: the smaller of 8 and the number of CPUs) while the previous window is written, so a save runs at the slower of the two. Eight threads were enough to keep up with eight striped NVMe drives writing about 30 GiB/s. The handle's `intra_op_parallelism` must keep up as well: in our checkpoint micro-benchmarks, raising it from 1 to 4 and the page-locked buffer from 64 MiB to 256 MiB raised the write throughput of 16 GiB of host tensors from about 19 to about 28 GiB/s.
+* **Alignment.** DeepNVMe gives each of its threads an equal share of a write. On XFS, a share that does not start on a filesystem block is a read-modify-write that the file system serializes, which cut the write speed from about 30 to 5 GiB/s in our tests. The writer therefore rounds its windows (half of the page-locked buffer with double buffering) down to a multiple of one filesystem block (at most 64 KiB) per thread, so a buffer whose size is a power of two, such as 256 MiB, loses nothing.
+
+The throughput of the drives themselves can differ a lot between machines of the same type and over time, so compare settings in one run, with a tool such as `fio` as a reference.
 
 ### DeepNVMe APIs
 For convenience, we provide listing and brief descriptions of the DeepNVMe APIs.

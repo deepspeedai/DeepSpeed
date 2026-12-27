@@ -20,6 +20,7 @@ plugins:
   - jekyll-feed
   - jekyll-include-cache
   - jekyll-paginate
+  - jekyll-redirect-from
 
 #paginate: 10
 #paginate_path: /blog/page:num
@@ -49,7 +50,6 @@ collections:
       - megatron.md
       - mixture-of-experts.md
       - mixture-of-experts-nlg.md
-      - mixture-of-experts-inference.md
 
       - monitor.md
       - comms-logging.md

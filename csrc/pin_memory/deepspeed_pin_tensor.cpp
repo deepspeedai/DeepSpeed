@@ -9,8 +9,6 @@ Functionality for managing CPU tensors occupying page-locked memory.
 #include "deepspeed_pin_tensor.h"
 #include "page_alloc.h"
 
-#include <cassert>
-
 #include <sys/mman.h>
 
 using namespace std;
@@ -45,7 +43,10 @@ torch::Tensor deepspeed_pin_tensor_t::alloc(const int64_t num_elem,
     const auto scalar_dtype = torch::typeMetaToScalarType(options.dtype());
     const auto num_bytes = num_elem * torch::elementSize(scalar_dtype);
     auto pinned_buffer = ds_page_aligned_alloc(num_bytes, true);
-    assert(nullptr != pinned_buffer);
+    TORCH_CHECK(nullptr != pinned_buffer,
+                "could not allocate ",
+                num_bytes,
+                " bytes of page-locked memory (see ulimit -l)");
 
     {
         std::lock_guard<std::mutex> guard(_mutex);

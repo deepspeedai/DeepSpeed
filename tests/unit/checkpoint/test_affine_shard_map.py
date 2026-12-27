@@ -18,6 +18,9 @@ The partition functions used here take an explicit rank, so nothing in this file
 process group or an accelerator.
 """
 
+import random
+import re
+
 import pytest
 import torch
 
@@ -537,6 +540,12 @@ def test_strided_destination_outside_the_shard_is_refused():
         affine_map.validate()
 
 
+def test_source_outside_the_parameter_is_refused():
+    affine_map = ParamAffineMap((1, ), {0: (2, )}, {0: [AffinePiece((2, ), 0, (1, ), 0, (1, ), [0])]})
+    with pytest.raises(ValueError, match='outside the parameter'):
+        affine_map.validate()
+
+
 def test_strided_destination_that_wraps_a_shard_row_round_trips():
     # In a (3, 3) shard, a (2, 2) view starting at address 2 with the shard's strides writes
     # addresses 2, 3, 5 and 6. It wraps past the end of row 0 but stays inside the shard, so it
@@ -587,6 +596,51 @@ def test_strided_destination_validation_does_not_enumerate_elements(monkeypatch)
 
     monkeypatch.setattr(AffinePiece, '_offsets', refuse_walk)
     affine_map.validate()
+
+
+def _random_column_block_map(rng):
+    """Column blocks of row bands tiling one shard, with one block sometimes shifted onto another."""
+    rows, cols = rng.randint(1, 6), rng.randint(2, 8)
+    col_cuts = sorted(rng.sample(range(1, cols), rng.randint(1, cols - 1)))
+    blocks = []
+    for low, high in zip([0] + col_cuts, col_cuts + [cols]):
+        row_cuts = sorted(rng.sample(range(1, rows), rng.randint(0, rows - 1))) if rows > 1 else []
+        blocks += [[top, low, bottom - top, high - low] for top, bottom in zip([0] + row_cuts, row_cuts + [rows])]
+    if rng.random() < 0.5:
+        block = rng.choice(blocks)
+        block[0] = rng.randint(0, rows - block[2])
+        block[1] = rng.randint(0, cols - block[3])
+    rng.shuffle(blocks)
+    pieces = [
+        AffinePiece((height, width), top * cols + left, (cols, 1), top * cols + left, (cols, 1), [0])
+        for top, left, height, width in blocks
+    ]
+    return ParamAffineMap((rows, cols), {0: (rows, cols)}, {0: pieces})
+
+
+def _validation_outcome(affine_map):
+    try:
+        affine_map.validate()
+    except ValueError as error:
+        return str(error)
+    return None
+
+
+@pytest.mark.parametrize('seed', range(200))
+def test_strided_destination_check_refuses_exactly_double_writes(seed):
+    """validate() accepts exactly the layouts that write no address twice, and a refusal names
+    an address that is written twice."""
+    affine_map = _random_column_block_map(random.Random(seed))
+    written = [(piece.dest_offset + row * piece.dest_strides[0] + column) for piece in affine_map.pieces_by_rank[0]
+               for row in range(piece.shape[0]) for column in range(piece.shape[1])]
+    outcome = _validation_outcome(affine_map)
+    assert (outcome is None) == (len(set(written)) == len(written))
+    if outcome is not None:
+        match = re.fullmatch(
+            r'Rank 0 writes shard address (\d+) twice, so one piece would silently overwrite '
+            r'another\.', outcome)
+        assert match is not None, outcome
+        assert written.count(int(match.group(1))) > 1
 
 
 # Guards added in review. Each one covers a way a map could produce a plausible but wrong
@@ -777,6 +831,15 @@ def test_shard_that_disagrees_with_the_map_is_refused():
         affine_map.rebuild(shards)
 
 
+def test_strided_views_convert_like_the_tensors_they_show():
+    """A slice with a step and a column of a matrix start at storage offset 0, like a tensor that owns its storage."""
+    affine_map = replicated_map((3, ), tp_degree=1)
+    stepped = torch.arange(6.)[::2]
+    column = torch.arange(12.).reshape(3, 4)[:, 0]
+    assert torch.equal(affine_map.rebuild({0: stepped}), stepped)
+    assert torch.equal(affine_map.extract(column, 0), column)
+
+
 def test_zero_scale_is_refused():
     """Zero cannot be inverted, so the full tensor could never be recovered."""
     with pytest.raises(ValueError, match='not invertible'):
@@ -787,6 +850,19 @@ def test_zero_scale_is_refused():
                     dest_strides=(1, ),
                     locations=[0],
                     scale=0.0)
+
+
+@pytest.mark.parametrize('scale', [float('nan'), float('inf')])
+def test_scale_that_is_not_finite_is_refused(scale):
+    """Neither can be inverted: a shard scaled by infinity or NaN rebuilds NaN."""
+    with pytest.raises(ValueError, match='not invertible'):
+        AffinePiece(shape=(4, ),
+                    source_offset=0,
+                    source_strides=(1, ),
+                    dest_offset=0,
+                    dest_strides=(1, ),
+                    locations=[0],
+                    scale=scale)
 
 
 def _replicated_bias_map(world_size, scale):

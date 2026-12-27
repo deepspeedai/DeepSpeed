@@ -1,11 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # DeepSpeed Team
 
-try:
-    from op_builder import __deepspeed__  # noqa: F401 # type: ignore
-    from op_builder.builder import OpBuilder
-except ImportError:
-    from deepspeed.ops.op_builder.builder import OpBuilder
+from ..builder import OpBuilder
 
 
 class KLXPUOpBuilder(OpBuilder):
@@ -29,7 +25,7 @@ class KLXPUOpBuilder(OpBuilder):
     def cxx_args(self):
         CPU_ARCH = self.cpu_arch()
         SIMD_WIDTH = self.simd_width()
-        return ['-O3', '-std=c++17', '-g', '-Wno-reorder', '-fopenmp', CPU_ARCH, SIMD_WIDTH]
+        return ['-O3', '-g', '-Wno-reorder', '-fopenmp', CPU_ARCH, SIMD_WIDTH]
 
     def libraries_args(self):
         return []

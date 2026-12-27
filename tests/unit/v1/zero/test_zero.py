@@ -5,6 +5,7 @@
 
 from copy import deepcopy
 import gc
+from types import SimpleNamespace
 import math
 import weakref
 from collections import namedtuple
@@ -27,9 +28,9 @@ import deepspeed
 from deepspeed.runtime.engine import DeepSpeedEngine
 from deepspeed.runtime.bf16_optimizer import BF16_Optimizer
 from deepspeed.runtime.zero.partition_parameters import ZeroParamStatus
-from deepspeed.runtime.zero.stage_1_and_2 import split_half_float_double
+from deepspeed.runtime.zero.stage_1_and_2 import DeepSpeedZeroOptimizer, split_half_float_double
 from deepspeed.utils.zero_to_fp32 import load_state_dict_from_zero_checkpoint
-from deepspeed.runtime.zero.utils import ZeRORuntimeException
+from deepspeed.runtime.zero.utils import ZeRORuntimeException, assert_ints_same_as_other_ranks
 from deepspeed.accelerator import get_accelerator
 from deepspeed.utils import safe_get_full_fp32_param, safe_get_full_grad
 
@@ -54,6 +55,22 @@ class TestSplitHalfFloatDouble:
         for bucket, grad in zip(buckets, dense_grads):
             assert len(bucket) == 1
             assert bucket[0] is grad
+
+
+@pytest.mark.parametrize("postscale_gradients,gradient_predivide_factor", [(False, 1.0), (True, 1.0), (True, 2.0)])
+class TestZeroPredivideWithSequenceParallel(DistributedTest):
+    world_size = 2
+
+    def test(self, postscale_gradients, gradient_predivide_factor):
+        # Both ranks form one sequence-parallel group, so the gradient is averaged over 2 / 2 = 1 rank.
+        optimizer = SimpleNamespace(dp_process_group=dist.get_world_group(),
+                                    gradient_average=True,
+                                    postscale_gradients=postscale_gradients,
+                                    gradient_predivide_factor=gradient_predivide_factor,
+                                    sequence_parallel_size=2)
+        grad = torch.full((4, ), float(dist.get_rank() + 1), device=get_accelerator().current_device_name())
+        DeepSpeedZeroOptimizer.gradient_reduction_w_predivide(optimizer, grad, grad.dtype)
+        torch.testing.assert_close(grad, torch.full_like(grad, 3.0))
 
 
 @pytest.mark.parametrize("zero_stage", [0, 1, 2])
@@ -106,6 +123,114 @@ class TestGradientAllreduceOp(DistributedTest):
         expected = -inputs * expected_scale
         torch.testing.assert_close(actual, expected)
         engine.destroy()
+
+
+@pytest.mark.parametrize("contiguous_gradients", [True, False])
+@pytest.mark.parametrize("gradient_predivide_factor", [1.0, 2.0, 4.0])
+class TestZero3GradientPredivide(DistributedTest):
+    world_size = 2
+
+    def test(self, contiguous_gradients, gradient_predivide_factor):
+
+        class LinearLoss(Module):
+
+            def __init__(self):
+                super().__init__()
+                self.weight = Parameter(torch.zeros(2))
+
+            def forward(self, inputs):
+                return (self.weight * inputs).sum()
+
+        model = LinearLoss()
+        optimizer = torch.optim.SGD(model.parameters(), lr=1.0)
+        config_dict = {
+            "train_micro_batch_size_per_gpu": 1,
+            "gradient_clipping": 0.0,
+            "zero_allow_untested_optimizer": True,
+            "gradient_predivide_factor": gradient_predivide_factor,
+            "zero_optimization": {
+                "stage": 3,
+                "reduce_scatter": False,
+                "contiguous_gradients": contiguous_gradients,
+            },
+        }
+        engine, _, _, _ = deepspeed.initialize(model=model, optimizer=optimizer, config=config_dict)
+
+        inputs = torch.tensor([1.0, 2.0], device=engine.device)
+        engine.backward(engine(inputs))
+        engine.step()
+
+        # Every rank sees the same inputs, so the averaged gradient is `inputs` whatever the predivide factor.
+        actual = safe_get_full_fp32_param(engine.module.weight).detach().cpu()
+        torch.testing.assert_close(actual, -inputs.cpu())
+        engine.destroy()
+
+
+@pytest.mark.parametrize(
+    "reduce_scatter,contiguous_gradients,reduce_bucket_size",
+    [
+        (False, True, 500),
+        (False, False, 500),
+        (True, True, 500),
+        (False, True, 16),
+    ],
+)
+class TestZero3SequenceParallelGradientScale(DistributedTest):
+    world_size = 2
+
+    def test(self, reduce_scatter, contiguous_gradients, reduce_bucket_size):
+        import deepspeed.runtime.sequence_parallel.parallel_state_sp as sp_mpu
+        from deepspeed.utils import groups
+
+        class TwoLayerLoss(Module):
+
+            def __init__(self):
+                super().__init__()
+                self.small = Parameter(torch.zeros(4))
+                self.large = Parameter(torch.zeros(64))
+
+            def forward(self, scale):
+                return (self.small.sum() + self.large.sum()) * scale
+
+        sp_mpu.initialize_sequence_parallel(sequence_parallel_size=self.world_size)
+        try:
+            model = TwoLayerLoss()
+            optimizer = torch.optim.SGD(model.parameters(), lr=1.0)
+            config_dict = {
+                "train_micro_batch_size_per_gpu": 1,
+                "gradient_clipping": 0.0,
+                "zero_allow_untested_optimizer": True,
+                "zero_optimization": {
+                    "stage": 3,
+                    "reduce_scatter": reduce_scatter,
+                    "contiguous_gradients": contiguous_gradients,
+                    "reduce_bucket_size": reduce_bucket_size,
+                },
+            }
+            engine, _, _, _ = deepspeed.initialize(
+                model=model,
+                optimizer=optimizer,
+                config=config_dict,
+                mpu=sp_mpu,
+            )
+
+            # Each sequence-parallel rank contributes 1 / sp_size of the full-sequence loss.
+            local_loss = engine(torch.tensor(1.0 / self.world_size, device=engine.device))
+            engine.backward(local_loss)
+
+            grad_small = safe_get_full_grad(engine.module.small).detach().cpu()
+            grad_large = safe_get_full_grad(engine.module.large).detach().cpu()
+            torch.testing.assert_close(grad_small, torch.ones_like(grad_small))
+            torch.testing.assert_close(grad_large, torch.ones_like(grad_large))
+
+            engine.step()
+            param_small = safe_get_full_fp32_param(engine.module.small).detach().cpu()
+            param_large = safe_get_full_fp32_param(engine.module.large).detach().cpu()
+            torch.testing.assert_close(param_small, -torch.ones_like(param_small))
+            torch.testing.assert_close(param_large, -torch.ones_like(param_large))
+            engine.destroy()
+        finally:
+            groups.mpu = None
 
 
 @pytest.mark.parametrize(
@@ -164,9 +289,12 @@ class TestGradientAllreduceOpTraining(DistributedTest):
             if zero_stage > 0:
                 config_dict["zero_optimization"]["reduce_scatter"] = True
             if use_muon:
+                # SUM divides the loss by the world size. Without loss scaling that rounds fp16 gradients
+                # small enough to be subnormal, and Muon's fp16 Newton-Schulz grows the difference beyond
+                # the tolerance. A static scale keeps the gradients in the normal range.
                 config_dict["fp16"] = {
                     "enabled": True,
-                    "loss_scale": 1.0,
+                    "loss_scale": 1024.0,
                 }
             return config_dict
 
@@ -420,6 +548,183 @@ class TestZero3RepeatForwardLoop(DistributedTest):
             model.step()
 
         model.destroy()
+
+
+class _GroupMPU:
+    """Hands the engine the given data-parallel and model-parallel groups."""
+
+    def __init__(self, data_parallel_group, model_parallel_group):
+        self.data_parallel_group = data_parallel_group
+        self.model_parallel_group = model_parallel_group
+
+    def get_data_parallel_group(self):
+        return self.data_parallel_group
+
+    def get_data_parallel_world_size(self):
+        return dist.get_world_size(group=self.data_parallel_group)
+
+    def get_data_parallel_rank(self):
+        return dist.get_rank(group=self.data_parallel_group)
+
+    def get_model_parallel_group(self):
+        return self.model_parallel_group
+
+    def get_model_parallel_world_size(self):
+        return dist.get_world_size(group=self.model_parallel_group)
+
+    def get_model_parallel_rank(self):
+        return dist.get_rank(group=self.model_parallel_group)
+
+
+def _rank_check_config(enable_sanity_checks=True):
+    return {
+        "train_micro_batch_size_per_gpu": 2,
+        "zero_allow_untested_optimizer": True,
+        "zero_optimization": {
+            "stage": 3,
+            "stage3_param_persistence_threshold": 0,
+            "enable_sanity_checks": enable_sanity_checks,
+        },
+    }
+
+
+class TestZero3RankChecksAfterOtherModels(DistributedTest):
+    """Ranks that built different ZeRO-3 models before still train one model together (#9098).
+
+    ZeRO-3 numbers parameters and modules with counters that live for the whole process, so here the same model
+    gets different ids on the two ranks, and the checks that ranks agree must compare positions instead.
+    """
+    world_size = 2
+
+    @pytest.mark.parametrize("earlier", ["zero_init", "engine"])
+    def test(self, earlier):
+        rank = dist.get_rank()
+        own_group = [dist.new_group([r]) for r in range(self.world_size)][rank]
+        all_ranks = dist.new_group(list(range(self.world_size)))
+        hidden_dim = 8
+        config = _rank_check_config()
+        # Rank 1 builds more parameters (zero_init), or more parameters and modules (engine), than rank 0.
+        if earlier == "zero_init":
+            if rank == 1:
+                with deepspeed.zero.Init(data_parallel_group=own_group):
+                    Linear(hidden_dim, hidden_dim)
+        else:
+            other = torch.nn.Sequential(*[Linear(hidden_dim, hidden_dim) for _ in range(1 + 2 * rank)])
+            other_engine, _, _, _ = deepspeed.initialize(config=config,
+                                                         model=other,
+                                                         mpu=_GroupMPU(own_group, own_group))
+            other_engine.destroy()
+
+        # The earlier engine's mpu stays the process's default after destroy(), so this engine is given its own.
+        model = SimpleModel(hidden_dim)
+        model, _, _, _ = deepspeed.initialize(config=config,
+                                              model=model,
+                                              model_parameters=model.parameters(),
+                                              optimizer=torch.optim.SGD(model.parameters(), lr=0.1),
+                                              mpu=_GroupMPU(all_ranks, own_group))
+        assert model.dp_world_size == self.world_size
+        # The ids differ across ranks, or this would not test anything.
+        first_id = torch.tensor([next(model.module.parameters()).ds_id], device=model.device)
+        ids = [torch.zeros_like(first_id) for _ in range(self.world_size)]
+        dist.all_gather(ids, first_id)
+        assert ids[0] != ids[1]
+
+        # The trace checks run when the second step starts, the bucket check in every backward.
+        data_loader = random_dataloader(model=model,
+                                        total_samples=6,
+                                        hidden_dim=hidden_dim,
+                                        device=model.device,
+                                        dtype=torch.float32)
+        for batch in data_loader:
+            loss = model(batch[0], batch[1])
+            model.backward(loss)
+            model.step()
+        model.destroy()
+
+
+class _TwoLinears(Module):
+    """Two layers of the same shape, built in either order but always held as first, then second."""
+
+    def __init__(self, hidden_dim, build_second_first):
+        super().__init__()
+        if build_second_first:
+            second = Linear(hidden_dim, hidden_dim)
+            first = Linear(hidden_dim, hidden_dim)
+        else:
+            first = Linear(hidden_dim, hidden_dim)
+            second = Linear(hidden_dim, hidden_dim)
+        self.first = first
+        self.second = second
+        self.cross_entropy_loss = torch.nn.CrossEntropyLoss()
+
+    def forward(self, x, y):
+        return self.cross_entropy_loss(self.second(self.first(x)), y)
+
+
+class TestZero3RankChecksParameterOrder(DistributedTest):
+    """Ranks whose parameters agree by position but not in ds_id order are refused.
+
+    Under zero.Init a parameter's ds_id follows the order it was built in, so rank 1, which builds the second layer
+    first, numbers the same parameters in another order. ZeRO-3 sorts the parameters of a gradient reduce-scatter
+    and of a coalesced fetch by ds_id, so the ranks would pair one layer's tensors with the other's.
+    """
+    world_size = 2
+
+    def _engine_and_batches(self, enable_sanity_checks):
+        hidden_dim = 8
+        config = _rank_check_config(enable_sanity_checks)
+        with deepspeed.zero.Init(config_dict_or_path=config):
+            module = _TwoLinears(hidden_dim, build_second_first=dist.get_rank() == 1)
+        engine, _, _, _ = deepspeed.initialize(config=config,
+                                               model=module,
+                                               model_parameters=module.parameters(),
+                                               optimizer=torch.optim.SGD(module.parameters(), lr=0.1))
+        data_loader = random_dataloader(model=engine,
+                                        total_samples=4,
+                                        hidden_dim=hidden_dim,
+                                        device=engine.device,
+                                        dtype=torch.float32)
+        return engine, iter(data_loader)
+
+    def test_bucket_check(self):
+        # The sanity check on each gradient bucket refuses in the first backward.
+        engine, batches = self._engine_and_batches(enable_sanity_checks=True)
+        try:
+            x, y = next(batches)
+            loss = engine(x, y)
+            with pytest.raises(RuntimeError, match="disagreement on list contents"):
+                engine.backward(loss)
+        finally:
+            engine.destroy()
+
+    def test_trace_check(self):
+        # Without the sanity checks, the trace check refuses when the second forward starts.
+        engine, batches = self._engine_and_batches(enable_sanity_checks=False)
+        try:
+            x, y = next(batches)
+            engine.backward(engine(x, y))
+            engine.step()
+            x, y = next(batches)
+            with pytest.raises(RuntimeError, match="disagreement on list contents"):
+                engine(x, y)
+        finally:
+            engine.destroy()
+
+
+class TestZero3RankChecksOverAGroup(DistributedTest):
+    """The rank checks can compare only a group's ranks, and the ranks outside it don't have to call them."""
+    world_size = 3
+
+    def test(self):
+        rank = dist.get_rank()
+        group = dist.new_group([1, 2])
+        if rank == 0:
+            return
+        assert_ints_same_as_other_ranks([3, 5], group=group)
+        with pytest.raises(RuntimeError, match="disagreement on list contents"):
+            assert_ints_same_as_other_ranks([3, rank], group=group)
+        with pytest.raises(RuntimeError, match="disagreement on list length"):
+            assert_ints_same_as_other_ranks([3] * rank, group=group)
 
 
 # testing the fix https://github.com/deepspeedai/DeepSpeed/pull/1227
@@ -1165,7 +1470,11 @@ class TestZero3ParamPartitioningBase(DistributedTest):
         # taking an optimizer step invalidates all parameters, make sure everything
         # has been partitioned afterwards
         _assert_partition_status(ds_engine, {ZeroParamStatus.NOT_AVAILABLE})
-        assert not math.isclose(ds_engine.optimizer._global_grad_norm, 0.0)
+        if zero_grad:
+            # zero_grad() after the last backward discarded its gradients.
+            assert math.isclose(ds_engine.optimizer._global_grad_norm, 0.0)
+        else:
+            assert not math.isclose(ds_engine.optimizer._global_grad_norm, 0.0)
 
         ds_engine.destroy()
 
@@ -1916,6 +2225,18 @@ class TestZeroOffloadOptim(DistributedTest):
             model, _, _, _ = deepspeed.initialize(model=model, optimizer=optimizer, config=config_dict)
 
 
+def test_zero3_failed_master_copy_preserves_original_error(monkeypatch):
+    from deepspeed.runtime.zero.stage3 import DeepSpeedZeroOptimizer_Stage3
+
+    # Under memory pressure, creating a completion event can itself fail and hide the original copy error.
+    def unavailable_event(self):
+        raise MemoryError("cannot allocate completion event")
+
+    monkeypatch.setattr(type(get_accelerator()), "Event", unavailable_event)
+    with pytest.raises(RuntimeError):
+        DeepSpeedZeroOptimizer_Stage3._copy_pinned_master_to_device(None, torch.empty(2), torch.ones(3))
+
+
 @pytest.mark.skipif(not get_accelerator().is_bf16_supported(), reason="bf16 is not supported on this accelerator")
 @pytest.mark.parametrize("ratio", [1.0, 0.5])
 class TestZero3OffloadPinnedCopyBack(DistributedTest):
@@ -1962,6 +2283,8 @@ class TestZero3OffloadPinnedCopyBack(DistributedTest):
             copy_pinned_master(dst, src)
 
         optimizer._copy_pinned_master_to_device = counting_copy
+        # This test covers the copy above; the bf16 copy written by DeepSpeedCPUAdam is TestZero3CpuAdamCopyBack's.
+        optimizer._can_copy_back_from_cpu_adam = lambda sub_group_id: False
         torch.manual_seed(1)
         data_loader = random_dataloader(model=model,
                                         total_samples=6,
@@ -2085,6 +2408,222 @@ class TestZero3Fp32SharesMasterWeights(DistributedTest):
 
         for param, reference_param in zip(engine.module.parameters(), reference.parameters()):
             torch.testing.assert_close(safe_get_full_fp32_param(param), reference_param, rtol=1e-5, atol=1e-6)
+
+
+class _SometimesUsedLayerModel(Module):
+    """SimpleModel's loss over a few layers, plus one layer that runs only while ``use_extra`` is set."""
+
+    def __init__(self, hidden_dim):
+        super().__init__()
+        self.linears = ModuleList([Linear(hidden_dim, hidden_dim) for _ in range(3)])
+        self.extra = Linear(hidden_dim, hidden_dim)
+        self.use_extra = True
+        self.cross_entropy_loss = torch.nn.CrossEntropyLoss()
+
+    def forward(self, x, y):
+        for layer in self.linears:
+            x = layer(x)
+        if self.use_extra:
+            x = self.extra(x)
+        return self.cross_entropy_loss(x, y)
+
+
+def _train_zero3_cpu_offload(ratio,
+                             clip,
+                             pin_memory=True,
+                             dtype="bf16",
+                             piece_numel=None,
+                             patch=None,
+                             sometimes_used_layer=False,
+                             overflow_first_step=False):
+    """3 steps of ZeRO-3 with the optimizer offloaded to the CPU (sub-groups much smaller than the model);
+    ``patch(optimizer)`` runs after initialization. With ``sometimes_used_layer``, one layer runs only in the first step.
+    With ``overflow_first_step``, the first loss is multiplied by inf. Returns (parameters after training, their
+    gradients as safe_get_full_grad reads them after the last step, engine)."""
+    hidden_dim = 256
+    config_dict = {
+        "train_micro_batch_size_per_gpu": 2,
+        "gradient_clipping": clip,
+        "optimizer": {
+            "type": "Adam",
+            "params": {
+                "lr": 1e-3
+            }
+        },
+        "zero_optimization": {
+            "stage": 3,
+            "sub_group_size": 20000,
+            "offload_optimizer": {
+                "device": "cpu",
+                "pin_memory": pin_memory,
+                "ratio": ratio
+            }
+        },
+    }
+    if dtype == "bf16":
+        config_dict["bf16"] = {"enabled": True}
+    else:
+        config_dict["fp16"] = {"enabled": True, "initial_scale_power": 8, "hysteresis": 1}
+    torch.manual_seed(0)
+    model = _SometimesUsedLayerModel(hidden_dim) if sometimes_used_layer else SimpleModel(hidden_dim, nlayers=4)
+    model, _, _, _ = deepspeed.initialize(model=model, model_parameters=model.parameters(), config=config_dict)
+    if piece_numel is not None:
+        model.optimizer._cpu_adam_copy_piece_numel = piece_numel
+    if patch is not None:
+        patch(model.optimizer)
+    torch.manual_seed(1)
+    data_loader = random_dataloader(model=model,
+                                    total_samples=6,
+                                    hidden_dim=hidden_dim,
+                                    device=model.device,
+                                    dtype=torch.bfloat16 if dtype == "bf16" else torch.half)
+    for step, batch in enumerate(data_loader):
+        if sometimes_used_layer:
+            model.module.use_extra = step == 0
+        loss = model(batch[0], batch[1])
+        if overflow_first_step and step == 0:
+            loss = loss * float("inf")
+        model.backward(loss)
+        model.step()
+    params = []
+    for p in model.module.parameters():
+        with deepspeed.zero.GatheredParameters([p]):
+            params.append(p.detach().clone().cpu())
+    grads = [safe_get_full_grad(p).detach().clone().cpu() for p in model.module.parameters()]
+    return params, grads, model
+
+
+def _scale_gradients_in_place(optimizer):
+    """The reference: every sub-group's gradients are scaled in place before a plain CPU Adam step."""
+    optimizer._grad_scale_for_cpu_adam = lambda sub_group_id, total_norm: None
+
+
+def _record_grad_scales(factors):
+
+    def patch(optimizer):
+        original = optimizer._grad_scale_for_cpu_adam
+
+        def wrapped(sub_group_id, total_norm):
+            factor = original(sub_group_id, total_norm)
+            factors.append(factor)
+            return factor
+
+        optimizer._grad_scale_for_cpu_adam = wrapped
+
+    return patch
+
+
+@pytest.mark.skipif(not get_accelerator().is_bf16_supported(), reason="bf16 is not supported on this accelerator")
+@pytest.mark.parametrize("ratio", [1.0, 0.5])
+@pytest.mark.parametrize("clip", [1e-3, 1e6])
+@pytest.mark.parametrize("pin_memory", [True, False])
+class TestZero3CpuAdamGradScale(DistributedTest):
+    """For CPU sub-groups, ZeRO-3 passes the clipping factor to DeepSpeedCPUAdam, which applies it while loading each
+    gradient, instead of multiplying the CPU gradients in place first. The same float multiply, so the parameters after
+    training, and the gradients read after the last step, must be bitwise equal to the in-place path. Clip 1e-3 clips
+    every step (factor below 1); clip 1e6 never does (factor 1)."""
+    world_size = 2
+
+    def test(self, ratio, clip, pin_memory):
+        factors = []
+        separate, separate_grads, _ = _train_zero3_cpu_offload(ratio,
+                                                               clip,
+                                                               pin_memory=pin_memory,
+                                                               patch=_scale_gradients_in_place)
+        fused, fused_grads, _ = _train_zero3_cpu_offload(ratio,
+                                                         clip,
+                                                         pin_memory=pin_memory,
+                                                         patch=_record_grad_scales(factors))
+        used = [f for f in factors if f is not None]
+        assert used, "no sub-group took the fused path"
+        assert all(f < 1.0 for f in used) if clip < 1.0 else all(f == 1.0 for f in used)
+        assert len(separate) == len(fused)
+        for a, b in zip(separate + separate_grads, fused + fused_grads):
+            assert torch.equal(a, b)
+
+
+@pytest.mark.skipif(not get_accelerator().is_bf16_supported(), reason="bf16 is not supported on this accelerator")
+@pytest.mark.parametrize("ratio", [1.0, 0.5])
+class TestZero3CpuAdamCopyBack(DistributedTest):
+    """For CPU sub-groups with pinned memory, one DeepSpeedCPUAdam pass updates the fp32 parameters and writes their
+    bfloat16 copy into two pinned buffers that are copied to the device piece by piece, instead of an Adam pass followed
+    by copying the fp32 master to the device and casting it there. The parameters after training must be bitwise equal
+    to the separate passes. Pieces much smaller than a sub-group reuse both buffers many times per step."""
+    world_size = 2
+
+    def test(self, ratio):
+        if get_accelerator().device_name() == "cpu":
+            pytest.skip("on the CPU accelerator the partitions never leave the host, so there is nothing to copy back")
+        calls = []
+
+        def record(optimizer):
+            original = optimizer._cpu_adam_step_and_copy_back
+
+            def wrapped(sub_group_id, grad_scale):
+                calls.append(sub_group_id)
+                return original(sub_group_id, grad_scale)
+
+            optimizer._cpu_adam_step_and_copy_back = wrapped
+
+        separate, _, _ = _train_zero3_cpu_offload(ratio, 1e-3, piece_numel=1000, patch=_scale_gradients_in_place)
+        fused, _, _ = _train_zero3_cpu_offload(ratio, 1e-3, piece_numel=1000, patch=record)
+        assert calls, "no sub-group took the fused copy-back path"
+        assert len(separate) == len(fused)
+        for a, b in zip(separate, fused):
+            assert torch.equal(a, b)
+
+
+@pytest.mark.skipif(not get_accelerator().is_bf16_supported(), reason="bf16 is not supported on this accelerator")
+@pytest.mark.parametrize("pin_memory", [True, False])
+class TestZero3CpuAdamUnusedLayer(DistributedTest):
+    """A layer used only in the first step: its offloaded gradient is not overwritten afterwards, the optimizer reads
+    it again in every later step, and the in-place path multiplies it by every step's factor. With every sub-group on
+    the fused path, the parameters after training, and the gradients read after the last step, must be bitwise equal
+    to the in-place path."""
+    world_size = 2
+
+    def test(self, pin_memory):
+        factors = []
+        separate, separate_grads, _ = _train_zero3_cpu_offload(1.0,
+                                                               1e-3,
+                                                               pin_memory=pin_memory,
+                                                               patch=_scale_gradients_in_place,
+                                                               sometimes_used_layer=True)
+        fused, fused_grads, _ = _train_zero3_cpu_offload(1.0,
+                                                         1e-3,
+                                                         pin_memory=pin_memory,
+                                                         patch=_record_grad_scales(factors),
+                                                         sometimes_used_layer=True)
+        assert factors and all(f is not None for f in factors), "a sub-group did not take the fused path"
+        assert len(separate) == len(fused)
+        for a, b in zip(separate + separate_grads, fused + fused_grads):
+            assert torch.equal(a, b)
+
+
+@pytest.mark.skipif(not get_accelerator().is_fp16_supported(), reason="fp16 is not supported on this accelerator")
+class TestZero3CpuAdamFp16Overflow(DistributedTest):
+    """fp16 with a dynamic loss scale and an overflow in the first step: the step is skipped and the loss scale lowered
+    on both paths, and the later fused steps (the factor includes the loss scale) match the in-place path bitwise."""
+    world_size = 2
+
+    def test(self):
+        factors = []
+        separate, _, separate_engine = _train_zero3_cpu_offload(1.0,
+                                                                1.0,
+                                                                dtype="fp16",
+                                                                patch=_scale_gradients_in_place,
+                                                                overflow_first_step=True)
+        fused, _, fused_engine = _train_zero3_cpu_offload(1.0,
+                                                          1.0,
+                                                          dtype="fp16",
+                                                          patch=_record_grad_scales(factors),
+                                                          overflow_first_step=True)
+        assert any(f is not None for f in factors), "no sub-group took the fused path"
+        assert fused_engine.skipped_steps == separate_engine.skipped_steps == 1
+        assert fused_engine.optimizer.loss_scale == separate_engine.optimizer.loss_scale
+        assert fused_engine.optimizer.loss_scale < 2**8
+        for a, b in zip(separate, fused):
+            assert torch.equal(a, b)
 
 
 @pytest.mark.parametrize("training", [True, False])
@@ -2373,3 +2912,91 @@ class TestDestroyReleasesEngine(DistributedTest):
                 if torch.is_tensor(value):
                     storages.add(value.untyped_storage().data_ptr())
         return storages
+
+
+class _SubgroupMPU:
+    """An ``mpu`` whose data-parallel group is ``ranks``, a subset of the world, with no model parallelism."""
+
+    def __init__(self, ranks):
+        self.ranks = ranks
+        self.dp_group = dist.new_group(ranks)
+        # new_group is a collective over the world, so every rank creates every rank's own group.
+        own_groups = [dist.new_group([rank]) for rank in range(dist.get_world_size())]
+        self.mp_group = own_groups[dist.get_rank()]
+
+    def get_model_parallel_rank(self):
+        return 0
+
+    def get_model_parallel_world_size(self):
+        return 1
+
+    def get_data_parallel_rank(self):
+        return self.ranks.index(dist.get_rank())
+
+    def get_data_parallel_world_size(self):
+        return len(self.ranks)
+
+    def get_data_parallel_group(self):
+        return self.dp_group
+
+    def get_model_parallel_group(self):
+        return self.mp_group
+
+
+class TestZero3OverSubgroup(DistributedTest):
+    world_size = 3
+
+    # With sanity checks, every reduced gradient bucket is also checked across the ranks that reduce it.
+    @pytest.mark.parametrize("sanity_checks", [False, True])
+    def test(self, sanity_checks):
+        # ZeRO-3 over ranks 1-2 of a world of three; rank 0 holds no engine. A barrier or a rank-agreement check over
+        # the world would wait for rank 0, and one that broadcasts from global rank 0 would never get its data.
+        trainer_ranks = [1, 2]
+        mpu = _SubgroupMPU(trainer_ranks)
+        # Rank 0 waits for the trainers in a group of its own, so it cannot stand in for a world barrier of theirs.
+        everyone = dist.new_group(list(range(dist.get_world_size())))
+        try:
+            if dist.get_rank() in trainer_ranks:
+                self._train_like_plain_torch(mpu, sanity_checks)
+        finally:
+            dist.barrier(group=everyone)
+
+    def _train_like_plain_torch(self, mpu, sanity_checks):
+        # Oracle: the same model under plain torch SGD. Both trainer ranks see the same batch, so the gradient ZeRO
+        # averages over the subgroup is the reference's. SGD, because its update is linear in the gradient: Adam
+        # turns a rounding difference in a near-zero gradient into a difference of the size of the learning rate.
+        hidden_dim = 16
+        device = get_accelerator().current_device_name()
+        torch.manual_seed(1234)
+        model = SimpleModel(hidden_dim, nlayers=2)
+        reference = deepcopy(model).to(device)
+        reference_optimizer = torch.optim.SGD(reference.parameters(), lr=0.1)
+        config_dict = {
+            "train_micro_batch_size_per_gpu": 2,
+            "gradient_clipping": 0.0,  # on by default; the reference does not clip
+            "zero_allow_untested_optimizer": True,
+            "zero_optimization": {
+                "stage": 3,
+                "stage3_param_persistence_threshold": 0,
+                "enable_sanity_checks": sanity_checks
+            }
+        }
+        engine, _, _, _ = deepspeed.initialize(config=config_dict,
+                                               model=model,
+                                               model_parameters=model.parameters(),
+                                               optimizer=torch.optim.SGD(model.parameters(), lr=0.1),
+                                               mpu=mpu)
+        x = torch.randn(2, hidden_dim, generator=torch.Generator().manual_seed(7)).to(device)
+        y = torch.tensor([3, 5], device=device)
+        for _ in range(3):
+            loss = engine(x, y)
+            engine.backward(loss)
+            engine.step()
+            reference_optimizer.zero_grad()
+            reference(x, y).backward()
+            reference_optimizer.step()
+
+        for param, expected in zip(model.parameters(), reference.parameters()):
+            with deepspeed.zero.GatheredParameters([param]):
+                torch.testing.assert_close(param.data, expected.data, rtol=1e-4, atol=1e-6)
+        engine.destroy()

@@ -336,14 +336,28 @@ class XPU_Accelerator(DeepSpeedAccelerator):
         return False
 
     # Graph operations
+    def is_graph_capture_supported(self) -> bool:
+        return torch.xpu.is_available() and hasattr(torch.xpu, 'is_current_stream_capturing')
+
+    def is_current_stream_capturing(self) -> bool:
+        if not hasattr(torch.xpu, 'is_current_stream_capturing'):
+            return False
+        return torch.xpu.is_current_stream_capturing()
+
     def create_graph(self):
-        return None
+        if not hasattr(torch.xpu, 'XPUGraph'):
+            return None
+        return torch.xpu.XPUGraph()
 
     def capture_to_graph(self, graph, pool=None, stream=None):
-        from deepspeed.runtime.utils import noop_context
-        return noop_context()
+        if graph is None:
+            from deepspeed.runtime.utils import noop_context
+            return noop_context()
+        return torch.xpu.graph(graph, pool, stream)
 
     def replay_graph(self, graph):
+        if graph is not None:
+            graph.replay()
         return
 
     # Data types
@@ -447,13 +461,10 @@ class XPU_Accelerator(DeepSpeedAccelerator):
                 f"zeMemFree failed with Level Zero result 0x{rc:x} while unregistering host memory at {address:#x}")
 
     def op_builder_dir(self):
-        try:
-            # is op_builder from deepspeed or a 3p version? this should only succeed if it's deepspeed
-            # if successful this also means we're doing a local install and not JIT compile path
-            from op_builder import __deepspeed__  # noqa: F401 # type: ignore
-            return "op_builder.xpu"
-        except ImportError:
+        # Use deepspeed.ops.op_builder at runtime to avoid split caches; setup.py uses top-level op_builder.
+        if __name__.startswith("deepspeed."):
             return "deepspeed.ops.op_builder.xpu"
+        return "op_builder.xpu"
 
     def on_accelerator(self, tensor):
         device_str = str(tensor.device)

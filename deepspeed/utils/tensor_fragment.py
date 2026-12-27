@@ -106,6 +106,9 @@ def set_full_hp_param(self, value, optim_state_key=None):
 def get_full_hp_grad(self):
     reduce_buffer = torch.zeros_like(self, dtype=torch.float32).flatten()
     if self._hp_mapping is not None:
+        if hasattr(self, '_zero_optimizer'):
+            # Backward copies offloaded gradients to the host without waiting for them to land.
+            self._zero_optimizer._wait_for_offload_copies()
         lp_grad_fragment = self._hp_mapping.get_lp_grad_fragment(self._index_in_param_group)
         hp_grad_fragment = lp_grad_fragment.to(torch.float32).flatten()
 
@@ -124,6 +127,9 @@ def get_full_hp_grad(self):
 
 def set_full_hp_grad(self, value):
     if self._hp_mapping is not None:
+        if hasattr(self, '_zero_optimizer'):
+            # A host copy still pending from backward would overwrite the new value.
+            self._zero_optimizer._wait_for_offload_copies()
         lp_grad_fragment = self._hp_mapping.get_lp_grad_fragment(self._index_in_param_group)
         lp_frag_address = self._hp_mapping.lp_fragment_address
         value_fragment = torch.narrow(value.flatten(), 0, lp_frag_address.start, lp_frag_address.numel)
@@ -391,7 +397,8 @@ def get_hp_fragment_mapping(lp_param, lp_start, flat_hp_partition, gradient_dict
     hp_fragment_tensor = flat_hp_partition.narrow(0, hp_frag_address.start, hp_frag_address.numel)
 
     lp_frag_address = fragment_address(start=fragment_start - lp_start, numel=fragment_numel)
-    lp_fragment_tensor = lp_param.flatten().narrow(0, lp_frag_address.start, lp_frag_address.numel)
+    # Detached: autograd history here would keep the parameter's AccumulateGrad node, and its stream, alive.
+    lp_fragment_tensor = lp_param.detach().flatten().narrow(0, lp_frag_address.start, lp_frag_address.numel)
 
     return tensor_fragment(lp_fragment=lp_fragment_tensor,
                            lp_fragment_address=lp_frag_address,

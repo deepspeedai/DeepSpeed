@@ -8,17 +8,59 @@ Functionality for swapping optimizer tensors to/from (NVMe) storage devices.
 */
 #include <torch/extension.h>
 #include "deepspeed_aio_op_desc.h"
+#include "deepspeed_crc32.h"
 #include "deepspeed_py_aio_handle.h"
-#include "deepspeed_py_copy.h"
 using namespace pybind11::literals;
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
 {
+    m.def("has_fast_crc32",
+          &ds_crc32::crc32_supported,
+          "Whether crc32 and copy_crc32 run on this CPU (x86-64 with PCLMULQDQ).");
+
+    m.def(
+        "crc32",
+        [](const torch::Tensor& data, const uint32_t crc) {
+            TORCH_CHECK(ds_crc32::crc32_supported(), "crc32 needs an x86-64 CPU with PCLMULQDQ");
+            TORCH_CHECK(
+                data.is_cpu() && data.is_contiguous() && data.scalar_type() == torch::kUInt8,
+                "crc32 needs a contiguous uint8 CPU tensor");
+            const auto src = static_cast<const uint8_t*>(data.data_ptr());
+            const auto num_bytes = static_cast<size_t>(data.nbytes());
+            py::gil_scoped_release release;
+            return ds_crc32::crc32_update(src, num_bytes, crc, nullptr, false);
+        },
+        "zlib.crc32 of a contiguous uint8 CPU tensor, continuing from `crc`.",
+        "data"_a,
+        "crc"_a = 0);
+
+    m.def(
+        "copy_crc32",
+        [](torch::Tensor& dst, const torch::Tensor& src, const uint32_t crc, const bool nt) {
+            TORCH_CHECK(ds_crc32::crc32_supported(),
+                        "copy_crc32 needs an x86-64 CPU with PCLMULQDQ");
+            for (const auto& t : {dst, src}) {
+                TORCH_CHECK(t.is_cpu() && t.is_contiguous() && t.scalar_type() == torch::kUInt8,
+                            "copy_crc32 needs contiguous uint8 CPU tensors");
+            }
+            TORCH_CHECK(dst.nbytes() == src.nbytes(), "copy_crc32 needs tensors of equal size");
+            const auto from = static_cast<const uint8_t*>(src.data_ptr());
+            const auto to = static_cast<uint8_t*>(dst.data_ptr());
+            const auto num_bytes = static_cast<size_t>(src.nbytes());
+            py::gil_scoped_release release;
+            return ds_crc32::crc32_update(from, num_bytes, crc, to, nt);
+        },
+        "Copies `src` to `dst` (which must not overlap it) and returns zlib.crc32 of the bytes, "
+        "continuing "
+        "from `crc`. With `nt`, the copy uses non-temporal stores.",
+        "dst"_a,
+        "src"_a,
+        "crc"_a = 0,
+        "nt"_a = false);
+
     m.def("aio_read", &deepspeed_py_aio_read, "DeepSpeed Asynchronous I/O Read");
 
     m.def("aio_write", &deepspeed_py_aio_write, "DeepSpeed Asynchronous I/O Write");
-
-    m.def("deepspeed_memcpy", &deepspeed_py_memcpy, "DeepSpeed Memory Copy");
 
     py::class_<deepspeed_aio_handle_t>(m, "aio_handle")
         .def(py::init<const int, const int, const bool, const bool, const int>(),

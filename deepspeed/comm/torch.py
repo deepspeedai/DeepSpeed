@@ -332,6 +332,32 @@ class TorchBackend(Backend):
         return torch.distributed.all_reduce(tensor=tensor, op=op, group=group, async_op=async_op)
 
     def inference_all_reduce(self, tensor, op, group=None):
+        # Latency-optimized accelerator path: the one-shot P2P kernel fills the same
+        # hook the CPU backend fills with shm+AVX (see deepspeed/comm/custom_collective.py).
+        # Initialized lazily here (not in __init__): at this point the local device
+        # is bound and the real TP group is in hand, so buffers are allocated on the
+        # device the kernels will use, and topologies that can never use the fast
+        # path never pay the JIT build.
+        # The custom collective targets device accelerators for now; the CPU
+        # accelerator's fast path stays with the shm op handled further below
+        # (whose init would otherwise be preceded by this route's extra
+        # build-verdict all_reduce). Temporary exclusion: once the CPU shm
+        # backend implements the custom-collective contract, it joins this
+        # same route and the special case below is removed.
+        if get_accelerator().on_accelerator(tensor) and get_accelerator()._name != 'cpu':
+            from deepspeed.comm import custom_collective
+            world_sz = torch.distributed.get_world_size(group=group)
+            try:
+                custom_collective.initialize(group)
+            except Exception:
+                pass  # the comm library remains the answer; initialize() logs build failures
+            # the kernel only implements sum over fp16/bf16/fp32; anything else
+            # must take the standard backend, not raise from the fast path
+            if (self._reduce_op(op) == torch.distributed.ReduceOp.SUM
+                    and tensor.dtype in (torch.float16, torch.bfloat16, torch.float32)
+                    and custom_collective.custom_collective_ready(world_sz, group=group) and tensor.is_contiguous()
+                    and tensor.numel() * tensor.element_size() <= custom_collective.custom_collective_max_bytes()):
+                return custom_collective.all_reduce(tensor)
         use_ds_op = hasattr(torch.ops, 'deepspeed') and hasattr(torch.ops.deepspeed, 'inference_all_reduce_')
         world_size = torch.distributed.get_world_size(group=group)
         if world_size <= 1:
@@ -341,6 +367,13 @@ class TorchBackend(Backend):
         if use_ds_op:
             required_level = 1 if tensor.dtype == torch.float32 else 2
             use_ds_op = getattr(self, 'shm_vector_kernel_level', 0) >= required_level
+            # The shm kernel is bound to the WORLD topology and takes no group
+            # argument, so it may only serve world-wide reduces; a proper TP
+            # subgroup must fall through to the group-aware all_reduce below,
+            # or sibling subgroups' partial sums get combined (a subgroup with
+            # full world size is necessarily the world itself, hence the check).
+            if use_ds_op:
+                use_ds_op = torch.distributed.get_world_size(group=group) == torch.distributed.get_world_size()
         if not use_ds_op:
             op = self._reduce_op(op)
             return torch.distributed.all_reduce(tensor=tensor, op=op, group=group, async_op=False)
@@ -637,6 +670,79 @@ class TorchBackend(Backend):
                                f"Current version: {torch.__version__}")
         from torch.distributed._symmetric_memory import enable_symm_mem_for_group
         return enable_symm_mem_for_group(group_name)
+
+    def symm_mem_empty(self, numel, dtype, backend=None):
+        """Allocate ``numel`` elements that ``symm_mem_rendezvous`` can then share with a group.
+
+        ``backend`` selects torch's symmetric-memory backend, which is process-wide and fixed by the first
+        allocation in the process.
+        """
+        if not required_torch_version(min_version=2.5):
+            raise RuntimeError(f"Torch version must be 2.5 or higher to use symmetric memory. "
+                               f"Current version: {torch.__version__}")
+        import torch.distributed._symmetric_memory as symm_mem
+        if not (hasattr(symm_mem, 'empty') and hasattr(symm_mem, 'rendezvous')):
+            raise RuntimeError(f"symmetric memory allocation is not available in torch {torch.__version__}")
+        device = get_accelerator().current_device_name()
+        if backend is not None and symm_mem.get_backend(device) != backend:
+            symm_mem.set_backend(backend)
+        return symm_mem.empty(numel, dtype=dtype, device=device)
+
+    def symm_mem_rendezvous(self, buffer, group=None):
+        """Exchange handles of ``buffer`` with every member of ``group``; collective."""
+        import torch.distributed._symmetric_memory as symm_mem
+        group = group if group is not None else torch.distributed.group.WORLD
+        return symm_mem.rendezvous(buffer, group.group_name)
+
+    def symm_mem_handle_at(self, buffer, byte_offset, nbytes, group=None):
+        """A handle for ``nbytes`` at ``byte_offset`` of a rendezvoused ``buffer``, made by this process alone.
+
+        A put lands at its handle's offset in the peer's buffer. Handles are cached by storage address, so a
+        view would get the buffer's own handle at offset 0; a storage that starts at the offset gets its own.
+        """
+        import torch.distributed._symmetric_memory as symm_mem
+        group = group if group is not None else torch.distributed.group.WORLD
+        storage = torch._C._construct_storage_from_data_pointer(buffer.data_ptr() + byte_offset, buffer.device, nbytes)
+        region = torch.empty(0, dtype=torch.uint8, device=buffer.device).set_(storage, 0, (nbytes, ))
+        return symm_mem.rendezvous(region, group.group_name)
+
+    def symm_mem_put_signals(self, puts, group=None):
+        """For each ``(source, handle, peer)``, write ``source``, which lies in a rendezvoused buffer, to
+        ``peer`` at ``handle``'s offset, then raise one signal at ``peer``; ordered on the current stream.
+
+        The puts are issued in one *CCL group call, so *CCL sends them to all peers at once instead of
+        one after another.
+        """
+        import torch.distributed._symmetric_memory as symm_mem
+        group = group if group is not None else torch.distributed.group.WORLD
+        ccl = group._get_backend(torch.device(get_accelerator().current_device_name()))
+        ccl._group_start()
+        try:
+            for source, handle, peer in puts:
+                symm_mem.put_signal(source, handle, peer)
+        finally:
+            ccl._group_end()
+
+    def symm_mem_wait_signal(self, handle, peer):
+        """Hold the current stream until one signal from ``peer`` arrives, and consume it."""
+        import torch.distributed._symmetric_memory as symm_mem
+        symm_mem.wait_signal(handle, peer)
+
+    def symm_mem_mapped_peers(self, handle):
+        """The group ranks, this process included, whose buffer of ``handle`` this process has mapped."""
+        return [peer for peer, address in enumerate(handle.buffer_ptrs) if address]
+
+    def symm_mem_peer_tensor(self, handle, peer, numel, dtype):
+        """``peer``'s symmetric buffer as a tensor on this process's device."""
+        device = torch.device(get_accelerator().current_device_name())
+        if device.type == 'cuda':
+            return handle.get_buffer(peer, (numel, ), dtype)
+        # Other backends return a view without a device index, so rebuild it from the mapped address.
+        address = handle.buffer_ptrs[peer]
+        address = address - (1 << 64) if address >= 1 << 63 else address
+        nbytes = numel * torch.empty((), dtype=dtype).element_size()
+        storage = torch._C._construct_storage_from_data_pointer(address, device, nbytes)
+        return torch.empty(0, dtype=dtype, device=device).set_(storage, 0, (numel, ))
 
 
 # This will become a light-weight wrapper around torch.distributed functions

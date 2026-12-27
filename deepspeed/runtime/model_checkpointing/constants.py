@@ -24,7 +24,7 @@ CHECKPOINT_FORMAT = '''
   "writer": {
     "type": [mock|python|fast],
     "decoupled": [True|False]
-    "io_buffer_size": 64e6,
+    "io_buffer_size": 256e6,
     "io_buffer_double": True,
     "show_statistics": False,
     "data_parallel": [replica|socket|machine],
@@ -56,7 +56,7 @@ CHECKPOINT_WRITER_TYPE_DEFAULT = CheckpointWriterType.FAST
 CHECKPOINT_WRITER_TYPES = [CheckpointWriterType.MOCK, CheckpointWriterType.PYTHON, CheckpointWriterType.FAST]
 
 CHECKPOINT_IO_BUFFER_SIZE = "io_buffer_size"
-CHECKPOINT_IO_BUFFER_SIZE_DEFAULT = 64 * (1024**2)
+CHECKPOINT_IO_BUFFER_SIZE_DEFAULT = 256 * (1024**2)
 
 CHECKPOINT_IO_BUFFER_DOUBLE = "io_buffer_double"
 CHECKPOINT_IO_BUFFER_DOUBLE_DEFAULT = True

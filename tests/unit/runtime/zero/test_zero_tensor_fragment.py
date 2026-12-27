@@ -58,6 +58,48 @@ def test_full_gradient_reconstruction_uses_only_the_owned_fragment(monkeypatch, 
         torch.testing.assert_close(actual, reference, rtol=0, atol=0)
 
 
+def _link_first_half(param):
+    link_hp_params(lp_param_list=[param],
+                   flat_hp_partition=torch.zeros(2, device=param.device),
+                   gradient_dict={},
+                   offload_gradient_dict={},
+                   use_offload=False,
+                   param_group_index=0,
+                   partition_start=0,
+                   partition_size=2,
+                   dp_group=object())
+
+
+def test_fragment_mapping_does_not_keep_the_gradient_accumulator_alive():
+    # Autograd runs a parameter's gradient hooks on the stream that was current when its AccumulateGrad node
+    # was created. A mapping that kept the node alive would pin every later backward to the stream of link time.
+    param = torch.nn.Parameter(torch.zeros(4))
+    _link_first_half(param)
+    reused = []
+    for _ in range(2):
+        loss = (param * 2).sum()
+        node = torch.autograd.graph.get_gradient_edge(param).node
+        reused.append("from_earlier_iteration" in node.metadata)
+        node.metadata["from_earlier_iteration"] = True
+        loss.backward()
+        del loss, node
+    assert reused == [False, False]
+
+
+@pytest.mark.skipif(get_accelerator().resolves_data_dependency() or not get_accelerator().is_available(),
+                    reason="Requires an accelerator with streams")
+def test_gradient_hook_runs_on_the_backward_stream_after_linking():
+    accelerator = get_accelerator()
+    param = torch.nn.Parameter(torch.zeros(4, device=accelerator.device_name()))
+    _link_first_half(param)
+    hook_streams = []
+    param.register_post_accumulate_grad_hook(lambda _: hook_streams.append(accelerator.current_stream()))
+    stream = accelerator.Stream()
+    with accelerator.stream(stream):
+        (param * 2).sum().backward()
+    assert hook_streams == [stream]
+
+
 def validate_tensor(model, api_type, opt_states):
     assert api_type in ["full", "local"]
     for _, lp in model.named_parameters():
@@ -532,6 +574,50 @@ class TestTensorFragmentSet(DistributedTest):
             helper_funcs["validate_param_values_with_dict"](model, optim_state_values)
 
         run_fragmented_model(model, config_dict, hidden_dim, dtype, after_bwd_validate_func, after_step_validate_func)
+
+
+@pytest.mark.parametrize('offload_device', [OffloadDeviceEnum.none, OffloadDeviceEnum.cpu])
+class TestZero3FullSetUnevenPartitions(DistributedTest):
+    world_size = 2
+
+    def test_set_then_get(self, offload_device):
+        # The layers have 20 + 5 and 5 + 1 elements: over two ranks the last partition of a parameter is full,
+        # padded, or only padding.
+        model = torch.nn.Sequential(torch.nn.Linear(4, 5), torch.nn.Linear(5, 1))
+        zero_config = {"stage": 3}
+        if offload_device == OffloadDeviceEnum.cpu:
+            zero_config["offload_optimizer"] = {"device": offload_device}
+        engine, _, _, _ = deepspeed.initialize(model=model,
+                                               optimizer=torch.optim.Adam(model.parameters(), lr=1e-3),
+                                               config={
+                                                   "train_micro_batch_size_per_gpu": 1,
+                                                   "zero_optimization": zero_config,
+                                                   "zero_force_ds_cpu_optimizer": False
+                                               })
+        params = list(engine.module.parameters())
+
+        def check(set_value, get_value, first):
+            values = [
+                torch.arange(first, first + param.ds_numel, dtype=torch.float32,
+                             device=engine.device).view(param.ds_shape) for param in params
+            ]
+            for param, value in zip(params, values):
+                set_value(param, value)
+            for param, value in zip(params, values):
+                assert torch.equal(get_value(param), value)
+
+        engine.backward(engine(torch.randn(1, 4, device=engine.device)).square().mean())
+        check(safe_set_full_grad, safe_get_full_grad, first=1)
+        check(lambda param, value: safe_update_full_grad_vectorized([param], lambda grad, _: value),
+              safe_get_full_grad,
+              first=2)
+        engine.step()
+        check(safe_set_full_fp32_param, safe_get_full_fp32_param, first=3)
+        for key in (FIRST_ORDER_KEY, SECOND_ORDER_KEY):
+            check(lambda param, value: safe_set_full_optimizer_state(param, value, key),
+                  lambda param: safe_get_full_optimizer_state(param, key),
+                  first=4)
+        engine.destroy()
 
 
 @pytest.mark.parametrize('dtype', [torch.bfloat16, torch.float16, torch.float32])

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import functools
 import importlib
+import inspect
 import sys
 import types
 
@@ -14,8 +15,6 @@ from torch.autograd.function import once_differentiable
 
 from deepspeed.ops.triton_ops._triton import _TRITON_AVAILABLE, triton, tl
 from deepspeed.utils import logger
-
-_IS_ROCM_PYTORCH = getattr(torch.version, "hip", None) is not None
 
 SUPPORTED_DTYPES = (torch.bfloat16, torch.float16)
 # Modeling modules whose ``apply_rotary_pos_emb`` computes ``q * cos + rotate_half(q) * sin`` with the split-half
@@ -119,7 +118,7 @@ if _TRITON_AVAILABLE:
 
 def is_available() -> bool:
     """Whether this build can run the fused rotary kernels."""
-    return _TRITON_AVAILABLE and not _IS_ROCM_PYTORCH
+    return _TRITON_AVAILABLE
 
 
 def assert_supported(q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor,
@@ -127,14 +126,9 @@ def assert_supported(q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: t
     """Reject inputs the kernels do not reproduce eager for, before the fused path runs."""
     if not _TRITON_AVAILABLE:
         raise RuntimeError("fused RoPE needs Triton, which is not installed in this environment.")
-    if _IS_ROCM_PYTORCH:
-        raise RuntimeError("fused RoPE is not yet supported on ROCm.")
-    tensors = {"q": q, "k": k, "cos": cos, "sin": sin}
-    for name, tensor in tensors.items():
-        if not isinstance(tensor, torch.Tensor):
-            raise RuntimeError(f"fused RoPE needs tensors, but {name} is {type(tensor).__name__}.")
-        if tensor.device.type != "cuda":
-            raise RuntimeError(f'fused RoPE runs CUDA kernels but {name} is on device "{tensor.device.type}".')
+    if q.device.type != "cuda":
+        raise RuntimeError(f'fused RoPE runs CUDA kernels but q is on device "{q.device.type}".')
+    for tensor in (k, cos, sin):
         if tensor.dtype != q.dtype:
             # Eager type promotion would compute in the wider dtype.
             raise RuntimeError(f"fused RoPE needs q, k, cos and sin in one dtype, got {q.dtype} and {tensor.dtype}.")
@@ -148,7 +142,7 @@ def assert_supported(q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: t
         raise RuntimeError("fused RoPE needs 4-D q and k and 3-D cos and sin of one shape, got "
                            f"{tuple(q.shape)}, {tuple(k.shape)}, {tuple(cos.shape)} and {tuple(sin.shape)}.")
     head_dim = q.shape[-1]
-    if head_dim % 2 or not 0 < head_dim <= _MAX_HEAD_DIM:
+    if head_dim % 2 or head_dim > _MAX_HEAD_DIM:
         raise RuntimeError(f"fused RoPE needs an even head dimension up to {_MAX_HEAD_DIM}, got {head_dim}.")
     sequence_dim = 2 if unsqueeze_dim == 1 else 1
     for name, tensor in (("q", q), ("k", k)):
@@ -159,8 +153,6 @@ def assert_supported(q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: t
                                f"{tuple(tensor.shape)} for cos {tuple(cos.shape)}.")
         if tensor.stride(-1) != 1:
             raise RuntimeError(f"fused RoPE needs a unit-stride head dimension in {name}.")
-    if k.shape[0] != q.shape[0]:
-        raise RuntimeError(f"fused RoPE needs q and k with one batch size, got {q.shape[0]} and {k.shape[0]}.")
     if cos.requires_grad or sin.requires_grad:
         raise RuntimeError("fused RoPE treats cos and sin as constants, but one of them requires grad.")
 
@@ -289,18 +281,45 @@ def _same_code(function, reference):
     return _code_key(code, function.__doc__) == _code_key(reference.__code__, reference.__doc__)
 
 
-def _make_fused(original):
+def _hub_function(wrapper):
+    # With `kernels` installed (a dependency of transformers after 5.24), `@use_kernel_forward_from_hub` replaces a
+    # function by an instance of an `nn.Module` subclass whose `forward`, defined by `kernels`, calls the function, so
+    # the code to compare is reached through that closure. Any other module, or a `forward` that is not a Python
+    # function, gives None and is left alone, as does a wrapper whose instance `forward` was already replaced, since
+    # that, not the class's `forward`, is what runs.
+    if "forward" in vars(wrapper):
+        return None
+    forward = getattr(type(wrapper), "forward", None)
+    if not inspect.isfunction(forward):
+        return None
+    # A function made by exec in a namespace without __name__ has no module name.
+    module = forward.__module__ or ""
+    if not module.startswith("kernels."):
+        return None
+    function = inspect.getclosurevars(forward).nonlocals.get("func")
+    return function if inspect.isfunction(function) else None
 
-    @functools.wraps(original)
+
+def _installed(binding):
+    """The fused function installed at a modeling module's ``apply_rotary_pos_emb``, or None."""
+    if isinstance(binding, torch.nn.Module):
+        binding = binding.__dict__.get("forward")
+    return binding if hasattr(binding, _ORIGINAL_ATTRIBUTE) else None
+
+
+def _make_fused(fallback, function, original):
+
+    @functools.wraps(function)
     def fused(q, k, cos, sin, unsqueeze_dim=1):
         try:
             assert_supported(q, k, cos, sin, unsqueeze_dim)
         except RuntimeError as unsupported:
             # The replaced function is the eager computation the kernels stand in for, so the result is eager's.
             logger.warning_once(f"{unsupported} Running eager apply_rotary_pos_emb instead.")
-            return original(q, k, cos, sin, unsqueeze_dim)
+            return fallback(q, k, cos, sin, unsqueeze_dim)
         return _run_kernels(q, k, cos, sin, unsqueeze_dim)
 
+    # What restore_rotary_pos_emb puts back.
     setattr(fused, _ORIGINAL_ATTRIBUTE, original)
     return fused
 
@@ -317,6 +336,11 @@ def replace_rotary_pos_emb(model: torch.nn.Module) -> int:
     already patched, by an earlier call or another installer, are left alone.
     ``restore_rotary_pos_emb`` undoes the replacement.
 
+    When ``apply_rotary_pos_emb`` is a ``kernels`` hub wrapper, the wrapper stays
+    bound in the modeling module and only that instance's ``forward`` is
+    replaced: ``kernels`` rebuilds models' private copies of the wrapper from the
+    type of that binding, for example when a model is unpickled.
+
     The replacement runs the kernel when ``assert_supported`` accepts its inputs.
     For any other input it runs the original function, so the result is exactly
     eager's, and logs a warning once.
@@ -328,18 +352,26 @@ def replace_rotary_pos_emb(model: torch.nn.Module) -> int:
     for name in names:
         modeling = sys.modules.get(name) or importlib.import_module(name)
         original = getattr(modeling, "apply_rotary_pos_emb", None)
-        rotate_half = getattr(modeling, "rotate_half", None)
-        if not (_same_code(original, _reference_apply_rotary_pos_emb)
-                and _same_code(rotate_half, _reference_rotate_half)):
-            if not hasattr(original, _ORIGINAL_ATTRIBUTE):
-                logger.warning(f"{name}.apply_rotary_pos_emb is not the split-half expression the fused RoPE "
-                               f"kernel reproduces; leaving it unchanged.")
+        if _installed(original) is not None:
             continue
-        modeling.apply_rotary_pos_emb = _make_fused(original)
+        wrapped = isinstance(original, torch.nn.Module)
+        function = _hub_function(original) if wrapped else original
+        rotate_half = getattr(modeling, "rotate_half", None)
+        if not (_same_code(function, _reference_apply_rotary_pos_emb)
+                and _same_code(rotate_half, _reference_rotate_half)):
+            logger.warning(f"{name}.apply_rotary_pos_emb is not the split-half expression the fused RoPE "
+                           f"kernel reproduces; leaving it unchanged.")
+            continue
+        if wrapped:
+            # Unsupported inputs go through the wrapper's own forward, which keeps `kernels`' dispatch. A function set
+            # on the instance is stored in its __dict__, where nn.Module.__call__ finds it.
+            original.forward = _make_fused(original.forward, function, None)
+        else:
+            modeling.apply_rotary_pos_emb = _make_fused(original, function, original)
         count += 1
     if count and not is_available():
-        logger.warning(f"fused RoPE patched {count} modeling modules, but its kernel needs Triton on CUDA, not ROCm, "
-                       f"so they will run the eager function.")
+        logger.warning(f"fused RoPE patched {count} modeling modules, but its kernel needs Triton, which is not "
+                       f"available, so they will run the eager function.")
     return count
 
 
@@ -348,8 +380,14 @@ def restore_rotary_pos_emb() -> int:
     count = 0
     for name in SUPPORTED_ROTARY_MODULES:
         modeling = sys.modules.get(name)
-        original = getattr(getattr(modeling, "apply_rotary_pos_emb", None), _ORIGINAL_ATTRIBUTE, None)
-        if original is not None:
+        binding = getattr(modeling, "apply_rotary_pos_emb", None)
+        fused = _installed(binding)
+        if fused is None:
+            continue
+        original = getattr(fused, _ORIGINAL_ATTRIBUTE)
+        if not isinstance(binding, torch.nn.Module):
             modeling.apply_rotary_pos_emb = original
-            count += 1
+        else:
+            del binding.forward
+        count += 1
     return count

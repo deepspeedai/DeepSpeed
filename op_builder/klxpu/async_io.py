@@ -19,7 +19,6 @@ class AsyncIOBuilder(KLXPUOpBuilder):
 
     def sources(self):
         return [
-            'csrc/aio/py_lib/deepspeed_py_copy.cpp',
             'csrc/aio/py_lib/py_ds_aio.cpp',
             'csrc/aio/py_lib/deepspeed_py_aio.cpp',
             'csrc/aio/py_lib/deepspeed_py_aio_handle.cpp',
@@ -70,10 +69,7 @@ class AsyncIOBuilder(KLXPUOpBuilder):
     def load(self, verbose=False):
         # The pin manager lives in pin_memory; load it first so aio can resolve
         # the shared symbols across .so boundaries.
-        try:
-            from op_builder.pin_memory import PinMemoryBuilder
-        except ImportError:
-            from deepspeed.ops.op_builder.pin_memory import PinMemoryBuilder
+        from ..pin_memory import PinMemoryBuilder
         PinMemoryBuilder().load(verbose=verbose)
         return super().load(verbose=verbose)
 
