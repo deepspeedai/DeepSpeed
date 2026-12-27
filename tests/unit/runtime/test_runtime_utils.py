@@ -156,6 +156,71 @@ class TestClipGradNorm(DistributedTest):
         # Only rank 1's expert has a gradient, of norm 4.0, and both ranks report it.
         assert abs(float(norm) - 4.0) < 1e-4
 
+    @pytest.mark.parametrize("case", ["dp_l2", "dp_inf", "mp_inf", "mp_l2", "all_empty", "default_bf16_inf"])
+    def test_a_rank_with_no_local_grad_in_non_moe_clip_grad_norm(self, case):
+        """A rank with no local gradients must not crash on parameters[0].device or mismatch inf-norm dtype."""
+        rank = dist.get_rank()
+        device = get_accelerator().device_name(rank)
+
+        if case == "all_empty":
+            norm = ds_utils.clip_grad_norm_([], max_norm=1.0)
+            assert abs(float(norm)) < 1e-6
+            return
+
+        if case == "default_bf16_inf":
+            p = torch.nn.Parameter(torch.zeros(4, device=device, dtype=torch.float32))
+            if rank == 1:
+                p.grad = torch.full((4, ), 257.0, device=device, dtype=torch.float32)
+            prev_dtype = torch.get_default_dtype()
+            torch.set_default_dtype(torch.bfloat16)
+            try:
+                norm = ds_utils.clip_grad_norm_([p], max_norm=1e9, norm_type=float('inf'))
+            finally:
+                torch.set_default_dtype(prev_dtype)
+            assert norm.dtype == torch.float32
+            assert abs(float(norm) - 128.5) < 1e-4
+            return
+
+        p = torch.nn.Parameter(torch.zeros(4, device=device))
+        if rank == 1:
+            p.grad = torch.full((4, ), 2.0, device=device)
+
+        if case == "dp_l2":
+            norm = ds_utils.clip_grad_norm_([p], max_norm=1e9)
+            assert abs(float(norm) - 2.0) < 1e-4
+            return
+
+        if case == "dp_inf":
+            norm = ds_utils.clip_grad_norm_([p], max_norm=1e9, norm_type=float('inf'))
+            assert abs(float(norm) - 1.0) < 1e-4
+            return
+
+        class _MinimalMPU:
+
+            def __init__(self, group, mp_rank):
+                self._group = group
+                self._mp_rank = mp_rank
+
+            def get_model_parallel_group(self):
+                return self._group
+
+            def get_model_parallel_rank(self):
+                return self._mp_rank
+
+        mpu = _MinimalMPU(dist.new_group(ranks=[0, 1]), rank)
+        p.model_parallel = True
+
+        if case == "mp_inf":
+            norm = ds_utils.clip_grad_norm_([p], max_norm=1e9, norm_type=float('inf'), mpu=mpu)
+            assert abs(float(norm) - 2.0) < 1e-4
+            return
+
+        norm = ds_utils.clip_grad_norm_([p], max_norm=2.0, mpu=mpu)
+        assert abs(float(norm) - 4.0) < 1e-4
+        if rank == 1:
+            expected_grad = torch.full((4, ), 2.0 * (2.0 / (4.0 + 1e-6)), device=device)
+            torch.testing.assert_close(p.grad, expected_grad, atol=1e-5, rtol=1e-5)
+
     def test_expert_groups_are_visited_in_registry_order(self, monkeypatch):
         """Ranks owning different expert groups must still walk the groups in one order."""
         groups._create_expert_and_data_parallel(2)
@@ -394,6 +459,38 @@ class TestGlobalNormEmptyInput(DistributedTest):
             assert norm.ndim == 0
             assert norm.device == torch.device(get_accelerator().current_device_name())
             assert not norm.requires_grad
+
+
+class TestInfNormKeepsNaNAcrossRanks(DistributedTest):
+    world_size = 2
+
+    @pytest.mark.parametrize("nan_rank", [0, 1])
+    def test(self, nan_rank):
+        """A NaN on either rank must read as an invalid infinity norm on every rank."""
+        rank = dist.get_rank()
+        device = get_accelerator().current_device_name()
+        mpu = _NormModelParallelUnit(dist.get_world_group())
+        kwargs = dict(norm_type=float("inf"), mpu=mpu)
+
+        values = [1.0, 2.0, float("nan") if rank == nan_rank else 3.0]
+        param = torch.nn.Parameter(torch.tensor(values, device=device))
+        param.grad = param.detach().clone()
+
+        # The three getters report an invalid norm as -1.
+        assert ds_utils.get_weight_norm([param], **kwargs) == -1
+        assert ds_utils.get_flattened_grad_norm([param], **kwargs) == -1
+        assert ds_utils.get_global_norm_of_tensors([param.grad], **kwargs).item() == -1
+        # A NaN in a later parameter must not be lost to Python's max().
+        later_param = torch.nn.Parameter(torch.tensor(values, device=device))
+        later_param.grad = later_param.detach().clone()
+        # The finite parameter stays on the CPU, so accelerator runs also cover mixed devices.
+        finite_param = torch.nn.Parameter(torch.full((3, ), 9.0))
+        finite_param.grad = finite_param.detach().clone()
+        assert ds_utils.get_weight_norm([finite_param, later_param], **kwargs) == -1
+        assert ds_utils.get_flattened_grad_norm([finite_param, later_param], **kwargs) == -1
+
+        # clip_grad_norm_ returns the invalid norm itself, which is now inf on every rank.
+        assert not torch.isfinite(ds_utils.clip_grad_norm_([param], max_norm=1.0, **kwargs)).item()
 
 
 class TestGlobalNormIterable(DistributedTest):

@@ -31,12 +31,15 @@ rank-local measurement. A plan's one-time preparation is not priced here.
 
 import math
 from dataclasses import dataclass
-from typing import Callable, Dict, Hashable, Mapping, Sequence, Tuple
+from typing import Callable, Dict, Hashable, Mapping, Optional, Sequence, Tuple
 
-from .affine_transfer import AffineTransferError, TransferPlan
+from .affine import ParamAffineMap
+from .affine_transfer import AffineTransferError, PlanBudget, ReplicaPolicy, TransferPlan, plan_transfers
 from .affine_transfer_executor import StagingBudget, TransferEndpoints, schedule_transfers
 
-__all__ = ['TransferCostModel', 'TransferStage', 'PlanChoice', 'node_route', 'estimate_seconds', 'cheapest']
+__all__ = [
+    'TransferCostModel', 'TransferStage', 'PlanChoice', 'node_route', 'estimate_seconds', 'cheapest', 'cheapest_plans'
+]
 
 # A resource is a tuple whose first entry names its kind, such as ('network_send', 3).
 Resource = Tuple[Hashable, ...]
@@ -143,6 +146,51 @@ def cheapest(candidates: Mapping[str, Sequence[TransferStage]], model: TransferC
     seconds = {name: estimate_seconds(candidates[name], model) for name in sorted(candidates)}
     name = min(seconds, key=lambda name: (seconds[name], name))
     return PlanChoice(name=name, seconds=seconds)
+
+
+def cheapest_plans(pairs: Mapping[str, Tuple[ParamAffineMap, ParamAffineMap]],
+                   model: TransferCostModel,
+                   policies: Mapping[str, ReplicaPolicy],
+                   *,
+                   source_processes: Mapping[int, int],
+                   target_processes: Mapping[int, int],
+                   element_size: int,
+                   budget: StagingBudget = StagingBudget(),
+                   limits: Optional[PlanBudget] = None,
+                   min_split_bytes: Optional[int] = None,
+                   order: Optional[Sequence[str]] = None) -> Tuple[Dict[str, TransferPlan], PlanChoice]:
+    """Plan one move with each replica policy, and keep the plans the model prices cheapest.
+
+    Each policy plans the whole move with ``plan_transfers``, which checks every answer, so when the
+    replicas agree every candidate moves the same data. Each is then priced as one
+    ``execute_transfers`` call, rounds and copy launches included, which a policy such as
+    ``affine_replica_policy.least_time`` does not see.
+    ``element_size`` is the bytes per element of every parameter, since one call moves one dtype.
+    ``order`` is the order in which the caller hands the parameters to ``execute_transfers``, because
+    that order packs their chunks into rounds; it defaults to ``sorted(pairs)``. Every rank must pass the
+    same arguments, so that every rank keeps the same plans.
+
+    Returns the chosen plans by parameter name, and the ``PlanChoice`` with every candidate's estimate.
+    """
+    names = sorted(pairs) if order is None else list(order)
+    if sorted(names) != sorted(pairs):
+        raise AffineTransferError(f'order {names} must name every parameter of pairs exactly once')
+    endpoints = TransferEndpoints(source=source_processes, target=target_processes)
+    sizes = {name: element_size for name in pairs}
+    plans_of: Dict[str, Dict[str, TransferPlan]] = {}
+    candidates: Dict[str, Sequence[TransferStage]] = {}
+    for candidate, policy in policies.items():
+        plans = plan_transfers(pairs,
+                               limits,
+                               source_processes=source_processes,
+                               target_processes=target_processes,
+                               element_size=sizes,
+                               min_split_bytes=min_split_bytes,
+                               replica_policy=policy)
+        plans_of[candidate] = plans
+        candidates[candidate] = [TransferStage([plans[name] for name in names], endpoints, element_size, budget)]
+    choice = cheapest(candidates, model)
+    return plans_of[choice.name], choice
 
 
 def _call_seconds(stage: TransferStage, model: TransferCostModel) -> float:

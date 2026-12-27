@@ -31,8 +31,8 @@ from dataclasses import dataclass
 from typing import Callable, Dict, FrozenSet, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 from .affine import AffinePiece, ParamAffineMap
-from .affine_geometry import (LogicalBox, boxes_disjoint, coordinate as _coordinate, product as _product,
-                              row_major_strides as _row_major_strides, subtract as _subtract)
+from .affine_geometry import (LogicalBox, box_candidates, boxes_disjoint, coordinate as _coordinate, product as
+                              _product, row_major_strides as _row_major_strides, subtract as _subtract)
 
 __all__ = [
     'AffineTransferError', 'InvalidMapError', 'InvalidReplicaPolicyError', 'UnsupportedLayoutError', 'PlanBudget',
@@ -789,15 +789,16 @@ def _prepare(target_map: ParamAffineMap, source_map: ParamAffineMap, budget: Pla
     if not _covers_union(logical_box, [frame.box for frame in targets], budget):
         raise InvalidMapError('target pieces do not cover the full logical parameter')
 
-    pair_checks = len(sources) * len(targets)
-    if pair_checks > budget.max_pair_checks:
-        raise AffineTransferError(f'{pair_checks} candidate pairs exceeds max_pair_checks '
-                                  f'{budget.max_pair_checks}')
-
+    targets.sort(key=lambda frame: (frame.rank, frame.box.origin, frame.box.extent))
+    candidates = box_candidates([box for box, _ in sources], [frame.box for frame in targets], budget.max_pair_checks)
+    if candidates is None:
+        raise AffineTransferError(f'candidate pairs exceed max_pair_checks {budget.max_pair_checks}')
     intersections: List[_Intersection] = []
-    for frame in sorted(targets, key=lambda frame: (frame.rank, frame.box.origin, frame.box.extent)):
+    for frame, indices in zip(targets, candidates):
         filled: List[LogicalBox] = []
-        for box, holders in sources:
+        # Replica policies see requests in target order, then canonical source order.
+        for index in sorted(indices):
+            box, holders = sources[index]
             shared = frame.box.intersection(box)
             if shared.is_empty:
                 continue
@@ -810,7 +811,7 @@ def _prepare(target_map: ParamAffineMap, source_map: ParamAffineMap, budget: Pla
                      intersections=tuple(intersections),
                      source_pieces=len(sources),
                      target_pieces=len(targets),
-                     pair_checks=pair_checks)
+                     pair_checks=sum(map(len, candidates)))
 
 
 def _emit(prepared: _Prepared, choices: Sequence[Tuple[Tuple[LogicalBox, _Frame], ...]],

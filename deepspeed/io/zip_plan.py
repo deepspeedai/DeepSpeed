@@ -304,6 +304,38 @@ def _copy(dst, src):
         dst[:] = src
 
 
+FAST_CRC_MIN_BYTES = 4096  # below this, calling into the extension costs more than zlib saves
+_FAST_CRC = []  # the aio module if its crc32 runs on this CPU, else None; set on first use
+
+
+def _fast_crc():
+    """The DeepNVMe extension if it has the PCLMULQDQ ``copy_crc32`` for this CPU, else None. The checksum of a save is
+    its bottleneck: zlib.crc32 runs at 2 GiB/s per thread and the extension at 8, fused with the copy."""
+    if not _FAST_CRC:
+        module = None
+        try:
+            from deepspeed.ops.op_builder import AsyncIOBuilder
+            loaded = AsyncIOBuilder().load(verbose=False)
+            if loaded.has_fast_crc32():
+                module = loaded
+        except Exception:  # no libaio, no compiler, or an extension built before crc32 existed
+            pass
+        _FAST_CRC.append(module)
+    return _FAST_CRC[0]
+
+
+def _copy_crc32(dst, src, fast):
+    """``_copy(dst, src)``, then ``zlib.crc32(dst)``, with ``fast`` (the result of ``_fast_crc()``) if it is not
+    None."""
+    if fast is None or len(dst) < FAST_CRC_MIN_BYTES:
+        _copy(dst, src)
+        return zlib.crc32(dst)
+    if isinstance(src, np.ndarray) and src.dtype == np.uint8 and src.flags.c_contiguous:
+        return fast.copy_crc32(torch.from_numpy(dst), torch.from_numpy(src), 0, True)
+    _copy(dst, src)  # a device tensor: the copy is the device's, the checksum is ours
+    return fast.crc32(torch.from_numpy(dst), 0)
+
+
 class Plan:
     """``torch.save(obj, stream)`` laid out without its tensor data, for writing in windows of any size.
 
@@ -398,12 +430,12 @@ class Plan:
         pieces = self.pieces(lo, hi)
         if len(arrays) != len(pieces):
             raise ValueError("one array per piece expected")
+        fast = _fast_crc()  # loaded here, before the pool threads would each load it
 
         def one(job):
             (r, a, b), src = job
             dst = out[r.data + a - lo:r.data + b - lo]
-            _copy(dst, src)
-            return zlib.crc32(dst)
+            return _copy_crc32(dst, src, fast)
 
         jobs = list(zip(pieces, arrays))
         if pool is not None and len(jobs) > 1:

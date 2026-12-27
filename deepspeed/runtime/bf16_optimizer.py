@@ -16,7 +16,8 @@ from deepspeed.git_version_info import version
 from deepspeed.runtime.utils import (get_global_norm_of_tensors, clip_tensors_by_global_norm, DummyOptim,
                                      align_dense_tensors, all_gather_dp_groups, is_model_parallel_parameter,
                                      see_memory_usage, get_norm_with_moe_layers, is_invalid_grad_norm,
-                                     is_optimized_parameter)
+                                     is_optimized_parameter, nonfinite_sentinel_for_slices, split_tp_replicated_tensor,
+                                     validate_muon_tp_replicated_param)
 from deepspeed.utils import link_hp_params, lazy_init_hp_params_optimizer_state, fragment_address, groups
 from deepspeed.moe.utils import is_moe_param, is_moe_param_group
 from deepspeed.utils.bwc import bwc_tensor_model_parallel_rank
@@ -62,7 +63,9 @@ class BF16_Optimizer(ZeROOptimizer):
         from deepspeed.runtime.zero.muon.muon_optimizer import MuonWithAuxAdam
         self._uses_muon = isinstance(init_optimizer, MuonWithAuxAdam)
         if self._uses_muon:
-            if grad_acc_dtype != torch.float32 or has_moe_layers or mpu is not None:
+            from deepspeed.utils.groups import _is_dense_data_parallel
+            dense_dp = mpu is None or _is_dense_data_parallel(mpu)
+            if grad_acc_dtype != torch.float32 or has_moe_layers or not dense_dp:
                 raise ValueError("BF16 Muon currently requires FP32 accumulation, dense DP and eager execution")
             for group in init_optimizer.param_groups:
                 if group.get('use_muon', False):
@@ -492,6 +495,7 @@ class BF16_Optimizer(ZeROOptimizer):
             gradients = self.fp32_groups_gradients[group_index]
             for param_index, local_offset, matrix_offset, length, is_split in layout['local_matrices']:
                 param = params[param_index]
+                validate_muon_tp_replicated_param(param)
                 if is_split:
                     momentum = committed.new_empty(param.numel())
                     momentum.narrow(0, matrix_offset, length).copy_(committed.narrow(0, local_offset, length))
@@ -594,13 +598,20 @@ class BF16_Optimizer(ZeROOptimizer):
                 if not self.fp32_groups_has_gradients[i][j]:
                     continue
                 if not for_clipping:
+                    grad_tensor = self.fp32_groups_gradients[i][j]
+                    norm_slices, excluded_slices = split_tp_replicated_tensor(grad_tensor, lp, tensor_mp_rank)
+                    sentinel = nonfinite_sentinel_for_slices(excluded_slices,
+                                                             dtype=torch.float32,
+                                                             device=grad_tensor.device)
+                    if sentinel is not None:
+                        norm_slices = [*norm_slices, sentinel]
                     param_group = self.optimizer.param_groups[i]
                     if self.has_moe_layers and is_moe_param_group(param_group):
                         if param_group['name'] not in expert_grads_for_norm:
                             expert_grads_for_norm[param_group['name']] = []
-                        expert_grads_for_norm[param_group['name']].append(self.fp32_groups_gradients[i][j])
+                        expert_grads_for_norm[param_group['name']].extend(norm_slices)
                     else:
-                        non_expert_grads_for_norm.append(self.fp32_groups_gradients[i][j])
+                        non_expert_grads_for_norm.extend(norm_slices)
                 else:
                     all_grads_for_clip.append(self.fp32_groups_gradients[i][j])
         if not for_clipping:
@@ -612,7 +623,7 @@ class BF16_Optimizer(ZeROOptimizer):
         for i, (bf16_partitions,
                 fp32_partition) in enumerate(zip(self.bf16_partitioned_groups, self.fp32_groups_flat_partition)):
             partition_id = dist.get_rank(group=self.real_dp_process_group[i])
-            bf16_partitions[partition_id].data.copy_(fp32_partition.data)
+            bf16_partitions[partition_id].copy_(fp32_partition)
 
         all_gather_dp_groups(groups_flat=self.bf16_groups_flat,
                              partitioned_param_groups=self.bf16_partitioned_groups,

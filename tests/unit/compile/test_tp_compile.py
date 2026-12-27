@@ -147,6 +147,45 @@ def test_gather_from_tp_region_supports_uneven_shards():
     assert torch.equal(gathered, torch.tensor([[7.0, 8.0, 1.0, 2.0, 3.0]]))
 
 
+def test_tp_collectives_non_contiguous_output_strides_match_fake():
+    from deepspeed.compile.custom_ops import tp_collectives
+
+    x = torch.randn(4, 16).transpose(0, 1)  # [16, 4], stride (1, 16)
+    assert not x.is_contiguous()
+    with patch.object(groups, 'get_tensor_model_parallel_group', return_value='group'), \
+         patch.object(dist, 'all_reduce', side_effect=lambda out, group: None), \
+         patch.object(dist, 'get_world_size', return_value=1):
+        reduced = tp_collectives.reduce_from_tp_region(x)
+        gathered = tp_collectives.gather_from_tp_region(x, [4])
+
+    for out in (reduced, gathered):
+        assert out.is_contiguous()
+        assert torch.equal(out, x.contiguous())
+        assert out.data_ptr() != x.data_ptr()
+
+    # An already-contiguous input must still get a fresh buffer: if clone(memory_format=...) were
+    # replaced with a plain contiguous(), it would return the input itself and the in-place
+    # all_reduce would then overwrite the caller's tensor.
+    contiguous_x = x.contiguous()
+    with patch.object(groups, 'get_tensor_model_parallel_group', return_value='group'), \
+         patch.object(dist, 'all_reduce', side_effect=lambda out, group: None), \
+         patch.object(dist, 'get_world_size', return_value=1):
+        reduced_contiguous = tp_collectives.reduce_from_tp_region(contiguous_x)
+        gathered_contiguous = tp_collectives.gather_from_tp_region(contiguous_x, [4])
+
+    for out in (reduced_contiguous, gathered_contiguous):
+        assert out.is_contiguous()
+        assert torch.equal(out, contiguous_x)
+        assert out.data_ptr() != contiguous_x.data_ptr()
+
+    with torch._subclasses.fake_tensor.FakeTensorMode() as mode:
+        fake_x = mode.from_tensor(x)
+        fake_reduced = torch.ops.autotp.reduce_from_tp_region(fake_x)
+        fake_gathered = torch.ops.autotp.gather_from_tp_region(fake_x, [4])
+    assert fake_reduced.stride() == reduced.stride()
+    assert fake_gathered.stride() == gathered.stride()
+
+
 class TestAutoTPCompileTiedEmbeddings(DistributedTest):
     world_size = 2
     non_daemonic_procs = True

@@ -115,9 +115,6 @@ class FP_Quantize(Quantizer):
         if isinstance(self.scale, torch.Tensor):
             self.scale = self.scale.to(*args, **kwargs)
 
-    def get_scales(self):
-        return fp_quant_module.get_scales(self.scale, self.num_groups)
-
     def dequantize(self, input_q, fp_out=None, q_bits=8, q_mantisa_bits=3, scale=None) -> torch.Tensor:
         assert (self.orig_dtype is not None), \
             "[De-quantization Error]: you need to call quantize before dequantizing!"

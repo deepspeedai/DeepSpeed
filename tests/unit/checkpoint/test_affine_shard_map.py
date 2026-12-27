@@ -540,6 +540,12 @@ def test_strided_destination_outside_the_shard_is_refused():
         affine_map.validate()
 
 
+def test_source_outside_the_parameter_is_refused():
+    affine_map = ParamAffineMap((1, ), {0: (2, )}, {0: [AffinePiece((2, ), 0, (1, ), 0, (1, ), [0])]})
+    with pytest.raises(ValueError, match='outside the parameter'):
+        affine_map.validate()
+
+
 def test_strided_destination_that_wraps_a_shard_row_round_trips():
     # In a (3, 3) shard, a (2, 2) view starting at address 2 with the shard's strides writes
     # addresses 2, 3, 5 and 6. It wraps past the end of row 0 but stays inside the shard, so it
@@ -825,6 +831,15 @@ def test_shard_that_disagrees_with_the_map_is_refused():
         affine_map.rebuild(shards)
 
 
+def test_strided_views_convert_like_the_tensors_they_show():
+    """A slice with a step and a column of a matrix start at storage offset 0, like a tensor that owns its storage."""
+    affine_map = replicated_map((3, ), tp_degree=1)
+    stepped = torch.arange(6.)[::2]
+    column = torch.arange(12.).reshape(3, 4)[:, 0]
+    assert torch.equal(affine_map.rebuild({0: stepped}), stepped)
+    assert torch.equal(affine_map.extract(column, 0), column)
+
+
 def test_zero_scale_is_refused():
     """Zero cannot be inverted, so the full tensor could never be recovered."""
     with pytest.raises(ValueError, match='not invertible'):
@@ -835,6 +850,19 @@ def test_zero_scale_is_refused():
                     dest_strides=(1, ),
                     locations=[0],
                     scale=0.0)
+
+
+@pytest.mark.parametrize('scale', [float('nan'), float('inf')])
+def test_scale_that_is_not_finite_is_refused(scale):
+    """Neither can be inverted: a shard scaled by infinity or NaN rebuilds NaN."""
+    with pytest.raises(ValueError, match='not invertible'):
+        AffinePiece(shape=(4, ),
+                    source_offset=0,
+                    source_strides=(1, ),
+                    dest_offset=0,
+                    dest_strides=(1, ),
+                    locations=[0],
+                    scale=scale)
 
 
 def _replicated_bias_map(world_size, scale):

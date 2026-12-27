@@ -165,6 +165,29 @@ class Loading():
         ]
         return module.__class__ in load_layers or module._get_name() in load_layer_names
 
+    def load_unlisted_affine_leaf(module, state_dict, prefix):
+        # Load plain 1-D affine parameters without changing the existing whitelist
+        # or the caller's handling of a shard that does not contain this module.
+        weight = module._parameters.get('weight')
+        if (weight is None or torch.nn.parameter.is_lazy(weight) or weight.ndim != 1
+                or next(module.children(), None) is not None):
+            return
+        if any(name not in ('weight', 'bias') and param is not None for name, param in module._parameters.items()):
+            return
+        bias = getattr(module, 'bias', None)
+        if bias is not None and (module._parameters.get('bias') is not bias or torch.nn.parameter.is_lazy(bias)
+                                 or bias.shape != weight.shape):
+            return
+
+        # Use exact keys: weight and bias need not be stored in the same shard.
+        for name, param in (('weight', weight), ('bias', bias)):
+            if param is None or not param.is_meta:
+                continue
+            value = state_dict.get(prefix + name)
+            if isinstance(value, torch.Tensor) and value.shape == param.shape:
+                value = value.detach().to(device='cpu', dtype=param.dtype, copy=True)
+                setattr(module, name, nn.Parameter(value, requires_grad=param.requires_grad))
+
     def load_buffer(module, state_dict, prefix):
         for name in module._buffers.keys():
             if module._buffers[name].data.is_meta:
@@ -431,8 +454,13 @@ class AutoTP():
     def set_tensor_parallel_config(self, mp_size, mp_group):
 
         if self.training_mode:
-            self.mp_group = groups.get_tensor_model_parallel_group()
-            self.mp_size = groups.get_tensor_model_parallel_world_size()
+            # An engine with groups of its own (#9081) passes them; otherwise use the process-wide ones.
+            if mp_group is None:
+                self.mp_group = groups.get_tensor_model_parallel_group()
+                self.mp_size = groups.get_tensor_model_parallel_world_size()
+            else:
+                self.mp_group = mp_group
+                self.mp_size = dist.get_world_size(group=mp_group)
         else:
             self.mp_size = mp_size
             self.mp_group = mp_group
@@ -459,6 +487,8 @@ class AutoTP():
         # and avoid any complex shard-related logic.
         if getattr(child, "replaced", False) == True:
             return
+        if isinstance(child, TensorParallel_Layer):
+            return child
 
         # Skip AutoEP-managed modules (expert weights are EP-sharded, not TP-sharded)
         if getattr(child, "_is_autoep_layer", False):
@@ -530,6 +560,10 @@ class AutoTP():
         This method uses TPLayerSpec to determine how to partition the layer.
         """
         if getattr(child, "replaced", False) == True:
+            return child
+        if isinstance(child, TensorParallel_Layer) and child.mp_group is not None and child.tp_world_size > 1:
+            # Already sharded, over a group the engine checks against its own. A layer without one, such as
+            # LinearLayer.from_weights, holds the full weight and follows the rules.
             return child
 
         if self._is_vocab_parallel_lm_head(child, name):
@@ -1163,6 +1197,13 @@ class AutoTP():
             self._configure_gathered_column_tie_fallbacks()
 
         for name, child in r_module.named_children():
+            if getattr(child, "ds_autotp_parsed", False):
+                continue
+            if isinstance(child, TensorParallel_Layer):
+                # A TP1 layer with mp_group=None (e.g., LinearLayer.from_weights) is not
+                # sharded; only skip layers that carry their own partition groups.
+                if child.mp_group is not None and child.tp_world_size > 1:
+                    continue
             if getattr(child, "_is_autoep_layer", False):
                 full_name = prev_name + '.' + name if prev_name else name
                 self._replace_autoep_shared_experts(child, full_name)
@@ -1180,6 +1221,8 @@ class AutoTP():
                     Loading.load(child, self.state_dict, checking_key, self.mp_group)
                 else:
                     continue
+            elif self.state_dict is not None:
+                Loading.load_unlisted_affine_leaf(child, self.state_dict, checking_key)
             if len(child._buffers) != 0 and self.state_dict is not None:
                 Loading.load_buffer(child, self.state_dict, checking_key)
 
