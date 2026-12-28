@@ -77,20 +77,12 @@ public:
 #ifndef __HIP_PLATFORM_AMD__
         cublasSetMathMode(_cublasHandle, CUBLAS_TENSOR_OP_MATH);
 #endif
-        cudaEventCreate(&_comp1_event);
-        cudaEventCreate(&_comp2_event);
-        cudaEventCreate(&_comp_event);
-        cudaEventCreate(&_comm_event);
     }
 
     virtual ~InferenceContext()
     {
         cublasDestroy(_cublasHandle);
         cudaFree(_workspace);
-        cudaEventDestroy(_comp1_event);
-        cudaEventDestroy(_comp2_event);
-        cudaEventDestroy(_comp_event);
-        cudaEventDestroy(_comm_event);
     }
 
     static InferenceContext& Instance()
@@ -194,8 +186,6 @@ public:
     inline unsigned GetNumHeads() const { return _num_heads; }
     inline size_t GetHiddenDim() const { return _hidden_dim; }
 
-    cudaEvent_t GetCompEvent(int id) { return id == 1 ? _comp1_event : _comp2_event; }
-
     size_t get_workspace_size() const { return _workSpaceSize; }
     void* GetWorkSpace() { return _workspace; }
     void* GetAttentionUnfusedWorkspace()
@@ -218,13 +208,6 @@ public:
 
     inline void advance_tokens() { _num_tokens++; }
 
-    cudaStream_t GetCommStream(bool async_op = false)
-    {
-        if (!_comm_stream)
-            _comm_stream = async_op ? at::cuda::getStreamFromPool(true)
-                                    : at::cuda::getCurrentCUDAStream();
-        return _comm_stream;
-    }
     cudaStream_t GetCurrentStream(bool other_stream = false)
     {
         // get current pytorch stream.
@@ -260,22 +243,8 @@ public:
 
     const std::vector<std::array<int, 3>>& GetGemmAlgos() const { return _gemm_algos; }
 
-    inline void SynchComp()
-    {
-        cudaEventRecord(_comp_event, _comp_stream);
-        cudaStreamWaitEvent(_comm_stream, _comp_event, 0);
-    }
-    inline void SynchComm()
-    {
-        cudaEventRecord(_comm_event, _comm_stream);
-        cudaStreamWaitEvent(_comp_stream, _comm_event, 0);
-    }
-
 private:
     cublasHandle_t _cublasHandle;
-
-    cudaEvent_t _comp_event;
-    cudaEvent_t _comm_event;
 
     void* _workspace;
     // offset from _workspace for attention unfused memory
@@ -292,17 +261,11 @@ private:
     unsigned _num_heads;
     size_t _hidden_dim;
 
-    cudaEvent_t _comp1_event;
-    cudaEvent_t _comp2_event;
-
     cudaStream_t _stream;
 
     unsigned _token_length;
     unsigned _num_tokens;
     std::vector<std::array<int, 3>> _gemm_algos;
-
-    cudaStream_t _comp_stream;
-    cudaStream_t _comm_stream;
 
     std::unordered_map<int, int> _world_sizes;
 };

@@ -18,9 +18,9 @@ jobs:
   unit-tests:
     name: klxpu / unit tests
     runs-on: [self-hosted, klxpu]
-    timeout-minutes: 150
+    timeout-minutes: 300
     container:
-      image: iregistry.baidu-int.com/xpu/klxpu-deepspeed:latest
+      image: hub.kunlunxin.com/public/klxpu-deepspeed:latest
       options: >-
         --privileged --ipc=host --cap-add=ALL
         --device /dev/xpuctrl
@@ -73,9 +73,11 @@ jobs:
           pip install -U transformers -i https://pypi.org/simple
           # No Triton on klxpu: drop it so ops fall back to eager and Triton tests self-skip.
           pip uninstall -y deepspeed triton || true
-          if pip show xdeepspeed-ext >/dev/null 2>&1; then
-            pip uninstall -y xdeepspeed-ext
-          fi
+          for pkg in xdeepspeed-ext xmegatron-ext xswift-ext; do
+            if pip show "$pkg" >/dev/null 2>&1; then
+              pip uninstall -y "$pkg"
+            fi
+          done
           pip install -e . --no-deps --no-build-isolation
           ds_report
 

@@ -1,0 +1,8 @@
+# Per-file wall-clock overrides for run-tests.sh, "<path> <seconds>".
+#
+# Only files that need more than KLXPU_PER_FILE_KILL (900s) belong here: on XPU
+# each reflow test builds both a reflow engine and the ZeRO-offload reference it
+# compares against, so test_reflow.py needs 85 minutes (5113s measured over its
+# 204 nodes) and died three quarters in at the default cap.
+# Shorten this list, don't lengthen it -- the whole job waits on these files.
+tests/unit/v1/zero/test_reflow.py 7200
