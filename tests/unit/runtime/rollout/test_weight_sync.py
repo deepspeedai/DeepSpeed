@@ -329,12 +329,13 @@ class TestWeightSync(DistributedTest):
         _check(arena, layouts, tp_rank, _full_params(engine))
         engine.destroy()
 
-    def test_release_lets_go_of_the_buffers_the_batch_was_prepared_with(self):
+    @pytest.mark.parametrize('verify', [False, True])
+    def test_release_lets_go_of_the_buffers_the_batch_was_prepared_with(self, verify):
         # A prepared batch holds every buffer it was prepared with, the trainer's shards included, so without
         # release() the memory that offload_states() moves off the device would stay allocated.
         dtype = _dtype()
         replicas = [[0, 1], [2, 3]]
-        engine = _engine(2, [0, 1, 2, 3], dtype)
+        engine = _engine(2, [0, 1, 2, 3], dtype, affine_transfer={'enabled': True, 'verify': verify})
         layouts = _layouts(2)
         sync = weight_sync(engine, layouts, replicas)
         tp_rank = _tp_rank(replicas, dist.get_rank())
@@ -403,8 +404,10 @@ class TestWeightSyncConfig(DistributedTest):
         capped = self._sync({'enabled': enabled, 'staging_bytes_per_peer': 64})
         assert (capped.rounds > default.rounds) == enabled
 
-    @pytest.mark.parametrize('verify', [True, False])
-    def test_verify_raises_on_every_rank_when_one_element_differs(self, verify, monkeypatch):
+    # Colocated with a ZeRO-2 trainer, every rank copies from its own shards, so nothing crosses between ranks.
+    @pytest.mark.parametrize('trainer_ranks, verify', [([0, 1], True), ([0, 1], False), ([0, 1, 2, 3], True)],
+                             ids=['apart', 'apart-off', 'colocated'])
+    def test_verify_raises_on_every_rank_when_one_element_differs(self, trainer_ranks, verify, monkeypatch):
         # A copy that writes one element wrong on rank 3 alone.
         run = PreparedTransfer.run
 
@@ -417,7 +420,7 @@ class TestWeightSyncConfig(DistributedTest):
 
         dtype = _dtype()
         replicas = [[2, 3]]
-        engine = _engine(2, [0, 1], dtype, affine_transfer={'enabled': True, 'verify': verify})
+        engine = _engine(2, trainer_ranks, dtype, affine_transfer={'enabled': True, 'verify': verify})
         layouts = _layouts(2)
         sync = weight_sync(engine, layouts, replicas)
         arena = _arena(layouts, _tp_rank(replicas, dist.get_rank()), dtype)
@@ -426,7 +429,7 @@ class TestWeightSyncConfig(DistributedTest):
 
         monkeypatch.setattr(PreparedTransfer, 'run', run_and_corrupt)
         if verify:
-            with pytest.raises(AffineTransferExecutionError, match=r"linears\.1\.weight"):
+            with pytest.raises(AffineTransferExecutionError, match=r"left \['linears\.1\.weight'\] different"):
                 sync(self.targets)
         else:
             sync(self.targets)

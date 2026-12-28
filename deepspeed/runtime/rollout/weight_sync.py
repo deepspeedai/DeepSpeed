@@ -20,8 +20,9 @@ import torch
 import deepspeed.comm as dist
 from deepspeed.accelerator import get_accelerator
 from deepspeed.checkpoint.affine import AffinePiece, ParamAffineMap
-from deepspeed.checkpoint.affine_digest import region_digest
+from deepspeed.checkpoint.affine_digest import digest_length, stream_digest
 from deepspeed.checkpoint.affine_replica_policy import least_time
+from deepspeed.checkpoint.affine_streams import BoundStreams, PeerStreams, exchange
 from deepspeed.checkpoint.affine_transfer_calibration import INTER_NODE, INTRA_NODE, fit_links
 from deepspeed.checkpoint.affine_transfer_cost import TransferCostModel, node_route
 from deepspeed.checkpoint.affine_transfer_executor import (AffineTransferExecutionError, PreparedTransfer,
@@ -200,6 +201,14 @@ class WeightSync:
         self._sync = sync
         self._verify = verify
         self._prepared: Optional[PreparedTransfer] = None
+        # The plans' regions packed per peer, for the check.
+        self._streams: Optional[PeerStreams] = None
+        self._bound: Optional[BoundStreams] = None
+        if verify:
+            endpoints, rank = sync.endpoints, sync.rank
+            # None for a rank that holds no part of any parameter.
+            process = endpoints.source.get(rank, endpoints.target.get(rank))
+            self._streams = PeerStreams(list(sync.plans.values()), endpoints, sync.dtype, process)
 
     def __call__(self, target_buffers: Mapping[str, torch.Tensor]) -> TransferStats:
         """Copy every parameter. Collective; synchronous on return.
@@ -216,8 +225,9 @@ class WeightSync:
             reason = f'{type(error).__name__}: {error}'
             requests = [TransferRequest('weight_sync', None, {}, {}, preflight_error=reason)]
         stats = self._copy(requests)
-        if self._verify:
-            self._check(sources, target_buffers)
+        if self._verify and self._differs(requests):
+            names = self._differing_names(sources, target_buffers)
+            raise AffineTransferExecutionError(f'the sync left {names} different from the trainer on some rank')
         return stats
 
     def _copy(self, requests) -> TransferStats:
@@ -232,26 +242,55 @@ class WeightSync:
         self._prepared = self._sync.prepare(requests)
         return self._prepared.run()
 
-    def _check(self, sources: Mapping[str, torch.Tensor], target_buffers: Mapping[str, torch.Tensor]) -> None:
-        """Raise on every rank if any region arrived different from its source."""
+    def _bind(self, requests) -> BoundStreams:
+        """The streams over the shards of ``requests``, made again only when a shard moved."""
+        if self._bound is None or not self._bound.holds(requests):
+            self._bound = BoundStreams(self._streams, requests, get_accelerator().current_device_name())
+        return self._bound
+
+    def _differs(self, requests) -> bool:
+        """Whether any rank received anything different from what its source holds. The same answer on every rank."""
+        bound = self._bind(requests)
+        sent = {peer: _digests(windows) for peer, windows in bound.outgoing.items()}
+        held = {peer: _digests(windows) for peer, windows in bound.incoming.items()}
+        expected = {peer: torch.empty_like(digests) for peer, digests in held.items()}
+        exchange(sent, expected, self._sync.group)
+        # What stays on a rank has both its ends there.
+        sent_here, held_here = (_digests(windows) for windows in bound.local)
+        differs = (sent_here != held_here).any().to(torch.int64).view(1)
+        for peer, digests in held.items():
+            differs |= (digests != expected[peer]).any()
+        dist.all_reduce(differs, op=dist.ReduceOp.MAX, group=self._sync.group)
+        return bool(differs.item())
+
+    def _differing_names(self, sources: Mapping[str, torch.Tensor], target_buffers: Mapping[str, torch.Tensor]):
+        """The parameters behind a difference: every segment is digested on its own, which is slow but names it."""
         rank = self._sync.rank
-        segments = [(name, segment) for name, plan in self._sync.plans.items() for segment in plan.segments]
         device = get_accelerator().current_device_name()
+        element_size = torch.empty(0, dtype=self._sync.dtype).element_size()
+        segments, length = [], 0
+        for name, plan in self._sync.plans.items():
+            for segment in plan.segments:
+                rows = slice(length, length + digest_length(segment.numel * element_size))
+                segments.append((name, segment, rows))
+                length = rows.stop
+
+        def digest(shard, offset, shape, strides):
+            region = torch.as_strided(shard, shape, strides, shard.storage_offset() + offset)
+            return stream_digest(region.reshape(-1).clone())
+
         # Each segment is read by one rank and written by one, so summing over the group gives every rank both digests.
-        digests = torch.zeros(2, len(segments), 2, dtype=torch.int64, device=device)
+        digests = torch.zeros(2, length, dtype=torch.int64, device=device)
         sent, received = digests
-        for index, (name, segment) in enumerate(segments):
+        for name, segment, rows in segments:
             if segment.source_rank == rank:
-                sent[index] = region_digest(sources[name], segment.source_offset, segment.shape,
-                                            segment.source_strides)
+                sent[rows] = digest(sources[name], segment.source_offset, segment.shape, segment.source_strides)
             if segment.target_rank == rank:
-                received[index] = region_digest(target_buffers[name], segment.target_offset, segment.shape,
-                                                segment.target_strides)
+                received[rows] = digest(target_buffers[name], segment.target_offset, segment.shape,
+                                        segment.target_strides)
         dist.all_reduce(digests, group=self._sync.group)
-        differs = (sent != received).any(dim=1)
-        names = sorted({segments[index][0] for index in differs.nonzero().view(-1).tolist()})
-        if names:
-            raise AffineTransferExecutionError(f'the sync left {names} different from the trainer on some rank')
+        differs = (sent != received).tolist()
+        return sorted({name for name, _, rows in segments if any(differs[rows])})
 
     def release(self) -> None:
         """Drop the prepared batch, which keeps every buffer it was prepared with allocated; the next call prepares.
@@ -259,6 +298,7 @@ class WeightSync:
         Call it before ``engine.offload_states()``, or the device memory that offloading should free stays allocated.
         """
         self._prepared = None
+        self._bound = None
 
     def release_staging(self) -> None:
         """Free the staging buffers until the next call, which allocates them again."""
@@ -275,3 +315,8 @@ class WeightSync:
             # allocator's cache at every sync, which can take longer than the copies themselves.
             self._engine.optimizer.empty_partition_cache()
         return {name: zero_param_storage_shard(param) for name, param in self._engine.module.named_parameters()}
+
+
+def _digests(windows) -> torch.Tensor:
+    empty = torch.empty(0, dtype=torch.int64, device=get_accelerator().current_device_name())
+    return torch.cat([empty, *(stream_digest(window.pack()) for window in windows)])

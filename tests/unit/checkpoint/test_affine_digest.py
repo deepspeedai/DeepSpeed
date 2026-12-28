@@ -2,67 +2,75 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # DeepSpeed Team
-"""The digest of a region, checked against regions built by hand with ``as_strided``.
-
-The running example is the 4 x 3 column block of a 4 x 6 parameter: in a row-major shard of the whole parameter it
-starts at element 1 and its rows stride by 6, and in a column-major shard of the block alone it is (1, 4)-strided.
-"""
+"""The digest of a packed stream, checked against its definition in Python's exact integers."""
 
 import pytest
 import torch
 
-from deepspeed.checkpoint.affine_digest import region_digest
+from deepspeed.checkpoint.affine_digest import digest_length, stream_digest
 
-DTYPES = [torch.bfloat16, torch.float16, torch.float32]
-SOURCE = (1, (4, 3), (6, 1))
-TARGET = (0, (4, 3), (1, 4))
-
-
-def _block(buffer, layout):
-    offset, shape, strides = layout
-    return torch.as_strided(buffer, shape, strides, buffer.storage_offset() + offset)
+ROW_BYTES = 4 << 20
+WEIGHT_BASE, WEIGHT_PRIME = 0x463e274c, 2**31 - 1
 
 
-def _distinct(numel, dtype):
-    # Small integers are exact in every dtype here, so no two elements share their bits.
-    return torch.arange(numel, dtype=torch.float32).to(dtype)
+def random_bits(numel, dtype, seed=0):
+    size = torch.empty(0, dtype=dtype).element_size()
+    raw = torch.randint(0, 256, (numel * size, ), dtype=torch.uint8, generator=torch.Generator().manual_seed(seed))
+    return raw.view(dtype)
 
 
-@pytest.mark.parametrize('dtype', DTYPES)
-def test_the_digest_is_equal_for_the_same_values_in_two_layouts(dtype):
-    source = _distinct(24, dtype)
-    target = torch.empty(12, dtype=dtype)
-    _block(target, TARGET).copy_(_block(source, SOURCE))
-    assert torch.equal(region_digest(source, *SOURCE), region_digest(target, *TARGET))
+def defined_digest(stream):
+    raw = bytes(stream.view(torch.uint8).numpy())
+    digest = []
+    for start in range(0, len(raw), ROW_BYTES):
+        row = raw[start:start + ROW_BYTES]
+        total, weight = 0, 1
+        for at in range(0, len(row), 4):
+            total += int.from_bytes(row[at:at + 4].ljust(4, b'\0'), 'little', signed=True) * weight
+            weight = weight * WEIGHT_BASE % WEIGHT_PRIME
+        # As a signed 64-bit integer.
+        digest.append((total + 2**63) % 2**64 - 2**63)
+    return digest
 
 
-@pytest.mark.parametrize('dtype', DTYPES)
-def test_the_digest_changes_when_an_element_changes_or_two_trade_places(dtype):
-    source = _distinct(24, dtype)
-    target = torch.empty(12, dtype=dtype)
-    _block(target, TARGET).copy_(_block(source, SOURCE))
-    reference = region_digest(target, *TARGET)
+# An odd number of 2-byte elements ends in half a word, and the last case ends one element into its second row.
+@pytest.mark.parametrize('dtype, numel', [(torch.bfloat16, 1), (torch.bfloat16, 4097), (torch.float32, 1000),
+                                          (torch.int8, 7), (torch.float64, 33), (torch.bfloat16, ROW_BYTES // 2 + 1)])
+def test_the_digest_is_the_defined_one(dtype, numel):
+    stream = random_bits(numel, dtype)
 
-    changed = target.clone()
-    changed[5] += 100
-    assert not torch.equal(region_digest(changed, *TARGET), reference)
+    digest = stream_digest(stream)
 
-    # Same values, so the same sum: only the position weighting can tell the two apart.
-    swapped = target.clone()
-    swapped[[2, 9]] = swapped[[9, 2]]
-    assert not torch.equal(region_digest(swapped, *TARGET), reference)
+    assert digest.tolist() == defined_digest(stream)
+    assert digest.numel() == digest_length(numel * stream.element_size())
 
 
-@pytest.mark.parametrize('dtype', DTYPES)
-def test_a_region_of_one_element_may_have_any_stride(dtype):
-    source = _distinct(24, dtype)
-    assert torch.equal(region_digest(source, 5, (1, ), (6, )), region_digest(source[5:6].clone(), 0, (1, ), (1, )))
+def test_sums_past_64_bits_wrap():
+    # Every word is -2**31, the largest there is, so the sum of one row passes 2**64.
+    stream = torch.full((ROW_BYTES // 4, ), -2**31, dtype=torch.int32)
+
+    assert stream_digest(stream).tolist() == defined_digest(stream)
 
 
-def test_the_digest_of_a_large_region_is_exact():
-    # More words than are digested at a time, each 0xFFFF, the largest: checked against Python's exact integers.
-    words = (1 << 22) + 5
-    region = torch.full((words, ), -1, dtype=torch.int16).view(torch.float16)
-    total, weighted = region_digest(region, 0, (words, ), (1, )).tolist()
-    assert total == 0xFFFF * words
-    assert weighted == 0xFFFF * sum(position % 65521 + 1 for position in range(words))
+def test_an_empty_stream_has_an_empty_digest():
+    assert stream_digest(torch.empty(0, dtype=torch.bfloat16)).numel() == digest_length(0) == 0
+
+
+def test_a_change_shows_in_its_own_row():
+    stream = random_bits(ROW_BYTES // 2 + 50, torch.bfloat16)
+    before = stream_digest(stream)
+    for element, row in [(0, 0), (12345, 0), (ROW_BYTES // 2 - 1, 0), (ROW_BYTES // 2 + 49, 1)]:
+        changed = stream.clone()
+        changed.view(torch.int16)[element] ^= 1
+
+        differs = stream_digest(changed) != before
+
+        assert differs.tolist() == [row == 0, row == 1]
+
+
+def test_two_words_that_trade_places_are_noticed():
+    stream = torch.arange(5000, dtype=torch.float32)
+    swapped = stream.clone()
+    swapped[[7, 4000]] = swapped[[4000, 7]]
+
+    assert not torch.equal(stream_digest(swapped), stream_digest(stream))

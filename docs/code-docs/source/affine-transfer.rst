@@ -614,8 +614,9 @@ may stage per peer (``staging_bytes_per_peer``) and whether each sync is checked
 (``verify``). The ranks without an engine receive these settings with the storage
 maps. With ``verify``, every call ends by digesting each copied region where it was
 read and where it was written, and raises on every rank, naming the parameters, if
-any two differ. That reads every copied element once more on each side and adds an
-all-reduce, so it is off by default.
+any two differ. That reads every copied element once more on each side, sends
+eight bytes for every 4 MiB, and keeps a buffer of up to 64 MiB on the device, so
+it is off by default.
 
 ``calibration_file`` names a link calibration to choose holders by. Measure it once
 per cluster, on at least two nodes so that it includes the network::

@@ -2,40 +2,56 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # DeepSpeed Team
-"""A digest of one strided region of a shard, equal for equal elements in any layout.
+"""A digest of a packed stream of elements, for two ends of a transfer to compare what they hold.
 
-A plan segment names one region of a source shard and one of a target shard, with the same ``shape``. Digesting each
-in the segment's row-major order lets the two sides compare what they hold without moving the data again.
+Both ends pack the same regions in the same order (:mod:`~deepspeed.checkpoint.affine_streams`), so equal elements give
+equal streams whatever the layouts of the two shards are, and a few integers per window tell whether they are equal.
 """
 
-from typing import Sequence
+import functools
 
 import torch
 
-# A prime below 2**16: each word (< 2**16) times its weight (<= this) stays below 2**32, so a sum over fewer than
-# 2**31 words cannot overflow int64.
-_WEIGHT_MODULUS = 65521
-# Words converted to int64 at a time, to bound the digest's scratch memory.
-_DIGEST_CHUNK = 1 << 22
+__all__ = ['digest_length', 'stream_digest']
+
+# Words of 32 bits that share one digest value, and rows digested at a time, to bound the scratch memory (32 MiB).
+_ROW_WORDS = 1 << 20
+_ROW_BYTES = 4 * _ROW_WORDS
+_ROWS_AT_ONCE = 4
+# The weights are the powers of a primitive root of the prime 2**31 - 1, drawn at random. So no two words of a row have
+# the same weight, and every platform computes the same ones.
+_WEIGHT_PRIME = (1 << 31) - 1
+_WEIGHT_BASE = 0x463e274c
 
 
-def region_digest(buffer: torch.Tensor, offset: int, shape: Sequence[int], strides: Sequence[int]) -> torch.Tensor:
-    """``[sum, weighted sum]`` (int64) of the region's 16-bit words, in the segment's row-major order.
+@functools.lru_cache(maxsize=None)
+def _weights(device: torch.device) -> torch.Tensor:
+    weights = torch.ones(1, dtype=torch.int64, device=device)
+    while weights.numel() < _ROW_WORDS:
+        weights = torch.cat([weights, weights * pow(_WEIGHT_BASE, weights.numel(), _WEIGHT_PRIME) % _WEIGHT_PRIME])
+    return weights
 
-    Each element counts as the 16-bit words it is stored in (one byte for one-byte types), so equal means equal bits:
-    0.0 differs from -0.0. The weighted sum weighs word ``i`` by ``i % 65521 + 1``, so equal values in another order
-    give another digest. Two regions with the same elements in the same row-major order give the same digest in any
-    layout.
+
+def digest_length(stream_bytes: int) -> int:
+    """How many integers :func:`stream_digest` gives for a stream of ``stream_bytes``."""
+    return -(-stream_bytes // _ROW_BYTES)
+
+
+def stream_digest(stream: torch.Tensor) -> torch.Tensor:
+    """One int64 for every started 4 MiB of ``stream``, a contiguous tensor at the start of its storage.
+
+    Each is the sum modulo ``2**64`` of the 32-bit words of its 4 MiB, as signed integers, times fixed 31-bit weights.
+    It is certain to change when one word of the 4 MiB does, and when two different words trade places, since such a
+    difference is a nonzero integer below ``2**64``. Other changes would have to cancel in that sum. Equal means equal
+    bits: 0.0 differs from -0.0.
     """
-    # Plan offsets count from the shard's first element; as_strided counts from the start of its storage.
-    region = torch.as_strided(buffer, tuple(shape), tuple(strides), buffer.storage_offset() + offset)
-    word_type = torch.uint8 if region.element_size() == 1 else torch.int16
-    # A view as smaller words needs a last dimension of stride 1, which the added one has in any layout.
-    words = region.unsqueeze(-1).view(word_type).reshape(-1)
-    digest = torch.zeros(2, dtype=torch.int64, device=words.device)
-    for start in range(0, words.numel(), _DIGEST_CHUNK):
-        # int16 is signed; the mask makes each word its unsigned value.
-        chunk = words[start:start + _DIGEST_CHUNK].to(torch.int64) & 0xFFFF
-        weights = torch.arange(start, start + chunk.numel(), device=words.device) % _WEIGHT_MODULUS + 1
-        digest += torch.stack([chunk.sum(), (chunk * weights).sum()])
-    return digest
+    raw = stream.view(-1).view(torch.uint8)
+    weights = _weights(stream.device)
+    whole = raw.numel() // _ROW_BYTES * _ROW_BYTES
+    digest = [torch.empty(0, dtype=torch.int64, device=stream.device)]
+    for rows in raw[:whole].view(torch.int32).view(-1, _ROW_WORDS).split(_ROWS_AT_ONCE):
+        digest.append((rows * weights).sum(dim=1))
+    if whole < raw.numel():
+        rest = torch.nn.functional.pad(raw[whole:], (0, -raw.numel() % 4)).view(torch.int32)
+        digest.append((rest * weights[:rest.numel()]).sum().view(1))
+    return torch.cat(digest)
