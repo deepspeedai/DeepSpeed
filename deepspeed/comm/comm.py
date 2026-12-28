@@ -376,6 +376,33 @@ def all_to_all_single(output,
 
 
 @timed_op
+def all_to_all_single_coalesced(output_tensors,
+                                input_tensors,
+                                group=None,
+                                async_op=False,
+                                prof=False,
+                                log_name='all_to_all_single_coalesced',
+                                debug=get_caller_func()):
+    global cdb
+    outputs = list(output_tensors)
+    inputs = list(input_tensors)
+    if hasattr(cdb, 'all_to_all_single_coalesced'):
+        return cdb.all_to_all_single_coalesced(output_tensors=outputs,
+                                               input_tensors=inputs,
+                                               group=group,
+                                               async_op=async_op)
+    assert len(outputs) == len(inputs), (
+        f"output_tensors ({len(outputs)}) and input_tensors ({len(inputs)}) must have equal length")
+    if not inputs:
+        return None
+    handles = [
+        cdb.all_to_all_single(output=output, input=inp, group=group, async_op=async_op)
+        for output, inp in zip(outputs, inputs)
+    ]
+    return handles[-1] if async_op else None
+
+
+@timed_op
 def all_to_all(output_tensor_list,
                input_tensor_list,
                group=None,

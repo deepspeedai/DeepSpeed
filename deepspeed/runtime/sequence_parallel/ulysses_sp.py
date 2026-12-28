@@ -30,7 +30,7 @@ https://github.com/snowflakedb/ArcticTraining/blob/main/projects/sequence-parall
 """
 
 from collections import defaultdict, deque
-from deepspeed.sequence.layer import _dim_zero_all_to_all, register_all_to_all_group
+from deepspeed.sequence.layer import (_dim_zero_all_to_all, _dim_zero_all_to_all_coalesced, register_all_to_all_group)
 from deepspeed.utils.logging import logger
 from einops import rearrange
 from packaging import version
@@ -166,40 +166,51 @@ class UlyssesSPAttentionHF(torch.nn.Module):
             [global_seq_length, batch_size, attn_head_size * attn_head_count // self.world_size])
 
     def _combine_local_sequences(self, query, key, value) -> Tuple[Tensor, Tensor, Tensor]:
-        """Exchange sequence and head shards for Q, K, and V while preserving HF layout.
+        """Exchange sequence and head shards for Q, K, and V via a coalesced All-to-All.
 
         Expects inputs in HF layout ``[bs, hc, sl_l, hs]`` and returns ``[bs, hc_l, sl, hs]``.
-        Keeping ``[sl_l, hs]`` contiguous through each exchange avoids fine-grained token/head
-        transposes on both sides of the collective.
+        Coalescing the three exchanges avoids extra concatenation copies, preserves mixed-dtype
+        inputs, and reduces collective launch overhead on both forward and backward passes.
         """
 
-        def exchange_tensor(tensor: Tensor, local_head_count: int, replicate_kv: bool = False) -> Tensor:
+        def prepare_for_all_to_all(tensor: Tensor, local_head_count: int, replicate_kv: bool = False) -> Tensor:
             # MQA and some GQA cases replicate KV heads so each SP rank receives its matching KV head.
             if replicate_kv and self.kv_replication_factor > 1:
                 tensor = tensor.repeat_interleave(self.kv_replication_factor, dim=1)
             # [bs, ws * hc_l, sl_l, hs] -> [ws, bs, hc_l, sl_l, hs]
-            tensor = tensor.reshape(
+            return tensor.reshape(
                 self.batch_size,
                 self.world_size,
                 local_head_count,
                 self.local_seq_length,
                 self.attn_head_size,
             ).permute(1, 0, 2, 3, 4)
-            output = _dim_zero_all_to_all(self.process_group, tensor)
-            del tensor
+
+        def finalize_layout(tensor: Tensor, local_head_count: int) -> Tensor:
             # [ws, bs, hc_l, sl_l, hs] -> [bs, hc_l, sl, hs]
-            return output.permute(1, 2, 0, 3, 4).reshape(
+            return tensor.permute(1, 2, 0, 3, 4).reshape(
                 self.batch_size,
                 local_head_count,
                 self.global_seq_length,
                 self.attn_head_size,
             ).contiguous()
 
-        return (
-            exchange_tensor(query, self.local_q_head_count),
-            exchange_tensor(key, self.local_kv_head_count, replicate_kv=True),
-            exchange_tensor(value, self.local_kv_head_count, replicate_kv=True),
-        )
+        def exchange_qkv() -> Tuple[Tensor, Tensor, Tensor]:
+            # Scope preparation here so replicated KV buffers and send views are released before
+            # finalizing the received output layouts.
+            q = prepare_for_all_to_all(query, self.local_q_head_count)
+            k = prepare_for_all_to_all(key, self.local_kv_head_count, replicate_kv=True)
+            v = prepare_for_all_to_all(value, self.local_kv_head_count, replicate_kv=True)
+            return _dim_zero_all_to_all_coalesced(self.process_group, (q, k, v))
+
+        q_out, k_out, v_out = exchange_qkv()
+        q_final = finalize_layout(q_out, self.local_q_head_count)
+        del q_out
+        k_final = finalize_layout(k_out, self.local_kv_head_count)
+        del k_out
+        v_final = finalize_layout(v_out, self.local_kv_head_count)
+        del v_out
+        return q_final, k_final, v_final
 
     def _partition_global_sequence(self, input) -> Tensor:
         """

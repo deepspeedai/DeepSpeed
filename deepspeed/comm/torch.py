@@ -553,6 +553,37 @@ class TorchBackend(Backend):
 
     @disable_compiler_collective
     @stage_on_cpu
+    def all_to_all_single_coalesced(self, output_tensors, input_tensors, group=None, async_op=False):
+        assert len(output_tensors) == len(input_tensors), (
+            f"output_tensors ({len(output_tensors)}) and input_tensors ({len(input_tensors)}) must have equal length")
+        if not input_tensors:
+            return None
+        first_device = input_tensors[0].device
+        # Only coalesce on non-CPU TorchBackend groups (e.g. NCCL/RCCL/XCCL/HCCL); Gloo has no group
+        # kernel fusion and subclasses such as CCLBackend override all_to_all_single directly.
+        if (type(self) is TorchBackend and has_coalescing_manager() and first_device.type != "cpu"
+                and all(t.device == first_device for t in input_tensors)):
+            reqs = []
+            with get_coalescing_manager(group, first_device, reqs, async_op) as cm:
+                for output, inp in zip(output_tensors, input_tensors):
+                    handle = torch.distributed.all_to_all_single(output=output, input=inp, group=group, async_op=True)
+                    if handle is not None:
+                        reqs.append(handle)
+            if cm is not None and hasattr(cm, "wait"):
+                return cm if async_op else cm.wait()
+            if async_op:
+                return reqs[-1] if reqs else None
+            for req in reqs:
+                req.wait()
+            return None
+        handles = [
+            self.all_to_all_single(output=output, input=inp, group=group, async_op=async_op)
+            for output, inp in zip(output_tensors, input_tensors)
+        ]
+        return handles[-1] if async_op else None
+
+    @disable_compiler_collective
+    @stage_on_cpu
     def all_to_all(self, output_tensor_list, input_tensor_list, group=None, async_op=False):
         return torch.distributed.all_to_all(output_tensor_list, input_tensor_list, group=group, async_op=async_op)
 
