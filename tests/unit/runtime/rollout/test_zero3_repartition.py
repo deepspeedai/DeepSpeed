@@ -275,6 +275,18 @@ class TestZero3Repartition(DistributedTest):
             except Exception as err:
                 problems.append(f"{what} raised {type(err).__name__}: {err}")
 
+        snapshots = []
+
+        def check_layout(ranks):
+            # Only active ranks query the engine. A later move must leave earlier snapshots intact.
+            layout = engine.get_parallel_layout()
+            snapshots.append((layout, tuple(ranks)))
+            for saved, expected in snapshots:
+                check(saved.dp.ranks == expected, f"DP ranks {saved.dp.ranks}, expected {expected}")
+                check(saved.dp.rank == expected.index(rank), f"DP rank {saved.dp.rank} in {expected}")
+                check(saved.dp.world_size == len(expected), f"DP size {saved.dp.world_size} for {expected}")
+                check(saved.tp.ranks == (rank, ) and saved.tp.rank == 0, f"TP layout {saved.tp}")
+
         def train(pairs):
             # One batch per step for every engine; every micro-batch is the whole batch on every rank of a layout,
             # ``gas`` micro-batches per step. C trains on all four ranks every step.
@@ -290,6 +302,8 @@ class TestZero3Repartition(DistributedTest):
             steps += 1
             for e, ranks in pairs + [(plain, [0, 1, 2, 3])]:
                 if rank in ranks:
+                    if e is engine:
+                        guarded(f"layout before step {steps}", check_layout, ranks)
                     gas = 4 // len(ranks)
                     check(e.gradient_accumulation_steps() == gas, f"accumulation {e.gradient_accumulation_steps()}")
                     guarded(f"step {steps}", micro_steps, e, gas)
