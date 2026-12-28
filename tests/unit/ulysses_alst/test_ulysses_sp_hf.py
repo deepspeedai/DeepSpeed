@@ -644,3 +644,142 @@ class TestUlyssesSPHFGroupedQuery(DistributedTest):
         torch_assert_close(q_local.grad, q_full.grad[:, :, sl, :], rtol=1e-5, atol=1e-5)
         torch_assert_close(k_local.grad, k_full.grad[:, :, sl, :], rtol=1e-5, atol=1e-5)
         torch_assert_close(v_local.grad, v_full.grad[:, :, sl, :], rtol=1e-5, atol=1e-5)
+
+    def test_collective_count_mixed_dtype_and_variable_seq_length(self, monkeypatch):
+        """Pin eager collective counts (fused=4 vs mixed-dtype fallback=8) and variable seqlen updates."""
+        import torch.nn.functional as F
+        from types import SimpleNamespace
+
+        group = dist.new_group(ranks=list(range(self.world_size)))
+        rank = dist.get_rank(group)
+        device = get_accelerator().current_device_name()
+        batch_size, q_heads, kv_heads, head_dim = 2, 4, 2, 16
+
+        def sdpa_core(module, query, key, value, attention_mask, **_kwargs):
+            out = F.scaled_dot_product_attention(
+                query.float(),
+                key.float(),
+                value.float(),
+                is_causal=True,
+                enable_gqa=(query.shape[1] != key.shape[1]),
+            )
+            return out.transpose(1, 2).contiguous(), None
+
+        uattn = UlyssesSPAttentionHF(
+            attn=sdpa_core,
+            batch_size=batch_size,
+            attn_head_count=q_heads,
+            attn_head_size=head_dim,
+            kv_head_count=kv_heads,
+            num_hidden_layers=1,
+            process_group=group,
+            seq_length_is_variable=True,
+        )
+        dummy_module = SimpleNamespace(training=True, num_key_value_groups=q_heads // kv_heads)
+
+        orig_all_to_all_single = dist.all_to_all_single
+        call_count = 0
+
+        def counting_all_to_all_single(*args, **kwargs):
+            nonlocal call_count
+            call_count += 1
+            return orig_all_to_all_single(*args, **kwargs)
+
+        monkeypatch.setattr(dist, "all_to_all_single", counting_all_to_all_single)
+
+        # 1. Same-dtype across two different sequence lengths on one variable-seqlen instance: 4 collectives each.
+        for seq_len in (16, 24):
+            local_seq = seq_len // self.world_size
+            sl = slice(rank * local_seq, (rank + 1) * local_seq)
+            torch.manual_seed(100 + seq_len)
+            q_full = torch.randn(batch_size,
+                                 q_heads,
+                                 seq_len,
+                                 head_dim,
+                                 device=device,
+                                 dtype=torch.float32,
+                                 requires_grad=True)
+            k_full = torch.randn(batch_size,
+                                 kv_heads,
+                                 seq_len,
+                                 head_dim,
+                                 device=device,
+                                 dtype=torch.float32,
+                                 requires_grad=True)
+            v_full = torch.randn(batch_size,
+                                 kv_heads,
+                                 seq_len,
+                                 head_dim,
+                                 device=device,
+                                 dtype=torch.float32,
+                                 requires_grad=True)
+            grad_full = torch.randn(batch_size, seq_len, q_heads * head_dim, device=device, dtype=torch.float32)
+
+            ref_out = sdpa_core(None, q_full, k_full, v_full, None)[0].reshape(batch_size, seq_len, q_heads * head_dim)
+            ref_out.backward(grad_full)
+
+            pos_ids = torch.arange(rank * local_seq, (rank + 1) * local_seq,
+                                   device=device).unsqueeze(0).repeat(batch_size, 1)
+            q_local = q_full.detach()[:, :, sl, :].contiguous().requires_grad_(True)
+            k_local = k_full.detach()[:, :, sl, :].contiguous().requires_grad_(True)
+            v_local = v_full.detach()[:, :, sl, :].contiguous().requires_grad_(True)
+
+            call_count = 0
+            sp_out = uattn(dummy_module, q_local, k_local, v_local, None, position_ids=pos_ids)[0]
+            sp_out.backward(grad_full[:, sl, :].contiguous())
+
+            assert call_count == 4, f"Expected 4 All-to-All collectives (fused QKV + output fwd/bwd), got {call_count}"
+            torch_assert_close(sp_out, ref_out.detach()[:, sl, :], rtol=1e-5, atol=1e-5)
+            torch_assert_close(q_local.grad, q_full.grad[:, :, sl, :], rtol=1e-5, atol=1e-5)
+            torch_assert_close(k_local.grad, k_full.grad[:, :, sl, :], rtol=1e-5, atol=1e-5)
+            torch_assert_close(v_local.grad, v_full.grad[:, :, sl, :], rtol=1e-5, atol=1e-5)
+
+        # 2. Mixed-dtype fallback (Q in low precision, K/V in fp32): 8 collectives and exact parity.
+        seq_len = 16
+        local_seq = seq_len // self.world_size
+        sl = slice(rank * local_seq, (rank + 1) * local_seq)
+        low_dtype = preferred_dtype()
+        if low_dtype == torch.float32:
+            low_dtype = torch.bfloat16
+        torch.manual_seed(200)
+        q_full = torch.randn(batch_size,
+                             q_heads,
+                             seq_len,
+                             head_dim,
+                             device=device,
+                             dtype=low_dtype,
+                             requires_grad=True)
+        k_full = torch.randn(batch_size,
+                             kv_heads,
+                             seq_len,
+                             head_dim,
+                             device=device,
+                             dtype=torch.float32,
+                             requires_grad=True)
+        v_full = torch.randn(batch_size,
+                             kv_heads,
+                             seq_len,
+                             head_dim,
+                             device=device,
+                             dtype=torch.float32,
+                             requires_grad=True)
+        grad_full = torch.randn(batch_size, seq_len, q_heads * head_dim, device=device, dtype=torch.float32)
+
+        ref_out = sdpa_core(None, q_full, k_full, v_full, None)[0].reshape(batch_size, seq_len, q_heads * head_dim)
+        ref_out.backward(grad_full)
+
+        pos_ids = torch.arange(rank * local_seq, (rank + 1) * local_seq,
+                               device=device).unsqueeze(0).repeat(batch_size, 1)
+        q_local = q_full.detach()[:, :, sl, :].contiguous().requires_grad_(True)
+        k_local = k_full.detach()[:, :, sl, :].contiguous().requires_grad_(True)
+        v_local = v_full.detach()[:, :, sl, :].contiguous().requires_grad_(True)
+
+        call_count = 0
+        sp_out = uattn(dummy_module, q_local, k_local, v_local, None, position_ids=pos_ids)[0]
+        sp_out.backward(grad_full[:, sl, :].contiguous())
+
+        assert call_count == 8, f"Expected 8 All-to-All collectives on mixed-dtype fallback, got {call_count}"
+        torch_assert_close(sp_out, ref_out.detach()[:, sl, :], rtol=1e-5, atol=1e-5)
+        torch_assert_close(q_local.grad, q_full.grad[:, :, sl, :], rtol=1e-2, atol=1e-2)
+        torch_assert_close(k_local.grad, k_full.grad[:, :, sl, :], rtol=1e-5, atol=1e-5)
+        torch_assert_close(v_local.grad, v_full.grad[:, :, sl, :], rtol=1e-5, atol=1e-5)

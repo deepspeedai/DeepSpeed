@@ -48,7 +48,7 @@ import torch.distributed.nn
 
 class UlyssesSPAttentionHF(torch.nn.Module):
     """Re-Implementation of deepspeed.sequence.layer.DistributedAttention. This implementation enforces the input shape
-    to be standard [sl, bs, hc, hs] form. Any deviation from this shape will raise an error.
+    to be standard HF [bs, hc, sl_l, hs] form. Any deviation from this shape will raise an error.
 
     The primary reason for the re-implementation is to make this less error prone, and remove what seemed like bugs in scenarios where batch size > 1 and when using different versions of
     flash attention each of which takes different input shape. Those should be handled by
@@ -153,7 +153,7 @@ class UlyssesSPAttentionHF(torch.nn.Module):
 
         if self.seq_length_is_variable:
             # the self.required_*_shape depending on the following will get updated in `forward`
-            # use 1 as a placeholder for dim=0 to keep torch.Size happy
+            # use 1 as a placeholder for the sequence dimension to keep torch.Size happy
             local_seq_length = 1
             global_seq_length = 1
 
@@ -195,29 +195,35 @@ class UlyssesSPAttentionHF(torch.nn.Module):
                 self.attn_head_size,
             ).contiguous()
 
-        q = prepare_for_all_to_all(query, self.local_q_head_count)
-        k = prepare_for_all_to_all(key, self.local_kv_head_count, replicate_kv=True)
-        v = prepare_for_all_to_all(value, self.local_kv_head_count, replicate_kv=True)
-
-        if q.dtype == k.dtype == v.dtype:
-            # Pack Q, K, and V along the local-head axis so forward and backward each issue one collective.
-            packed = torch.cat((q, k, v), dim=2)
-            output = _dim_zero_all_to_all(self.process_group, packed)
-            q_out, k_out, v_out = output.split(
-                (self.local_q_head_count, self.local_kv_head_count, self.local_kv_head_count),
-                dim=2,
-            )
+        def exchange_qkv() -> Tuple[Tensor, Tensor, Tensor]:
+            # Scope preparation and packing here so replicated KV buffers and the packed
+            # send buffer are released before finalizing the received output layouts.
+            q = prepare_for_all_to_all(query, self.local_q_head_count)
+            k = prepare_for_all_to_all(key, self.local_kv_head_count, replicate_kv=True)
+            v = prepare_for_all_to_all(value, self.local_kv_head_count, replicate_kv=True)
+            if q.dtype == k.dtype == v.dtype:
+                # Pack Q, K, and V along the local-head axis so forward and backward each issue one collective.
+                packed = torch.cat((q, k, v), dim=2)
+                del q, k, v
+                output = _dim_zero_all_to_all(self.process_group, packed)
+                return output.split(
+                    (self.local_q_head_count, self.local_kv_head_count, self.local_kv_head_count),
+                    dim=2,
+                )
             return (
-                finalize_layout(q_out, self.local_q_head_count),
-                finalize_layout(k_out, self.local_kv_head_count),
-                finalize_layout(v_out, self.local_kv_head_count),
+                _dim_zero_all_to_all(self.process_group, q),
+                _dim_zero_all_to_all(self.process_group, k),
+                _dim_zero_all_to_all(self.process_group, v),
             )
 
-        return (
-            finalize_layout(_dim_zero_all_to_all(self.process_group, q), self.local_q_head_count),
-            finalize_layout(_dim_zero_all_to_all(self.process_group, k), self.local_kv_head_count),
-            finalize_layout(_dim_zero_all_to_all(self.process_group, v), self.local_kv_head_count),
-        )
+        q_out, k_out, v_out = exchange_qkv()
+        q_final = finalize_layout(q_out, self.local_q_head_count)
+        del q_out
+        k_final = finalize_layout(k_out, self.local_kv_head_count)
+        del k_out
+        v_final = finalize_layout(v_out, self.local_kv_head_count)
+        del v_out
+        return q_final, k_final, v_final
 
     def _partition_global_sequence(self, input) -> Tensor:
         """
@@ -264,10 +270,8 @@ class UlyssesSPAttentionHF(torch.nn.Module):
         Returns:
             * output (Tensor): context output
         """
-        # HF incoming shapes are:
+        # HF incoming and core-attention shapes are:
         # [batch_size, num_heads, seqlen, head_size]
-        # UlyssesSPAttentionHF expects:
-        # [seqlen, batch_size, num_heads, head_size]
 
         # Skip SP operations during eval if disable_in_eval is True
         # This avoids issues with frameworks like HF Trainer that may run eval with different data distribution
