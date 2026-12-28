@@ -6,6 +6,7 @@
 
 import gc
 import json
+import pickle
 import weakref
 
 import pytest
@@ -20,7 +21,7 @@ from deepspeed.checkpoint.affine_transfer_executor import (AffineTransferExecuti
                                                            StagingBudget)
 from deepspeed.checkpoint.zero_affine import zero_param_storage_shard
 from deepspeed.runtime.config import AffineTransferConfig
-from deepspeed.runtime.rollout.affine_weight_sync import WeightArena
+from deepspeed.runtime.rollout.affine_weight_sync import WeightArena, zero_param_shaped_storage_map
 from deepspeed.runtime.rollout.weight_sync import weight_sync
 from deepspeed.runtime.rollout.zero3_repartition import TrainerMPU, Zero3Repartition
 from deepspeed.runtime.zero.offload_config import OffloadStateTypeEnum
@@ -187,6 +188,48 @@ class TestWeightSync(DistributedTest):
             assert not torch.equal(second_values, first_values)
         if engine is not None:
             engine.destroy()
+
+    def test_a_group_without_every_rank_of_the_world_syncs(self):
+        # Ranks 1-3 are ranks 0-2 of the group, so no rank has the same number in both.
+        dtype = _dtype()
+        engine = _engine(2, [2, 3], dtype)
+        group = dist.new_group([1, 2, 3])
+        layouts = _layouts(1)
+        arena = _arena(layouts, _tp_rank([[1]], dist.get_rank()), dtype)
+        if dist.get_rank() != 0:
+            sync = weight_sync(engine, layouts, [[1]], group=group)
+            sync(dict(arena.items()) if arena is not None else {})
+        full = _full_params(engine)
+        if arena is not None:
+            _check(arena, layouts, 0, full)
+        if engine is not None:
+            engine.destroy()
+
+    def test_planning_sends_each_rank_one_copy_of_the_storage_maps(self):
+        # A map names every rank that holds a piece, so a copy from every engine rank would grow with the square of
+        # their number.
+        engine = _engine(2, [0, 1, 2, 3], _dtype())
+        maps = {name: zero_param_shaped_storage_map(param) for name, param in engine.module.named_parameters()}
+        one_copy = len(pickle.dumps(maps))
+        received = []
+        all_gather_object, broadcast = dist.all_gather_object, dist.broadcast
+
+        def counted_gather(object_list, obj, group=None):
+            all_gather_object(object_list, obj, group=group)
+            received.append(sum(len(pickle.dumps(entry)) for entry in object_list))
+
+        def counted_broadcast(tensor, src, group=None):
+            broadcast(tensor, src, group=group)
+            received.append(tensor.numel() * tensor.element_size())
+
+        dist.all_gather_object, dist.broadcast = counted_gather, counted_broadcast
+        try:
+            weight_sync(engine, _layouts(2), [[0, 1], [2, 3]])
+        finally:
+            dist.all_gather_object, dist.broadcast = all_gather_object, broadcast
+
+        assert one_copy <= sum(received) < 2 * one_copy, (received, one_copy)
+        engine.destroy()
 
     def test_a_sync_after_the_shards_moved_copies_from_their_new_storage(self):
         # After offload_states(), ZeRO-3's reload_states() re-points every partition at a new buffer

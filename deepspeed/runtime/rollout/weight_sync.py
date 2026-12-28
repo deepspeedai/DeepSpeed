@@ -11,6 +11,7 @@ passes only the inference layout and, at each sync, the inference shards.
 """
 
 import json
+import pickle
 import socket
 from typing import Dict, Mapping, Optional, Sequence
 
@@ -67,7 +68,7 @@ def weight_sync(engine,
         raise ValueError("ranks='group' keys the maps by the ranks of group, so it needs a group.")
     if not Zero3Repartition.holds_state(engine):
         engine = None  # Zero3Repartition freed the weights of a rank that left the engine.
-    described = None
+    described = source_maps = None
     if engine is not None:
         params = dict(engine.module.named_parameters())
         config = engine._config.affine_transfer_config
@@ -81,21 +82,20 @@ def weight_sync(engine,
                 unusable = f'calibration_file {config.calibration_file!r} cannot be used: {error}'
         settings = (config.staging_bytes_per_peer, config.verify, capacity, unusable)
         dtypes = sorted({param.dtype for param in params.values()}, key=str)
+        unsupported = None
         try:
-            maps = {name: zero_param_shaped_storage_map(param) for name, param in params.items()}
-            described = (maps, dtypes, None, dist.get_rank(), settings)
-        except NotImplementedError as unsupported:
+            source_maps = {name: zero_param_shaped_storage_map(param) for name, param in params.items()}
+        except NotImplementedError as error:
             # Raising on the engine's ranks alone would leave the other ranks waiting in the exchange below.
-            described = (None, dtypes, str(unsupported), dist.get_rank(), settings)
-    # The ranks without an engine plan too, so they need its storage maps. Maps are keyed by global rank, so every
-    # rank with the engine describes the same storage. Each description also carries its rank's global rank, for
-    # ranks='group'.
+            unsupported = str(error)
+        described = (dtypes, unsupported, dist.get_rank(), settings)
+    # Each description also carries its rank's global rank, for ranks='group'.
     gathered = [None] * dist.get_world_size(group=group)
     dist.all_gather_object(gathered, described, group=group)
-    descriptions = [entry for entry in gathered if entry is not None]
-    if not descriptions:
+    engine_ranks = [group_rank for group_rank, entry in enumerate(gathered) if entry is not None]
+    if not engine_ranks:
         raise ValueError('No rank of the group passed an engine.')
-    source_maps, dtypes, unsupported, _, settings = descriptions[0]
+    dtypes, unsupported, _, settings = gathered[engine_ranks[0]]
     staging_bytes_per_peer, verify, capacity, unusable = settings
     if unsupported is not None:
         raise NotImplementedError(unsupported)
@@ -103,12 +103,16 @@ def weight_sync(engine,
         raise ValueError(unusable)
     if len(dtypes) != 1:
         raise ValueError(f'All parameters must share one dtype to move as one batch, not {dtypes}.')
+    # The ranks without an engine plan too, so they need its storage maps. Maps are keyed by global rank, so every
+    # rank with the engine describes the same storage, and one of them sends it. A map names every rank that holds a
+    # piece, so gathering a copy from each of them would grow with the square of their number.
+    source_maps = _broadcast_object(source_maps, engine_ranks[0], group)
     if ranks == 'group':
         # The gather is in group order, so an engine rank's place in it is its rank in the group.
         to_group = {}
         for group_rank, entry in enumerate(gathered):
             if entry is not None:
-                engine_rank = entry[3]
+                _, _, engine_rank, _ = entry
                 to_group[engine_rank] = group_rank
         holders = {rank for affine_map in source_maps.values() for rank in affine_map.shard_shapes}
         missing = sorted(holders - set(to_group))
@@ -132,6 +136,24 @@ def weight_sync(engine,
                             replica_policy=replica_policy,
                             ranks=ranks)
     return WeightSync(engine, sync, verify=verify)
+
+
+def _broadcast_object(obj, src: int, group):
+    """``obj`` of rank ``src`` of ``group``, on every rank of it."""
+    # Not broadcast_object_list: before torch 2.8 it looks for the sender by its rank in the default world, which is
+    # not its rank in a group that spans two worlds.
+    rank = dist.get_rank() if group is None else group.rank()
+    sender = src if group is None else dist.get_global_rank(group, src)
+    device = torch.device(get_accelerator().current_device_name())
+    payload = torch.empty(0, dtype=torch.uint8, device=device)
+    if rank == src:
+        payload = torch.frombuffer(bytearray(pickle.dumps(obj)), dtype=torch.uint8).to(device)
+    size = torch.tensor([payload.numel()], dtype=torch.int64, device=device)
+    dist.broadcast(size, sender, group=group)
+    if rank != src:
+        payload = torch.empty(int(size.item()), dtype=torch.uint8, device=device)
+    dist.broadcast(payload, sender, group=group)
+    return obj if rank == src else pickle.loads(payload.cpu().numpy().tobytes())
 
 
 def _link_capacity(calibration_file: str) -> Dict[str, float]:
