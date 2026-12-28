@@ -5,6 +5,7 @@
 """Keeping a tensor-parallel copy of a ZeRO model current with ``weight_sync``."""
 
 import gc
+import json
 import weakref
 
 import pytest
@@ -14,8 +15,11 @@ import deepspeed
 import deepspeed.comm as dist
 from deepspeed.accelerator import get_accelerator
 from deepspeed.checkpoint.affine import contiguous_split_map, replicated_map
-from deepspeed.checkpoint.affine_transfer_executor import AffineTransferExecutionError
+from deepspeed.checkpoint.affine_transfer_calibration import CALIBRATION_SCHEMA, calibrate_links, node_path_of
+from deepspeed.checkpoint.affine_transfer_executor import (AffineTransferExecutionError, PreparedTransfer,
+                                                           StagingBudget)
 from deepspeed.checkpoint.zero_affine import zero_param_storage_shard
+from deepspeed.runtime.config import AffineTransferConfig
 from deepspeed.runtime.rollout.affine_weight_sync import WeightArena
 from deepspeed.runtime.rollout.weight_sync import weight_sync
 from deepspeed.runtime.rollout.zero3_repartition import TrainerMPU, Zero3Repartition
@@ -60,7 +64,7 @@ def _dtype():
     return torch.bfloat16 if get_accelerator().is_bf16_supported() else torch.float32
 
 
-def _engine(zero_stage, trainer_ranks, dtype, mpu=None):
+def _engine(zero_stage, trainer_ranks, dtype, mpu=None, affine_transfer=None):
     """A ZeRO engine of a two-layer ``SimpleModel`` on ``trainer_ranks``, and ``None`` on the other ranks."""
     if mpu is None and len(trainer_ranks) < dist.get_world_size():
         mpu = _DataParallelMPU(trainer_ranks)
@@ -81,6 +85,8 @@ def _engine(zero_stage, trainer_ranks, dtype, mpu=None):
     }
     if dtype == torch.bfloat16:
         config['bf16'] = {'enabled': True}
+    if affine_transfer is not None:
+        config['affine_transfer'] = affine_transfer
     if zero_stage == 3:
         data_parallel_group = mpu.get_data_parallel_group() if mpu is not None else None
         with deepspeed.zero.Init(data_parallel_group=data_parallel_group, config_dict_or_path=config):
@@ -306,3 +312,134 @@ class TestWeightSync(DistributedTest):
         sync(dict(arena.items()))
         _check(arena, layouts, tp_rank, _full_params(engine))
         engine.destroy()
+
+
+def test_the_default_config_changes_nothing():
+    config = AffineTransferConfig()
+    assert not config.enabled and not config.verify and config.calibration_file is None
+    assert config.staging_bytes_per_peer == StagingBudget().bytes_per_peer
+
+
+@pytest.mark.parametrize('setting', [{
+    'staging_bytes_per_peer': 0
+}, {
+    'staging_bytes': 1024
+}],
+                         ids=['no staging', 'unknown key'])
+def test_a_config_that_cannot_work_is_refused(setting):
+    with pytest.raises(ValueError):
+        AffineTransferConfig(enabled=True, **setting)
+
+
+class TestWeightSyncConfig(DistributedTest):
+    world_size = 4
+
+    def _sync(self, affine_transfer):
+        """One sync from a trainer on ranks 0-1 into a replica on ranks 2-3, which hold no engine and no config."""
+        dtype = _dtype()
+        replicas = [[2, 3]]
+        engine = _engine(2, [0, 1], dtype, affine_transfer=affine_transfer)
+        layouts = _layouts(2)
+        sync = weight_sync(engine, layouts, replicas)
+        tp_rank = _tp_rank(replicas, dist.get_rank())
+        arena = _arena(layouts, tp_rank, dtype)
+        try:
+            stats = sync(dict(arena.items()) if arena is not None else {})
+            full = _full_params(engine)
+            if arena is not None:
+                _check(arena, layouts, tp_rank, full)
+            return stats
+        finally:
+            if engine is not None:
+                engine.destroy()
+
+    @pytest.mark.parametrize('enabled', [True, False])
+    def test_the_staging_cap_reaches_every_rank_when_enabled(self, enabled):
+        # The executor refuses ranks that disagree on the cap, and a smaller cap takes more rounds.
+        default = self._sync(None)
+        capped = self._sync({'enabled': enabled, 'staging_bytes_per_peer': 64})
+        assert (capped.rounds > default.rounds) == enabled
+
+    @pytest.mark.parametrize('verify', [True, False])
+    def test_verify_raises_on_every_rank_when_one_element_differs(self, verify, monkeypatch):
+        # A copy that writes one element wrong on rank 3 alone.
+        run = PreparedTransfer.run
+
+        def run_and_corrupt(prepared, *args, **kwargs):
+            stats = run(prepared, *args, **kwargs)
+            if dist.get_rank() == 3:
+                shard = self.targets['linears.1.weight']
+                shard[0, 0] = shard[0, 0] + 1
+            return stats
+
+        dtype = _dtype()
+        replicas = [[2, 3]]
+        engine = _engine(2, [0, 1], dtype, affine_transfer={'enabled': True, 'verify': verify})
+        layouts = _layouts(2)
+        sync = weight_sync(engine, layouts, replicas)
+        arena = _arena(layouts, _tp_rank(replicas, dist.get_rank()), dtype)
+        self.targets = dict(arena.items()) if arena is not None else {}
+        sync(self.targets)  # intact, so it passes the check
+
+        monkeypatch.setattr(PreparedTransfer, 'run', run_and_corrupt)
+        if verify:
+            with pytest.raises(AffineTransferExecutionError, match=r"linears\.1\.weight"):
+                sync(self.targets)
+        else:
+            sync(self.targets)
+        if engine is not None:
+            engine.destroy()
+
+    @pytest.mark.parametrize('hosts', ['abab', 'abba'])
+    def test_a_calibration_file_keeps_the_copies_off_the_slower_network(self, hosts, tmpdir, monkeypatch):
+        # A result calibrate_links wrote on ranks 0-1 and 2-3, with its times replaced by a 10 GB/s node and a 1 GB/s
+        # network.
+        calibration = calibrate_links(sizes=[1 << 12, 1 << 16], repeats=1, warmup=0, path_of=node_path_of(2))
+        for sample in calibration['peer']:
+            rate = 1e10 if sample['path'] == 'intra_node' else 1e9
+            sample['seconds'] = [sample['bytes'] / rate]
+        path = tmpdir.join(f'links_{dist.get_rank()}.json')
+        path.write(json.dumps(calibration))
+
+        dtype = _dtype()
+        # Under ZeRO-2, ranks 0 and 1 each hold every parameter, and each shares a host with one rollout rank.
+        replicas = [[2, 3]]
+        engine = _engine(2, [0, 1], dtype, affine_transfer={'enabled': True, 'calibration_file': str(path)})
+        layouts = _layouts(2)
+        with monkeypatch.context() as patch:
+            patch.setattr('socket.gethostname', lambda: hosts[dist.get_rank()])
+            sync = weight_sync(engine, layouts, replicas)
+        tp_rank = _tp_rank(replicas, dist.get_rank())
+        arena = _arena(layouts, tp_rank, dtype)
+        stats = sync(dict(arena.items()) if arena is not None else {})
+        full = _full_params(engine)
+        if arena is not None:
+            _check(arena, layouts, tp_rank, full)
+        moved = [None] * dist.get_world_size()
+        dist.all_gather_object(moved, (stats.sent_bytes, stats.received_bytes))
+        for host in 'ab':
+            here = [moved[rank] for rank in range(len(hosts)) if hosts[rank] == host]
+            assert sum(sent for sent, _ in here) == sum(received for _, received in here) > 0
+        if engine is not None:
+            engine.destroy()
+
+    @pytest.mark.parametrize(
+        'calibration',
+        [None, {}, {
+            'schema': CALIBRATION_SCHEMA,
+            'local': [],
+            'peer': [],
+            'relay': [],
+            'fan_out': [],
+            'fan_in': []
+        }],
+        ids=['missing', 'not a calibration', 'no node paths'])
+    def test_a_calibration_file_that_cannot_be_used_is_refused_on_every_rank(self, calibration, tmpdir):
+        path = tmpdir.join(f'links_{dist.get_rank()}.json')
+        if calibration is not None:
+            path.write(json.dumps(calibration))
+        engine = _engine(2, [0, 1], _dtype(), affine_transfer={'enabled': True, 'calibration_file': str(path)})
+        with pytest.raises(ValueError, match='calibration_file'):
+            weight_sync(engine, _layouts(2), [[2, 3]])
+        if engine is not None:
+            engine.destroy()

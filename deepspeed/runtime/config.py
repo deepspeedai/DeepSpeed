@@ -4,7 +4,7 @@
 # DeepSpeed Team
 
 import os
-from typing import Union
+from typing import Optional, Union
 from enum import Enum
 
 import torch
@@ -379,6 +379,27 @@ def get_hybrid_engine_config(param_dict):
     return hybrid_engine_config
 
 
+class AffineTransferConfig(DeepSpeedConfigModel):
+    """Settings of the live transfers planned on affine maps, such as ``weight_sync``."""
+
+    enabled: bool = False
+    """ Use the settings below. A transfer the caller starts itself runs without them too, with the defaults. """
+
+    staging_bytes_per_peer: int = Field(8 << 20, gt=0)
+    """ Bytes a process may stage per peer, in each direction, at one time. """
+
+    verify: bool = False
+    """ After each transfer, compare a digest of what every process received with one of what was sent. """
+
+    calibration_file: Optional[str] = None
+    """ A ``calibrate_links`` result saved as JSON, measured with ``path_of=node_path_of(...)``. Data that several
+    processes hold is then read over the links that finish soonest. """
+
+
+def get_affine_transfer_config(param_dict):
+    return AffineTransferConfig(**param_dict.get("affine_transfer", {}))
+
+
 def get_expert_data_topo_config(param_dict):
     return get_scalar_param(param_dict, USE_DATA_BEFORE_EXPERT_PARALLEL, USE_DATA_BEFORE_EXPERT_PARALLEL_DEFAULT)
 
@@ -547,6 +568,7 @@ class DeepSpeedConfig(object):
 
         self.use_data_before_expert_parallel_ = get_expert_data_topo_config(param_dict)
         self.hybrid_engine = get_hybrid_engine_config(param_dict)
+        self.affine_transfer_config = get_affine_transfer_config(param_dict)
 
         self.pipeline = get_pipeline_config(param_dict)
         self.quantization_config = get_quantization_config(param_dict)

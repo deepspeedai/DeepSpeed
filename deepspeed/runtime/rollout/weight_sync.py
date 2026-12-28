@@ -10,15 +10,23 @@ every sync and decides when a batch is prepared. :func:`weight_sync` takes all o
 passes only the inference layout and, at each sync, the inference shards.
 """
 
-from typing import Mapping, Optional, Sequence
+import json
+import socket
+from typing import Dict, Mapping, Optional, Sequence
 
 import torch
 
 import deepspeed.comm as dist
+from deepspeed.accelerator import get_accelerator
 from deepspeed.checkpoint.affine import AffinePiece, ParamAffineMap
+from deepspeed.checkpoint.affine_digest import region_digest
+from deepspeed.checkpoint.affine_replica_policy import least_time
+from deepspeed.checkpoint.affine_transfer_calibration import INTER_NODE, INTRA_NODE, fit_links
+from deepspeed.checkpoint.affine_transfer_cost import TransferCostModel, node_route
 from deepspeed.checkpoint.affine_transfer_executor import (AffineTransferExecutionError, PreparedTransfer,
-                                                           TransferRequest, TransferStats)
+                                                           StagingBudget, TransferRequest, TransferStats)
 from deepspeed.checkpoint.zero_affine import zero_param_storage_shard
+from deepspeed.runtime.config import AffineTransferConfig
 from deepspeed.runtime.rollout.affine_weight_sync import (AffineWeightSync, replicated_layout_map,
                                                           zero_param_shaped_storage_map)
 from deepspeed.runtime.rollout.zero3_repartition import Zero3Repartition
@@ -34,6 +42,9 @@ def weight_sync(engine,
     """Plan the copies of a ZeRO engine's parameters into every replica of an inference copy; move nothing yet.
 
     Collective over ``group``: every rank of it calls this with the same ``target_layouts`` and ``replicas``.
+
+    The engine's ``affine_transfer`` config, when enabled, sets the staging budget, whether each sync is verified and
+    the link calibration that decides which holder a replicated block is read from, on the ranks without an engine too.
 
     Args:
         engine: the DeepSpeed engine on the ranks that hold it, ``None`` on the other ranks of ``group``. ZeRO
@@ -59,13 +70,23 @@ def weight_sync(engine,
     described = None
     if engine is not None:
         params = dict(engine.module.named_parameters())
+        config = engine._config.affine_transfer_config
+        if not config.enabled:
+            config = AffineTransferConfig()
+        capacity, unusable = None, None
+        if config.calibration_file is not None:
+            try:
+                capacity = _link_capacity(config.calibration_file)
+            except (OSError, ValueError) as error:
+                unusable = f'calibration_file {config.calibration_file!r} cannot be used: {error}'
+        settings = (config.staging_bytes_per_peer, config.verify, capacity, unusable)
         dtypes = sorted({param.dtype for param in params.values()}, key=str)
         try:
             maps = {name: zero_param_shaped_storage_map(param) for name, param in params.items()}
-            described = (maps, dtypes, None, dist.get_rank())
+            described = (maps, dtypes, None, dist.get_rank(), settings)
         except NotImplementedError as unsupported:
             # Raising on the engine's ranks alone would leave the other ranks waiting in the exchange below.
-            described = (None, dtypes, str(unsupported), dist.get_rank())
+            described = (None, dtypes, str(unsupported), dist.get_rank(), settings)
     # The ranks without an engine plan too, so they need its storage maps. Maps are keyed by global rank, so every
     # rank with the engine describes the same storage. Each description also carries its rank's global rank, for
     # ranks='group'.
@@ -74,9 +95,12 @@ def weight_sync(engine,
     descriptions = [entry for entry in gathered if entry is not None]
     if not descriptions:
         raise ValueError('No rank of the group passed an engine.')
-    source_maps, dtypes, unsupported, _ = descriptions[0]
+    source_maps, dtypes, unsupported, _, settings = descriptions[0]
+    staging_bytes_per_peer, verify, capacity, unusable = settings
     if unsupported is not None:
         raise NotImplementedError(unsupported)
+    if unusable is not None:
+        raise ValueError(unusable)
     if len(dtypes) != 1:
         raise ValueError(f'All parameters must share one dtype to move as one batch, not {dtypes}.')
     if ranks == 'group':
@@ -84,7 +108,7 @@ def weight_sync(engine,
         to_group = {}
         for group_rank, entry in enumerate(gathered):
             if entry is not None:
-                _, _, _, engine_rank = entry
+                engine_rank = entry[3]
                 to_group[engine_rank] = group_rank
         holders = {rank for affine_map in source_maps.values() for rank in affine_map.shard_shapes}
         missing = sorted(holders - set(to_group))
@@ -93,7 +117,35 @@ def weight_sync(engine,
                 f"The engine's ranks {missing} hold parameters but did not pass the engine in this group.")
         source_maps = {name: _relabeled(affine_map, to_group) for name, affine_map in source_maps.items()}
     target_maps = {name: replicated_layout_map(layout, replicas) for name, layout in target_layouts.items()}
-    return WeightSync(engine, AffineWeightSync(source_maps, target_maps, dtypes[0], group=group, ranks=ranks))
+    replica_policy = None
+    if capacity is not None:
+        hosts = [None] * len(gathered)
+        dist.all_gather_object(hosts, socket.gethostname(), group=group)
+        # A copy runs between processes, which the executor numbers by their place in the group, as this gather does.
+        nodes = {process: hosts.index(host) for process, host in enumerate(hosts)}
+        replica_policy = least_time(TransferCostModel(node_route(nodes), capacity))
+    sync = AffineWeightSync(source_maps,
+                            target_maps,
+                            dtypes[0],
+                            group=group,
+                            budget=StagingBudget(staging_bytes_per_peer),
+                            replica_policy=replica_policy,
+                            ranks=ranks)
+    return WeightSync(engine, sync, verify=verify)
+
+
+def _link_capacity(calibration_file: str) -> Dict[str, float]:
+    """Bytes per second of each kind of link ``node_route`` names, from a saved ``calibrate_links`` result."""
+    with open(calibration_file) as file:
+        links = fit_links(json.load(file))['peer']
+    capacity = {}
+    if INTRA_NODE in links:
+        capacity['device_send'] = capacity['device_receive'] = links[INTRA_NODE]['bytes_per_second']
+    if INTER_NODE in links:
+        capacity['network_send'] = capacity['network_receive'] = links[INTER_NODE]['bytes_per_second']
+    if not capacity:
+        raise ValueError(f'it has no {INTRA_NODE!r} or {INTER_NODE!r} link; calibrate with path_of=node_path_of(...)')
+    return capacity
 
 
 def _relabeled(affine_map: ParamAffineMap, ranks: Mapping[int, int]) -> ParamAffineMap:
@@ -116,11 +168,15 @@ class WeightSync:
 
     The first call prepares the batch (:func:`~deepspeed.checkpoint.affine_transfer_executor.prepare_transfers`), and
     later calls only move data. Every rank of the group calls it, and :meth:`release`, at the same points.
+
+    With ``verify``, each call ends by comparing a digest of every region a rank received with one of the region it was
+    read from, and raises on every rank if any differs.
     """
 
-    def __init__(self, engine, sync: AffineWeightSync):
+    def __init__(self, engine, sync: AffineWeightSync, verify: bool = False):
         self._engine = engine
         self._sync = sync
+        self._verify = verify
         self._prepared: Optional[PreparedTransfer] = None
 
     def __call__(self, target_buffers: Mapping[str, torch.Tensor]) -> TransferStats:
@@ -131,11 +187,18 @@ class WeightSync:
         the call prepare again.
         """
         try:
-            requests = self._sync.requests(self._sources(), target_buffers)
+            sources = self._sources()
+            requests = self._sync.requests(sources, target_buffers)
         except Exception as error:
             # Raising here would leave the other ranks waiting in the batch's preflight, so it raises on all of them.
             reason = f'{type(error).__name__}: {error}'
             requests = [TransferRequest('weight_sync', None, {}, {}, preflight_error=reason)]
+        stats = self._copy(requests)
+        if self._verify:
+            self._check(sources, target_buffers)
+        return stats
+
+    def _copy(self, requests) -> TransferStats:
         if self._prepared is not None:
             try:
                 return self._prepared.run(requests)
@@ -146,6 +209,27 @@ class WeightSync:
                 self._prepared = None
         self._prepared = self._sync.prepare(requests)
         return self._prepared.run()
+
+    def _check(self, sources: Mapping[str, torch.Tensor], target_buffers: Mapping[str, torch.Tensor]) -> None:
+        """Raise on every rank if any region arrived different from its source."""
+        rank = self._sync.rank
+        segments = [(name, segment) for name, plan in self._sync.plans.items() for segment in plan.segments]
+        device = get_accelerator().current_device_name()
+        # Each segment is read by one rank and written by one, so summing over the group gives every rank both digests.
+        digests = torch.zeros(2, len(segments), 2, dtype=torch.int64, device=device)
+        sent, received = digests
+        for index, (name, segment) in enumerate(segments):
+            if segment.source_rank == rank:
+                sent[index] = region_digest(sources[name], segment.source_offset, segment.shape,
+                                            segment.source_strides)
+            if segment.target_rank == rank:
+                received[index] = region_digest(target_buffers[name], segment.target_offset, segment.shape,
+                                                segment.target_strides)
+        dist.all_reduce(digests, group=self._sync.group)
+        differs = (sent != received).any(dim=1)
+        names = sorted({segments[index][0] for index in differs.nonzero().view(-1).tolist()})
+        if names:
+            raise AffineTransferExecutionError(f'the sync left {names} different from the trainer on some rank')
 
     def release(self) -> None:
         """Drop the prepared batch, which keeps every buffer it was prepared with allocated; the next call prepares.

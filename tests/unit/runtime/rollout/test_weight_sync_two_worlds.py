@@ -67,7 +67,9 @@ def _worker(rank, tmp, zero_stage):
 
     dtype = _dtype()
     # The trainer's world is its two ranks, so ZeRO-3 sets up its optimizer there alone.
-    engine = _engine(zero_stage, list(range(TRAINERS)), dtype) if trainer else None
+    # Its config is not known to the rollout's world, which must still take part in the check.
+    affine_transfer = {'enabled': True, 'verify': True}
+    engine = _engine(zero_stage, list(range(TRAINERS)), dtype, affine_transfer=affine_transfer) if trainer else None
     layouts = _layouts(ROLLOUTS)
     # One TP=2 replica on the rollout's ranks of the weight-update group.
     replicas = [list(range(ROLLOUTS))]

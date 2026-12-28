@@ -609,6 +609,29 @@ Make one sync for each set: while the engine is on other ranks than a sync was
 made for, every rank refuses that sync. Call its ``release()`` before the move
 too, so that the old partitions are freed.
 
+The engine's ``affine_transfer`` config, when enabled, sets how much each rank
+may stage per peer (``staging_bytes_per_peer``) and whether each sync is checked
+(``verify``). The ranks without an engine receive these settings with the storage
+maps. With ``verify``, every call ends by digesting each copied region where it was
+read and where it was written, and raises on every rank, naming the parameters, if
+any two differ. That reads every copied element once more on each side and adds an
+all-reduce, so it is off by default.
+
+``calibration_file`` names a link calibration to choose holders by. Measure it once
+per cluster, on at least two nodes so that it includes the network::
+
+    from deepspeed.checkpoint.affine_transfer_calibration import calibrate_links, node_path_of
+
+    calibration = calibrate_links(path_of=node_path_of(processes_per_node=8))
+    if dist.get_rank() == 0:
+        with open('links.json', 'w') as file:
+            json.dump(calibration, file)
+
+The engine's ranks read the file, and every rank plans with ``least_time`` on its
+one-way speeds within a node and between nodes, telling nodes apart by host name. It
+decides only which rank a block is read from when several hold it, as under ZeRO-1 and
+ZeRO-2. Under ZeRO-3 each element has one holder, so the plan stays the same.
+
 A trainer and a rollout that each run in their own torch world, as RL frameworks
 run them, sync over a weight-update group that spans both, such as one built
 with ``_new_process_group_helper``. Both worlds number their ranks from 0, so
