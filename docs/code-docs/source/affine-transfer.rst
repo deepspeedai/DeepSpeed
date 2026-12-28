@@ -503,7 +503,8 @@ passed to the call: the operations it copies in place leave the rounds, and each
 process makes its own after its rounds, one after another, at
 ``window_capacity`` (``capacity`` when it is not given), or at
 ``kernel_window_capacity`` when a kernel makes them, as it does fused and
-strided copies. ``seconds_per_last_peer_byte`` is for machines where plain
+strided copies. Processes that use the same resource at the same time share it
+equally. ``seconds_per_last_peer_byte`` is for machines where plain
 copies queued to several peers slow down on the last one, as on four A100s with
 NVLink between each pair. The barrier that ends the call takes
 ``seconds_per_window_barrier``. For a window across hosts,
@@ -520,7 +521,10 @@ instead of guessing.
 The capacities and costs are calibrated for each machine, transport
 configuration and executor. Every rank must build the same model and the same
 candidates, so that every rank chooses the same plan. A plan's one-time
-preparation, and overlap between two stages, are not priced yet.
+preparation, and overlap between two stages, are not priced yet, so make the
+plain ``execute_transfers`` a candidate only when nothing will be prepared. A
+weight sync that chooses with ``cheapest`` itself is planned in
+`#9239 <https://github.com/deepspeedai/DeepSpeed/issues/9239>`__.
 
 ``cheapest_plans`` builds the candidates from replica policies: it plans the
 move once with each policy and prices each result as one call::

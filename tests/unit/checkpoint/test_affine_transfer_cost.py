@@ -603,6 +603,10 @@ def test_window_copies_of_different_processes_share_only_the_resources_they_name
     assert estimate_seconds([pulled], TransferCostModel(PAIRS, {'device_pair': 32.0}, **costs)) == pytest.approx(1.0)
     port = TransferCostModel(node_route({0: 0, 1: 0, 2: 0}, ('device_send', )), {'device_send': 32.0}, **costs)
     assert estimate_seconds([pulled], port) == pytest.approx(2.0)
+    # A second link that each has for itself does not change that.
+    links = {'device_receive': 32.0, 'device_send': 32.0}
+    both = TransferCostModel(node_route({0: 0, 1: 0, 2: 0}, ('device_receive', 'device_send')), links, **costs)
+    assert estimate_seconds([pulled], both) == pytest.approx(2.0)
 
 
 def test_a_shared_resource_idles_until_a_process_that_starts_late_copies():
@@ -814,6 +818,70 @@ def test_a_process_unpacks_after_the_window_copies_it_shares_a_resource_for():
                               copy_capacity=32.0,
                               put_capacity=network)
     assert estimate_seconds([stage], model) == pytest.approx(2 * 64 / 32 + 32 / 32)
+
+
+@pytest.mark.parametrize('one, other', [(1, 2), (2, 1)])
+@pytest.mark.parametrize('late, unpacks, seconds', [(0, 2, 8 + 2), (0, 0, 9), (2, 4, 6 + 4)])
+def test_processes_share_a_resource_equally_while_both_use_it(one, other, late, unpacks, seconds):
+    # Through process 3's one 32 B/s port, one process pulls 128 bytes and the other 160, so alone they take 4 s and 5 s.
+    # Together from the start they are done after 8 s and 9 s. If the other first copies its own bytes for 2 s, the one
+    # has half of its pull left when the two begin to share, and is done after 6 s. Then it unpacks what process 0 has
+    # put meanwhile. It makes no difference which of the two has the lower number.
+    plans = [plan_transfer(contiguous_split_map((9, 8), [4, 5, 0], 0), contiguous_split_map((9, 8), [9, 0, 0], 0))]
+    if late:
+        own = contiguous_split_map((late, 8), [0, late, 0], 0)
+        plans.append(plan_transfer(own, contiguous_split_map((late, 8), [0, 0, late], 0)))
+    if unpacks:
+        rows = 2 * unpacks
+        plans.append(
+            plan_transfer(contiguous_split_map((rows, 5), [4, 0, 1], 1),
+                          contiguous_split_map((rows, 5), [0, rows, 0], 0)))
+    stage = TransferStage(plans,
+                          TransferEndpoints({
+                              0: 3,
+                              1: 0,
+                              2: other
+                          }, {
+                              0: one,
+                              1: other,
+                              2: 0
+                          }),
+                          4,
+                          prepared=True,
+                          window_locations=[({0, 1, 2}, {0, 1, 2})] * len(plans),
+                          window_hosts=(0, 1, 1, 1),
+                          window_puts=True,
+                          window_pack_bytes=1024)
+    network = {'network_send': 1e18, 'network_receive': 1e18}
+    model = TransferCostModel(node_route(dict(enumerate(stage.window_hosts)), ('device_send', )),
+                              {'device_send': 32.0},
+                              seconds_per_run=0.0,
+                              seconds_per_run_region=0.0,
+                              copy_capacity=32.0,
+                              put_capacity=network)
+    assert estimate_seconds([stage], model) == pytest.approx(seconds)
+
+
+def test_a_process_uses_a_resource_for_all_its_copies_over_it():
+    # Process 0 pushes 32 bytes to each of processes 1 and 2, and process 3 as many to process 1, all over one 32 B/s bus.
+    halves = plan_transfer(contiguous_split_map((4, 4), [2, 2, 0], 0), contiguous_split_map((4, 4), [4, 0], 0))
+    more = plan_transfer(contiguous_split_map((2, 4), [2, 0, 0], 0), contiguous_split_map((2, 4), [0, 2], 0))
+    stage = TransferStage([halves, more],
+                          TransferEndpoints({
+                              0: 0,
+                              1: 3
+                          }, {
+                              0: 1,
+                              1: 2,
+                              2: 0
+                          }),
+                          4,
+                          prepared=True,
+                          window_locations=[(set(), {0, 1, 2})] * 2)
+    model = TransferCostModel(lambda sender, receiver: [('bus', 0)], {'bus': 32.0},
+                              seconds_per_run=0.0,
+                              seconds_per_run_region=0.0)
+    assert estimate_seconds([stage], model) == pytest.approx(3 * 32 / 32)
 
 
 def test_a_put_the_model_was_not_calibrated_for_is_refused():

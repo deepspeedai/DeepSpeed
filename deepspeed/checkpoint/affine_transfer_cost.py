@@ -427,8 +427,8 @@ def _window_seconds(stage: TransferStage, model: TransferCostModel, schedules: M
         for process, schedule in schedules.items()
     }
     copied = dict(started)
-    # Per resource, who copies over it and for how long.
-    busy: Dict[Resource, List[Tuple[int, float]]] = {}
+    # Per resource, how long each process that copies over it would take on its own.
+    busy: Dict[Resource, Dict[int, float]] = {}
     for process, schedule in schedules.items():
         # Each copy is listed once, by the process that makes it, and crosses from its source's process
         # to its target's.
@@ -443,21 +443,17 @@ def _window_seconds(stage: TransferStage, model: TransferCostModel, schedules: M
                 for resource in model.route(sender, receiver)
             }
             for resource, seconds in crossing.items():
-                busy.setdefault(resource, []).append((process, seconds))
+                users = busy.setdefault(resource, {})
+                users[process] = users.get(process, 0.0) + seconds
             copier_seconds += max(crossing.values(), default=0.0)
         if not stage.fused:
             copier_seconds += schedule.window_copy_chunks * model.device_seconds_per_region
             copier_seconds += _last_peer_elements(schedule) * stage.element_size * model.seconds_per_last_peer_byte
         copied[process] += max(copier_seconds, list_seconds(schedule.window_copy_chunks))
 
-    # Processes that copy over the same resource share it, so each is done only once the resource is.
-    for shared in busy.values():
-        free = 0.0
-        for process, seconds in sorted(shared, key=lambda entry: started[entry[0]]):
-            # It idles until the next process starts.
-            free = max(free, started[process]) + seconds
-        for process, _ in shared:
-            copied[process] = max(copied[process], free)
+    for users in busy.values():
+        for process, end in _shared_ends(users, started).items():
+            copied[process] = max(copied[process], end)
 
     landed = _landed_seconds(stage, model, schedules, started)
     ended = max(
@@ -465,6 +461,32 @@ def _window_seconds(stage: TransferStage, model: TransferCostModel, schedules: M
         pack_seconds(schedule.window_unpacks, schedule.window_unpacked_elements)
         for process, schedule in schedules.items())
     return dict.fromkeys(schedules, ended + model.seconds_per_window_barrier)
+
+
+def _shared_ends(users: Mapping[int, float], started: Mapping[int, float]) -> Dict[int, float]:
+    """When each process is done with a resource that the processes using it at any one time share equally.
+
+    ``users`` is how long each process would take on its own.
+    """
+    left = dict(users)
+    ends = {}
+    now = 0.0
+    while left:
+        using = [process for process in left if started[process] <= now]
+        joins = min((started[process] for process in left if started[process] > now), default=math.inf)
+        if not using:
+            now = joins
+            continue
+        first = min(using, key=left.get)
+        first_ends = now + left[first] * len(using)
+        until = min(first_ends, joins)
+        for process in using:
+            left[process] -= (until - now) / len(using)
+        if first_ends <= joins:
+            ends[first] = first_ends
+            del left[first]
+        now = until
+    return ends
 
 
 def _crossing_seconds(model: TransferCostModel, resource: Resource, plain_bytes: int, kernel_bytes: int) -> float:
