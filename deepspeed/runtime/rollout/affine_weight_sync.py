@@ -122,14 +122,15 @@ class AffineWeightSync:
     """Copies parameters from where one side stores them into where the other side needs them, planned once.
 
     Args:
-        source_maps: ``{name: map}`` of what the source side stores, keyed by global rank, for example
-            :func:`zero_param_shaped_storage_map` of each parameter of a ZeRO model.
-        target_maps: ``{name: map}`` of what the target side needs, keyed by global rank, for example from
+        source_maps: ``{name: map}`` of what the source side stores, keyed by global rank (by rank in ``group``
+            with ``ranks='group'``), for example :func:`zero_param_shaped_storage_map` of each parameter of a ZeRO
+            model.
+        target_maps: ``{name: map}`` of what the target side needs, keyed as ``source_maps`` are, for example from
             :func:`replicated_layout_map`. It names the same parameters as ``source_maps``.
         dtype: of every buffer; ranks that hold no buffer must agree on it too.
         group: the process group the copies cross, the world by default. It must contain every rank the maps name,
-            and all of its ranks construct the sync with the same maps. The maps stay keyed by global rank with any
-            group; the sync translates them to the group's ranks for the executor.
+            and all of its ranks construct the sync with the same maps. With ``ranks='global'`` the maps stay keyed
+            by global rank with any group, and the sync translates them to the group's ranks for the executor.
         budget: bytes staged per peer and direction, see
             :class:`~deepspeed.checkpoint.affine_transfer_executor.StagingBudget`.
         limits: planning limits, see :class:`~deepspeed.checkpoint.affine_transfer.PlanBudget`.
@@ -138,6 +139,9 @@ class AffineWeightSync:
             :func:`~deepspeed.checkpoint.affine_replica_policy.local_first_least_loaded`: from the target's own process
             when it holds one (a local copy), and otherwise from the holder that sends the fewest bytes so far, over
             all parameters. Every rank must pass a policy that gives the same answers.
+        ranks: what the maps' keys are. ``'global'`` (the default): ranks of the default world. ``'group'``: ranks
+            of ``group``, for a group that spans several torch worlds, such as a weight-update group between a
+            trainer and a rollout that each run in their own world, where both worlds number their ranks from 0.
 
     Planning has no communication and is deterministic, so every rank derives the same plans.
     """
@@ -149,13 +153,23 @@ class AffineWeightSync:
                  group=None,
                  budget: StagingBudget = StagingBudget(),
                  limits: Optional[PlanBudget] = None,
-                 replica_policy: Optional[ReplicaPolicy] = None):
+                 replica_policy: Optional[ReplicaPolicy] = None,
+                 ranks: str = 'global'):
+        if ranks not in ('global', 'group'):
+            raise ValueError(f"ranks must be 'global' or 'group', not {ranks!r}.")
+        if ranks == 'group' and group is None:
+            raise ValueError("ranks='group' keys the maps by the ranks of group, so it needs a group.")
         if set(source_maps) != set(target_maps):
             only_one = sorted(set(source_maps) ^ set(target_maps))
             raise ValueError(f'Source and target maps must name the same parameters; only one side names {only_one}.')
         self.dtype, self.group, self.budget = dtype, group, budget
         self.rank = dist.get_rank()
-        if group is None:
+        if ranks == 'group':
+            # Across several worlds, torch's rank bookkeeping knows only this process's own world, so ask the group
+            # itself, as the executor does.
+            self.rank = group.rank()
+            members = list(range(group.size()))
+        elif group is None:
             members = list(range(dist.get_world_size()))
         else:
             members = [dist.get_global_rank(group, rank) for rank in range(dist.get_world_size(group=group))]
