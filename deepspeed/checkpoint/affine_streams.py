@@ -116,7 +116,8 @@ def exchange(outgoing: Dict[int, torch.Tensor], incoming: Dict[int, torch.Tensor
     Empty tensors are skipped, so both ends must know the sizes.
     """
     operations = []
-    for direction, buffers in ((dist.irecv, incoming), (dist.isend, outgoing)):
+    # Sends first, as in calibrate_links: oneCCL hangs on a group call that starts with a receive.
+    for direction, buffers in ((dist.isend, outgoing), (dist.irecv, incoming)):
         for peer, buffer in buffers.items():
             if buffer.numel():
                 rank = dist.get_global_rank(group, peer) if group is not None else peer

@@ -469,17 +469,12 @@ class TestWeightSyncConfig(DistributedTest):
         if engine is not None:
             engine.destroy()
 
-    @pytest.mark.parametrize(
-        'calibration',
-        [None, {}, {
-            'schema': CALIBRATION_SCHEMA,
-            'local': [],
-            'peer': [],
-            'relay': [],
-            'fan_out': [],
-            'fan_in': []
-        }],
-        ids=['missing', 'not a calibration', 'no node paths'])
+    @pytest.mark.parametrize('calibration', [
+        None, {}, [],
+        dict(schema=CALIBRATION_SCHEMA),
+        dict(schema=CALIBRATION_SCHEMA, local=[], peer=[], relay=[], fan_out=[], fan_in=[])
+    ],
+                             ids=['missing', 'not a calibration', 'not an object', 'no samples', 'no node paths'])
     def test_a_calibration_file_that_cannot_be_used_is_refused_on_every_rank(self, calibration, tmpdir):
         path = tmpdir.join(f'links_{dist.get_rank()}.json')
         if calibration is not None:

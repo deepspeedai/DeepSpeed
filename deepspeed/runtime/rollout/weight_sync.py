@@ -79,8 +79,10 @@ def weight_sync(engine,
         if config.calibration_file is not None:
             try:
                 capacity = _link_capacity(config.calibration_file)
-            except (OSError, ValueError) as error:
-                unusable = f'calibration_file {config.calibration_file!r} cannot be used: {error}'
+            except Exception as error:
+                # Whatever is wrong with the file, the ranks without an engine must hear of it too, below.
+                reason = f'{type(error).__name__}: {error}'
+                unusable = f'calibration_file {config.calibration_file!r} cannot be used: {reason}'
         settings = (config.staging_bytes_per_peer, config.verify, capacity, unusable)
         dtypes = sorted({param.dtype for param in params.values()}, key=str)
         unsupported = None
