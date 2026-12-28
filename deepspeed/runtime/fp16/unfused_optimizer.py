@@ -13,7 +13,8 @@ from torch._utils import _flatten_dense_tensors
 
 from deepspeed.runtime.base_optimizer import DeepSpeedOptimizer
 from deepspeed.runtime.utils import (CheckOverflow, get_global_norm, get_global_norm_of_tensors, get_weight_norm,
-                                     is_invalid_grad_norm, is_model_parallel_parameter, is_optimized_parameter)
+                                     is_invalid_grad_norm, is_model_parallel_parameter, is_optimized_parameter,
+                                     nonfinite_sentinel_for_slices, split_tp_replicated_tensor)
 from deepspeed.runtime.constants import PIPE_REPLICATED
 from deepspeed.runtime.fp16.loss_scaler import LossScaleConfig, LossScaleProfile
 from deepspeed.utils import logger
@@ -137,20 +138,27 @@ class FP16_UnfusedOptimizer(DeepSpeedOptimizer):
     def _shared_grads_norm(self, group):
         """The norm of the non-expert gradients of ``group`` over the model-parallel group.
 
-        Every rank adds its model-parallel shards, and only tensor-parallel rank 0 adds the parameters each rank holds
-        whole. That choice is made on the parameters, because their gradients do not carry the model-parallel
-        attribute: handed the gradients, ``get_weight_norm`` counts tensor-parallel rank 0's alone.
+        Every rank adds its model-parallel shards (excluding slices replicated across all tensor-parallel ranks on
+        ranks > 0), and only tensor-parallel rank 0 adds the parameters each rank holds whole. That choice is made on
+        the parameters, because their gradients do not carry the model-parallel attribute: handed the gradients,
+        ``get_weight_norm`` counts tensor-parallel rank 0's alone.
         """
         tensor_mp_rank = bwc_tensor_model_parallel_rank(mpu=self.mpu)
         grads = []
         for param in group:
             if param.grad is None or is_moe_param(param):
                 continue
-            if hasattr(param, PIPE_REPLICATED) and param.ds_pipe_replicated:
+            if (hasattr(param, PIPE_REPLICATED)
+                    and param.ds_pipe_replicated) or (tensor_mp_rank > 0 and not is_model_parallel_parameter(param)):
+                sentinel = nonfinite_sentinel_for_slices([param.grad], dtype=torch.float32, device=param.grad.device)
+                if sentinel is not None:
+                    grads.append(sentinel)
                 continue
-            if tensor_mp_rank > 0 and not is_model_parallel_parameter(param):
-                continue
-            grads.append(param.grad)
+            included, excluded = split_tp_replicated_tensor(param.grad, param, tensor_mp_rank)
+            grads.extend(included)
+            sentinel = nonfinite_sentinel_for_slices(excluded, dtype=torch.float32, device=param.grad.device)
+            if sentinel is not None:
+                grads.append(sentinel)
         # Every rank joins the reduction, also with nothing to add, since the others wait in it.
         return get_global_norm_of_tensors(grads, mpu=self.mpu).item()
 

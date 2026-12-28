@@ -23,6 +23,12 @@ from target locations::
                      TransferEndpoints(source_bindings, target_bindings),
                      dtype, StagingBudget(bytes_per_peer=8 << 20))
 
+The planner sweeps the axis with the most distinct source origins.
+``plan.statistics.pair_checks`` counts source regions and target pieces paired
+because their intervals overlap on that axis. Each such pair counts against
+``PlanBudget.max_pair_checks`` even if the boxes are disjoint on another axis.
+For a flat ZeRO partition, every candidate gives a nonempty intersection.
+
 Use ``execute_transfers`` with uniquely keyed ``TransferRequest`` objects to pack
 multiple parameters into peer messages. Each process supplies only its own
 contiguous buffers; strided plan regions and buffer storage offsets are retained.
@@ -510,7 +516,8 @@ A rollout engine that generates with its own tensor-parallel copy of a ZeRO
 model refreshes that copy after every optimizer step.
 ``deepspeed.runtime.rollout.affine_weight_sync`` does it shard to shard: no
 rank gathers a whole parameter. Both sides are maps keyed by global rank, also
-when the copies run over a custom process group. The trainer side comes from
+when the copies run over a custom process group, unless ``ranks='group'`` keys
+them by that group's ranks (see below). The trainer side comes from
 ``zero_param_shaped_storage_map`` (``autotp_storage_affine_maps`` should serve
 for an AutoTP model, but that is not tested yet). The inference side is a
 tensor-parallel layout held by every replica, from
@@ -536,6 +543,18 @@ tensor-parallel layout held by every replica, from
     sync.sync({name: zero_param_storage_shard(params[name]) for name in names},
               dict(arena.items()))
 
+ZeRO-3 keeps a small parameter that ``stage3_param_persistence_threshold`` makes
+persistent gathered on every rank of its partition group, and gathers it again
+after every step, so such a parameter can be read from that copy instead of its
+partitions, without ``engine.empty_partition_cache()``: its source map is
+``zero3_gathered_copy_affine_map(param)``, in which every rank holds the whole
+parameter, and its buffer is ``zero3_gathered_copy_shard(param)``. A target on a
+rank of the group then copies from its own process. The copy is only ever read:
+the partitions remain the parameter, and a write to the copy would be lost at
+the next gather. It moves to new memory at every gather, so take its shard after
+each step, as ``run`` with fresh requests requires. A parameter that is not
+persistent is refused, since nothing gathers it again after a step.
+
 Plans are made once, when the sync is built, without communication.
 ``plan_transfers`` plans every parameter at once, with ``replica_policy``
 (``local_first_least_loaded`` by default): a block that several ranks hold is
@@ -555,3 +574,87 @@ run before any data moves, and the batch is prepared again. ``WeightArena`` keep
 rank's shards as views of one buffer that is never reallocated, and the
 executor writes targets in place. A CUDA graph captured on the arena therefore
 reads the new weights after every sync. Maintenance contact: ``@LiRunGuo``.
+
+Syncing from an engine
+----------------------
+
+``deepspeed.runtime.rollout.weight_sync.weight_sync`` takes the trainer's side
+from a ZeRO engine, so the caller passes only the inference layout and, at each
+sync, the inference shards::
+
+    from deepspeed.runtime.rollout.affine_weight_sync import WeightArena
+    from deepspeed.runtime.rollout.weight_sync import weight_sync
+
+    sync = weight_sync(engine, layouts, replicas)  # engine is None off the trainer
+    arena = WeightArena({name: layouts[name].shard_shapes[tp_rank] for name in layouts},
+                        torch.bfloat16, device)
+    sync(dict(arena.items()))  # after each optimizer step; {} off the replicas
+
+``layouts`` names every parameter of the engine, so that none is left stale.
+The ranks without an engine receive its storage maps once, when the sync is
+built. The first call prepares the batch with ``prepare_transfers``, and later
+calls only move data, from the trainer's shards resolved again at every call. If
+a shard moved since the batch was prepared, as ``reload_states()`` moves ZeRO-3
+partitions, every rank refuses that run before any data moves, and the call
+prepares again. The prepared batch keeps its buffers allocated: call
+``release()`` before ``offload_states()`` so that the memory is freed, or
+``release_staging()`` to free only the staging buffers between syncs. Every rank
+of the group calls the sync and ``release()`` at the same points. The engine
+uses ZeRO over data parallelism alone, on every rank or on some of them. On some
+of them it needs an ``mpu`` with its data-parallel group, and a ZeRO-3 model built
+under ``zero.Init`` takes the same group as ``data_parallel_group``.
+
+``Zero3Repartition``, described below, can move the engine between sets of ranks.
+Make one sync for each set: while the engine is on other ranks than a sync was
+made for, every rank refuses that sync. Call its ``release()`` before the move
+too, so that the old partitions are freed.
+
+A trainer and a rollout that each run in their own torch world, as RL frameworks
+run them, sync over a weight-update group that spans both, such as one built
+with ``_new_process_group_helper``. Both worlds number their ranks from 0, so
+pass ``ranks='group'``: ``replicas`` are then ranks of that group, and the
+engine's storage maps are keyed by each trainer rank's rank in it. There the
+trainer's world holds only the trainer, so its engine needs no ``mpu``.
+Maintenance contact: ``@Achyuthan-S``.
+
+Changing a ZeRO-3 engine's data-parallel ranks
+----------------------------------------------
+
+An RL loop may train on all GPUs in one phase and on half of them in another,
+while the other half generates. ``Zero3Repartition`` in
+``deepspeed.runtime.rollout.zero3_repartition`` changes the ranks one ZeRO-3
+engine is partitioned over, between optimizer steps, without a second engine
+and without a checkpoint::
+
+    from deepspeed.runtime.rollout.zero3_repartition import TrainerMPU, Zero3Repartition
+
+    all_ranks, half = TrainerMPU([0, 1, 2, 3]), TrainerMPU([0, 1])  # on every rank
+    engine, *_ = deepspeed.initialize(model=model, model_parameters=model.parameters(),
+                                      config=config, mpu=all_ranks)
+    to_half, to_all = Zero3Repartition(engine, half), Zero3Repartition(engine, all_ranks)
+
+    ...  # train on four ranks
+    to_half.execute()  # every rank; ranks 2 and 3 give their state back
+    ...  # train on ranks 0 and 1, with twice the accumulation steps
+    to_all.execute()   # ranks 2 and 3 receive their partitions again
+
+The fp32 master partitions and the optimizer's moments move on the IR: both
+layouts are ``zero_storage_affine_map`` storage maps, which follow from the
+parameter sizes and the ranks alone, so every rank plans the move with
+``plan_transfers`` without communication, and the move is one
+``prepare_transfers`` batch. The new partitions are allocated and the batch is
+agreed on before the engine changes, so a move that is refused raises on every
+rank and leaves the engine as it was. An object keeps the plans it made, so
+moving back to a layout reuses them. The engine keeps its tensor objects, so its
+optimizer state, hooks and parameter coordinator stay valid; the low-precision
+partitions are refreshed from the fp32 master, and the global batch is kept.
+
+The scope is ZeRO-3 with every parameter trained, over data parallelism alone,
+and only ranks that held the engine when it was built; offload, hpZ, MiCS, Muon,
+ZenFlow, quantized weights or gradients and fp16 ``torch_autocast`` are refused.
+So is a move between ``engine.offload_states`` and ``engine.reload_states``:
+reload first; the next ``offload_states`` makes host copies of the new sizes.
+Module buffers and the data loader's sampler are left to the caller. A rank that
+left must not use its engine until it comes back: its partitions have no memory
+behind them, and its collectives would wait for the group it left.
+Maintenance contact: ``@LiRunGuo``.

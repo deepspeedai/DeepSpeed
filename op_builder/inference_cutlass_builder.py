@@ -27,7 +27,6 @@ class InferenceCutlassBuilder(CUDAOpBuilder):
     def sources(self):
         sources = [
             "inference/v2/kernels/cutlass_ops/cutlass_ops.cpp",
-            "inference/v2/kernels/cutlass_ops/mixed_gemm/mixed_gemm.cu",
             "inference/v2/kernels/cutlass_ops/moe_gemm/moe_gemm.cu",
         ]
 
@@ -64,7 +63,6 @@ class InferenceCutlassBuilder(CUDAOpBuilder):
     def include_paths(self):
         sources = [
             'inference/v2/kernels/includes',
-            'inference/v2/kernels/cutlass_ops/mixed_gemm',
             'inference/v2/kernels/cutlass_ops/moe_gemm',
             'inference/v2/kernels/cutlass_ops/shared_resources/',
         ]

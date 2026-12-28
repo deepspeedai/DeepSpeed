@@ -110,11 +110,13 @@ class _RowParallelLinear(torch.nn.Module):
 
 class _ResidualBatchNorm(torch.nn.Module):
     """BatchNorm cancels any per-feature constant, which would leave the bias before it with only rounding noise for
-    a gradient; adding the input back keeps that gradient real."""
+    a gradient; adding the input back keeps that gradient real. That noise still passes through BatchNorm's gain
+    1 / sqrt(var + eps), and a feature's variance over a micro-batch of two samples can drop to ~1e-9, so eps caps
+    the gain at ~32 to keep the comparison with the pipeline run from depending on the CPU's kernels."""
 
     def __init__(self, hidden):
         super().__init__()
-        self.norm = torch.nn.BatchNorm1d(hidden, affine=False)
+        self.norm = torch.nn.BatchNorm1d(hidden, affine=False, eps=1e-3)
 
     def forward(self, x):
         return x + self.norm(x)
@@ -643,12 +645,10 @@ class TestUniversalCheckpointPipelineToZeRO3(DistributedTest):
             dist.all_reduce(mean_loss)
             torch.testing.assert_close(mean_loss.item() / self.world_size, source_loss, rtol=1e-5, atol=1e-6)
             for name, states in _full_optimizer_states(target).items():
-                for kind, source_state, target_state, atol in zip(("fp32", "exp_avg", "exp_avg_sq"),
-                                                                  source_states[name], states, (1e-6, 1e-6, 1e-8)):
+                for kind, source_state, target_state in zip(("fp32", "exp_avg", "exp_avg_sq"), source_states[name],
+                                                            states):
                     torch.testing.assert_close(target_state,
                                                source_state,
-                                               rtol=1e-4,
-                                               atol=atol,
                                                msg=lambda m: f"step {step + 1}, {name} {kind}: {m}")
         for state in target.optimizer.optimizer.state.values():
             assert int(state["step"]) == steps_before_save + steps_after_load

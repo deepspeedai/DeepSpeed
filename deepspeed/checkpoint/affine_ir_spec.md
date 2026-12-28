@@ -97,11 +97,15 @@ divided — off by 16× — and silently change the trajectory after a resume.
 **Optimizer states are refused for now.** The moment powers above are correct — verified
 end to end on real training in #8385 — but they are not sufficient. Adam's update also
 depends on `lr` and `eps`, and those live in the coordinate the optimizer was training in:
-resuming a rescaled parameter needs `lr / s` and `eps * s`. Keeping the source values
-resumes on a different trajectory, with an error that grows every step and nothing to
-signal it. Since that transform is a property of the optimizer rather than of the
-parameter's geometry, it is outside this IR, and `rebuild` refuses a scaled optimizer
-state until the checkpoint contract covers it. A scaled *parameter* converts normally.
+resuming a rescaled parameter needs `lr / |s|` and `eps * |s|`, and with weight decay the
+coupled decay (Adam's `weight_decay`) times `s²` or the decoupled decay (AdamW's) times
+`|s|`. The two runs must also start from matching states, that is, the moments at the powers
+above and the same step count, and the whole parameter must have one `s`, because an
+optimizer applies these settings to whole parameters. Keeping the source values resumes on a
+different trajectory, with an error that grows every step and nothing to signal it. Since
+that transform is a property of the optimizer rather than of the parameter's geometry, it is
+outside this IR, and `rebuild` refuses a scaled optimizer state until the checkpoint contract
+covers it. A scaled *parameter* converts normally.
 
 **Homogeneity.** A piece must cover elements that are all held by the same set of ranks and
 all carry the same scale. This is what makes `locations` exact rather than advisory, and it
@@ -172,10 +176,11 @@ and well defined as a relation.
 
 **P4 — Composability.** `M_t ∘ M_s⁻¹` is again a set of affine pieces, so a transfer plan
 can be computed without materialising `F`. This is not assumed: §8.2 measures it against
-the real partition functions for every in-tree layout. It holds, but only for a composer
-that folds pieces in N dimensions and groups them by source rank — §8.2 states both as
-normative, because a composer missing either produces a correct map whose size grows with
-model size.
+the real partition functions for every in-tree layout. How many pieces it takes depends on
+the composer. One that intersects pieces as boxes, as the transfer planner does, gets at
+most one intersection per pair of a target piece and a source region. One that starts from
+element runs has to fold them in N dimensions and group them by source rank (§8.2): missing
+either, it produces a correct map whose size grows with model size.
 
 The phase-2 transfer planner validates logical intersections before choosing concrete
 source holders. Its output is a list of resolved shard-to-shard copies, not another
@@ -367,10 +372,10 @@ exact-match patterns `collect_autotp_universal_checkpoint_info` already emits �
       "^transformer.h.0.attn.c_attn.weight$": {
         "logical_shape": [48, 8],
         "ranks": {
-          0: {"shard_shape": [16, 8],
+          0: {"shard_shape": [24, 8],
               "pieces": [
                 {"shape": [8, 8],  "source": [0,   [8, 1]], "dest": [0,  [8, 1]], "locations": [0]},
-                {"shape": [8, 8],  "source": [256, [8, 1]], "dest": [64, [8, 1]], "locations": [0,1,2,3]}
+                {"shape": [16, 8], "source": [256, [8, 1]], "dest": [64, [8, 1]], "locations": [0,1,2,3]}
               ]},
           ...
         }
@@ -555,8 +560,9 @@ expressible with affine pieces at bounded count (§5), and composition `M_t ∘ 
 two TP degrees stays affine for all of them, verified against the real partition functions
 with `F` never materialised. No escape hatch to explicit index lists is needed.
 
-Two rules are **normative for any composer**, because getting either wrong yields a piece
-count that grows with model size — which looks like evidence the language is insufficient:
+Two rules are **normative for a composer that starts from element runs**, because getting
+either wrong yields a piece count that grows with model size — which looks like evidence the
+language is insufficient:
 
 - **Compress in N dimensions.** A column split emits one run per row with identical strides
   and constant start deltas; that is an outer dimension, and the stack is one piece. In 1-D
@@ -568,6 +574,13 @@ count that grows with model size — which looks like evidence the language is i
 
 Grouping is only legal because a piece carries its own destination offset (§2.1), so pieces
 may be reordered freely.
+
+A composer that keeps the pieces as boxes needs neither rule. The transfer planner accepts
+only pieces that are axis-aligned boxes, and intersects each target piece with each distinct
+source region. Two boxes meet in one box, so there are at most
+`target pieces × source regions` intersections, however many elements they hold, and both
+counts are bounded for the in-tree layouts (§5). The maps it reads were already folded by
+their writer (§6.3).
 
 Map-piece counts here and resolved-copy segment counts are different metrics. For the
 BigCode TP2→TP4 transfer fixture with 48×8 logical elements, the default lowest-holder
@@ -628,7 +641,9 @@ under ZeRO-3, padding excluded), and the fp32 master copy with its optimizer sta
 (`zero_optimizer_storage_affine_maps`: ZeRO-1/2 fragments gathered from each rank's
 `_hp_mapping`, which may cut a parameter mid-row, and the ZeRO-3 fp32 partition). The
 matching `*_storage_shard` accessors return the flat views of ZeRO's own buffers, so a
-plan's writes land in the optimizer. Offloaded states, MiCS and hpZ have no map yet.
+plan's writes land in the optimizer. Optimizer states offloaded to the CPU have the same maps,
+and their shards are host tensors. NVMe-offloaded states, the moments SuperOffload keeps under
+ZeRO-3, MiCS and hpZ have no map yet.
 Both parameter storage accessors reject quantized ZeRO-3 storage (`ds_quant_scale`):
 its encoded values and separate quantization scales cannot be treated as ordinary
 parameter elements. They reject NVMe-offloaded ZeRO-3 storage too, whose partition is a
@@ -690,9 +705,9 @@ have the logical parameter's rank.
   `s` is `dest_offset` minus the row-major index of the box's origin. A box narrower than the
   rows a flat shard stores, such as a column block of a ZeRO-3 partition of the whole
   parameter, is stored this way, and the address ranges of such boxes interleave. With one
-  shift for the whole shard, `i -> i + s` is injective, so the shard is tiled when the boxes
-  are disjoint in the parameter, every address lies in the shard and the volumes sum to its
-  size.
+  shift for the whole shard, `i -> i + s` is injective, so the shard is tiled when every box
+  lies inside the parameter along every axis, the boxes are disjoint, every address lies in the
+  shard and the volumes sum to its size.
 
 If any piece of a shard is in parameter order, every piece of that shard must be at the
 parameter's strides with the same shift (a box of whole rows is both dense and in parameter
@@ -738,13 +753,16 @@ a ZeRO-3 `ds_tensor`. A write through the map therefore lasts. The runtime also 
 persistent ZeRO-3 parameter, ZeRO++ hpZ secondary partitions, fused inference weights.
 Writing a derived copy alone is lost or leaves the authoritative copy stale, so maps leave
 it out and shard accessors refuse it (`zero_param_storage_shard` on a gathered parameter).
+The gathered copy of a persistent ZeRO-3 parameter is current again after every step, so it can
+be a source: `zero3_gathered_copy_affine_map` describes it, to be read and never written.
 Whether a copy is authoritative depends on the side: the low-precision parameters are
 authoritative for a rollout engine, but on a training engine they are derived from the fp32
 master weights, which the next step casts back over them.
 
-**10.7 Not described.** Offload tiers, MiCS / hpZ, expert tensor parallelism, quantized
-ZeRO-3 storage, non-elementwise transforms, derived copies, and AutoEP expert optimizer
-states.
+**10.7 Not described.** NVMe-offloaded storage, SuperOffload's ZeRO-3 moments, MiCS / hpZ, the
+storage of tensor-sharded experts (`autoep_placement_to_affine_map` describes only their
+layout), quantized ZeRO-3 storage, non-elementwise transforms, derived copies other than the one
+in 10.6, and AutoEP expert optimizer states.
 
 **10.8 One parameter in several layouts.** A parameter can be held in two layouts at once, such
 as a trainer's ZeRO-3 partitions and a rollout replica's tensor-parallel shard that is still

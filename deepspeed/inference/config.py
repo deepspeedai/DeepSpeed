@@ -65,10 +65,14 @@ class DeepSpeedMoEConfig(DeepSpeedConfigModel):
     moe_experts: list = Field([1], alias="num_experts")
     """ The global number of experts used in an MoE layer. """
 
-    type: MoETypeEnum = MoETypeEnum.standard
+    type: MoETypeEnum = Field(MoETypeEnum.standard,
+                              json_schema_extra={
+                                  "deprecated": True,
+                                  "deprecated_msg": "moe.type has no effect, please remove it"
+                              })
     """
     Specify the type of MoE layer. We have two types of MoE layer: 'Standard'
-    and 'Residual'.
+    and 'Residual'. Deprecated, it has no effect.
     """
 
     ep_mp_group: object = None
@@ -90,7 +94,11 @@ class BaseQuantConfig(DeepSpeedConfigModel):
 class WeightQuantConfig(BaseQuantConfig):
     enabled: bool = True
     quantized_initialization: Dict = {}
-    post_init_quant: Dict = {}
+    post_init_quant: Dict = Field({},
+                                  json_schema_extra={
+                                      "deprecated": True,
+                                      "deprecated_msg": "It has no effect, please remove it"
+                                  })
 
 
 class ActivationQuantConfig(BaseQuantConfig):
@@ -299,7 +307,7 @@ class DeepSpeedInferenceConfig(DeepSpeedConfigModel):
     moe_type: MoETypeEnum = Field(MoETypeEnum.standard,
                                   json_schema_extra={
                                       "deprecated": True,
-                                      "new_param": "moe.type"
+                                      "deprecated_msg": "It has no effect, please remove it"
                                   })
 
     @field_validator("dtype", mode="before")
