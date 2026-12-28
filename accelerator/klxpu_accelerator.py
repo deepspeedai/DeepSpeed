@@ -35,14 +35,10 @@ class KLXPU_Accelerator(CudaAccelerator):
         return False
 
     def op_builder_dir(self):
-        try:
-            # is op_builder from deepspeed or a 3p version? this should only succeed if it's deepspeed
-            # if successful this also means we're doing a local install and not JIT compile path
-            from op_builder import __deepspeed__  # noqa: F401 # type: ignore
-
-            return "op_builder.klxpu"
-        except ImportError:
+        # Use deepspeed.ops.op_builder at runtime to avoid split caches; setup.py uses top-level op_builder.
+        if __name__.startswith("deepspeed."):
             return "deepspeed.ops.op_builder.klxpu"
+        return "op_builder.klxpu"
 
     class_dict = None
 

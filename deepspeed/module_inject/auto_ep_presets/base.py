@@ -58,6 +58,8 @@ class MoEModelPreset:
     min_transformers_version: str | None = None
     validated_transformers_versions: str = ""
     docs_support_notes: str = ""
+    router_topk_sorted: bool = False
+    router_scores_in_gate_dtype: bool = False
 
 
 @dataclass
@@ -97,6 +99,8 @@ class MoELayerSpec:
     router_logits_capture_mode: Literal["raw", "post_score"] = "post_score"
     moe_output_shape: Literal["batched", "flat"] = "batched"
     e_score_correction_bias_path: str | None = None
+    router_topk_sorted: bool = False
+    router_scores_in_gate_dtype: bool = False
     #: Expert MLP activation resolved for this layer (see MoEModelPreset.expert_activation).
     expert_activation: str = "swiglu"
     expert_activation_alpha: float = 1.702
@@ -122,7 +126,7 @@ class AutoEPConfig:
     route_scale: float = 1.0
     score_apply: Literal["auto", "pre", "post"] = "auto"
     combine_impl: Literal["auto", "weighted_sum", "fused_weighted_sum", "legacy_bmm"] = "auto"
-    row_weighting_impl: Literal["auto", "eager", "fused"] = "auto"
+    row_weighting_impl: Literal["auto", "eager", "fused", "activation"] = "auto"
     gate_up_impl: Literal["separate", "fused"] = "separate"
     overlap_weight_grad: bool = False
     deferred_dw_flush_period: int = 1

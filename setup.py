@@ -254,12 +254,14 @@ nccl_version = "0.0"
 hip_version = "0.0"
 if torch_available and torch.version.cuda is not None:
     cuda_version = ".".join(torch.version.cuda.split('.')[:2])
-    if sys.platform != "win32":
-        if isinstance(torch.cuda.nccl.version(), int):
+    # CUDA builds without NCCL lack the version binding used by torch.cuda.nccl.version().
+    if sys.platform != "win32" and hasattr(torch._C, "_nccl_version"):
+        nccl = torch.cuda.nccl.version()
+        if isinstance(nccl, int):
             # This will break if minor version > 9.
-            nccl_version = ".".join(str(torch.cuda.nccl.version())[:2])
+            nccl_version = ".".join(str(nccl)[:2])
         else:
-            nccl_version = ".".join(map(str, torch.cuda.nccl.version()[:2]))
+            nccl_version = ".".join(map(str, nccl[:2]))
     if hasattr(torch.cuda, 'is_bf16_supported') and torch.cuda.is_available():
         bf16_support = torch.cuda.is_bf16_supported()
 if torch_available and hasattr(torch.version, 'hip') and torch.version.hip is not None:

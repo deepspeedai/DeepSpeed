@@ -3,9 +3,13 @@
 
 # DeepSpeed Team
 
+import glob
+import os
+
 import deepspeed
 from types import SimpleNamespace
 from deepspeed.ops.op_builder import CPUAdamBuilder
+from deepspeed.checkpoint.constants import FP32_FLAT_GROUPS, OPTIMIZER_STATE_DICT
 from deepspeed.checkpoint.utils import clone_tensors_for_torch_save, get_model_ckpt_name_for_rank
 from deepspeed.accelerator import get_accelerator
 from deepspeed.runtime.zero import ZeroParamStatus
@@ -218,6 +222,70 @@ class TestZeROCheckpoint(DistributedTest):
             models = [SimpleModel(hidden_dim, empty_grad=False) for _ in range(2)]
 
         checkpoint_correctness_verification(config_dict, models, hidden_dim, tmpdir, load_module_only=True)
+
+    @pytest.mark.parametrize('zero_stage, bf16_optimizer, use_cpu_offload', [(1, False, False), (2, False, False),
+                                                                             (3, False, False), (1, True, False),
+                                                                             (2, False, True), (3, False, True)])
+    def test_optimizer_shards_hold_tensors_without_grad(self, tmpdir, zero_stage, bf16_optimizer, use_cpu_offload):
+        if use_cpu_offload and not deepspeed.ops.__compatible_ops__[CPUAdamBuilder.NAME]:
+            pytest.skip("cpu-adam is not compatible")
+        if bf16_optimizer and not get_accelerator().is_bf16_supported():
+            pytest.skip("bf16 is not supported")
+        config_dict = {
+            "train_batch_size": 2,
+            "optimizer": {
+                "type": 'Adam'
+            },
+            "zero_optimization": {
+                "stage": zero_stage,
+            }
+        }
+        if use_cpu_offload:
+            config_dict["zero_optimization"]["offload_optimizer"] = {"device": "cpu"}
+        if bf16_optimizer:
+            # BF16_Optimizer handles ZeRO-1 with bf16 weights and fp32 gradient accumulation.
+            config_dict["bf16"] = {"enabled": True}
+            config_dict["data_types"] = {"grad_accum_dtype": "fp32"}
+        elif get_accelerator().is_bf16_supported():
+            config_dict["bf16"] = {"enabled": True}
+        elif get_accelerator().is_fp16_supported():
+            config_dict["fp16"] = {"enabled": True, "initial_scale_power": 8}
+        hidden_dim = 10
+        if zero_stage == 3:
+            with deepspeed.zero.Init(config_dict_or_path=config_dict):
+                model = SimpleModel(hidden_dim)
+        else:
+            model = SimpleModel(hidden_dim)
+        engine, _, _, _ = deepspeed.initialize(config=config_dict, model=model, model_parameters=model.parameters())
+        if bf16_optimizer:
+            assert type(engine.optimizer).__name__ == "BF16_Optimizer", type(engine.optimizer)
+        data_loader = random_dataloader(model=engine, total_samples=2, hidden_dim=hidden_dim, device=engine.device)
+        for batch in data_loader:
+            loss = engine(batch[0], batch[1])
+            engine.backward(loss)
+            engine.step()
+
+        engine.save_checkpoint(tmpdir)
+
+        def tensors(item):
+            if torch.is_tensor(item):
+                yield item
+            elif isinstance(item, dict):
+                for value in item.values():
+                    yield from tensors(value)
+            elif isinstance(item, (list, tuple)):
+                for value in item:
+                    yield from tensors(value)
+
+        shards = sorted(glob.glob(os.path.join(str(tmpdir), "*", "*optim_states.pt")))
+        assert shards, "the engine wrote no optimizer shard"
+        for shard in shards:
+            state = torch.load(shard, map_location="cpu", weights_only=False)
+            assert not any(t.requires_grad for t in tensors(state)), shard
+            if zero_stage == 3:
+                # NVMe module-only loads find each partition's swap file by its ds_id.
+                saved_groups = state[OPTIMIZER_STATE_DICT][FP32_FLAT_GROUPS]
+                assert all(isinstance(getattr(t, 'ds_id', None), str) for t in saved_groups), shard
 
 
 class ws4_model_checkpoint(DistributedFixture):

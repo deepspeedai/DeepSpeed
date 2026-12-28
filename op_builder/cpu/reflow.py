@@ -3,11 +3,7 @@
 
 from .builder import CPUOpBuilder
 
-try:
-    from op_builder import __deepspeed__  # noqa: F401 # type: ignore
-    from op_builder.builder import _cpu_info
-except ImportError:
-    from deepspeed.ops.op_builder.builder import _cpu_info
+from ..builder import _cpu_info
 
 
 class ReflowCPUOp(CPUOpBuilder):

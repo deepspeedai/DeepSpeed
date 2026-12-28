@@ -343,6 +343,7 @@ class ValidationMode:
 # "checkpoint": {
 #   tag_validation=["Ignore"|"Warn"|"Fail"]
 #   load_universal=false
+#   universal_skip_expert_fp32=true
 #   use_node_local_storage=false
 #   parallel_write: {
 #     pipeline_stage: [True|False]
@@ -355,6 +356,10 @@ CHECKPOINT_TAG_VALIDATION_MODES = [ValidationMode.WARN, ValidationMode.IGNORE, V
 
 LOAD_UNIVERSAL_CHECKPOINT = "load_universal"
 LOAD_UNIVERSAL_CHECKPOINT_DEFAULT = False
+
+# Read by ds_to_universal from the ds_config saved in the checkpoint that is converted (not by the engine).
+UNIVERSAL_SKIP_EXPERT_FP32 = "universal_skip_expert_fp32"
+UNIVERSAL_SKIP_EXPERT_FP32_DEFAULT = True
 
 USE_NODE_LOCAL_STORAGE_CHECKPOINT = "use_node_local_storage"
 USE_NODE_LOCAL_STORAGE_CHECKPOINT_DEFAULT = False

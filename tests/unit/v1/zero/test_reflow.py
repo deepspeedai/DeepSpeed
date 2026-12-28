@@ -973,9 +973,21 @@ class TestReflowCPUPlacementMatchesZeroOffload(DistributedTest):
         # Catch skipped masks from double round-robin selection, changing masks in thread mode,
         # SMT overlap with the pinned main core, and leaked affinity after engine.destroy().
         skip_if_reflow_training_unsupported()
+        # Use launcher-style affinity so coverage doesn't depend on which NUMA nodes the GPUs span.
+        # Two worker cores per rank keep every mask reachable even in this short training run.
         original_cpus, groups = available_physical_cpus()
-        if len(groups) < 2 * dist.get_world_size():
-            pytest.skip("requires a main and a worker physical core per rank")
+        available = [None] * dist.get_world_size()
+        dist.all_gather_object(available, groups)
+        reserved = set()
+        for rank, candidates in enumerate(available):
+            selected = [group for group in candidates if not reserved.intersection(group)][:3]
+            if len(selected) < 3:
+                pytest.skip("requires three distinct physical cores per rank")
+            for group in selected:
+                reserved.update(cpu_siblings(group[0]))
+            if rank == dist.get_rank():
+                rank_groups = selected
+        rank_cpus = {cpu for group in rank_groups for cpu in group}
         torch.manual_seed(1234)
         initial_model = SimpleModel(hidden_dim=1024, nlayers=4)
         batches = make_batches(1024, count=8)
@@ -986,7 +998,7 @@ class TestReflowCPUPlacementMatchesZeroOffload(DistributedTest):
             "main_thread_cores": 1,
             "main_thread_core_type": "physical",
             "worker_core_type": worker_type,
-            "bucketwise_cores_per_worker": 4,
+            "bucketwise_cores_per_worker": 1,
             "bucketwise_worker_affinity": worker_affinity,
             "state_update_cores": 2,
             "state_update_backward_cores": 3,
@@ -1017,19 +1029,22 @@ class TestReflowCPUPlacementMatchesZeroOffload(DistributedTest):
                 setattr(native, name, recorded)
 
         try:
+            os.sched_setaffinity(0, rank_cpus)
             actual = train_and_collect(copy.deepcopy(initial_model), config, batches, on_initialize=observe)
+            assert set(os.sched_getaffinity(0)) == rank_cpus
         finally:
+            os.sched_setaffinity(0, original_cpus)
             if native is not None:
                 for name, original in originals.items():
                     setattr(native, name, original)
-        assert set(os.sched_getaffinity(0)) == set(original_cpus)
         main_keys = {cpu_siblings(cpu) for cpu in pinned_cpus}
         assert len(main_keys) == 1
-        assert pinned_cpus == set().union(*main_keys) & set(original_cpus)
+        assert pinned_cpus == set().union(*main_keys) & rank_cpus
         all_masks = set().union(*param_masks.values())
         used_cpus = set().union(*all_masks)
-        assert used_cpus <= set(original_cpus) - pinned_cpus
+        assert all_masks and all(len(mask) == 1 for mask in all_masks)
         for mask in all_masks | state_masks:
+            assert mask <= rank_cpus - pinned_cpus
             assert {cpu_siblings(cpu) for cpu in mask}.isdisjoint(main_keys)
             if worker_type == "physical":
                 assert len(mask) == len({cpu_siblings(cpu) for cpu in mask})
@@ -1037,16 +1052,11 @@ class TestReflowCPUPlacementMatchesZeroOffload(DistributedTest):
         assert all(len(mask) <= 3 for mask in state_masks)
         if worker_affinity == "thread":
             assert all(len(masks) == 1 for masks in param_masks.values())
-        placements = [None] * dist.get_world_size()
-        dist.all_gather_object(placements, (pinned_cpus, used_cpus))
-        all_main = set().union(*(main for main, _ in placements))
-        all_used = set().union(*(used for _, used in placements))
-        assert {cpu_siblings(cpu) for cpu in all_main}.isdisjoint({cpu_siblings(cpu) for cpu in all_used})
         if worker_affinity == "task":
-            remaining = set(original_cpus) - all_main
+            remaining = rank_cpus - pinned_cpus
             if worker_type == "physical":
-                remaining = {min(set(group) & remaining) for group in groups if set(group) & remaining}
-            assert all_used == remaining
+                remaining = {min(group) for group in rank_groups if not pinned_cpus.intersection(group)}
+            assert used_cpus == remaining
         for want, got in zip(expected["losses"], actual["losses"]):
             assert torch.equal(got, want)
         for want, got in zip(expected["fp32_params"], actual["fp32_params"]):
