@@ -432,6 +432,9 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
         self._offload_boundary_param_ids = set()
         # ds_ids whose partition was copied to the offloaded fp32 gradient after their last gradient.
         self._offload_copied_param_ids = set()
+        # ds_ids whose first boundary gradient bypassed __param_id_to_grad_partition and went straight to the
+        # offloaded master-dtype grad buffer; cleared in _pre_step and zero_grad.
+        self._offload_skipped_lp_grad_ids = set()
         # ds_ids whose offloaded fp32 gradient a safe_set API wrote after their last gradient: step() applies it, so
         # the copies at the boundary leave it as it is.
         self._offload_grad_set_param_ids = set()
@@ -1634,7 +1637,7 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
         self._offload_grad_partitions_at_boundary([
             param for param_group in self.fp16_groups for param in param_group
             if param.ds_id in self._offload_boundary_param_ids and param.ds_id not in self._offload_grad_set_param_ids
-            and param.ds_id in self.__param_id_to_grad_partition
+            and param.ds_id not in self._offload_copied_param_ids and param.ds_id in self.__param_id_to_grad_partition
         ])
 
     @instrument_w_nvtx
@@ -2310,6 +2313,24 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
 
         return total_norm.cpu()
 
+    def _can_skip_lp_grad_partition_roundtrip(self, param, grad_buffer, first_grad):
+        """Whether partition_grads can send a first boundary gradient straight to the offloaded
+        master-dtype gradient buffer instead of copying into the CPU low-precision partition buffer
+        and immediately back to the device."""
+        if not (first_grad and self.offload_optimizer and self.is_gradient_accumulation_boundary()):
+            return False
+        # has_overflow() scans grad_partitions_flat_buffers for fp16, so keep fp16 on the existing path.
+        if self.dtype == torch.float16:
+            return False
+        sub_group_id = self.grad_position[self.get_param_id(param)][0]
+        if self._swappable_optimizer_subgroup(sub_group_id):
+            return False
+        # A second arrival in the same backward (tied weights or reentrant checkpointing) recovers
+        # the first gradient from the offloaded master-dtype grad buffer, which is bitwise exact
+        # only when the master grad dtype represents grad_buffer.dtype losslessly.
+        return (self.master_weights_and_grads_dtype == torch.float32
+                or grad_buffer.dtype == self.master_weights_and_grads_dtype)
+
     @instrument_w_nvtx
     def partition_grads(self, params_to_release: List[Parameter], grad_partitions: List[Tensor]) -> None:
         offload_fp32_gradients = {}
@@ -2333,11 +2354,30 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
             # move or accumulate gradient partition to target buffer
             grad_buffer = self.__param_id_to_grad_partition[param.ds_id].narrow(0, 0, grad_partition.numel())
             buffers.append(grad_buffer)
-            if first_grad:  # don't accumulate
+            if self._can_skip_lp_grad_partition_roundtrip(param, grad_buffer, first_grad):
+                # Keep the gradient on its device while preserving grad_buffer's 1-D shape and dtype rounding.
+                grad_buffer = grad_partition.reshape(-1).to(dtype=grad_buffer.dtype)
+                self._offload_skipped_lp_grad_ids.add(param.ds_id)
+            elif first_grad:  # don't accumulate
+                self._offload_skipped_lp_grad_ids.discard(param.ds_id)
                 grad_buffer.copy_(grad_partition, non_blocking=True)
                 # ensure grad buffer is a CUDA buffer to speed up the next few
                 # operations and so it can be used asynchronously
                 grad_buffer = grad_buffer.to(grad_partition.device, non_blocking=True)
+            elif param.ds_id in self._offload_skipped_lp_grad_ids:
+                # A second gradient arrived in the same window (e.g. tied weights or reentrant checkpointing)
+                # after the first bypassed the CPU lp buffer. Recover the first gradient from the offloaded
+                # master-dtype grad buffer before accumulating and persisting into grad_buffer.
+                i, dest_offset, _ = self.grad_position[self.get_param_id(param)]
+                prev_grad = self.fp32_partitioned_groups_flat[i].grad.narrow(0, dest_offset, grad_partition.numel())
+                cuda_grad_buffer = prev_grad.to(device=grad_partition.device,
+                                                non_blocking=True).to(dtype=grad_buffer.dtype)
+                if cuda_grad_buffer.data_ptr() == prev_grad.data_ptr():
+                    cuda_grad_buffer = cuda_grad_buffer.clone()
+                cuda_grad_buffer.add_(grad_partition.to(grad_buffer.dtype).view(cuda_grad_buffer.shape))
+                grad_buffer.copy_(cuda_grad_buffer, non_blocking=True)
+                self._offload_skipped_lp_grad_ids.discard(param.ds_id)
+                grad_buffer = cuda_grad_buffer
             elif get_accelerator().on_accelerator(grad_buffer):
                 grad_buffer.add_(grad_partition.to(grad_buffer.dtype).view(grad_buffer.shape))
             else:
@@ -2692,6 +2732,7 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
         # The next gradient of each param starts a new window (see partition_grads).
         self._offload_boundary_param_ids = set()
         self._offload_copied_param_ids = set()
+        self._offload_skipped_lp_grad_ids = set()
         self._offload_grad_set_param_ids = set()
         # Reset the epilogue flag so the next forward doesn't increment micro_step_id.
         # Without this, calling zero_grad() between backward and forward would cause
@@ -2890,6 +2931,7 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
         self.micro_step_id = 0
         self._offload_boundary_param_ids = set()
         self._offload_copied_param_ids = set()
+        self._offload_skipped_lp_grad_ids = set()
         self._offload_grad_set_param_ids = set()
         # Before the overflow check, so that a skipped step also leaves the gradients as the in-place scaling would; it
         # reads which gradients the window ending here overwrote.
