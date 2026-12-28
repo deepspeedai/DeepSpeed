@@ -166,64 +166,40 @@ class UlyssesSPAttentionHF(torch.nn.Module):
             [global_seq_length, batch_size, attn_head_size * attn_head_count // self.world_size])
 
     def _combine_local_sequences(self, query, key, value) -> Tuple[Tensor, Tensor, Tensor]:
-        """Exchange sequence and head shards for Q, K, and V via a single All-to-All.
+        """Exchange sequence and head shards for Q, K, and V while preserving HF layout.
 
         Expects inputs in HF layout ``[bs, hc, sl_l, hs]`` and returns ``[bs, hc_l, sl, hs]``.
-        Keeping ``[sl_l, hs]`` contiguous through the exchange avoids fine-grained token/head
+        Keeping ``[sl_l, hs]`` contiguous through each exchange avoids fine-grained token/head
         transposes on both sides of the collective.
         """
 
-        def prepare_for_all_to_all(tensor: Tensor, local_head_count: int, replicate_kv: bool = False) -> Tensor:
+        def exchange_tensor(tensor: Tensor, local_head_count: int, replicate_kv: bool = False) -> Tensor:
             # MQA and some GQA cases replicate KV heads so each SP rank receives its matching KV head.
             if replicate_kv and self.kv_replication_factor > 1:
                 tensor = tensor.repeat_interleave(self.kv_replication_factor, dim=1)
             # [bs, ws * hc_l, sl_l, hs] -> [ws, bs, hc_l, sl_l, hs]
-            return tensor.reshape(
+            tensor = tensor.reshape(
                 self.batch_size,
                 self.world_size,
                 local_head_count,
                 self.local_seq_length,
                 self.attn_head_size,
             ).permute(1, 0, 2, 3, 4)
-
-        def finalize_layout(tensor: Tensor, local_head_count: int) -> Tensor:
+            output = _dim_zero_all_to_all(self.process_group, tensor)
+            del tensor
             # [ws, bs, hc_l, sl_l, hs] -> [bs, hc_l, sl, hs]
-            return tensor.permute(1, 2, 0, 3, 4).reshape(
+            return output.permute(1, 2, 0, 3, 4).reshape(
                 self.batch_size,
                 local_head_count,
                 self.global_seq_length,
                 self.attn_head_size,
             ).contiguous()
 
-        def exchange_qkv() -> Tuple[Tensor, Tensor, Tensor]:
-            # Scope preparation and packing here so replicated KV buffers and the packed
-            # send buffer are released before finalizing the received output layouts.
-            q = prepare_for_all_to_all(query, self.local_q_head_count)
-            k = prepare_for_all_to_all(key, self.local_kv_head_count, replicate_kv=True)
-            v = prepare_for_all_to_all(value, self.local_kv_head_count, replicate_kv=True)
-            if q.dtype == k.dtype == v.dtype:
-                # Pack Q, K, and V along the local-head axis so forward and backward each issue one collective.
-                packed = torch.cat((q, k, v), dim=2)
-                del q, k, v
-                output = _dim_zero_all_to_all(self.process_group, packed)
-                return output.split(
-                    (self.local_q_head_count, self.local_kv_head_count, self.local_kv_head_count),
-                    dim=2,
-                )
-            return (
-                _dim_zero_all_to_all(self.process_group, q),
-                _dim_zero_all_to_all(self.process_group, k),
-                _dim_zero_all_to_all(self.process_group, v),
-            )
-
-        q_out, k_out, v_out = exchange_qkv()
-        q_final = finalize_layout(q_out, self.local_q_head_count)
-        del q_out
-        k_final = finalize_layout(k_out, self.local_kv_head_count)
-        del k_out
-        v_final = finalize_layout(v_out, self.local_kv_head_count)
-        del v_out
-        return q_final, k_final, v_final
+        return (
+            exchange_tensor(query, self.local_q_head_count),
+            exchange_tensor(key, self.local_kv_head_count, replicate_kv=True),
+            exchange_tensor(value, self.local_kv_head_count, replicate_kv=True),
+        )
 
     def _partition_global_sequence(self, input) -> Tensor:
         """
