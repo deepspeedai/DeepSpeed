@@ -10,14 +10,13 @@ import types
 from typing import List, Tuple, Union
 from dataclasses import dataclass
 from .affine import ParamAffineMap, SCALE_POWER_BY_STATE
-from .utils import torch_load_mmap, uses_round_robin_flat_order
+from .utils import torch_load_mmap
 from .constants import (FP32_WEIGHT_KEY, PARAM, VOCAB_TENSOR, CAT_DIM, PARAM_N_SUB_PARAMS, SUB_PARAM_SHAPE,
                         EP_IS_EXPERT_PARAM, EP_NUM_EXPERTS, DS_AUTOEP_UC_META, DS_AUTOTP_UC_META,
                         AUTOEP_EXPERT_PLACEMENT, AUTOEP_PARAM_EP_RANK, AUTOEP_PARAM_LOCAL_EXPERTS,
                         AUTOEP_PARAM_LOGICAL_SHAPE, AUTOEP_PLACEMENT_EXPERTS, AUTOEP_PLACEMENT_RANK,
-                        AUTOEP_PLACEMENT_RANKS, UNIVERSAL_CHECKPOINT_VERSION_KEY, OPTIMIZER_STATE_DICT,
-                        ZERO3_SUB_GROUP_PARAMS, PARAM_GROUP_PARAM_NAMES, SLICE_MAPPINGS_FOLLOW_FLAT_BUFFER,
-                        MODEL_FILE_PREFIX)
+                        AUTOEP_PLACEMENT_RANKS, UNIVERSAL_CHECKPOINT_VERSION_KEY, MIN_UNIVERSAL_CHECKPOINT_VERSION,
+                        OPTIMIZER_STATE_DICT, ZERO3_SUB_GROUP_PARAMS, PARAM_GROUP_PARAM_NAMES)
 from .autoep_affine import autoep_metadata_to_affine_map, extract_autoep_rank_tensor
 
 
@@ -249,27 +248,28 @@ def _shape_flat_universal_state(param, tensor, ckpt_file):
     return tensor.view(param.shape)
 
 
-def check_round_robin_conversion(model_state, model_file, universal_dir, round_robin_gradients):
-    """Refuse a round_robin_gradients checkpoint converted before ds_to_universal followed the order of the ZeRO-1/2
-    flat buffers. Its fragments are stored under the names of other parameters, unless there was a single partition."""
-    ds_config = model_state.get('ds_config')
-    if isinstance(ds_config, dict):
-        if not uses_round_robin_flat_order(ds_config):
-            return
-        advice = "Convert the source checkpoint again."
-    else:
-        # DeepSpeed 0.18.5 and earlier saved the path of a config file. Loading such a conversion used to come out right
-        # if this run and the source run both use round robin, so take this run's setting for the source's.
-        if not round_robin_gradients or not os.path.basename(model_file).startswith(MODEL_FILE_PREFIX):
-            return
-        advice = "Load the source checkpoint with this version and its own settings, save it and convert that."
-    if model_state.get('dp_world_size') == 1:
-        return
+def check_universal_checkpoint_version(universal_dir):
+    """Reject universal checkpoints converted before MIN_UNIVERSAL_CHECKPOINT_VERSION.
+
+    The version is recorded in zero/optimizer_state.pt by ds_to_universal after validating its input,
+    so it identifies the conversion rather than inheriting the source model metadata version.
+    """
     optim_state_path = os.path.join(universal_dir, 'zero', 'optimizer_state.pt')
-    if not os.path.isfile(optim_state_path) \
-            or SLICE_MAPPINGS_FOLLOW_FLAT_BUFFER not in torch.load(optim_state_path, weights_only=False):
-        raise ValueError(f"{universal_dir} was converted by a version of ds_to_universal that stored fragments of "
-                         f"round_robin_gradients checkpoints under the names of other parameters. {advice}")
+    if not os.path.isfile(optim_state_path):
+        raise ValueError(
+            f"Universal checkpoint {universal_dir} is missing {optim_state_path} and cannot be verified as "
+            f"universal checkpoint version >= {MIN_UNIVERSAL_CHECKPOINT_VERSION}. "
+            "Reconvert the source checkpoint with the fixed version of DeepSpeed.")
+    optim_sd = torch.load(optim_state_path, map_location=torch.device('cpu'), weights_only=False)
+    uc_version = optim_sd.get(UNIVERSAL_CHECKPOINT_VERSION_KEY) if isinstance(optim_sd, dict) else None
+    valid_version = not isinstance(uc_version, bool) and isinstance(uc_version, (int, float))
+    if not valid_version or not (uc_version >= MIN_UNIVERSAL_CHECKPOINT_VERSION):
+        raise ValueError(
+            f"Universal checkpoint {universal_dir} has version {uc_version!r}, which is older than the minimum "
+            f"supported version {MIN_UNIVERSAL_CHECKPOINT_VERSION}. Older universal checkpoints may contain "
+            "mislabelled round_robin_gradients fragments. Reconvert the source checkpoint with the fixed version "
+            "of DeepSpeed (for older ZeRO-1/2 round_robin_gradients checkpoints, load and resave with the fixed "
+            "version and the same layout first).")
 
 
 def load_universal_optimizer_step(optim_sd, checkpoint_dir, param_names):

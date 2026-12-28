@@ -61,7 +61,8 @@ DS_VERSION = 'ds_version'
 UNIVERSAL_CHECKPOINT_INFO = 'universal_checkpoint_info'
 UNIVERSAL_CHECKPOINT_VERSION_KEY = 'universal_checkpoint_version'
 # Reserve version 0.1  for the hardcoded logic used in BLOOM-176B training
-UNIVERSAL_CHECKPOINT_VERSION_VALUE = 0.5
+UNIVERSAL_CHECKPOINT_VERSION_VALUE = 0.6
+MIN_UNIVERSAL_CHECKPOINT_VERSION = 0.6
 # Attribute name used to store AutoTP universal-checkpoint metadata on torch Parameters.
 DS_AUTOTP_UC_META = "ds_autotp_universal_checkpoint_meta"
 AUTOTP_UNSUPPORTED_PARAMETER_PATTERNS = "autotp_unsupported_parameter_patterns"
@@ -79,9 +80,6 @@ ORIGINAL_VOCAB_SIZE = 'original_vocab_size'
 
 # Parameter splitting/merging
 PARAM_SLICE_MAPPINGS = 'param_slice_mappings'
-# Set where the fragments are known to follow the flat buffer, also with round_robin_gradients.
-SLICE_MAPPINGS_FOLLOW_FLAT_BUFFER = 'slice_mappings_follow_flat_buffer'
-ROUND_ROBIN_FLAT_ORDER = 'round_robin_flat_order'
 CAT_DIM = "cat_dim"
 # Following is a special case where a parameter effectively contains sub parameters.
 # As an example, consider Megatron-DeepSpeed GPT SWIGLU implementation (mlp.h_to_4h).

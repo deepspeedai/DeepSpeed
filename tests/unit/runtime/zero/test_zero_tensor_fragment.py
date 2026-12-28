@@ -517,7 +517,8 @@ class TestTensorFragmentValues(DistributedTest):
             "optimizer": {
                 "type": "Adam",
                 "params": {
-                    "lr": 1e-3
+                    "lr": 1e-3,
+                    "torch_adam": True
                 }
             },
             "zero_optimization": {
