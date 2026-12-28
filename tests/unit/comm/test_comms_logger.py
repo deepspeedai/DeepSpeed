@@ -239,7 +239,7 @@ def test_timed_op_disabled_does_not_access_profiling_state(monkeypatch):
 
 
 @pytest.mark.parametrize('world_size', [1, 2, 4])
-@pytest.mark.parametrize('comm_op', ['broadcast_object_list', 'all_to_all'])
+@pytest.mark.parametrize('comm_op', ['broadcast_object_list', 'all_to_all', 'all_gather_object'])
 def test_calc_bw_log_supports_object_and_list_collectives(monkeypatch, comm_op, world_size):
     import deepspeed.comm as dist
     from deepspeed.utils.comms_logging import calc_bw_log
@@ -248,8 +248,10 @@ def test_calc_bw_log_supports_object_and_list_collectives(monkeypatch, comm_op, 
 
     tput, busbw = calc_bw_log(comm_op, 1024, 2.0)
     expected_tput = 1024 / 2.0 * 8 / 1e6
+    if comm_op == 'all_gather_object':
+        expected_tput *= world_size
     expected_busbw = expected_tput
-    if comm_op == 'all_to_all':
+    if comm_op != 'broadcast_object_list':
         expected_busbw *= (world_size - 1) / world_size
     assert tput == pytest.approx(expected_tput)
     assert busbw == pytest.approx(expected_busbw)

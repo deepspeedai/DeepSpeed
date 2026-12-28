@@ -37,7 +37,8 @@ def _gather_tokens(input_, dim=0):
         return input_
 
     gather_buffer = torch.empty(world_size * input_.numel(), dtype=input_.dtype, device=input_.device)
-    deepspeed.comm.all_gather_into_tensor(gather_buffer, input_, group=bwc_tensor_model_parallel_group(mpu))
+    # Flat like the buffer, because gloo refuses to gather tensors of another shape
+    deepspeed.comm.all_gather_into_tensor(gather_buffer, input_.view(-1), group=bwc_tensor_model_parallel_group(mpu))
     if dim == 0:
         shape = list(input_.size())
         shape[0] = shape[0] * world_size

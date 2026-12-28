@@ -401,11 +401,10 @@ class FP16_Optimizer(DeepSpeedOptimizer):
                                                   mpu=self.mpu,
                                                   grad_norm_mask=self.flatten_grad_norm_mask_list)
 
-        if self.has_moe_layers:
-            all_groups_norm = get_norm_with_moe_layers(all_groups_norm,
-                                                       mpu=self.mpu,
-                                                       expert_tensors=expert_grads_for_norm,
-                                                       norm_type=self.norm_type)
+        all_groups_norm = get_norm_with_moe_layers(all_groups_norm,
+                                                   mpu=self.mpu,
+                                                   expert_tensors=expert_grads_for_norm,
+                                                   norm_type=self.norm_type)
 
         scaled_global_grad_norm = get_global_norm(norm_list=[all_groups_norm])
         if is_invalid_grad_norm(scaled_global_grad_norm):

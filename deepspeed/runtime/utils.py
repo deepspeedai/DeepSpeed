@@ -1396,9 +1396,15 @@ def get_norm_with_moe_layers(non_expert_norm, mpu, expert_tensors, norm_type=2):
     def to_tensor(v):
         return get_accelerator().FloatTensor([float(v)]).detach()
 
+    # This is one norm for all stages of a pipeline, so a stage also joins the reductions for the experts of the others.
+    is_pipeline = bwc_pipeline_parallel_world_size(mpu) > 1
+    expert_names = sorted(groups._get_expert_parallel_group_dict() if is_pipeline else expert_tensors)
+    if not expert_names:
+        return non_expert_norm
+
     group_norms = [non_expert_norm]
-    for exp_name, tensors in expert_tensors.items():
-        group_norm = get_global_norm_of_tensors(input_tensors=tensors,
+    for exp_name in expert_names:
+        group_norm = get_global_norm_of_tensors(input_tensors=expert_tensors.get(exp_name, []),
                                                 mpu=mpu,
                                                 norm_type=norm_type,
                                                 moe_ep_group=groups._get_expert_parallel_group(exp_name))

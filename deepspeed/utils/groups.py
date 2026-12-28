@@ -38,6 +38,9 @@ from deepspeed.accelerator import get_accelerator
 _EXPERT_PARALLEL_GROUP = {}
 # Mapping of expert parallel group to ranks
 _EXPERT_PARALLEL_GROUP_RANKS = {}
+# Names of the expert groups that only other pipeline stages have experts in. Every rank has to create every group, but
+# the names of optimizer checkpoint files depend on the largest group of the rank's own experts.
+_OTHER_STAGES_EXPERT_GROUPS = set()
 # Expert data parallel group that the current rank belongs to.
 _EXPERT_DATA_PARALLEL_GROUP = {}
 # Mapping of expert data parallel group to ranks
@@ -113,6 +116,7 @@ def _release_process_group_references(group=None):
             sequence_parallel._release_sequence_parallel_groups()
         _EXPERT_PARALLEL_GROUP.clear()
         _EXPERT_PARALLEL_GROUP_RANKS.clear()
+        _OTHER_STAGES_EXPERT_GROUPS.clear()
         _EXPERT_DATA_PARALLEL_GROUP.clear()
         _EXPERT_DATA_PARALLEL_GROUP_RANKS.clear()
         _EXPERT_DATA_PARALLEL_GROUP_TABLE.clear()
@@ -836,10 +840,10 @@ def _create_expert_data_and_model_parallel(expert_parallel_size_, mpu, use_data_
 
 
 def _get_max_expert_size():
-    """Get the maximum ep_size from all the created groups."""
+    """Get the maximum ep_size of the groups that the experts on this rank use."""
     assert _EXPERT_PARALLEL_GROUP is not None, "Warning! Process group not initialized"
     keylist = []
-    for key in _EXPERT_PARALLEL_GROUP.keys():
+    for key in _EXPERT_PARALLEL_GROUP.keys() - _OTHER_STAGES_EXPERT_GROUPS:
         # index 2 is ep_size in the group name: ep_size_<ep_size>
         index = 2
         keylist.append(int(key.split('_')[index]))
