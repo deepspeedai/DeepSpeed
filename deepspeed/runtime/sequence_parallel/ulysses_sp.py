@@ -30,7 +30,8 @@ https://github.com/snowflakedb/ArcticTraining/blob/main/projects/sequence-parall
 """
 
 from collections import defaultdict, deque
-from deepspeed.sequence.layer import _dim_zero_all_to_all, register_all_to_all_group
+from deepspeed.sequence.layer import (_dim_zero_all_to_all, _head_to_seq_post_all_to_all, _head_to_seq_pre_all_to_all,
+                                      register_all_to_all_group)
 from deepspeed.utils.logging import logger
 from einops import rearrange
 from packaging import version
@@ -173,32 +174,21 @@ class UlyssesSPAttentionHF(torch.nn.Module):
         transposes on both sides of the collective.
         """
 
-        def exchange_tensor(tensor: Tensor, local_head_count: int, replicate_kv: bool = False) -> Tensor:
+        def exchange_tensor(tensor: Tensor, replicate_kv: bool = False) -> Tensor:
             # MQA and some GQA cases replicate KV heads so each SP rank receives its matching KV head.
             if replicate_kv and self.kv_replication_factor > 1:
                 tensor = tensor.repeat_interleave(self.kv_replication_factor, dim=1)
             # [bs, ws * hc_l, sl_l, hs] -> [ws, bs, hc_l, sl_l, hs]
-            tensor = tensor.reshape(
-                self.batch_size,
-                self.world_size,
-                local_head_count,
-                self.local_seq_length,
-                self.attn_head_size,
-            ).permute(1, 0, 2, 3, 4)
+            tensor = _head_to_seq_pre_all_to_all(tensor, self.world_size)
             output = _dim_zero_all_to_all(self.process_group, tensor)
             del tensor
             # [ws, bs, hc_l, sl_l, hs] -> [bs, hc_l, sl, hs]
-            return output.permute(1, 2, 0, 3, 4).reshape(
-                self.batch_size,
-                local_head_count,
-                self.global_seq_length,
-                self.attn_head_size,
-            ).contiguous()
+            return _head_to_seq_post_all_to_all(output).contiguous()
 
         return (
-            exchange_tensor(query, self.local_q_head_count),
-            exchange_tensor(key, self.local_kv_head_count, replicate_kv=True),
-            exchange_tensor(value, self.local_kv_head_count, replicate_kv=True),
+            exchange_tensor(query),
+            exchange_tensor(key, replicate_kv=True),
+            exchange_tensor(value, replicate_kv=True),
         )
 
     def _partition_global_sequence(self, input) -> Tensor:

@@ -118,6 +118,18 @@ def pre_all2all_fun(permute_idx, inp_shape, input):
     return input_t
 
 
+def _head_to_seq_pre_all_to_all(tensor: Tensor, world_size: int) -> Tensor:
+    """View ``[bs, ws * hc_l, sl_l, hs]`` as ``[ws, bs, hc_l, sl_l, hs]`` without materializing."""
+    bs, total_heads, local_seq, head_dim = tensor.shape
+    return tensor.reshape(bs, world_size, total_heads // world_size, local_seq, head_dim).permute(1, 0, 2, 3, 4)
+
+
+def _head_to_seq_post_all_to_all(tensor: Tensor) -> Tensor:
+    """Reorder ``[ws, bs, hc_l, sl_l, hs]`` back to ``[bs, hc_l, ws * sl_l, hs]``."""
+    world_size, bs, local_heads, local_seq, head_dim = tensor.shape
+    return tensor.permute(1, 2, 0, 3, 4).reshape(bs, local_heads, world_size * local_seq, head_dim)
+
+
 def _rotate_half(x):
     """
     change sign so the last dimension becomes [-odd, +even]

@@ -8,6 +8,7 @@ from typing import Tuple
 import torch
 import deepspeed.comm as dist
 from deepspeed.sequence._autosp_gather import _all_gather_sequence, _reduce_scatter_sequence
+from deepspeed.sequence.layer import _head_to_seq_post_all_to_all, _head_to_seq_pre_all_to_all
 from .sp_dp_registry import get_group, is_setup, sp_size
 
 
@@ -32,18 +33,16 @@ def all_to_all(
     group = get_group(gid)
 
     if scatter_idx == 1:
-        N, local_S = dim1, dim2
+        N = dim1
         if N % sp_size() != 0:
             raise ValueError(f"AutoSP requires the number of attention heads ({N}) to be divisible by "
                              f"sequence_parallel_size ({sp_size()})")
-        input_t = input.reshape(B, sp_size(), N // sp_size(), local_S, H)
-        input_t = input_t.permute(1, 0, 2, 3, 4).contiguous()
+        input_t = _head_to_seq_pre_all_to_all(input, sp_size()).contiguous()
 
         output = torch.empty_like(input_t)
         dist.all_to_all_single(output, input_t, group=group)
 
-        output = output.permute(1, 2, 0, 3, 4).contiguous()
-        output = output.reshape(B, N // sp_size(), sp_size() * local_S, H)
+        output = _head_to_seq_post_all_to_all(output).contiguous()
     else:
         local_N, S = dim1, dim2
         input_t = input.reshape(B, local_N, sp_size(), S // sp_size(), H)
