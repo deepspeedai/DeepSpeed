@@ -207,6 +207,20 @@ class _OwnRankOnly:
         return self.group
 
 
+@pytest.mark.parametrize("stage", [1, 2])
+class TestZenFlowInitialWeights(DistributedTest, BaseZenFlowTest):
+    world_size = 1
+
+    def test_initialize_keeps_weights(self, stage):
+        model = torch.nn.Sequential(torch.nn.Linear(self.hidden_dim, 4), torch.nn.Linear(4, 4))
+        expected = [param.detach().clone() for param in model.parameters()]
+        config_dict = self.get_config_dict(stage, False, "step", 4, 4, 0)
+        engine, _, _, _ = deepspeed.initialize(model=model, model_parameters=model.parameters(), config=config_dict)
+        for param, want in zip(engine.module.parameters(), expected):
+            torch.testing.assert_close(param.detach().cpu(), want.to(param.dtype))
+        engine.destroy()
+
+
 @pytest.mark.parametrize("offload", [False, True])
 class TestZenFlowStage3Reselection(DistributedTest, BaseZenFlowTest):
     world_size = 2
