@@ -122,11 +122,16 @@ def per_tensor_norm(tensors, norm_type):
     The loop is kept for: p != 2 (only p = 2 is used by the ZeRO-3 gradient-norm path);
     fewer than two tensors (nothing to batch, and an empty list is rejected by the
     kernel); a zero-element tensor anywhere in the list (before torch 2.6 it made the
-    CUDA kernel return wrong norms for the others, pytorch/pytorch#140066); and torch
-    < 2.4, which has no ``dtype`` argument.
+    CUDA kernel return wrong norms for the others, pytorch/pytorch#140066); backends
+    where the batched kernel is not validated (only CUDA and CPU are; some XPU builds
+    return wrong norms without raising, intel/torch-xpu-ops#6035); and torch < 2.4,
+    which has no ``dtype`` argument.
     """
     norm_dtype = get_norm_dtype()
-    if norm_type == 2.0 and len(tensors) > 1 and all(t.numel() > 0 for t in tensors):
+    # Batch only where _foreach_norm is validated: some XPU builds return wrong norms without raising
+    # (intel/torch-xpu-ops#6035).
+    if (norm_type == 2.0 and get_accelerator()._name in ("cuda", "cpu") and len(tensors) > 1
+            and all(t.numel() > 0 for t in tensors)):
         try:
             return list(torch._foreach_norm(tensors, 2.0, dtype=norm_dtype))
         except TypeError:

@@ -224,6 +224,8 @@ class TestPerTensorNormFallback:
         monkeypatch.setattr(torch, "_foreach_norm", raise_not_implemented)
         self._assert_same_as_loop([torch.randn(4), torch.randn(7)])
 
+    @pytest.mark.skipif(get_accelerator()._name not in ("cuda", "cpu"),
+                        reason="batched norm is only used on CUDA and CPU")
     @pytest.mark.parametrize("grad_device", _GRAD_DEVICES)
     def test_batched_path_is_used_for_many_tensors(self, monkeypatch, grad_device):
         # Positive counterpart of the fallback tests: batching must actually happen for
@@ -249,6 +251,21 @@ class TestPerTensorNormFallback:
         self._per_tensor_norm()(tensors[:1], 2.0)
         self._per_tensor_norm()([tensors[0], torch.empty(0, device=tensors[0].device)], 2.0)
         assert calls == [], f"batched path used for a fallback case: {calls}"
+
+    def test_falls_back_on_unvalidated_backend(self, monkeypatch):
+        # Some XPU builds return wrong norms without raising (intel/torch-xpu-ops#6035),
+        # so only CUDA and CPU take the batched path.
+        from types import SimpleNamespace
+
+        from deepspeed.runtime.zero import utils as zero_utils
+
+        def fail_if_called(*args, **kwargs):
+            raise AssertionError("the batched path must not run on an unvalidated backend")
+
+        fake_accelerator = SimpleNamespace(_name="xpu", is_fp64_supported=lambda: False)
+        monkeypatch.setattr(zero_utils, "get_accelerator", lambda: fake_accelerator)
+        monkeypatch.setattr(torch, "_foreach_norm", fail_if_called)
+        self._assert_same_as_loop([torch.randn(4), torch.randn(7)])
 
     def test_zero_numel_tensor_is_not_batched(self, monkeypatch):
 
