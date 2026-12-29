@@ -2179,24 +2179,30 @@ class HybridEngineRollout(RolloutEngine):
             pad_token_id = self.tokenizer.pad_token_id
             if pad_token_id is None:
                 pad_token_id = self.tokenizer.eos_token_id
-            prefill_output = module.generate(
-                prompt_ids,
-                attention_mask=prompt_attention,
-                position_ids=position_ids,
-                max_new_tokens=1,
-                eos_token_id=None,
-                pad_token_id=pad_token_id,
-                return_dict_in_generate=True,
-                **self._hf_sampling_kwargs(sampling),
-                # The selector picks the token itself when it keeps a penalty history or records log-probs.
-                **({
-                    "output_logits": True
-                } if select_from_logits else {}),
-            )
+            # The selector picks the token itself when it keeps a penalty history or records log-probs. It reads the
+            # logits as the forward returns them: generate()'s processors run later, and some Transformers releases
+            # (4.38, 4.39) apply the penalty in place to the tensor that output_logits returns.
+            last_logits = []
+            handle = module.register_forward_hook(lambda _module, _args, output: last_logits.append(
+                output.logits[:, -1, :].float().clone())) if select_from_logits else None
+            try:
+                prefill_output = module.generate(
+                    prompt_ids,
+                    attention_mask=prompt_attention,
+                    position_ids=position_ids,
+                    max_new_tokens=1,
+                    eos_token_id=None,
+                    pad_token_id=pad_token_id,
+                    return_dict_in_generate=True,
+                    **self._hf_sampling_kwargs(sampling),
+                )
+            finally:
+                if handle is not None:
+                    handle.remove()
             prefill_cache = prefill_output.past_key_values
             if not select_from_logits:
                 return prefill_output.sequences[:, -1:], None, prefill_cache
-            logits = prefill_output.logits[-1]
+            logits = last_logits[-1]
             # generate() has sampled each first token, with its own penalty over the untrimmed prompt; taking it keeps
             # the random stream generate()'s. Adaptive prefill may trim the prompt, but decodes greedily.
             picked = None if self.adaptive_prefill else prefill_output.sequences[:, -1:]
