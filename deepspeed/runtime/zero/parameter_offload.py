@@ -235,6 +235,7 @@ class DeepSpeedZeRoOffload(object):
             process_group=self._trace_group(module),
             module_positions=self.module_positions,
             param_positions=self.param_positions,
+            restore_zenflow_layout=self._restore_zenflow_layout if self.zenflow else None,
         )
 
         self.forward_hooks = []
@@ -574,26 +575,23 @@ class DeepSpeedZeRoOffload(object):
                 self._zenflow_compute_owners[param] = owners
             owners[sub_module.ds_id] += 1
 
-    @torch.no_grad()
-    def _release_zenflow_compute_layout(self, sub_module, forward):
-        params = set(iter_params(sub_module, recurse=z3_leaf_module(sub_module)))
-        if not forward:
-            params.update(sub_module.ds_recompute_parameters)
-        for param in params:
+    def _release_zenflow_compute_layout(self, sub_module):
+        for param in set(iter_params(sub_module, recurse=z3_leaf_module(sub_module))):
             owners = self._zenflow_compute_owners.get(param)
-            if owners is None:
-                continue
-            if owners[sub_module.ds_id]:
+            if owners and owners[sub_module.ds_id]:
                 owners[sub_module.ds_id] -= 1
                 if not owners[sub_module.ds_id]:
                     del owners[sub_module.ds_id]
-            if not owners:
-                # Non-reentrant checkpointing checks the live frozen weight after recompute forward returns.
-                # Keep its compute layout until the retaining backward module releases it.
-                if not param.requires_grad and param.ds_active_sub_modules - {sub_module.ds_id}:
-                    continue
-                param.data = param.data.t() if len(param.ds_shape) != 1 else param.data
-                del self._zenflow_compute_owners[param]
+
+    def _restore_zenflow_layout(self, param):
+        owners = self._zenflow_compute_owners.get(param)
+        if owners is None or owners:
+            return
+        # Non-reentrant checkpointing checks the live frozen weight until its last retention owner releases it.
+        if not param.requires_grad and param.ds_active_sub_modules:
+            return
+        param.data = param.data.t() if len(param.ds_shape) != 1 else param.data
+        del self._zenflow_compute_owners[param]
 
     @torch.no_grad()
     def _reset_zenflow_compute_layout(self):
@@ -630,7 +628,7 @@ class DeepSpeedZeRoOffload(object):
             force=False)
 
         if self.zenflow:
-            self._release_zenflow_compute_layout(sub_module, forward=True)
+            self._release_zenflow_compute_layout(sub_module)
 
         param_coordinator = self.get_param_coordinator()
         param_coordinator.release_sub_module(sub_module, forward=True)
@@ -665,7 +663,7 @@ class DeepSpeedZeRoOffload(object):
             force=False)
 
         if self.zenflow:
-            self._release_zenflow_compute_layout(sub_module, forward=False)
+            self._release_zenflow_compute_layout(sub_module)
 
         self.get_param_coordinator().release_sub_module(sub_module, forward=False)
 

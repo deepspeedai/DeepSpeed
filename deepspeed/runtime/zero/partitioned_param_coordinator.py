@@ -103,6 +103,7 @@ class PartitionedParameterCoordinator:
         process_group=None,
         module_positions: Dict[int, int] = None,
         param_positions: Dict[int, int] = None,
+        restore_zenflow_layout=None,
     ) -> None:
         # the ranks whose traces must agree (the parameters' partition group; None: the world)
         self.__process_group = process_group
@@ -110,6 +111,7 @@ class PartitionedParameterCoordinator:
         # instead of ds_ids (see agreement_ids).
         self.__module_positions = module_positions
         self.__param_positions = param_positions
+        self.__restore_zenflow_layout = restore_zenflow_layout
         # mapping of param -> handle for each param that is currently in flight
         self.__inflight_param_registry = inflight_param_registry
         # keeps track of the number of submodules invoked so far.
@@ -561,6 +563,8 @@ class PartitionedParameterCoordinator:
 
         for param in module_params:
             param.ds_active_sub_modules.discard(submodule.ds_id)
+            if self.__restore_zenflow_layout is not None:
+                self.__restore_zenflow_layout(param)
             if param.ds_id in params_to_release and not param.is_external_param:
                 self.__release_param(param, free_data)
             if not free_data:
