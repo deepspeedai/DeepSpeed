@@ -391,13 +391,12 @@ def test_install_gdn_segment_keeps_native_forward_for_cache_kwarg_detection(monk
 
     monkeypatch.setattr(m5, "causal_conv1d_update", lambda *a, **k: None, raising=False)
     monkeypatch.setattr(m5, "causal_conv1d_fn", lambda *a, **k: None, raising=False)
-    monkeypatch.setattr(ki, "_load_native_op", lambda: object())
     seg = ki.GDNSegment(parent=gdn,
                         in_proj_qkv=gdn.in_proj_qkv,
                         in_proj_z=gdn.in_proj_z,
                         in_proj_b=gdn.in_proj_b,
                         in_proj_a=gdn.in_proj_a)
-    assert ki._install_gdn_segment(seg)
+    assert ki._install_gdn_segment(seg, kernel_op=None, retired={})
     assert ki._detect_child_cache_kwarg(gdn, "cache_params") == "cache"
-    assert ki._install_gdn_segment(seg)
+    assert ki._install_gdn_segment(seg, kernel_op=None, retired={})
     assert ki._detect_child_cache_kwarg(gdn, "cache_params") == "cache"

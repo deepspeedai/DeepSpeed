@@ -17,6 +17,8 @@
 #   - ignore.txt    whole files/dirs to skip (--ignore)
 #   - deselect.txt  individual node ids to skip (--deselect); the leading
 #                   tests/ is stripped since pytest's rootdir is tests/.
+#   - slow.txt      per-file wall-clock overrides ("<path> <seconds>"), for the
+#                   few files that legitimately need more than the default cap.
 
 set -uo pipefail
 
@@ -26,6 +28,7 @@ cd "$ROOT"
 
 IGNORE_FILE="$HERE/ignore.txt"
 DESELECT_FILE="$HERE/deselect.txt"
+SLOW_FILE="$HERE/slow.txt"
 
 # Per-file wall-clock cap (outer) and per-test timeout (inner).
 PER_FILE_KILL="${KLXPU_PER_FILE_KILL:-900}"
@@ -36,6 +39,17 @@ export DS_UNITTEST_TIMEOUT="${DS_UNITTEST_TIMEOUT:-600}"
 readarray -t IGNORES < <(grep -vE '^[[:space:]]*#|^[[:space:]]*$' "$IGNORE_FILE")
 # Deselect ids, normalized to rootdir-relative form (drop leading tests/).
 readarray -t DESELECTS < <(grep -vE '^[[:space:]]*#|^[[:space:]]*$' "$DESELECT_FILE" | sed -E 's#^tests/##')
+SLOWS=()
+readarray -t SLOWS < <(grep -vE '^[[:space:]]*#|^[[:space:]]*$' "$SLOW_FILE" 2>/dev/null)
+
+slow_cap() {
+    local f="$1" path secs
+    for entry in "${SLOWS[@]}"; do
+        read -r path secs <<<"$entry"
+        [[ "$f" == "$path" ]] && { echo "$secs"; return 0; }
+    done
+    echo "$PER_FILE_KILL"
+}
 
 is_ignored() {
     local f="$1" ig
@@ -64,7 +78,7 @@ for f in "${FILES[@]}"; do
     for d in "${DESELECTS[@]}"; do
         [[ "$d" == "$frel::"* ]] && ds+=("--deselect=$d")
     done
-    timeout -s KILL "$PER_FILE_KILL" python -m pytest "$f" \
+    timeout -s KILL "$(slow_cap "$f")" python -m pytest "$f" \
         -p no:randomly -q \
         --timeout="$PER_TEST_TIMEOUT" --timeout-method=signal \
         "${ds[@]}"

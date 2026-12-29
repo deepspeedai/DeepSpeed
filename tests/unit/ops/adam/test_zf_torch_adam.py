@@ -100,6 +100,18 @@ def test_clear_selected_mv(Opt):
     assert state["exp_avg"].abs().sum() == 0
 
 
+@pytest.mark.parametrize("reselected", [[0, 5], [0, 2, 5]])
+def test_resize_selected_mv_restarts_the_moments(reselected):
+    # Moments of the rows selected before must not reach the newly selected ones, however many there are.
+    param = make_param(ZenFlowSelectiveAdamW_stage3, (4, 6), torch.tensor([1, 3, 4]))
+    opt = ZenFlowSelectiveAdamW_stage3([param], lr=1e-3, offload=False, amsgrad=True)
+    opt.step()
+    param.selected_indices = torch.tensor(reselected)
+    opt.resize_selected_mv(param)
+    for name in ("exp_avg", "exp_avg_sq", "max_exp_avg_sq"):
+        assert torch.equal(opt.state[param][name], torch.zeros(len(reselected), 4))
+
+
 @pytest.mark.parametrize("Opt", [ZenFlowSelectiveAdamW, ZenFlowSelectiveAdamW_stage3])
 def test_group_step_without_offload(Opt):
     param = make_param(Opt, (2, 6), torch.tensor([0, 1, 3]))
@@ -185,6 +197,46 @@ def test_against_torch_adamw(Opt):
     param = make_param(Opt, (2, 4), torch.arange(4))
     opt = Opt([param], lr=1e-3, offload=False)
     _compare_with_torch_adamw(param, opt)
+
+
+@pytest.mark.parametrize("entry_point", ["step", "group_step"])
+@pytest.mark.parametrize("offload", [False, True])
+def test_stage3_params_without_selected_grad_are_skipped(entry_point, offload):
+    # A ZeRO-3 group can hold parameters that this rank doesn't update: frozen ones, ones that got no gradient, and
+    # ones with no data on this rank. They must stay as they are and not shift the other updates.
+    Opt = ZenFlowSelectiveAdamW_stage3
+    never_selected = make_param(Opt, (4, 4))
+    weight = make_param(Opt, (4, 4), torch.tensor([0, 2]))
+    selected_before = make_param(Opt, (4, 4), torch.tensor([1, 3]))
+    selected_before.selected_grad = None
+    selected_before.temp_selected_param = None
+    bias = make_param(Opt, (4, ), torch.arange(4))
+
+    def selected_values(param):
+        return param.ds_tensor if param.dim() == 1 else param.ds_tensor.view(param.ds_shape)[param.selected_indices]
+
+    skipped_before = [param.ds_tensor.clone() for param in (never_selected, selected_before)]
+    expected = []
+    for param in (weight, bias):
+        reference = Parameter(selected_values(param).detach().clone())
+        reference.grad = param.selected_grad.clone()
+        torch.optim.AdamW([reference], lr=1e-2).step()
+        expected.append(reference.detach())
+        if offload:
+            param.exp_avg_cpu_data = torch.zeros(param.selected_grad.numel())
+            param.exp_avg_sq_cpu_data = torch.zeros(param.selected_grad.numel())
+
+    params = [never_selected, weight, selected_before, bias]
+    opt = Opt(params, lr=1e-2, offload=offload)
+    if entry_point == "step":
+        opt.step()
+    else:
+        opt.group_step(params)
+
+    for param, want in zip((weight, bias), expected):
+        torch.testing.assert_close(selected_values(param).detach(), want)
+    for param, before in zip((never_selected, selected_before), skipped_before):
+        assert torch.equal(param.ds_tensor, before)
 
 
 class _FakeNvmeSwapper:
