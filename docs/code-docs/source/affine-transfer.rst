@@ -680,10 +680,12 @@ and without a checkpoint::
 The fp32 master partitions and the optimizer's moments move on the IR: both
 layouts are ``zero_storage_affine_map`` storage maps, which follow from the
 parameter sizes and the ranks alone, so every rank plans the move with
-``plan_transfers`` without communication, and the move is one
-``prepare_transfers`` batch. The new partitions are allocated and the batch is
-agreed on before the engine changes, so a move that is refused raises on every
-rank and leaves the engine as it was. An object keeps the plans it made, so
+``plan_transfers`` without communication. The master and each moment are one
+``prepare_transfers`` batch and move in turn: the old partitions of one are freed
+before the new ones of the next are allocated, so a rank that stays never holds
+both layouts. The memory the move needs is reserved and its first batch agreed on
+before the engine changes, so a move that is refused raises on every rank and
+leaves the engine as it was. An object keeps the plans it made, so
 moving back to a layout reuses them. The engine keeps its tensor objects, so its
 optimizer state, hooks and parameter coordinator stay valid; the low-precision
 partitions are refreshed from the fp32 master, and the global batch is kept.

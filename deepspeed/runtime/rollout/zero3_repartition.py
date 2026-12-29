@@ -13,13 +13,15 @@ receive their partitions, and training continues with the same global batch.
 Per trainable parameter, the fp32 master partition and every optimizer state tensor of a partition's size (Adam's
 moments) move GPU to GPU on the affine transfer IR (:mod:`deepspeed.checkpoint.affine_transfer`): both layouts are
 ZeRO-3 storage maps (:func:`~deepspeed.checkpoint.zero_affine.zero_storage_affine_map`), planned once per pair of
-layouts with :func:`~deepspeed.checkpoint.affine_transfer.plan_transfers`, without communication, and every change
-runs all parameters' copies as one
-:func:`~deepspeed.checkpoint.affine_transfer_executor.prepare_transfers` batch. No rank gathers a whole parameter. The
-new layout's buffers are allocated and the batch is agreed on before the engine changes, so a refused move leaves the
-training state as it was.
+layouts with :func:`~deepspeed.checkpoint.affine_transfer.plan_transfers`, without communication. The master and each
+optimizer state move in turn, each as one
+:func:`~deepspeed.checkpoint.affine_transfer_executor.prepare_transfers` batch of all parameters. No rank gathers a
+whole parameter, and none holds both layouts: the old buffers of one state are freed before the next one's new buffers
+are allocated. The memory this takes is reserved and the first batch is agreed on before the engine changes, so a
+refused move leaves the training state as it was.
 """
 
+from dataclasses import astuple
 from typing import Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 import torch
@@ -27,8 +29,8 @@ import torch
 import deepspeed.comm as dist
 from deepspeed.accelerator import get_accelerator
 from deepspeed.checkpoint.affine_transfer import PlanBudget, TransferPlan, plan_transfers
-from deepspeed.checkpoint.affine_transfer_executor import (StagingBudget, TransferEndpoints, TransferRequest,
-                                                           TransferStats, prepare_transfers)
+from deepspeed.checkpoint.affine_transfer_executor import (PreparedTransfer, StagingBudget, TransferEndpoints,
+                                                           TransferRequest, TransferStats, prepare_transfers)
 from deepspeed.checkpoint.zero_affine import (_global_ranks, _zero3_bounds, zero_optimizer_storage_shard,
                                               zero_storage_affine_map)
 from deepspeed.runtime.zero.offload_states import _make_offload_state_key
@@ -150,22 +152,45 @@ def _drop_host_copies(opt) -> None:
             accelerator.unpin_memory(buffer)
 
 
-def _release_training_state(engine) -> None:
-    """Free the storage of ``engine``'s partitions, optimizer state, gradient partitions and reduce buckets on this
-    rank. Tensors and views keep their objects and shapes, with no memory behind them."""
-    opt = _zero3_optimizer(engine)
-    tensors = list(opt.fp16_partitioned_groups_flat) + list(opt.fp32_partitioned_groups_flat)
-    for flat in opt.fp32_partitioned_groups_flat:
-        tensors += [
-            v for v in opt.optimizer.state.get(flat, {}).values() if torch.is_tensor(v) and v.shape == flat.shape
-        ]
-    tensors.append(opt.grad_partitions_flat_buffer)
-    tensors += list(getattr(opt, 'grad_partitions_flat_buffers', {}).values())
-    tensors += [bucket.buffer for bucket in opt.ipg_buckets.values()]
+def _free(tensors) -> None:
+    """Free the storage of ``tensors``. They and their views keep their objects and shapes, with no memory behind
+    them."""
     get_accelerator().synchronize()
     for tensor in tensors:
         if tensor is not None:
             tensor.untyped_storage().resize_(0)
+
+
+def _nbytes(tensors) -> int:
+    """The bytes of ``tensors``, which do not overlap; one whose storage was freed has none."""
+    return sum(t.numel() * t.element_size() for t in tensors if t is not None and t.untyped_storage().nbytes())
+
+
+def _master_or_state(opt, kind: str) -> List[torch.Tensor]:
+    """Each sub-group's fp32 master partition (kind ``fp32``) or its optimizer state ``kind``, where it has one."""
+    flats = opt.fp32_partitioned_groups_flat
+    if kind == 'fp32':
+        return list(flats)
+    return [opt.optimizer.state[flat][kind] for flat in flats if kind in opt.optimizer.state.get(flat, {})]
+
+
+def _unmoved_partitions(opt) -> List[torch.Tensor]:
+    """The partitions a move makes anew: the gradients', which are zero between steps, and the low-precision ones that
+    are refreshed from a separate fp32 master."""
+    weights = [flat for i, flat in enumerate(opt.fp16_partitioned_groups_flat) if i not in opt.aliased_fp32_sub_groups]
+    return weights + list(opt.grad_partitions_flat_buffers.values())
+
+
+def _release_training_state(engine) -> None:
+    """Free the storage of ``engine``'s partitions, optimizer state, gradient partitions and reduce buckets on this
+    rank. Tensors and views keep their objects and shapes, with no memory behind them."""
+    opt = _zero3_optimizer(engine)
+    tensors = _unmoved_partitions(opt) + list(opt.fp32_partitioned_groups_flat)
+    for flat in opt.fp32_partitioned_groups_flat:
+        tensors += [
+            v for v in opt.optimizer.state.get(flat, {}).values() if torch.is_tensor(v) and v.shape == flat.shape
+        ]
+    _free(tensors + [bucket.buffer for bucket in opt.ipg_buckets.values()])
     get_accelerator().empty_cache()
 
 
@@ -186,7 +211,8 @@ def _padded_partition(numel: int, partitions: int) -> Tuple[int, int]:
 
 
 class _NewLayout(NamedTuple):
-    """This rank's buffers in the new layout, which the engine does not use before :meth:`Zero3Repartition._install`."""
+    """This rank's buffers in the new layout, which the engine does not use before :meth:`Zero3Repartition._install`.
+    The move adds them as it reaches them, see :meth:`Zero3Repartition._allocate`."""
     sizes: Dict[int, int]  # partition numel by ds_id
     lp: Dict[torch.dtype, torch.Tensor]  # low-precision partitions, one buffer per dtype
     grads: Dict[torch.dtype, torch.Tensor]  # gradient partitions, one buffer per accumulation dtype
@@ -202,7 +228,7 @@ class Zero3Repartition:
     storage behind its partitions and the sizes it cached from the old group: new buffers of the new partition sizes
     are allocated (one per dtype, as ZeRO-3 keeps them) and, once every rank has accepted the transfer, the existing
     tensor objects are pointed at them, so the optimizer state (keyed by them), the hooks and the parameter coordinator
-    (which hold them) stay valid. The fp32 master partitions and the optimizer's moments move as one transfer batch; the
+    (which hold them) stay valid. The fp32 master partitions and each of the optimizer's moments move in turn; the
     low-precision partitions are then refreshed from the fp32 master, as after an optimizer step, and the scalar
     optimizer state, the param-group settings, the loss scaler, the engine's step counters, its batch sizes and the LR
     scheduler are taken from the old layout. The global batch is kept: the gradient accumulation steps are recomputed for
@@ -218,6 +244,12 @@ class Zero3Repartition:
     configuration raises a RuntimeError, and what the transfer refuses (a staging budget, a planning limit, a buffer that
     does not fit in memory) an
     :class:`~deepspeed.checkpoint.affine_transfer_executor.AffineTransferExecutionError`.
+
+    A rank that stays does not hold both layouts at once: the old buffers of the master, and then of each moment, are
+    freed before the next one's new buffers are allocated. During the move its partitions take the memory of the new
+    layout, or of the old one and a new master partition, whichever is more, and the staging. That much is reserved
+    before the engine changes. If something else on the device takes it before the move does, the move fails halfway
+    and the state is lost. Views of the old partitions held outside the engine have no memory behind them afterwards.
 
     Args:
         engine: the ZeRO-3 engine, or None on a rank that never holds its state.
@@ -411,66 +443,120 @@ class Zero3Repartition:
             for kind in kinds
         }
 
-    def _allocate(self, engine, moments) -> _NewLayout:
-        """Zeroed buffers of the new layout's sizes for this rank. The engine keeps its own until ``_install``."""
-        device = get_accelerator().current_device_name()
+    def _new_layout(self, opt) -> _NewLayout:
+        """The new layout's partition sizes, with no buffers yet."""
+        sizes = {
+            p.ds_id: _padded_partition(p.ds_numel, len(self.new_ranks))[1]
+            for sub_group in opt.fp16_groups
+            for p in sub_group
+        }
+        return _NewLayout(sizes, {}, {}, [], [{} for _ in opt.fp16_groups], {})
+
+    def _allocate(self, engine, new: _NewLayout, kind: str, device) -> List[torch.Tensor]:
+        """Add the zeroed buffers that the batch of ``kind`` writes on this rank to ``new``, one per sub-group, and
+        return them. The engine keeps its own until ``_install``."""
         opt = _zero3_optimizer(engine)
-        params = [p for sub_group in opt.fp16_groups for p in sub_group]
-        sizes = {p.ds_id: _padded_partition(p.ds_numel, len(self.new_ranks))[1] for p in params}
+        aliased = opt.aliased_fp32_sub_groups
+        if kind == 'fp32':
+            # Weights already in the master dtype (an fp32 model, or parameters kept in fp32) have no separate master:
+            # it is their low-precision partition.
+            weights = [p for i, sub_group in enumerate(opt.fp16_groups) if i in aliased for p in sub_group]
+            new.lp.update(_flat_buffers(weights, new.sizes, lambda p: p.ds_tensor.dtype, device))
+        flats, offsets = [], dict.fromkeys(new.lp, 0)
+        for i, (sub_group, old) in enumerate(zip(opt.fp16_groups, opt.fp32_partitioned_groups_flat)):
+            dtype, numel = sub_group[0].ds_tensor.dtype, sum(new.sizes[p.ds_id] for p in sub_group)
+            if kind == 'fp32' and i in aliased:
+                flats.append(new.lp[dtype].narrow(0, offsets[dtype], numel))
+                offsets[dtype] += numel
+            else:
+                flats.append(torch.zeros(numel, dtype=old.dtype, device=device))
+        if kind == 'fp32':
+            new.masters.extend(flats)
+        else:
+            for state, flat in zip(new.moments, flats):
+                state[kind] = flat
+        return flats
+
+    def _allocate_rest(self, engine, new: _NewLayout, device) -> List[torch.Tensor]:
+        """Add the buffers that no batch writes to ``new`` and return them: the low-precision partitions that have a
+        separate master, the gradient partitions and the reduce buckets this rank had released."""
+        opt = _zero3_optimizer(engine)
+        aliased = opt.aliased_fp32_sub_groups
         # One buffer per partition dtype: ZeRO-3 keeps parameters of keep_in_fp32_modules in fp32 beside the bf16 / fp16
         # ones, each dtype in its own buffer, in the sub-groups' order.
-        lp = _flat_buffers(params, sizes, lambda p: p.ds_tensor.dtype, device)
-        grads = _flat_buffers(params, sizes, opt._grad_accumulation_dtype, device)
-        masters, states = [], []
-        offsets = dict.fromkeys(lp, 0)
-        for i, (sub_group, flat) in enumerate(zip(opt.fp16_groups, opt.fp32_partitioned_groups_flat)):
-            dtype, numel = sub_group[0].ds_tensor.dtype, sum(sizes[p.ds_id] for p in sub_group)
-            if i in opt.aliased_fp32_sub_groups:
-                # Weights already in the master dtype (an fp32 model, or parameters kept in fp32) have no separate
-                # master: it is their low-precision partition.
-                masters.append(lp[dtype].narrow(0, offsets[dtype], numel))
-            else:
-                masters.append(torch.zeros(numel, dtype=flat.dtype, device=device))
-            states.append({k: torch.zeros(numel, dtype=flat.dtype, device=device) for k in moments})
-            offsets[dtype] += numel
+        weights = [p for i, sub_group in enumerate(opt.fp16_groups) if i not in aliased for p in sub_group]
+        lp = _flat_buffers(weights, new.sizes, lambda p: p.ds_tensor.dtype, device)
+        new.lp.update(lp)
+        params = [p for sub_group in opt.fp16_groups for p in sub_group]
+        new.grads.update(_flat_buffers(params, new.sizes, opt._grad_accumulation_dtype, device))
         # A released reduce bucket comes back at its own capacity.
-        buckets = {
+        new.buckets.update({
             key: torch.empty(bucket.buffer.numel(), dtype=bucket.buffer.dtype, device=device)
             for key, bucket in opt.ipg_buckets.items()
             if bucket.buffer is not None and bucket.buffer.untyped_storage().nbytes() == 0
-        }
-        return _NewLayout(sizes, lp, grads, masters, states, buckets)
+        })
+        return [*lp.values(), *new.grads.values(), *new.buckets.values()]
 
-    def _new_shards(self, engine, new) -> Dict[Tuple[str, str], torch.Tensor]:
-        """What :meth:`_shards` returns once the engine uses ``new``: this rank's shards in the new layout."""
+    def _reserve(self, engine, info, kinds, device) -> None:
+        """Allocate and free the most memory the move needs at one time beyond what this rank holds now. A move that
+        does not fit then fails here, before the engine changes, and not after some of the old buffers are gone."""
+        opt = _zero3_optimizer(engine)
+        planned = self._new_layout(opt)
+        peers = len(set(info['layout'][0]) | set(self.new_ranks)) - 1
+        held = most = 0
+        for kind in kinds:
+            old, new = _nbytes(_master_or_state(opt, kind)), _nbytes(self._allocate(engine, planned, kind, 'meta'))
+            # A batch stages at most its budget per peer and direction, and never more than it moves.
+            staging = min(peers * self.budget.bytes_per_peer, new) + min(peers * self.budget.bytes_per_peer, old)
+            held += new
+            most = max(most, held + staging)
+            held -= old + (_nbytes(_unmoved_partitions(opt)) if kind == 'fp32' else 0)
+        most = max(most, held + _nbytes(self._allocate_rest(engine, planned, 'meta')))
+        torch.empty(most, dtype=torch.uint8, device=device)
+        get_accelerator().empty_cache()
+
+    def _new_shards(self, engine, new, kind) -> Dict[Tuple[str, str], torch.Tensor]:
+        """What :meth:`_shards` returns for ``kind`` once the engine uses ``new``: this rank's shards in the new
+        layout."""
         index = self.new_ranks.index(dist.get_rank())
         names = {id(p): name for name, p in _params(engine)}
+        flats = new.masters if kind == 'fp32' else [state[kind] for state in new.moments]
         shards = {}
-        for sub_group, master, state in zip(engine.optimizer.fp16_groups, new.masters, new.moments):
+        for sub_group, flat in zip(engine.optimizer.fp16_groups, flats):
             offset = 0
             for p in sub_group:
                 size = new.sizes[p.ds_id]
                 _, numel = _zero3_bounds(p.ds_numel, size, index)  # without the padding
-                for kind, flat in (('fp32', master), *state.items()):
-                    shards[kind, names[id(p)]] = flat.narrow(0, offset, numel)
+                shards[kind, names[id(p)]] = flat.narrow(0, offset, numel)
                 offset += size
         return shards
 
-    def _requests(self, info, kinds, sources, targets) -> List[TransferRequest]:
-        """The move as one batch, from this rank's shards in the old and in the new layout ({} where it has none)."""
+    def _prepare(self, engine, info, kind, endpoints, sources, new, error) -> PreparedTransfer:
+        """Allocate the new buffers of ``kind`` and agree on its batch with every rank. What fails on one rank, here or
+        before (``error``), goes to that agreement as a preflight error, so that every rank refuses the batch."""
         rank = dist.get_rank()
-        requests = []
-        for name, _ in info['params']:
-            for key in ((kind, name) for kind in kinds):
+        try:
+            if error is not None:
+                raise error
+            targets = {}
+            if new is not None:
+                self._allocate(engine, new, kind, get_accelerator().current_device_name())
+                targets = self._new_shards(engine, new, kind)
+            requests = []
+            for name, _ in info['params']:
+                key = (kind, name)
                 requests.append(
                     TransferRequest(':'.join(key), self.plans[name], {rank: sources[key]} if key in sources else {},
                                     {rank: targets[key]} if key in targets else {}))
-        return requests
+        except Exception as e:
+            requests = [TransferRequest('zero3_repartition', None, {}, {}, preflight_error=f'{type(e).__name__}: {e}')]
+        return prepare_transfers(requests, endpoints, torch.float32, self.budget)
 
     @torch.no_grad()
     def execute(self) -> TransferStats:
         """Move the training state to the new layout. Collective over the world; returns this rank's transfer
-        statistics. Raises on every rank, with the training state unchanged, when the move cannot run."""
+        statistics, summed over the batches. Raises on every rank, with the training state unchanged, when the move
+        cannot run."""
         acc = get_accelerator()
         rank = dist.get_rank()
         engine = self.engine
@@ -503,45 +589,49 @@ class Zero3Repartition:
         traces = {t for _, _, t in everyone if t is not None}
         self.trace_restarted = len(traces) > 1 or () in traces
 
-        # Up to the agreement in prepare_transfers the engine is not touched. What fails here on one rank, such as an
-        # allocation, goes there as a preflight error, so that every rank refuses the batch.
         # An optimizer has no moments before its first step; then only the fp32 master moves.
         kinds = ('fp32', ) + tuple(info['moments'])
         # Over the world group, a global rank is its own process.
         endpoints = TransferEndpoints(source={r: r for r in info['layout'][0]}, target={r: r for r in self.new_ranks})
-        sources, new = {}, None
+        # Up to the agreement on the first batch the engine is not touched.
+        sources, new, error = {}, None, None
         try:
             self.plans = self._plan(info, endpoints)
             if old_member:
                 # Release gathered copies (persistent parameters) through the optimizer: the engine's method also runs
                 # gc.collect() and empties the cache, which happens once below.
                 engine.optimizer.empty_partition_cache()
-                sources = self._shards(engine, kinds)  # views, which keep the old storage alive
+                sources = self._shards(engine, kinds)
             if new_member:
-                new = self._allocate(engine, info['moments'])
-            requests = self._requests(info, kinds, sources, self._new_shards(engine, new) if new_member else {})
+                self._reserve(engine, info, kinds, acc.current_device_name())
+                new = self._new_layout(engine.optimizer)
         except Exception as e:
-            requests = [TransferRequest('zero3_repartition', None, {}, {}, preflight_error=f'{type(e).__name__}: {e}')]
-        prepared = prepare_transfers(requests, endpoints, torch.float32, self.budget)
-
+            error = e
+        batches = []
+        for kind in kinds:
+            prepared = self._prepare(engine, info, kind, endpoints, sources, new, error)
+            if kind == 'fp32' and old_member:
+                # Every rank has agreed to the move. These are not moved, so they need not wait for a batch.
+                _free(_unmoved_partitions(engine.optimizer))
+            batches.append(prepared.run())
+            del prepared  # its staging buffers, before the next batch's
+            if old_member:
+                _free(_master_or_state(engine.optimizer, kind))
         if new_member:
+            self._allocate_rest(engine, new, acc.current_device_name())
             self._install(engine, new, info['batch_sizes'])
-        # With the shards read back from the engine, the run also checks that it now uses the buffers agreed on.
-        requests = self._requests(info, kinds, sources, self._shards(engine, kinds) if new_member else {})
-        stats = prepared.run(requests)
-        if new_member:
             self._finish(engine, info)
         acc.synchronize()
 
-        # Release what the old layout held: the views above on every rank, the whole state on a rank that leaves.
-        del sources, new, requests, prepared
+        # Release what is left of the old layout: on a rank that leaves, its reduce buckets.
+        del sources, new
         if old_member or new_member:
             _drop_host_copies(engine.optimizer)
         if old_member and not new_member:
             _release_training_state(engine)
             engine.optimizer._repartition_member = False
         acc.empty_cache()
-        return stats
+        return TransferStats(*(sum(counts) for counts in zip(*map(astuple, batches))))
 
     def _repoint(self, engine) -> None:
         """Give every holder of the engine's data-parallel group the new group."""
