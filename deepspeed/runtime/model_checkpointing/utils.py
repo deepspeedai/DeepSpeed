@@ -78,7 +78,11 @@ def create_universal_parallel_info(groups, has_moe_layers):
                                  num_sockets=int(os.environ[CROSS_SIZE]) * SOCKETS_PER_MACHINE)
 
 
-def create_data_parallel_writer_config(groups, parallel_unit, zero_stage, has_moe_layers):
+def create_data_parallel_writer_config(groups,
+                                       parallel_unit,
+                                       zero_stage,
+                                       has_moe_layers,
+                                       use_node_local_storage=False):
     uni_parallel_info = create_universal_parallel_info(groups, has_moe_layers)
-    writer_factory = DataParallelWriterFactory(uni_parallel_info, parallel_unit)
+    writer_factory = DataParallelWriterFactory(uni_parallel_info, parallel_unit, use_node_local_storage)
     return writer_factory.create_config(zero_stage, has_moe_layers)

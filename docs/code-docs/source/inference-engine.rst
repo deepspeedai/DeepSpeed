@@ -14,6 +14,90 @@ Forward Propagation
 -------------------
 .. autofunction:: deepspeed.InferenceEngine.forward
 
+HybridEngine Rollout Configuration
+----------------------------------
+
+``HybridEngineRolloutConfig`` is the hybrid engine's subclass of
+``RolloutConfig``, so it can be passed to ``build_rollout``, which constructs
+the rollout from its ``engine``::
+
+    from deepspeed.runtime.rollout import HybridEngineRolloutConfig, build_rollout
+
+    rollout = build_rollout(HybridEngineRolloutConfig(use_graph_capture=True),
+                            generation_engine=engine,
+                            tokenizer=tokenizer)
+
+``generation_engine`` is the DeepSpeed engine wrapping the model that
+generates. Its earlier name, ``student_engine``, still works and emits a
+``DeprecationWarning``.
+
+``RolloutConfig`` itself carries only ``engine``. Backend settings such as
+``use_graph_capture``, which ``RolloutConfig`` used to hold, are set on the
+backend's config.
+
+HybridEngine Rollout Token Budgets
+----------------------------------
+
+``SamplingConfig.max_new_tokens`` is either one integer for every row or a list
+with one positive integer per prompt row of the request; every sample of a
+prompt shares its row's limit. A multi-turn loop passes each row's remaining
+budget.
+
+Continuous batching retires each row at its own limit and frees its slot. The
+static path decodes the whole batch up to the largest limit, as
+``generate()`` does: a stopping criterion finishes each row at its own limit,
+and the response is cut to it. A row may therefore still be forwarded past its
+limit within the call. Like ``generate()``, the static graph path only warns
+when the padded prompt plus the largest limit passes
+``max_position_embeddings``; continuous batching checks each row's attended
+prompt tokens plus its own limit, since positions come from the attention mask.
+
+HybridEngine Rollout Response Lengths
+-------------------------------------
+
+``RolloutBatch.response_lengths`` counts the tokens each row generated; they
+are the first ``response_lengths[i]`` positions after ``response_start_idx``,
+and ``attention_mask`` is 1 on exactly those. A generated token equal to the
+pad id therefore stays in the response. ``RolloutBatch.finish_reasons`` holds
+each row's ``FinishState``: ``EXIT`` when the row emitted an EOS id, which
+stays in the response, and ``TRUNCATED`` when it reached its ``max_new_tokens``.
+The EOS ids are the tokenizer's and those in the model's generation config.
+
+HybridEngine Rollout Log-Probabilities
+--------------------------------------
+
+``HybridEngineRolloutConfig(return_log_probs=True)`` records the
+log-probability of every generated token in
+``RolloutBatch.rollout_log_probs``, a ``[rows, response_length]`` float tensor
+aligned with ``input_ids[:, response_start_idx:]``. Positions that hold padding
+are 0. An RL trainer can use these values in its importance ratio without
+running a second forward over the rollout.
+
+The values are taken after the repetition penalty and the temperature, as
+``generate()`` samples from them; greedy decoding scores tokens at temperature
+1. Every generation path records them: ``generate()`` through a logits
+processor, and the graph and continuous paths from the logits they already
+select tokens from. Sampling with log-probabilities requires ``top_p=1`` and
+``top_k<=0``, since a training forward cannot reproduce a truncated
+distribution, and a repetition penalty logs a warning for the same reason.
+
+On the static graph path, the captured decode step still picks each token and
+records its log-probability inside the graph, so recording them adds no host
+work per step. One case changes: batch-of-one greedy decoding in bf16 without a
+repetition penalty picks the token with a fused kernel, ``decode_step_graph``,
+when it is available, and that kernel does not compute a log-probability. With
+``return_log_probs=True`` that step uses PyTorch operations inside the graph
+instead. Sampling never uses the fused kernel, so recording log-probabilities
+only adds the log-softmax to its decode step.
+
+Recorded log-probabilities are close to a training forward's, but not equal to
+them. The rollout scores each token in a cached decode step, while a training
+forward scores the whole sequence at once, and the two round differently in the
+model's dtype. The gap is negligible in fp32 and small in fp16. In bf16 it is
+large enough to show in the PPO importance ratio, on every generation path,
+including ``generate()``. A trainer that uses these values in its ratio should
+treat that gap as noise in the ratio.
+
 HybridEngine Rollout Profiling
 ------------------------------
 
@@ -63,13 +147,17 @@ forward. Results remain in the user-requested matrix order.
 HybridEngine Rollout CUDA Graph Decode
 --------------------------------------
 
-``HybridEngineRolloutConfig(use_graph_capture=True)`` captures the decode
-forward pass in a CUDA graph and replays it for every generated token. Only the
-model forward is captured; the next token is chosen from the graph's output
-logits after each replay. Greedy decoding (``temperature <= 0``) takes the
-argmax. Sampling applies the ``temperature``, ``top_k`` and ``top_p`` settings
-of ``SamplingConfig`` with Hugging Face's logits warpers, in the order
-``generate()`` applies them, so both paths sample from the same distribution.
+``HybridEngineRolloutConfig(use_graph_capture=True)`` captures one decode step
+in a CUDA graph and replays it for every generated token. The step is the model
+forward followed by the choice of the next token and the update of the decode
+position, attention mask and output buffer, so replay performs the complete decode
+step without host token processing. Cache backends may optionally perform fixed
+metadata planning immediately before replay. The host checks EOS every 16 steps
+and stops once every row has produced it.
+Greedy decoding (``temperature <= 0``) takes the argmax. Sampling applies the
+``temperature``, ``top_k`` and ``top_p`` settings of ``SamplingConfig`` with
+Hugging Face's logits warpers, in the order ``generate()`` applies them, so both
+paths sample from the same distribution.
 Both greedy decoding and sampling first apply the repetition penalty from the
 model's ``generation_config``, as ``generate()`` does. Other
 ``generation_config`` settings are not applied on the graph path. Continuous
@@ -87,11 +175,26 @@ dtype, parameter layout, training mode and autocast setting. The prompt is still
 prefilled eagerly on every call, so one graph serves all prompt widths with the
 same total length. In-place weight updates, such as an optimizer step, are
 replayed without recapturing. The graph and cache stay allocated between
-rollouts until the shape changes or ``rollout.shutdown()`` releases them. When
-segment kernels are installed on the model, by this rollout's ``use_segki=True``
-or by another rollout over the same model, ``sync_weights()`` and
-``refresh_weights()`` also release them, because the injected kernels cache
-tensors derived from the weights.
+rollouts until the shape changes or ``rollout.shutdown()`` releases them. Because
+captured replays also select the tokens, changing the sampling settings, the
+repetition penalty or the EOS ids captures the graph again. If segment kernels cache
+derived weights, refreshing those caches releases affected graphs. Stateless
+kernels and composite fallbacks alone do not require recapture.
+
+Updating weights between batches
+--------------------------------
+
+Use one rollout engine. Finish the current batch before modifying weights.
+On all participating ranks, make the writes visible to ``sync_weights(step)``
+and complete the refresh before starting the next ``generate()``. Order work
+on private streams accordingly. If refresh fails, fix the cause and repeat
+the sync before generating.
+
+If a binding or cache changes during graph decoding, ``generate()`` can raise
+``deepspeed.runtime.rollout.RolloutInvalidatedError``, a subclass of
+``RuntimeError``. No partial batch is returned. After a successful update,
+retry the original prompts with fresh KV state. This is a safeguard for
+invalidated graphs, not a way to overlap weight writes with generation.
 
 Shared Prompt Prefill
 ---------------------
@@ -130,10 +233,9 @@ Scope and semantics
   on the first ``generate()`` call for a decode shape and is excluded from
   decode-rate measurements.
 - **Graph reuse**: later calls with the same decode shape replay the captured
-  graph. ``sync_weights()`` / ``refresh_weights()`` drop the derived weight
-  caches and release the graph, so the next call recaptures with the trained
-  weights. Updating weights without calling either of them is not supported
-  while segment kernels are installed on the model.
+  graph. After updating weights, call ``sync_weights()`` or ``refresh_weights()``
+  as described above. Only models with derived weight caches require graph
+  recapture for an in-place weight update.
 - **Packed (varlen) sequences**: the GDN conv/scan wrappers forward the
   packed-sequence boundary markers (``seq_idx`` / ``cu_seqlens``) exactly as
   the native forward does; packed *training* (gradients through the packed

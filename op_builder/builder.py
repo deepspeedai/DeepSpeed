@@ -36,6 +36,11 @@ class MissingCUDAException(Exception):
     pass
 
 
+class MissingROCmException(MissingCUDAException):
+    # A subclass, so that callers which already handle a missing CUDA toolkit handle a missing ROCm toolkit too.
+    pass
+
+
 class CUDAMismatchException(Exception):
     pass
 
@@ -47,6 +52,40 @@ def installed_cuda_version():
         raise MissingCUDAException("CUDA_HOME does not exist, unable to compile CUDA op(s)")
     # Ensure there is not a cuda version mismatch between torch and nvcc compiler
     return _nvcc_version(cuda_home + "/bin/nvcc")
+
+
+def _rocm_wavefront_size(arch):
+    '''
+    Returns the wavefront size HIP compiles a PYTORCH_ROCM_ARCH entry, such as gfx942, gfx90a:xnack- or
+    gfx11-generic, for: 64 lanes on GCN and CDNA (gfx9 and older), 32 on RDNA (gfx10 and newer).
+    '''
+    name = arch.split(':')[0]
+    if not name.startswith('gfx'):
+        raise ValueError(f"Unsupported PYTORCH_ROCM_ARCH entry '{arch}'. Use GPU archs such as gfx942 or gfx1100.")
+    if name.endswith('-generic'):
+        # gfx<major>[-<minor>]-generic
+        major = name[len('gfx'):].split('-')[0]
+    else:
+        # gfx<major><minor><stepping>, where the minor version and the stepping are one hex digit each
+        major = name[len('gfx'):-2]
+    if not major.isdigit():
+        raise ValueError(f"Unsupported PYTORCH_ROCM_ARCH entry '{arch}'. Use GPU archs such as gfx942 or gfx1100.")
+    return 64 if int(major) < 10 else 32
+
+
+def assert_rocm_toolkit():
+    import torch.utils.cpp_extension
+    rocm_home = torch.utils.cpp_extension.ROCM_HOME
+    if rocm_home is None:
+        raise MissingROCmException("ROCM_HOME does not exist, unable to compile ROCm op(s). Install the ROCm "
+                                   "development packages, or rocm[devel] for a pip install of ROCm, and set "
+                                   "ROCM_HOME to it.")
+    # A pip install of ROCm without rocm[devel] has a compiler but no library headers, which only shows up as a
+    # missing thrust header deep in the build log.
+    if not os.path.isfile(os.path.join(rocm_home, "include", "thrust", "complex.h")):
+        print(f"{WARNING} ROCM_HOME={rocm_home} has no thrust headers, so compiling ROCm ops will likely fail. For a "
+              "pip install of ROCm, install rocm[devel], run `rocm-sdk init` and set "
+              "ROCM_HOME=$(rocm-sdk path --root).")
 
 
 # Every CUDA op asks for the toolkit version, so nvcc runs once per nvcc path and process. The cache holds just
@@ -264,10 +303,9 @@ class OpBuilder(ABC):
         except ImportError:
             pass
         else:
+            # A ROCm build of torch is ROCm whether or not torch finds a ROCm toolkit: pre-built ops only need the
+            # runtime, and compiling an op without a toolkit raises MissingROCmException from extra_compile_args().
             _is_rocm_pytorch = hasattr(torch.version, 'hip') and torch.version.hip is not None
-            if _is_rocm_pytorch:
-                from torch.utils.cpp_extension import ROCM_HOME
-                _is_rocm_pytorch = ROCM_HOME is not None
         OpBuilder._is_rocm_pytorch = _is_rocm_pytorch
         return OpBuilder._is_rocm_pytorch
 
@@ -596,12 +634,12 @@ class CUDAOpBuilder(OpBuilder):
         ROCM_VERSION_DEV_RAW = ""
         if OpBuilder.is_rocm_pytorch():
             from torch.utils.cpp_extension import ROCM_HOME
-            rocm_ver_file = Path(ROCM_HOME).joinpath(".info/version")
-            if rocm_ver_file.is_file():
+            rocm_ver_file = Path(ROCM_HOME).joinpath(".info/version") if ROCM_HOME is not None else None
+            if rocm_ver_file is not None and rocm_ver_file.is_file():
                 with open(rocm_ver_file, 'r') as file:
                     ROCM_VERSION_DEV_RAW = file.read()
-            elif "rocm" in torch.__version__:
-                ROCM_VERSION_DEV_RAW = torch.__version__.split("rocm")[1]
+            else:
+                ROCM_VERSION_DEV_RAW = torch.version.hip
             if ROCM_VERSION_DEV_RAW != "":
                 ROCM_MAJOR = ROCM_VERSION_DEV_RAW.split('.')[0]
                 ROCM_MINOR = ROCM_VERSION_DEV_RAW.split('.')[1]
@@ -616,7 +654,7 @@ class CUDAOpBuilder(OpBuilder):
                             elif "#define ROCM_VERSION_MINOR" in ln:
                                 ROCM_MINOR = re.findall(r'\S+', ln)[2]
             if ROCM_MAJOR == '0':
-                assert False, "Could not detect ROCm version"
+                raise RuntimeError("Could not detect ROCm version")
 
         CUDAOpBuilder._rocm_version = (int(ROCM_MAJOR), int(ROCM_MINOR))
         return CUDAOpBuilder._rocm_version
@@ -626,14 +664,26 @@ class CUDAOpBuilder(OpBuilder):
     def _rocminfo_output():
         # The GPU arch and the wavefront size both come from rocminfo, so it runs once per process. An empty
         # output, when rocminfo cannot run, is cached as well.
-        rocm_info = Path("/opt/rocm/bin/rocminfo")
-        if (not rocm_info.is_file()):
-            rocm_info = Path("rocminfo")
-        try:
-            result = subprocess.check_output([str(rocm_info)], stderr=subprocess.DEVNULL)
-            return result.decode('utf-8')
-        except (subprocess.CalledProcessError, FileNotFoundError, OSError):
-            return ""
+        # torch's ROCM_HOME comes first: it honors ROCM_HOME/ROCM_PATH and finds pip-installed ROCm, whose
+        # rocminfo is only on PATH while its virtual environment is activated.
+        from torch.utils.cpp_extension import ROCM_HOME
+        candidates = []
+        if ROCM_HOME is not None:
+            candidates.append(os.path.join(ROCM_HOME, "bin", "rocminfo"))
+        candidates.append(shutil.which("rocminfo"))
+        candidates.append("/opt/rocm/bin/rocminfo")
+        for rocm_info in dict.fromkeys(candidate for candidate in candidates if candidate):
+            if not os.path.isfile(rocm_info):
+                continue
+            try:
+                # rocminfo can hang on a GPU in a bad state, which would hang the build with it.
+                result = subprocess.check_output([rocm_info], stderr=subprocess.DEVNULL, timeout=60)
+                return result.decode('utf-8')
+            except (subprocess.SubprocessError, OSError):
+                continue
+        print(f"{WARNING} Unable to run rocminfo, so the GPU arch and wavefront size of this machine are unknown. "
+              "Set PYTORCH_ROCM_ARCH to the GPU archs to build for.")
+        return ""
 
     @staticmethod
     def get_rocm_gpu_arch():
@@ -644,6 +694,35 @@ class CUDAOpBuilder(OpBuilder):
     def get_rocm_wavefront_size():
         match = re.search(r'Wavefront Size:\s+(\d+)', CUDAOpBuilder._rocminfo_output())
         return match.group(1) if match else "32"
+
+    def rocm_target_archs(self):
+        '''
+        Returns the GPU archs a ROCm build of this op compiles for, or an empty list when they are unknown and
+        PyTorch builds for every arch it supports. A JIT build targets the GPU of this machine. A pre-built op
+        runs on other machines, so it targets PYTORCH_ROCM_ARCH when that is set, and the GPU of this machine
+        otherwise.
+        '''
+        requested = [arch for arch in os.environ.get("PYTORCH_ROCM_ARCH", "").replace(' ', ';').split(';') if arch]
+        local = [self.get_rocm_gpu_arch()] if self.get_rocm_gpu_arch() else []
+        if self.jit_mode:
+            return local or requested
+        return requested or local
+
+    def rocm_wavefront_size(self):
+        '''
+        Returns the wavefront size the ROCm kernels of this op are compiled for. It is one compile-time constant
+        for all targets, so targets that differ get 32, the value builds without rocminfo have always used.
+        '''
+        sizes = sorted({_rocm_wavefront_size(arch) for arch in self.rocm_target_archs()})
+        if not sizes:
+            print(f"{WARNING} {self.name}: no GPU arch is known to build for, so PyTorch builds for every arch it "
+                  "supports with a guessed wavefront size. Set PYTORCH_ROCM_ARCH to the GPU archs to build for.")
+            return int(self.get_rocm_wavefront_size())
+        if len(sizes) > 1:
+            print(f"{WARNING} {self.name}: the GPU archs to build for {self.rocm_target_archs()} use different "
+                  f"wavefront sizes, so the kernels are compiled for a wavefront size of {sizes[0]}. Build "
+                  "separately for gfx9 and for gfx10 or newer for the best performance.")
+        return sizes[0]
 
     def cuda_capability_major(self):
         """Compute-capability major of CUDA device 0, or ``None`` when it cannot
@@ -821,8 +900,11 @@ class CUDAOpBuilder(OpBuilder):
         compile_args = self.extra_compile_args()
         if self.is_rocm_pytorch():
             # BuildExtension compiles hip files with the nvcc args only, while load() also passes them the cxx args.
-            compile_args['nvcc'].append('-DROCM_WAVEFRONT_SIZE=%s' % self.get_rocm_wavefront_size())
-            if self.get_rocm_gpu_arch():
+            wavefront_flags = [arg for arg in compile_args['cxx'] if arg.startswith('-DROCM_WAVEFRONT_SIZE=')]
+            compile_args['nvcc'] += wavefront_flags
+            # Like TORCH_CUDA_ARCH_LIST, a requested PYTORCH_ROCM_ARCH is kept, since pre-built ops run on other
+            # machines. Without one, build for this machine's GPU rather than every arch PyTorch supports.
+            if not os.environ.get("PYTORCH_ROCM_ARCH") and self.get_rocm_gpu_arch():
                 os.environ["PYTORCH_ROCM_ARCH"] = self.get_rocm_gpu_arch()
 
         from torch.utils.cpp_extension import CUDAExtension as ExtensionBuilder
@@ -854,6 +936,9 @@ class CUDAOpBuilder(OpBuilder):
         torch_arch_list = os.environ.get("TORCH_CUDA_ARCH_LIST")
         normalized_arch_list = torch_arch_list.strip() if torch_arch_list is not None else None
         self._jit_arch_list = normalized_arch_list or None
+        # jit_load_kwargs() likewise points PYTORCH_ROCM_ARCH at this machine's GPU for a ROCm build.
+        rocm_arch_list_present = "PYTORCH_ROCM_ARCH" in os.environ
+        rocm_arch_list = os.environ.get("PYTORCH_ROCM_ARCH")
         saved_jit_mode = self.jit_mode
         self.jit_mode = True
         try:
@@ -863,6 +948,10 @@ class CUDAOpBuilder(OpBuilder):
                 os.environ["TORCH_CUDA_ARCH_LIST"] = torch_arch_list
             else:
                 os.environ.pop("TORCH_CUDA_ARCH_LIST", None)
+            if rocm_arch_list_present:
+                os.environ["PYTORCH_ROCM_ARCH"] = rocm_arch_list
+            else:
+                os.environ.pop("PYTORCH_ROCM_ARCH", None)
             self._jit_arch_list = None
             self.jit_mode = saved_jit_mode
 
@@ -871,6 +960,8 @@ class CUDAOpBuilder(OpBuilder):
         # for both build paths.
         if not self.is_rocm_pytorch():
             assert_no_cuda_mismatch()
+        else:
+            assert_rocm_toolkit()
         # nvcc_args() goes first because it decides enable_bf16 and the arch list.
         nvcc_args = self.strip_empty_entries(self.nvcc_args())
         compile_args = super().extra_compile_args()
@@ -885,7 +976,7 @@ class CUDAOpBuilder(OpBuilder):
 
         if self.is_rocm_pytorch():
             cxx_args.append("-D__HIP_PLATFORM_AMD__=1")
-            cxx_args.append('-DROCM_WAVEFRONT_SIZE=%s' % self.get_rocm_wavefront_size())
+            cxx_args.append('-DROCM_WAVEFRONT_SIZE=%s' % self.rocm_wavefront_size())
 
         compile_args['nvcc'] = nvcc_args
         return compile_args
@@ -893,8 +984,10 @@ class CUDAOpBuilder(OpBuilder):
     def jit_load_kwargs(self):
         compile_args = self.extra_compile_args()
         if self.is_rocm_pytorch():
-            # A JIT build targets the GPU of this machine.
-            os.environ["PYTORCH_ROCM_ARCH"] = self.get_rocm_gpu_arch()
+            # A JIT build targets the GPU of this machine. When rocminfo cannot tell which one that is, keep the
+            # caller's PYTORCH_ROCM_ARCH: an empty one makes PyTorch build for every arch it supports.
+            if self.get_rocm_gpu_arch():
+                os.environ["PYTORCH_ROCM_ARCH"] = self.get_rocm_gpu_arch()
         return {'extra_cflags': compile_args['cxx'], 'extra_cuda_cflags': compile_args['nvcc'], 'with_cuda': True}
 
     def hipify_extension(self):

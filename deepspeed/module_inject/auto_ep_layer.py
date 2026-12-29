@@ -115,7 +115,8 @@ def resolve_combine_impl(
     return "weighted_sum"
 
 
-def resolve_row_weighting_impl(config_override: Literal["auto", "eager", "fused"]) -> Literal["eager", "fused"]:
+def resolve_row_weighting_impl(
+        config_override: Literal["auto", "eager", "fused", "activation"]) -> Literal["eager", "fused", "activation"]:
     """Resolve DeepEP row weighting implementation from config override."""
     if config_override != "auto":
         return config_override
@@ -426,7 +427,7 @@ def permute_by_local_expert(
         n_tokens: original token count before padding (for unpermute)
     """
     from deepspeed.moe.ep_kernels import (generate_permute_indices, permute_rows, permute_rows_supported,
-                                          TOKEN_GROUP_ALIGN_SIZE_M)
+                                          permutation_indices_supported, TOKEN_GROUP_ALIGN_SIZE_M)
 
     if local_counts.ndim == 1:
         # [E_local]: already aggregated over sources (ep_degree=1)
@@ -448,9 +449,7 @@ def permute_by_local_expert(
     x_padded_per_expert = n_tokens + num_local_experts * alignment
     padded_max_len = ((x_padded_per_expert + alignment - 1) // alignment) * alignment
 
-    # Use the pure-PyTorch path for host tensors. The CPU accelerator reports
-    # CPU tensors as "on accelerator", but Triton still requires a GPU driver.
-    use_cpu = tokens.device.type == "cpu"
+    use_cpu = local_counts_flat.device.type == "cpu" or not permutation_indices_supported(tokens.device.type)
     counts_for_permute = local_counts_flat.cpu() if use_cpu else local_counts_flat
     with torch.no_grad():
         permuted_indices, m_sizes, _offsets = generate_permute_indices(
@@ -461,7 +460,7 @@ def permute_by_local_expert(
             alignment,
             use_cpu=use_cpu,
         )
-    if not use_cpu:
+    if tokens.device.type != "cpu":
         permuted_indices = permuted_indices.to(tokens.device)
         m_sizes = m_sizes.to(tokens.device)
 
@@ -586,6 +585,11 @@ class AutoEPMoELayer(nn.Module):
         # The decoder layer holding this layer, set by attach_decoder_layer; held weakly, as the decoder layer
         # owns this module.
         self._decoder_layer = None
+        if self.row_weighting_impl == "activation" and self.score_apply != "post":
+            raise ValueError('row_weighting_impl="activation" applies the routing weights inside the expert '
+                             'activation, after the experts\' first projections, so it requires score_apply to '
+                             f'resolve to "post"; preset \'{spec.model_family}\' resolves it to '
+                             f'"{self.score_apply}". Use "eager" or "fused" for this model.')
         self._fused_combine_checked = False
         self._fused_row_weighting_checked = False
         route_norm = spec.route_norm if config.route_norm is None else config.route_norm
@@ -646,6 +650,8 @@ class AutoEPMoELayer(nn.Module):
                 route_scale=spec.route_scale,
                 gate_bias=spec.gate_bias,
                 group_score_func=spec.group_score_func,
+                topk_sorted=spec.router_topk_sorted,
+                scores_in_gate_dtype=spec.router_scores_in_gate_dtype,
             )
             # Copy gate weights
             _copy_parameter_data(self.router.gate.weight, source_gate.weight)
@@ -776,6 +782,9 @@ class AutoEPMoELayer(nn.Module):
                              "overlap_weight_grad unset.")
         self.dw_staging = None
         if config.deferred_dw_flush_period > 1:
+            if self.row_weighting_impl == "activation":
+                raise ValueError("row_weighting_impl=\"activation\" has not been validated with "
+                                 "deferred_dw_flush_period > 1")
             if self.experts.use_triton_grouped_mm or not self.experts.use_grouped_mm:
                 raise ValueError("deferred_dw_flush_period stages the experts' torch._grouped_mm weight gradients, "
                                  "but this device selects the Triton grouped GEMM. Set "
@@ -1114,15 +1123,23 @@ class AutoEPMoELayer(nn.Module):
             raise RuntimeError(f"DeepEP returned {counts.numel()} expert counts, but this rank owns "
                                f"{self.num_local_experts} experts")
 
-        if weight_grad_slot is None:
+        if weights is not None and self.row_weighting_impl == "activation":
+            # The down projection is linear and has no bias, so scaling its input rows by the routing weights
+            # scales its output rows the same way, without a separate pass over the expert output.
+            expert_output = self.experts(received,
+                                         counts,
+                                         weight_grad_slot=weight_grad_slot,
+                                         row_weights=weights.reshape(-1))
+        elif weight_grad_slot is None:
             expert_output = self._run_experts(received, counts)
         else:
             expert_output = self.experts(received, counts, weight_grad_slot=weight_grad_slot)
 
-        if weights is not None and record_only:
-            expert_output = record_deepep_row_weights(expert_output, weights, self.row_weighting_impl)
-        elif weights is not None:
-            expert_output = apply_deepep_row_weights(expert_output, weights, self.row_weighting_impl)
+        if weights is not None and self.row_weighting_impl != "activation":
+            if record_only:
+                expert_output = record_deepep_row_weights(expert_output, weights, self.row_weighting_impl)
+            else:
+                expert_output = apply_deepep_row_weights(expert_output, weights, self.row_weighting_impl)
 
         if record_only:
             return deepep_record_combine(exchange, expert_output, handle)

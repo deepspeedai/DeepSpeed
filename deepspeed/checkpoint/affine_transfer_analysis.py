@@ -185,6 +185,9 @@ def expected_stats(report: PlanReport, process: int) -> Dict[str, int]:
 
     ``local_copy_bytes`` is an upper bound: it includes the local copies ``execute_transfers`` drops
     as in place, which the returned ``TransferStats`` leaves out. The other fields are exact.
+
+    The analysis does not model a ``TransferWindow``, so ``mapped_bytes`` is 0: the prediction holds for
+    a call without one.
     """
     entry = report.process(process)
     return {
@@ -194,6 +197,7 @@ def expected_stats(report: PlanReport, process: int) -> Dict[str, int]:
         'local_copy_bytes': entry.local_copy_bytes,
         'sent_bytes': entry.sent_bytes,
         'received_bytes': entry.received_bytes,
+        'mapped_bytes': 0,
     }
 
 

@@ -31,6 +31,7 @@ from deepspeed.module_inject.kernel_reference import gdn_gates as ref_gdn_gates
 from deepspeed.module_inject.kernel_reference import gated_norm as ref_gated_norm
 from deepspeed.module_inject.kernel_reference import grouped_linear as ref_grouped_linear
 from unit.common import DistributedTest
+from unit.util import set_fused_glu_builder
 
 DEV = get_accelerator().device_name()
 
@@ -278,23 +279,25 @@ class TestKernelReferenceConsistency:
             torch.testing.assert_close(h_kernel.float(), (h.float() + r.float()), atol=5e-2, rtol=5e-2)
 
     def test_decode_attn(self):
-        """Batched decode attention vs reference: uniform b=1, b=4 with a
+        """Batched decode attention vs reference at GQA ratios 4 (8 q / 2 kv
+        heads, head 64) and 6 (24 / 4, head 256): uniform b=1, b=4 with a
         shared position, and b=4 with per-row positions."""
         torch.manual_seed(0)
-        nq, nkv, hd, maxlen = 8, 2, 64, 33
-        for b, per_row in [(1, False), (4, False), (4, True)]:
-            q = torch.randn(b, nq, hd, dtype=torch.float32, device=DEV).bfloat16()
-            K = torch.randn(b, nkv, maxlen, hd, dtype=torch.float32, device=DEV).bfloat16()
-            V = torch.randn(b, nkv, maxlen, hd, dtype=torch.float32, device=DEV).bfloat16()
-            if per_row:
-                pos = torch.randint(0, maxlen - 1, (b, ), dtype=torch.long, device=DEV)
-            else:
-                pos = torch.tensor([17], dtype=torch.long, device=DEV)
-            out = torch.empty(b, nq, hd, dtype=torch.bfloat16, device=DEV)
-            _op().decode_attn(q, K, V, pos, out, nq, nkv, hd, maxlen)
-            ref_pos = pos if per_row else int(pos[0])
-            expected = ref_decode_attn(q.float(), K.float(), V.float(), ref_pos)
-            torch.testing.assert_close(out.float(), expected, atol=5e-2, rtol=5e-2)
+        maxlen = 33
+        for nq, nkv, hd in [(8, 2, 64), (24, 4, 256)]:
+            for b, per_row in [(1, False), (4, False), (4, True)]:
+                q = torch.randn(b, nq, hd, dtype=torch.float32, device=DEV).bfloat16()
+                K = torch.randn(b, nkv, maxlen, hd, dtype=torch.float32, device=DEV).bfloat16()
+                V = torch.randn(b, nkv, maxlen, hd, dtype=torch.float32, device=DEV).bfloat16()
+                if per_row:
+                    pos = torch.randint(0, maxlen - 1, (b, ), dtype=torch.long, device=DEV)
+                else:
+                    pos = torch.tensor([17], dtype=torch.long, device=DEV)
+                out = torch.empty(b, nq, hd, dtype=torch.bfloat16, device=DEV)
+                _op().decode_attn(q, K, V, pos, out, nq, nkv, hd, maxlen)
+                ref_pos = pos if per_row else int(pos[0])
+                expected = ref_decode_attn(q.float(), K.float(), V.float(), ref_pos)
+                torch.testing.assert_close(out.float(), expected, atol=5e-2, rtol=5e-2)
 
 
 # ---------------------------------------------------------------------------
@@ -399,14 +402,15 @@ class TestInjectionInvariants:
 
         class DummyAttentionLayer(Qwen3_5Attention):
 
-            def __init__(self, num_heads, head_dim, is_gated=False):
+            def __init__(self, num_heads, head_dim, is_gated=False, num_kv_heads=None):
                 torch.nn.Module.__init__(self)
                 self.head_dim = head_dim
                 self.layer_idx = 0
+                num_kv_heads = num_heads if num_kv_heads is None else num_kv_heads
                 q_mult = 2 if is_gated else 1
                 self.q_proj = torch.nn.Linear(num_heads * head_dim, q_mult * num_heads * head_dim, bias=False)
-                self.k_proj = torch.nn.Linear(num_heads * head_dim, num_heads * head_dim, bias=False)
-                self.v_proj = torch.nn.Linear(num_heads * head_dim, num_heads * head_dim, bias=False)
+                self.k_proj = torch.nn.Linear(num_heads * head_dim, num_kv_heads * head_dim, bias=False)
+                self.v_proj = torch.nn.Linear(num_heads * head_dim, num_kv_heads * head_dim, bias=False)
                 self.o_proj = torch.nn.Linear(num_heads * head_dim, num_heads * head_dim, bias=False)
                 self.q_norm = torch.nn.LayerNorm(head_dim)
                 self.k_norm = torch.nn.LayerNorm(head_dim)
@@ -446,6 +450,15 @@ class TestInjectionInvariants:
             gated_model = torch.nn.Sequential(DummyAttentionLayer(16, 128, is_gated=True))
             res_gated = install_decode_attention(gated_model, write_pos, DummyKernelOp())
             assert res_gated == 1
+
+            # 4. Gated shapes with GQA ratio 6 (24 q / 4 kv heads, Qwen3.5-27B): the
+            #    kernel maps warps to KV chunks, so the ratio needs no divisibility.
+            ratio6_model = torch.nn.Sequential(DummyAttentionLayer(24, 256, is_gated=True, num_kv_heads=4))
+            assert install_decode_attention(ratio6_model, write_pos, DummyKernelOp()) == 1
+
+            # 5. Non-integer GQA ratio: still rejected (kernel maps q_head / q_per_kv).
+            bad_ratio_model = torch.nn.Sequential(DummyAttentionLayer(24, 256, is_gated=True, num_kv_heads=7))
+            assert install_decode_attention(bad_ratio_model, write_pos, DummyKernelOp()) == 0
         finally:
             SUPPORTED_ATTENTION.clear()
             SUPPORTED_ATTENTION.update(orig_supported)
@@ -482,7 +495,8 @@ class TestInjectionInvariants:
 
         torch.manual_seed(42)
         linear_layer = Qwen3_5MoeAttention(cfg, layer_idx=0).bfloat16()
-        full_layer = Qwen3_5MoeAttention(cfg, layer_idx=1).bfloat16()
+        device = DEV if GPU_AVAILABLE else "cpu"
+        full_layer = Qwen3_5MoeAttention(cfg, layer_idx=1).to(device=device, dtype=torch.bfloat16)
 
         # 1. Validator checks
         assert not _validate_qwen3_5_decode_attention(linear_layer), "linear_attention must be rejected"
@@ -531,12 +545,12 @@ class TestInjectionInvariants:
                 out.copy_(attn_out.to(out.dtype))
 
         model = torch.nn.Sequential(linear_layer, full_layer)
-        write_pos = torch.zeros(1, dtype=torch.int32)
+        write_pos = torch.zeros(1, dtype=torch.int32, device=device)
         op = RecordingDecodeAttnOp()
 
-        rotary = Qwen3_5MoeTextRotaryEmbedding(config=cfg)
-        pos_all = torch.arange(1024)[None, None, :].expand(3, 1, -1)
-        dummy_x = torch.zeros(1, 1024, 256)
+        rotary = Qwen3_5MoeTextRotaryEmbedding(config=cfg).to(device)
+        pos_all = torch.arange(1024, device=device)[None, None, :].expand(3, 1, -1)
+        dummy_x = torch.zeros(1, 1024, 256, device=device)
         cos_all, sin_all = rotary(dummy_x, position_ids=pos_all)
         cos_table = cos_all[0]
         sin_table = sin_all[0]
@@ -566,24 +580,39 @@ class TestInjectionInvariants:
                     self.v = torch.cat([self.v, value_states], dim=2)
                 return self.k, self.v
 
-        hidden_states = torch.randn(1, 1, 256, dtype=torch.bfloat16)
-        pos_step = torch.zeros(3, 1, 1, dtype=torch.long)
+        hidden_states = torch.randn(1, 1, 256, dtype=torch.bfloat16, device=device)
+        pos_step = torch.zeros(3, 1, 1, dtype=torch.long, device=device)
         cos_step, sin_step = rotary(hidden_states, position_ids=pos_step)
 
         cache_patched = SimpleCache(write_pos)
         cache_native = SimpleCache(write_pos)
 
-        out_patched, _ = full_layer(hidden_states,
-                                    position_embeddings=(cos_step, sin_step),
-                                    attention_mask=None,
-                                    past_key_values=cache_patched)
-        out_native, _ = ref_full_layer(hidden_states,
-                                       position_embeddings=(cos_step, sin_step),
-                                       attention_mask=None,
-                                       past_key_values=cache_native)
+        with torch.no_grad():
+            out_patched, _ = full_layer(hidden_states, (cos_step, sin_step), None, cache_patched)
+            out_native, _ = ref_full_layer(hidden_states, (cos_step, sin_step), None, cache_native)
 
         assert op.called, "decode_attn must be invoked by patched layer"
         torch.testing.assert_close(out_patched.float(), out_native.float(), atol=1e-2, rtol=1e-2)
+
+        # A second token gives Q and K nonzero gradients. Reuse the rollout caches with grad enabled.
+        op.called = False
+        write_pos.fill_(1)
+        pos_step.fill_(1)
+        pe = rotary(hidden_states, position_ids=pos_step)
+        x = torch.randn_like(hidden_states, requires_grad=True)
+        x_ref = x.detach().clone().requires_grad_()
+        actual, _ = full_layer(x, pe, None, cache_patched)
+        expected, _ = ref_full_layer(x_ref, pe, None, cache_native)
+        assert not op.called
+        torch.testing.assert_close(actual, expected)
+        grad = torch.randn_like(expected)
+        actual.backward(grad)
+        expected.backward(grad)
+        torch.testing.assert_close(x.grad, x_ref.grad)
+        for name, weight in full_layer.named_parameters():
+            reference = ref_full_layer.get_parameter(name)
+            assert reference.grad is not None
+            torch.testing.assert_close(weight.grad, reference.grad)
 
     def test_install_decode_attention_qwen3_5_moe_decoder_cache_kwarg(self):
         """Regression test: decoding a cached token through the full Qwen3_5MoeForCausalLM
@@ -625,47 +654,6 @@ class TestInjectionInvariants:
         model = Qwen3_5MoeForCausalLM(cfg).bfloat16().eval()
         ref_model = copy.deepcopy(model).eval()
 
-        class RecordingDecodeAttnOp:
-
-            def __init__(self):
-                self.calls = 0
-
-            def decode_attn(self,
-                            q,
-                            k,
-                            v,
-                            pos,
-                            out,
-                            nq,
-                            nkv,
-                            hd,
-                            maxlen,
-                            q_norm_w=None,
-                            cos_t=None,
-                            sin_t=None,
-                            gate=None,
-                            eps=1e-6,
-                            rope_dim=None,
-                            **kwargs):
-                self.calls += 1
-                ref_pos = int(pos[0]) if pos.dim() > 0 else int(pos)
-                q_cur = q.float()
-                if q_norm_w is not None:
-                    variance = q_cur.pow(2).mean(-1, keepdim=True)
-                    q_cur = q_cur * torch.rsqrt(variance + eps) * q_norm_w
-                    if cos_t is not None and sin_t is not None:
-                        cos = cos_t[ref_pos:ref_pos + 1, :rope_dim].unsqueeze(1)
-                        sin = sin_t[ref_pos:ref_pos + 1, :rope_dim].unsqueeze(1)
-                        q_rot = q_cur[..., :rope_dim]
-                        q_pass = q_cur[..., rope_dim:]
-                        q_rot_half = torch.cat([-q_rot[..., rope_dim // 2:], q_rot[..., :rope_dim // 2]], dim=-1)
-                        q_rot = (q_rot * cos) + (q_rot_half * sin)
-                        q_cur = torch.cat([q_rot, q_pass], dim=-1)
-                attn_out = ref_decode_attn(q_cur, k.float(), v.float(), ref_pos)
-                if gate is not None:
-                    attn_out = attn_out * torch.sigmoid(gate.float())
-                out.copy_(attn_out.to(out.dtype))
-
         prefill_ids = torch.tensor([[1, 2, 3]], dtype=torch.long)
         decode_id = torch.tensor([[4]], dtype=torch.long)
 
@@ -673,7 +661,7 @@ class TestInjectionInvariants:
             # Prefill on native and patched models (install before prefill to
             # verify the fallback branch also handles `cache=` cleanly).
             write_pos = torch.tensor([prefill_ids.shape[1]], dtype=torch.int32)
-            op = RecordingDecodeAttnOp()
+            op = _RecordingDecodeAttnOp()
 
             rotary = model.model.rotary_emb
             pos_all = torch.arange(64)[None, None, :].expand(3, 1, -1)
@@ -706,6 +694,451 @@ class TestInjectionInvariants:
         assert op.calls == 1, "decode_attn must be invoked for cached decode through MoE decoder"
         torch.testing.assert_close(out_patched.logits.float(), out_native.logits.float(), atol=2e-2, rtol=2e-2)
 
+    @pytest.mark.parametrize("attention_bias", [False, True])
+    @pytest.mark.parametrize("change", ["refresh", "q_proj", "k_proj", "v_proj"])
+    def test_segki_refresh_updates_qk_norm_caches(self, monkeypatch, attention_bias, change):
+        """segki_refresh must refresh cached fp32 (1 + weight) Q/K RMSNorm scales
+        after in-place weight updates so fused decode matches a fresh injection."""
+        pytest.importorskip("transformers.models.qwen3_5.modeling_qwen3_5")
+        from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
+        from transformers.models.qwen3_5.modeling_qwen3_5 import (
+            Qwen3_5Attention,
+            Qwen3_5TextRotaryEmbedding,
+        )
+        from deepspeed.module_inject.kernel_reference import decode_attn as ref_decode_attn
+        from deepspeed.module_inject import segment_ki
+
+        cfg = Qwen3_5TextConfig(
+            hidden_size=128,
+            attention_bias=attention_bias,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=64,
+            layer_types=["full_attention"],
+            num_hidden_layers=1,
+        )
+        torch.manual_seed(0)
+        attn = Qwen3_5Attention(cfg, layer_idx=0).bfloat16()
+        rotary = Qwen3_5TextRotaryEmbedding(config=cfg)
+        pos_all = torch.arange(16)[None, None, :].expand(3, 1, -1)
+        cos_all, sin_all = rotary(torch.zeros(1, 16, 128), position_ids=pos_all)
+        cos_table, sin_table = cos_all[0], sin_all[0]
+
+        monkeypatch.setattr(segment_ki, "_BACKEND_GENERATION", 0)
+
+        class FusedQKDecodeOp:
+            grouped_linear = staticmethod(ref_grouped_linear)
+
+            def __init__(self):
+                self.calls = 0
+                self.refreshes = 0
+
+            def refresh_weights(self):
+                self.refreshes += 1
+
+            def decode_attn(self,
+                            q,
+                            k,
+                            v,
+                            pos,
+                            out,
+                            nq,
+                            nkv,
+                            hd,
+                            maxlen,
+                            q_norm_w=None,
+                            cos_t=None,
+                            sin_t=None,
+                            gate=None,
+                            k_raw=None,
+                            v_raw=None,
+                            k_norm_w=None,
+                            eps=1e-6,
+                            rope_dim=None,
+                            **kwargs):
+                self.calls += 1
+                ref_pos = int(pos[0])
+                q_cur = q.float()
+                q_cur = q_cur * torch.rsqrt(q_cur.pow(2).mean(-1, keepdim=True) + eps) * q_norm_w
+                k_cur = k_raw.float()
+                k_cur = k_cur * torch.rsqrt(k_cur.pow(2).mean(-1, keepdim=True) + eps) * k_norm_w
+                k[:, :, ref_pos, :] = k_cur.to(k.dtype)
+                v[:, :, ref_pos, :] = v_raw.to(v.dtype)
+                attn_out = ref_decode_attn(q_cur, k.float(), v.float(), ref_pos)
+                if gate is not None:
+                    attn_out = attn_out * torch.sigmoid(gate.float())
+                out.copy_(attn_out.to(out.dtype))
+
+        class StaticLayerSlot:
+
+            def __init__(self, k0, v0):
+                self.keys = k0.clone()
+                self.values = v0.clone()
+
+        class StaticCacheStub:
+
+            def __init__(self, write_pos, k0, v0):
+                self._write_position = write_pos
+                self._layers = [StaticLayerSlot(k0, v0)]
+
+        write_pos = torch.tensor([2], dtype=torch.int32)
+        op = FusedQKDecodeOp()
+        assert segment_ki.install_decode_attention(attn, write_pos, op, cos_table=cos_table, sin_table=sin_table) == 1
+
+        k0 = torch.randn(1, 2, 16, 64, dtype=torch.bfloat16)
+        v0 = torch.randn(1, 2, 16, 64, dtype=torch.bfloat16)
+        x = torch.randn(1, 1, 128, dtype=torch.bfloat16)
+        pos_step = torch.full((3, 1, 1), 2, dtype=torch.long)
+        pe = rotary(x, position_ids=pos_step)
+
+        # Biased projections skip the concat, but still need the norm and backend refresh.
+        with torch.no_grad():
+            attn(x, position_embeddings=pe, cache=StaticCacheStub(write_pos, k0, v0))
+            if attention_bias:
+                assert attn._ki_qkv_op is None
+                assert not hasattr(attn, "_ki_attn_cat_w")
+            else:
+                assert attn._ki_attn_cat_w is not None
+            if change == "refresh":
+                attn.v_proj.weight.zero_()
+                attn.q_norm.weight.add_(5.0)
+                attn.k_norm.weight.add_(3.0)
+            else:
+                # A new capture can reinstall the same backend after a view change.
+                weight = getattr(attn, change).weight
+                weight.data = torch._neg_view(weight.detach())
+        if change == "refresh":
+            segment_ki.segki_refresh(attn)
+            assert not hasattr(attn, "_ki_attn_cat_w")
+            assert op.refreshes == segment_ki.segki_backend_generation() == 1
+        else:
+            assert segment_ki.install_decode_attention(attn, write_pos, op, cos_table=cos_table,
+                                                       sin_table=sin_table) == 1
+            assert op.refreshes == 0
+
+        expected_q = (1.0 + attn.q_norm.weight.detach().float()).contiguous()
+        expected_k = (1.0 + attn.k_norm.weight.detach().float()).contiguous()
+        assert torch.equal(attn._ki_q_norm_w, expected_q)
+        assert torch.equal(attn._ki_k_norm_w, expected_k)
+        assert attn._ki_q_norm_w.dtype == torch.float32 and attn._ki_q_norm_w.is_contiguous()
+        assert attn._ki_k_norm_w.dtype == torch.float32 and attn._ki_k_norm_w.is_contiguous()
+        assert not attn._ki_q_norm_w.requires_grad and not attn._ki_k_norm_w.requires_grad
+
+        fresh_attn = Qwen3_5Attention(cfg, layer_idx=0).bfloat16()
+        fresh_attn.load_state_dict(attn.state_dict())
+        fresh_op = FusedQKDecodeOp()
+        assert segment_ki.install_decode_attention(fresh_attn,
+                                                   write_pos,
+                                                   fresh_op,
+                                                   cos_table=cos_table,
+                                                   sin_table=sin_table) == 1
+
+        cache_refreshed = StaticCacheStub(write_pos, k0, v0)
+        cache_fresh = StaticCacheStub(write_pos, k0, v0)
+        with torch.no_grad():
+            out_refreshed, _ = attn(x, position_embeddings=pe, cache=cache_refreshed)
+            out_fresh, _ = fresh_attn(x, position_embeddings=pe, cache=cache_fresh)
+
+        assert op.calls == 2 and fresh_op.calls == 1
+        assert torch.equal(out_refreshed, out_fresh)
+        assert torch.equal(cache_refreshed._layers[0].keys, cache_fresh._layers[0].keys)
+        assert torch.equal(cache_refreshed._layers[0].values, cache_fresh._layers[0].values)
+
+    def test_segki_refresh_preserves_disabled_qk_norm_fusion(self):
+        """segki_refresh must not enable fused Q/K norm caches that were left None."""
+        pytest.importorskip("transformers.models.qwen3_5.modeling_qwen3_5")
+        from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
+        from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5Attention
+        from deepspeed.module_inject.segment_ki import install_decode_attention, segki_refresh
+
+        cfg = Qwen3_5TextConfig(
+            hidden_size=128,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=64,
+            layer_types=["full_attention"],
+            num_hidden_layers=1,
+        )
+
+        class DummyOp:
+
+            def decode_attn(self, *args, **kwargs):
+                pass
+
+        write_pos = torch.zeros(1, dtype=torch.int32)
+
+        # Case 1: cos_table=None disables both Q and K fused norm caches
+        attn_no_tables = Qwen3_5Attention(cfg, layer_idx=0).bfloat16()
+        assert install_decode_attention(attn_no_tables, write_pos, DummyOp(), cos_table=None, sin_table=None) == 1
+        assert attn_no_tables._ki_q_norm_w is None
+        assert attn_no_tables._ki_k_norm_w is None
+        with torch.no_grad():
+            attn_no_tables.q_norm.weight.add_(2.0)
+            attn_no_tables.k_norm.weight.add_(2.0)
+        segki_refresh(attn_no_tables)
+        assert attn_no_tables._ki_q_norm_w is None
+        assert attn_no_tables._ki_k_norm_w is None
+
+        # Case 2: K fusion explicitly disabled while Q fusion remains active
+        attn_q_only = Qwen3_5Attention(cfg, layer_idx=0).bfloat16()
+        cos_table = torch.ones(16, 16)
+        sin_table = torch.zeros(16, 16)
+        assert install_decode_attention(attn_q_only, write_pos, DummyOp(), cos_table=cos_table,
+                                        sin_table=sin_table) == 1
+        attn_q_only._ki_k_norm_w = None
+        with torch.no_grad():
+            attn_q_only.q_norm.weight.add_(4.0)
+            attn_q_only.k_norm.weight.add_(4.0)
+        segki_refresh(attn_q_only)
+        assert torch.equal(attn_q_only._ki_q_norm_w, (1.0 + attn_q_only.q_norm.weight.detach().float()).contiguous())
+        assert attn_q_only._ki_k_norm_w is None
+
+
+class TestSegkiRefreshDispatcher:
+    """Registered callbacks report live handles, including handles shared across installers."""
+
+    def test_refresh_once_per_handle_identity(self, monkeypatch):
+        from types import SimpleNamespace
+        from deepspeed.module_inject import segment_ki as ki
+
+        monkeypatch.setattr(ki, "_BACKEND_GENERATION", 0)
+        calls = []
+
+        def refresh():
+            calls.append(True)
+
+        # Distinct handles can compare equal and need not be hashable.
+        first, second = SimpleNamespace(refresh_weights=refresh), SimpleNamespace(refresh_weights=refresh)
+        model = torch.nn.Sequential(torch.nn.Linear(2, 2), torch.nn.Linear(2, 2))
+        ki._register_refresh(model[0], lambda module: (first, None, object()))
+        ki._register_refresh(model[0], lambda module: iter((first, second)))
+        ki._register_refresh(model[1], lambda module: (first, ))
+        for expected in (2, 4):
+            ki.segki_refresh(model)
+            assert len(calls) == ki.segki_backend_generation() == expected
+
+    @pytest.mark.parametrize("installer", ["glu", "lm_head", "fused_norm"])
+    def test_backend_only_reinstall(self, monkeypatch, installer):
+        from types import SimpleNamespace
+        from deepspeed.module_inject import segment_ki as ki
+
+        monkeypatch.setattr(ki, "_BACKEND_GENERATION", 0)
+        model = _MiniGLU() if installer == "glu" else torch.nn.Module()
+        if installer == "lm_head":
+            model.lm_head = torch.nn.Linear(4, 8, bias=False, dtype=torch.bfloat16)
+        elif installer == "fused_norm":
+            model.block_type = "full_attention"
+            model.input_layernorm = torch.nn.LayerNorm(4)
+            model.post_attention_layernorm = torch.nn.LayerNorm(4)
+
+        def install(op):
+            if installer == "glu":
+                set_fused_glu_builder(monkeypatch, op)
+                assert ki.apply_segment_ki(model)["fused_glu"]["segments_replaced"] == 1
+            elif installer == "lm_head":
+                assert ki.install_lm_head(model, op) == 1
+            else:
+                assert ki.install_fused_norm(model, op) == 1
+
+        calls = []
+        ops = dict(grouped_linear=ref_grouped_linear, fused_add_norm=ref_add_norm)
+        install(SimpleNamespace(**ops))
+        assert not ki.segki_injected(model)
+        install(SimpleNamespace(**ops, refresh_weights=lambda: calls.append("old")))
+        assert ki.segki_injected(model)
+        new = SimpleNamespace(**ops, refresh_weights=lambda: calls.append("new"))
+        install(new)
+        install(new)
+        # Each incoming cache may have been populated by another model.
+        assert calls == ["old", "old", "new"]
+        ki.segki_refresh(model)
+        assert calls == ["old", "old", "new", "new"]
+        install(SimpleNamespace(**ops))
+        assert not ki.segki_injected(model)
+        assert calls == ["old", "old", "new", "new", "new"]
+        ki.segki_refresh(model)
+        assert ki.segki_backend_generation() == len(calls) == 5
+
+    def test_shared_callback_tracks_the_last_stateful_binding(self, monkeypatch):
+        from types import SimpleNamespace
+        from deepspeed.module_inject import segment_ki as ki
+
+        monkeypatch.setattr(ki, "_BACKEND_GENERATION", 0)
+        module = torch.nn.Module()
+        op = SimpleNamespace()
+
+        def handles(owner):
+            return (owner.first, owner.second)
+
+        ki._bind_backend(module, "first", op, {}, handles)
+        assert not ki.segki_injected(module)
+        op.refresh_weights = lambda: None
+        ki._bind_backend(module, "first", op, {}, handles)
+        assert ki.segki_injected(module)
+        ki._bind_backend(module, "second", op, {}, handles)
+        ki._bind_backend(module, "first", None, {}, handles)
+        assert ki.segki_injected(module)
+        ki._bind_backend(module, "second", None, {}, handles)
+        assert not ki.segki_injected(module)
+
+    def test_switch_back_after_inplace_update_on_fallback(self, monkeypatch):
+        from types import SimpleNamespace
+        from deepspeed.module_inject import segment_ki as ki
+
+        monkeypatch.setattr(ki, "_BACKEND_GENERATION", 0)
+        model = torch.nn.ModuleList([_MiniGLU(), _MiniGLU()]).to(DEV)
+        cache = {}
+
+        def grouped_linear(x, weights, glu):
+            key = tuple(w.data_ptr() for w in weights)
+            if key not in cache:
+                cache[key] = [w.clone() for w in weights]
+            return ref_grouped_linear(x, cache[key], glu)
+
+        op = SimpleNamespace(grouped_linear=grouped_linear, refresh_weights=cache.clear)
+        set_fused_glu_builder(monkeypatch, op)
+        ki.apply_segment_ki(model)
+        callbacks = []
+        ki._register_refresh(model[0], lambda module: callbacks.append(module))
+        x = torch.randn(2, 32, dtype=torch.bfloat16, device=DEV)
+        with torch.no_grad():
+            before = [layer(x) for layer in model]
+            assert len(cache) == 2
+            set_fused_glu_builder(monkeypatch, None)
+            ki.apply_segment_ki(model)
+            assert ki.segki_backend_generation() == 1
+            assert not cache
+            for layer in model:
+                layer.up_proj.weight.neg_()
+            ki.segki_refresh(model)
+            assert callbacks == [model[0]]
+            assert ki.segki_backend_generation() == 1
+            expected = [layer(x) for layer in model]
+            set_fused_glu_builder(monkeypatch, op)
+            ki.apply_segment_ki(model)
+            for layer, old, fresh in zip(model, before, expected):
+                assert not torch.equal(old, fresh)
+                assert torch.equal(layer(x), fresh)
+
+    def test_registered_refresh_follows_the_live_module(self):
+        import gc
+        import weakref
+        from deepspeed.module_inject.segment_ki import _register_refresh, segki_refresh
+
+        refreshed = []
+
+        def refresh_projection(module):
+            refreshed.append(("projection", module))
+
+        def refresh_norm(module):
+            refreshed.append(("norm", module))
+
+        shared = torch.nn.Linear(2, 2)
+        model = torch.nn.ModuleList([shared, shared])
+
+        def install(module):
+            _register_refresh(module, refresh_projection)
+            _register_refresh(module, refresh_norm)
+
+        install(shared)
+        install(shared)
+        segki_refresh(model)
+        assert refreshed == [("projection", shared), ("norm", shared)]
+
+        replacement = torch.nn.Linear(2, 2)
+        install(replacement)
+        model[0] = model[1] = replacement
+        refreshed.clear()
+        old = weakref.ref(shared)
+        del shared
+        gc.collect()
+        assert old() is None
+        segki_refresh(model)
+        assert refreshed == [("projection", replacement), ("norm", replacement)]
+
+
+def test_segki_refresh_rebuilds_gdn_gate_constants(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from deepspeed.module_inject import segment_ki as ki
+    hf = pytest.importorskip("transformers.models.qwen3_5.modeling_qwen3_5")
+
+    cfg = hf.Qwen3_5TextConfig(hidden_size=32,
+                               linear_num_key_heads=4,
+                               linear_num_value_heads=4,
+                               linear_key_head_dim=8,
+                               linear_value_head_dim=8,
+                               linear_conv_kernel_dim=4)
+    block = hf.Qwen3_5GatedDeltaNet(cfg, layer_idx=0).bfloat16().to(DEV).eval()
+    block.chunk_gated_delta_rule = hf.torch_chunk_gated_delta_rule
+    monkeypatch.setattr(ki, "_BACKEND_GENERATION", 0)
+    op = SimpleNamespace(grouped_linear=ref_grouped_linear, gdn_gates=ref_gdn_gates, refresh_weights=Mock())
+    set_fused_glu_builder(monkeypatch, op)
+    monkeypatch.setattr(hf, "causal_conv1d_fn", lambda x, weight, bias, **kwargs: x)
+    monkeypatch.setattr(hf, "causal_conv1d_update", lambda *args: None)
+    assert ki.apply_segment_ki(block)["fused_gdn"]["segments_replaced"] == 1
+
+    x = torch.randn(1, 3, 32, dtype=torch.bfloat16, device=DEV)
+    with torch.no_grad():
+        block.A_log.fill_(-4)
+        block.dt_bias.fill_(-2)
+        before = block(x)
+        block.A_log.fill_(2)
+        block.dt_bias.fill_(2)
+        ki.segki_refresh(block)
+        op.refresh_weights.assert_called_once_with()
+        actual = block(x)
+
+        fresh = hf.Qwen3_5GatedDeltaNet(cfg, layer_idx=0).bfloat16().to(DEV).eval()
+        fresh.chunk_gated_delta_rule = hf.torch_chunk_gated_delta_rule
+        fresh.load_state_dict(block.state_dict())
+        ki.apply_segment_ki(fresh)
+        expected = fresh(x)
+        assert not torch.equal(before, expected)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+class _RecordingDecodeAttnOp:
+
+    def __init__(self):
+        self.calls = 0
+
+    def decode_attn(self,
+                    q,
+                    k,
+                    v,
+                    pos,
+                    out,
+                    nq,
+                    nkv,
+                    hd,
+                    maxlen,
+                    q_norm_w=None,
+                    cos_t=None,
+                    sin_t=None,
+                    gate=None,
+                    eps=1e-6,
+                    rope_dim=None,
+                    **kwargs):
+        self.calls += 1
+        ref_pos = int(pos[0]) if pos.dim() > 0 else int(pos)
+        q_cur = q.float()
+        if q_norm_w is not None:
+            variance = q_cur.pow(2).mean(-1, keepdim=True)
+            q_cur = q_cur * torch.rsqrt(variance + eps) * q_norm_w
+            if cos_t is not None and sin_t is not None:
+                cos = cos_t[ref_pos:ref_pos + 1, :rope_dim].unsqueeze(1)
+                sin = sin_t[ref_pos:ref_pos + 1, :rope_dim].unsqueeze(1)
+                q_rot = q_cur[..., :rope_dim]
+                q_pass = q_cur[..., rope_dim:]
+                q_rot_half = torch.cat([-q_rot[..., rope_dim // 2:], q_rot[..., :rope_dim // 2]], dim=-1)
+                q_rot = (q_rot * cos) + (q_rot_half * sin)
+                q_cur = torch.cat([q_rot, q_pass], dim=-1)
+        attn_out = ref_decode_attn(q_cur, k.float(), v.float(), ref_pos)
+        if gate is not None:
+            attn_out = attn_out * torch.sigmoid(gate.float())
+        out.copy_(attn_out.to(out.dtype))
+
 
 class TestLmHeadSplitsOverTheTensorParallelGroup(DistributedTest):
     """The vocab-parallel lm_head splits over the ranks that share hidden states."""
@@ -734,7 +1167,7 @@ class TestLmHeadSplitsOverTheTensorParallelGroup(DistributedTest):
         assert torch.equal(logits, torch.nn.functional.linear(hidden, model.lm_head.weight))
         assert model.lm_head._ki_tp_group is None
 
-    def test_tensor_parallel_head_gathers_over_the_model_group(self):
+    def _tp_model(self):
         from deepspeed.module_inject.layers import LinearAllreduce
 
         class RowParallel(LinearAllreduce):
@@ -746,14 +1179,127 @@ class TestLmHeadSplitsOverTheTensorParallelGroup(DistributedTest):
         group = dist.new_group(ranks=[0, 1])
         model = self._head()
         model.o_proj = RowParallel(group)
-        self._install(model)
-        hidden = torch.randn(2, 1, 32, dtype=torch.bfloat16, generator=torch.Generator().manual_seed(1))
+        return model.to(get_accelerator().current_device_name()), group
 
+    def test_tensor_parallel_head_gathers_over_the_model_group(self):
+        from types import SimpleNamespace
+        from deepspeed.module_inject.segment_ki import install_lm_head
+
+        model, group = self._tp_model()
+        widths = []
+
+        def grouped_linear(x, weights, glu):
+            widths.append(weights[0].shape[0])
+            return ref_grouped_linear(x, weights, glu)
+
+        assert install_lm_head(model, SimpleNamespace(grouped_linear=grouped_linear)) == 1
+        weight = model.lm_head.weight
         with torch.no_grad():
-            logits = model.lm_head(hidden)
-
-        assert torch.equal(logits, torch.nn.functional.linear(hidden, model.lm_head.weight))
+            for batch in (2, 16):
+                hidden = torch.randn(batch, 1, 32, dtype=weight.dtype, device=weight.device)
+                logits = model.lm_head(hidden)
+                torch.testing.assert_close(logits, torch.nn.functional.linear(hidden, weight))
+        assert widths == [weight.shape[0] // dist.get_world_size(group)]
         assert model.lm_head._ki_tp_group is group
+
+    def test_tensor_parallel_head_preserves_gradients(self):
+        import copy
+        model, _ = self._tp_model()
+        reference = copy.deepcopy(model.lm_head)
+        self._install(model)
+        weight = model.lm_head.weight
+        hidden = torch.randn(2, 1, 32, device=weight.device, dtype=weight.dtype, requires_grad=True)
+        hidden_ref = hidden.detach().clone().requires_grad_()
+        logits = model.lm_head(hidden)
+        expected = reference(hidden_ref)
+        torch.testing.assert_close(logits, expected)
+        grad = torch.randn_like(expected)
+        logits.backward(grad)
+        expected.backward(grad)
+        torch.testing.assert_close(hidden.grad, hidden_ref.grad)
+        torch.testing.assert_close(weight.grad, reference.weight.grad)
+
+    def test_cached_training_between_tp_rollouts(self):
+        import copy
+        pytest.importorskip("transformers.models.qwen3_5.modeling_qwen3_5")
+        from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
+        from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5ForCausalLM
+        from deepspeed.module_inject.layers import LinearAllreduceWithReplicatedInput
+        from deepspeed.module_inject.tp_shard import AutoTPMeta
+        from deepspeed.module_inject.segment_ki import install_decode_attention, segki_refresh
+
+        torch.manual_seed(123)
+        device = get_accelerator().current_device_name()
+        cfg = Qwen3_5TextConfig(vocab_size=64,
+                                hidden_size=128,
+                                intermediate_size=256,
+                                num_attention_heads=4,
+                                num_key_value_heads=2,
+                                head_dim=64,
+                                layer_types=["full_attention"],
+                                num_hidden_layers=1)
+        model = Qwen3_5ForCausalLM(cfg).bfloat16().to(device)
+        reference = copy.deepcopy(model)
+        group = dist.new_group(ranks=[0, 1])
+        for net in (model, reference):
+            mlp = net.model.layers[0].mlp
+            mlp.down_proj = LinearAllreduceWithReplicatedInput(mlp.down_proj, group, tp_meta=AutoTPMeta(training=True))
+            assert mlp.down_proj.weight.shape[1] == cfg.intermediate_size // 2
+
+        self._install(model)
+        assert model.lm_head._ki_tp_group is group
+        prompt = torch.tensor([[1, 2, 3]], device=device)
+        pos = torch.tensor([prompt.size(1)], dtype=torch.int32, device=device)
+        op = _RecordingDecodeAttnOp()
+        positions = torch.arange(8, device=device)[None, None, :].expand(3, 1, -1)
+        cos, sin = model.model.rotary_emb(model.model.embed_tokens(prompt), position_ids=positions)
+        assert install_decode_attention(model, pos, op, cos_table=cos[0], sin_table=sin[0]) == 1
+        # DynamicCache uses update() instead of the fused static K/V write.
+        model.model.layers[0].self_attn._ki_k_norm_w = None
+
+        @torch.no_grad()
+        def rollout(net):
+            net.eval()
+            pos.fill_(prompt.size(1))
+            prefill = net(input_ids=prompt, use_cache=True)
+            cache = prefill.past_key_values
+            cache._write_position = pos
+            token = prefill.logits[:, -1].argmax(-1, keepdim=True)
+            decoded = net(input_ids=token, past_key_values=cache, use_cache=True)
+            return decoded.logits.float(), decoded.past_key_values
+
+        logits, cache = rollout(model)
+        ref_logits, ref_cache = rollout(reference)
+        assert op.calls == 1
+        torch.testing.assert_close(logits, ref_logits, atol=2e-2, rtol=2e-2)
+        # Score the same sampled token on both models, retaining the rollout prefix.
+        token = logits[:, -1].argmax(-1, keepdim=True)
+        pos.add_(1)
+
+        def step(net, past):
+            net.train()
+            optimizer = torch.optim.SGD(net.parameters(), lr=0.1)
+            logits = net(input_ids=token, past_key_values=past, use_cache=True).logits
+            loss = torch.nn.functional.cross_entropy(logits[:, -1].float(), prompt[:, 0])
+            loss.backward()
+            optimizer.step()
+            return loss.detach()
+
+        before = model.lm_head.weight.detach().clone()
+        torch.testing.assert_close(step(model, cache), step(reference, ref_cache))
+        assert op.calls == 1
+        assert not torch.equal(before, model.lm_head.weight)
+        for name, param in model.named_parameters():
+            ref = reference.get_parameter(name)
+            assert ref.grad is not None, name
+            torch.testing.assert_close(param.grad, ref.grad)
+            torch.testing.assert_close(param, ref)
+
+        segki_refresh(model)
+        actual, _ = rollout(model)
+        expected, _ = rollout(reference)
+        assert op.calls == 2
+        torch.testing.assert_close(actual, expected, atol=2e-2, rtol=2e-2)
 
 
 # ---------------------------------------------------------------------------
@@ -1178,6 +1724,138 @@ class TestArenaWeightViews:
         out_fresh = self._gen(rollout2, ids)
 
         assert torch.equal(out_after, out_fresh), "arena in-place write + refresh diverged from fresh injection"
+
+    def test_qk_norm_inplace_update_refresh_matches_fresh_injection(self):
+        """Native decode_attn + CUDA graph replay must reflect in-place Q/K RMSNorm
+        weight updates after segki_refresh(model), matching a fresh injection bitwise."""
+        pytest.importorskip("transformers.models.qwen3_5.modeling_qwen3_5")
+        accelerator = get_accelerator()
+        builder = accelerator.create_op_builder("FusedGLUBuilder")
+        builder_name = type(builder).__name__ if builder is not None else "None"
+        if accelerator.device_name() == "cpu" or builder is None or builder_name == "NotImplementedBuilder":
+            pytest.skip("requires accelerator with FusedGLUBuilder for native decode_attn")
+
+        from types import SimpleNamespace
+        from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
+        from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5ForCausalLM
+        from deepspeed.module_inject.segment_ki import segki_refresh
+        from deepspeed.runtime.rollout.base import RolloutRequest, SamplingConfig
+        from deepspeed.runtime.rollout.hybrid_engine_rollout import (
+            HybridEngineRollout,
+            HybridEngineRolloutConfig,
+        )
+
+        device = accelerator.device_name()
+        torch.manual_seed(0)
+        cfg = Qwen3_5TextConfig(
+            vocab_size=128,
+            hidden_size=128,
+            intermediate_size=256,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=64,
+            layer_types=["full_attention"],
+            num_hidden_layers=1,
+        )
+
+        model = Qwen3_5ForCausalLM(cfg).to(device=device, dtype=torch.bfloat16).eval()
+        tok = SimpleNamespace(pad_token_id=0, eos_token_id=None)
+        rollout = HybridEngineRollout(
+            SimpleNamespace(module=model),
+            tok,
+            HybridEngineRolloutConfig(use_graph_capture=True, use_segki=True),
+        )
+
+        prompt_ids = torch.randint(5, 100, (2, 8), device=device)
+        req = RolloutRequest(
+            prompt_ids=prompt_ids,
+            prompt_attention_mask=torch.ones_like(prompt_ids),
+        )
+        sampling = SamplingConfig(max_new_tokens=4, temperature=0.0)
+        _ = rollout.generate(req, sampling)
+
+        attn = model.model.layers[0].self_attn
+        assert getattr(attn, "_ki_attn_op", None) is not None, "expected native decode_attn op"
+        assert attn._ki_q_norm_w is not None and attn._ki_k_norm_w is not None
+
+        with torch.no_grad():
+            attn.q_norm.weight.add_(5.0)
+            attn.k_norm.weight.add_(5.0)
+        segki_refresh(model)
+
+        assert torch.equal(attn._ki_q_norm_w, (1.0 + attn.q_norm.weight.detach().float()).contiguous())
+        assert torch.equal(attn._ki_k_norm_w, (1.0 + attn.k_norm.weight.detach().float()).contiguous())
+
+        state = rollout._static_graph_state
+        saved_keys = state.cache._layers[0].keys.clone()
+        saved_values = state.cache._layers[0].values.clone()
+        tok_next = torch.tensor([[17], [23]], device=device)
+
+        ref_model = Qwen3_5ForCausalLM(cfg).to(device=device, dtype=torch.bfloat16).eval()
+        ref_model.load_state_dict(model.state_dict())
+        ref_rollout = HybridEngineRollout(
+            SimpleNamespace(module=ref_model),
+            tok,
+            HybridEngineRolloutConfig(use_graph_capture=True, use_segki=True),
+        )
+        _ = ref_rollout.generate(req, sampling)
+        ref_state = ref_rollout._static_graph_state
+        ref_state.write_position.copy_(state.write_position)
+        ref_state.static_attention.copy_(state.static_attention)
+        ref_state.cache._layers[0].keys.copy_(saved_keys)
+        ref_state.cache._layers[0].values.copy_(saved_values)
+
+        with torch.no_grad():
+            logits_refreshed = model(
+                tok_next,
+                attention_mask=state.static_attention,
+                past_key_values=state.cache,
+                use_cache=True,
+                cache_position=state.write_position[:1],
+                position_ids=state.write_position.unsqueeze(1),
+            ).logits.clone()
+            logits_fresh = ref_model(
+                tok_next,
+                attention_mask=ref_state.static_attention,
+                past_key_values=ref_state.cache,
+                use_cache=True,
+                cache_position=ref_state.write_position[:1],
+                position_ids=ref_state.write_position.unsqueeze(1),
+            ).logits.clone()
+
+        assert torch.equal(
+            logits_refreshed,
+            logits_fresh), (f"native decode_attn after segki_refresh diverged from fresh injection: "
+                            f"max abs diff={(logits_refreshed.float() - logits_fresh.float()).abs().max().item()}")
+
+        # Also validate CUDA graph capture & replay over the refreshed Q/K norm scales.
+        graph = accelerator.create_graph()
+        if graph is not None:
+            state.cache._layers[0].keys.copy_(saved_keys)
+            state.cache._layers[0].values.copy_(saved_values)
+            accelerator.synchronize()
+            with torch.no_grad():
+                with accelerator.capture_to_graph(graph):
+                    graph_logits = model(
+                        tok_next,
+                        attention_mask=state.static_attention,
+                        past_key_values=state.cache,
+                        use_cache=True,
+                        cache_position=state.write_position[:1],
+                        position_ids=state.write_position.unsqueeze(1),
+                    ).logits
+            state.cache._layers[0].keys.copy_(saved_keys)
+            state.cache._layers[0].values.copy_(saved_values)
+            graph_logits.zero_()
+            graph.replay()
+            accelerator.synchronize()
+            assert torch.equal(
+                graph_logits,
+                logits_fresh), (f"CUDA-graph decode_attn after segki_refresh diverged from fresh injection: "
+                                f"max abs diff={(graph_logits.float() - logits_fresh.float()).abs().max().item()}")
+
+        rollout.shutdown()
+        ref_rollout.shutdown()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="native kernels are CUDA-only")  #ignore-cuda

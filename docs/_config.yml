@@ -50,7 +50,6 @@ collections:
       - megatron.md
       - mixture-of-experts.md
       - mixture-of-experts-nlg.md
-      - mixture-of-experts-inference.md
 
       - monitor.md
       - comms-logging.md

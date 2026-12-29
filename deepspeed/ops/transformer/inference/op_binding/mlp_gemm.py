@@ -21,7 +21,7 @@ class MLPGemmOp(BaseOp):
             if self.config.norm_type == NormType.LayerNorm:
                 if self.config.dtype in [
                         torch.float16, torch.int8
-                ]:  # non-triton cuda kernel has a higher performance in MLP than mlp_gemm_func in triton.ops
+                ]:  # non-triton cuda kernel has a higher performance in MLP than a Triton implementation
                     self.mlp_gemm_func = self.inference_module.mlp_gemm_fp16  # type: ignore
                 elif self.config.dtype == torch.bfloat16:
                     self.mlp_gemm_func = self.inference_module.mlp_gemm_bf16

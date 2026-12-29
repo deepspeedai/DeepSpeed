@@ -273,6 +273,12 @@ class ZenFlowSelectiveAdamW(torch.optim.AdamW):
                 param.selected_grad = None
 
 
+def _with_selected_grad(params):
+    """The parameters to update now. The others in a ZeRO-3 group are frozen, got no gradient, or have no data on this
+    rank."""
+    return [param for param in params if getattr(param, "selected_grad", None) is not None]
+
+
 class ZenFlowSelectiveAdamW_stage3(torch.optim.AdamW):
 
     def __setstate__(self, state):
@@ -328,12 +334,21 @@ class ZenFlowSelectiveAdamW_stage3(torch.optim.AdamW):
                     state["exp_avg"].zero_()
                     state["exp_avg_sq"].zero_()
 
+    def resize_selected_mv(self, param):
+        """Size ``param``'s moments for the rows just selected, whose number on this rank can change with each selection.
+        They start from zero again, as after ``clear_selected_mv``."""
+        state = self.state.get(param, {})
+        for name in ("exp_avg", "exp_avg_sq", "max_exp_avg_sq"):
+            if name in state:
+                state[name] = state[name].new_zeros(param.selected_indices.numel(), param.ds_shape[1])
+
     @torch.no_grad()
     def _step_without_offload(self):
         for group in self.param_groups:
+            params = _with_selected_grad(group["params"])
 
-            if any(hasattr(p, "selected_grad") and self._is_partition_offloaded(p) for p in group["params"]):
-                self._group_step_offloaded(group["params"], group)
+            if any(self._is_partition_offloaded(param) for param in params):
+                self._group_step_offloaded(params, group)
                 continue
 
             params_with_grad: List[Tensor] = []
@@ -344,34 +359,32 @@ class ZenFlowSelectiveAdamW_stage3(torch.optim.AdamW):
             state_steps: List[Tensor] = []
             amsgrad: bool = group["amsgrad"]
             beta1, beta2 = cast(Tuple[float, float], group["betas"])
-            for param in group["params"]:
-                if hasattr(param, "selected_grad"):
-                    num_column, num_row = param.ds_shape if len(param.ds_shape) != 1 else (param.ds_shape[0], 1)
-                    if num_row != 1:
-                        param_2d = param.ds_tensor.data.narrow(0, param.complete_column_offset,
-                                                               param.complete_numel).view(
-                                                                   param.complete_numel // num_row, num_row)
-                        selected_param = param_2d[param.selected_indices, :]
-                    else:
-                        selected_param = param.ds_tensor.data
-                    if hasattr(param, 'temp_selected_param') and param.temp_selected_param is not None:
-                        selected_param.copy_(param.temp_selected_param)
+            for param in params:
+                num_column, num_row = param.ds_shape if len(param.ds_shape) != 1 else (param.ds_shape[0], 1)
+                if num_row != 1:
+                    param_2d = param.ds_tensor.data.narrow(0, param.complete_column_offset, param.complete_numel).view(
+                        param.complete_numel // num_row, num_row)
+                    selected_param = param_2d[param.selected_indices, :]
+                else:
+                    selected_param = param.ds_tensor.data
+                if hasattr(param, 'temp_selected_param') and param.temp_selected_param is not None:
+                    selected_param.copy_(param.temp_selected_param)
 
-                    state = self.state.setdefault(param, {})
-                    if len(state) == 0:
-                        state["step"] = torch.zeros((), dtype=torch.float32, device=selected_param.device)
-                        state["exp_avg"] = torch.zeros_like(selected_param)
-                        state["exp_avg_sq"] = torch.zeros_like(selected_param)
-                        if amsgrad:
-                            state["max_exp_avg_sq"] = torch.zeros_like(selected_param)
-
-                    params_with_grad.append(selected_param)
-                    grads.append(param.selected_grad)
-                    exp_avgs.append(state["exp_avg"])
-                    exp_avg_sqs.append(state["exp_avg_sq"])
+                state = self.state.setdefault(param, {})
+                if len(state) == 0:
+                    state["step"] = torch.zeros((), dtype=torch.float32, device=selected_param.device)
+                    state["exp_avg"] = torch.zeros_like(selected_param)
+                    state["exp_avg_sq"] = torch.zeros_like(selected_param)
                     if amsgrad:
-                        max_exp_avg_sqs.append(state["max_exp_avg_sq"])
-                    state_steps.append(state["step"])
+                        state["max_exp_avg_sq"] = torch.zeros_like(selected_param)
+
+                params_with_grad.append(selected_param)
+                grads.append(param.selected_grad)
+                exp_avgs.append(state["exp_avg"])
+                exp_avg_sqs.append(state["exp_avg_sq"])
+                if amsgrad:
+                    max_exp_avg_sqs.append(state["max_exp_avg_sq"])
+                state_steps.append(state["step"])
             adamw(
                 params_with_grad,
                 grads,
@@ -387,14 +400,12 @@ class ZenFlowSelectiveAdamW_stage3(torch.optim.AdamW):
                 eps=group["eps"],
                 maximize=False,
             )
-            for i, param in enumerate(group["params"]):
-                if hasattr(param, "selected_grad"):
-                    num_column, num_row = param.ds_shape if len(param.ds_shape) != 1 else (param.ds_shape[0], 1)
-                    if num_row != 1:
-                        param_2d = param.ds_tensor.data.narrow(0, param.complete_column_offset,
-                                                               param.complete_numel).view(
-                                                                   param.complete_numel // num_row, num_row)
-                        param_2d[param.selected_indices, :] = params_with_grad[i]
+            for param, selected_param in zip(params, params_with_grad):
+                num_column, num_row = param.ds_shape if len(param.ds_shape) != 1 else (param.ds_shape[0], 1)
+                if num_row != 1:
+                    param_2d = param.ds_tensor.data.narrow(0, param.complete_column_offset, param.complete_numel).view(
+                        param.complete_numel // num_row, num_row)
+                    param_2d[param.selected_indices, :] = selected_param
 
             for param in group["params"]:
                 if hasattr(param, "temp_selected_param"):
@@ -523,8 +534,6 @@ class ZenFlowSelectiveAdamW_stage3(torch.optim.AdamW):
         partition is resident and the swapper buffer pool is never exhausted.
         """
         for param in params:
-            if not hasattr(param, "selected_grad"):
-                continue
             swapped_in = self._swap_in_if_offloaded(param)
             if self.offload:
                 self.copy_mv_from_cpu([param])
@@ -547,10 +556,10 @@ class ZenFlowSelectiveAdamW_stage3(torch.optim.AdamW):
             group_to_paramlist[group_id].append(param)
 
         for group_id in sorted(group_to_paramlist.keys()):
-            params = group_to_paramlist[group_id]
+            params = _with_selected_grad(group_to_paramlist[group_id])
             group = self.param_groups[group_id]
 
-            if any(hasattr(p, "selected_grad") and self._is_partition_offloaded(p) for p in params):
+            if any(self._is_partition_offloaded(param) for param in params):
                 self._group_step_offloaded(params, group)
                 continue
 
@@ -568,40 +577,38 @@ class ZenFlowSelectiveAdamW_stage3(torch.optim.AdamW):
             beta1, beta2 = cast(Tuple[float, float], group["betas"])
 
             for param in params:
-                if hasattr(param, "selected_grad"):
-                    num_column, num_row = param.ds_shape if len(param.ds_shape) != 1 else (param.ds_shape[0], 1)
+                num_column, num_row = param.ds_shape if len(param.ds_shape) != 1 else (param.ds_shape[0], 1)
 
-                    if num_row != 1:
-                        param_2d = param.ds_tensor.data.narrow(0, param.complete_column_offset,
-                                                               param.complete_numel).view(
-                                                                   param.complete_numel // num_row, num_row)
-                        selected_param = param_2d[param.selected_indices, :]
-                    else:
-                        selected_param = param.ds_tensor.data
+                if num_row != 1:
+                    param_2d = param.ds_tensor.data.narrow(0, param.complete_column_offset, param.complete_numel).view(
+                        param.complete_numel // num_row, num_row)
+                    selected_param = param_2d[param.selected_indices, :]
+                else:
+                    selected_param = param.ds_tensor.data
 
-                    state = self.state.setdefault(param, {})
-                    if len(state) == 0:
-                        state["step"] = torch.zeros((), dtype=torch.float32, device=selected_param.device)
-                        if amsgrad:
-                            state["max_exp_avg_sq"] = torch.zeros_like(selected_param)
-                        if not self.offload:
-                            state["exp_avg"] = torch.zeros_like(selected_param)
-                            state["exp_avg_sq"] = torch.zeros_like(selected_param)
-
-                    if self.offload:
-                        exp_avg_t = param.exp_avg.view_as(selected_param)
-                        exp_avg_sq_t = param.exp_avg_sq.view_as(selected_param)
-                    else:
-                        exp_avg_t = state["exp_avg"]
-                        exp_avg_sq_t = state["exp_avg_sq"]
-
-                    params_with_grad.append(selected_param)
-                    grads.append(param.selected_grad)
-                    exp_avgs.append(exp_avg_t)
-                    exp_avg_sqs.append(exp_avg_sq_t)
+                state = self.state.setdefault(param, {})
+                if len(state) == 0:
+                    state["step"] = torch.zeros((), dtype=torch.float32, device=selected_param.device)
                     if amsgrad:
-                        max_exp_avg_sqs.append(state["max_exp_avg_sq"])
-                    state_steps.append(state["step"])
+                        state["max_exp_avg_sq"] = torch.zeros_like(selected_param)
+                    if not self.offload:
+                        state["exp_avg"] = torch.zeros_like(selected_param)
+                        state["exp_avg_sq"] = torch.zeros_like(selected_param)
+
+                if self.offload:
+                    exp_avg_t = param.exp_avg.view_as(selected_param)
+                    exp_avg_sq_t = param.exp_avg_sq.view_as(selected_param)
+                else:
+                    exp_avg_t = state["exp_avg"]
+                    exp_avg_sq_t = state["exp_avg_sq"]
+
+                params_with_grad.append(selected_param)
+                grads.append(param.selected_grad)
+                exp_avgs.append(exp_avg_t)
+                exp_avg_sqs.append(exp_avg_sq_t)
+                if amsgrad:
+                    max_exp_avg_sqs.append(state["max_exp_avg_sq"])
+                state_steps.append(state["step"])
 
             adamw(
                 params_with_grad,
@@ -619,14 +626,12 @@ class ZenFlowSelectiveAdamW_stage3(torch.optim.AdamW):
                 maximize=False,
             )
 
-            for i, param in enumerate(params):
-                if hasattr(param, "selected_grad"):
-                    num_column, num_row = param.ds_shape if len(param.ds_shape) != 1 else (param.ds_shape[0], 1)
-                    if num_row != 1:
-                        param_2d = param.ds_tensor.data.narrow(0, param.complete_column_offset,
-                                                               param.complete_numel).view(
-                                                                   param.complete_numel // num_row, num_row)
-                        param_2d[param.selected_indices, :] = params_with_grad[i]
+            for param, selected_param in zip(params, params_with_grad):
+                num_column, num_row = param.ds_shape if len(param.ds_shape) != 1 else (param.ds_shape[0], 1)
+                if num_row != 1:
+                    param_2d = param.ds_tensor.data.narrow(0, param.complete_column_offset, param.complete_numel).view(
+                        param.complete_numel // num_row, num_row)
+                    param_2d[param.selected_indices, :] = selected_param
 
             if self.offload:
                 self.copy_mv_to_cpu(params)

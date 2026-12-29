@@ -876,7 +876,9 @@ class TestAutoEPDeferredDwParity(DistributedTest):
 
         unstaged, _ = self._window_grads(zero_stage, ep_size, 1, reference_state, seed)
         # Buffers this small fill before a period ends, in backwards that depend on each rank's own routing.
-        staged, stagings = self._window_grads(zero_stage, ep_size, 3, reference_state, seed, rows_per_expert=12)
+        # An expert's cursor grows by at most 12 rows a backward and by more than 19 over two, so a capacity of
+        # 12 or more makes both ranks overflow in every backward from the second one on. 10 sits between the two.
+        staged, stagings = self._window_grads(zero_stage, ep_size, 3, reference_state, seed, rows_per_expert=10)
         early_flushes = torch.tensor([float(sum(staging.num_overflow_flushes for staging in stagings))],
                                      device=get_accelerator().current_device_name())
         fewest, most = early_flushes.clone(), early_flushes.clone()
