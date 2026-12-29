@@ -58,6 +58,13 @@ metadata (`UNIVERSAL_CHECKPOINT_INFO`) to reconstruct tensor-parallel parameters
 correctly, including row-parallel, column-parallel, replicated, fused, and
 sub-parameter layouts.
 
+For ZeRO Stage 1 and Stage 2 checkpoints saved with `round_robin_gradients`,
+`ds_to_universal.py` validates each shard's `ds_version` and `ds_config` and
+rejects older (`< 0.20.5`) or ambiguous native checkpoints; load and resave
+them with DeepSpeed `>= 0.20.5` using the same layout before converting. After
+validation succeeds, the converter records Universal Checkpoint version `0.6`
+in `zero/optimizer_state.pt`.
+
 ### Step 3: Resume Training with Universal Checkpoint
 
 With the Universal checkpoint ready, resume training by enabling Universal
@@ -79,6 +86,10 @@ engine.load_checkpoint("/path/to/universal_checkpoint", tag=tag)
 
 The target run still needs the DeepSpeed parallelism configuration that matches
 the model and topology you want to use for resumed training.
+
+Universal Checkpoint loading requires version `0.6` in
+`zero/optimizer_state.pt`. Universal checkpoints converted by an earlier
+DeepSpeed version must be converted again before loading.
 
 ### AutoEP Requirements and Limitations
 
