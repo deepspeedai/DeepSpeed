@@ -1045,7 +1045,7 @@ class TiledMLP(torch.autograd.Function):
             # Tell deepspeed not to add a new grad to its ipg bucket until the last shard is run
             # XXX: DDP, FSDP will need something similar to make it work
             if compute_params is not None:
-                if i + 1 < shards:
+                if i + 1 < len(x_shards):
                     for param in compute_params:
                         param.ds_grad_is_ready = False
                 else:
