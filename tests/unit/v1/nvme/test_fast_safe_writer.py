@@ -168,6 +168,20 @@ def test_nothing_to_save(config, tmp_path):
         _assert_same_as_save_file({}, tmp_path / "empty.safetensors", metadata)
 
 
+def test_empty_metadata_and_nothing_to_save_is_a_header_that_safetensors_reads(config, tmp_path):
+    """Not the bytes of ``save_file``, which writes ``{},"__metadata__":{}}`` there (safetensors/safetensors#1127)."""
+    path = tmp_path / "empty.safetensors"
+    FastSafeWriter(config=config).save({}, path, {})
+    text = b'{"__metadata__":{}}'
+    assert path.read_bytes() == struct.pack("<Q", 24) + text + b" " * 5
+    assert safetensors_format.read_header(str(path))[1:] == ([], {})
+    try:
+        from safetensors.torch import load_file
+    except ImportError:
+        return
+    assert load_file(str(path)) == {}
+
+
 def test_views_and_parameters_save_their_own_bytes(config, tmp_path):
     base = torch.arange(10_000, dtype=torch.float32)
     tensors = {
@@ -193,6 +207,8 @@ def test_a_saved_file_loads_with_load_file(config, tmp_path):
 
 
 def test_tensors_are_copied_by_several_threads(tmp_path, monkeypatch):
+    """The threads that copy are the only trace of ``num_threads``, so the test watches ``_copy``; the bytes are what
+    the test of the writer's contract is, and it checks them."""
     _require_aio()
     threads, real_copy = set(), safetensors_format._copy
 
@@ -370,6 +386,10 @@ SHARING = {
         "a": b,
         "b": b.clone()
     }, False),
+    "a strided view over another": (lambda b: {
+        "a": b.as_strided((5, ), (3, )),
+        "b": b[5:10]
+    }, True),
     "overlapping views": (lambda b: {
         "a": b[:10],
         "b": b[9:20]
@@ -416,6 +436,32 @@ def test_tensors_that_share_memory_raise_as_in_save_file(config, tmp_path, case)
         _assert_same_as_save_file(tensors, path)
 
 
+@pytest.mark.parametrize("make, exception", [
+    (lambda b: {
+        "a": b.as_strided((5, ), (3, )),
+        "b": b[5:10]
+    }, RuntimeError),
+    (lambda b: {
+        "a": b.as_strided((5, ), (3, )),
+        "b": b[50:60]
+    }, ValueError),
+    (lambda b: {
+        "a": b.view(10, 10).t(),
+        "b": b[3:6]
+    }, RuntimeError),
+],
+                         ids=["overlaps", "alone", "transposed"])
+def test_a_strided_tensor_raises_the_error_of_save_file(config, tmp_path, make, exception):
+    """A strided tensor is not contiguous, but ``save_file`` checks for shared memory first, with the span of the
+    tensor from its first element to the end of its last."""
+    tensors = make(torch.arange(100, dtype=torch.float32))
+    with pytest.raises(exception):
+        FastSafeWriter(config=config).save(tensors, tmp_path / "strided.safetensors")
+    assert not (tmp_path / "strided.safetensors").exists()
+    with pytest.raises(exception):
+        _safetensors().save_file(tensors, str(tmp_path / "ref.safetensors"))
+
+
 def test_random_views_share_memory_as_safetensors_finds_it():
     st = _safetensors()
     rng = random.Random(0)
@@ -425,7 +471,11 @@ def test_random_views_share_memory_as_safetensors_finds_it():
         for k in range(rng.randint(1, 5)):
             s = storages[rng.randint(0, 1)]
             start = rng.randint(0, 64)
-            tensors[f"t{k}"] = s[start:start + rng.randint(0, 64 - start)]
+            if rng.random() < 0.3:  # strided: elements `step` apart
+                step = rng.randint(1, 4)
+                tensors[f"t{k}"] = s[start::step][:rng.randint(0, 6)]
+            else:
+                tensors[f"t{k}"] = s[start:start + rng.randint(0, 64 - start)]
         expected = any(len(names) > 1 for names in st._find_shared_tensors(tensors))
         assert bool(safetensors_format._shared_memory(tensors)) == expected, tensors
 

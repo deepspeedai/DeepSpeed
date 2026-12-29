@@ -25,6 +25,8 @@ from deepspeed.io import fast_file_reader, safetensors_format
 from deepspeed.ops.op_builder import AsyncIOBuilder
 from deepspeed.utils.torch import required_torch_version
 
+pytestmark = pytest.mark.sequential  # as the writer's tests: each reader holds thousands of AIO events
+
 
 def _require_aio():
     if not deepspeed.ops.__compatible_ops__[AsyncIOBuilder.NAME]:
@@ -128,11 +130,6 @@ def _in_file_order(tensors):
     return dict(sorted(tensors.items(), key=lambda kv: (-rank[safetensors_format.DTYPE_NAMES[kv[1].dtype]], kv[0])))
 
 
-def _nonempty(tensors):
-    """Tensors of no bytes share an offset, and ``load_file`` returns them in a random order."""
-    return {k: v for k, v in tensors.items() if v.numel()}
-
-
 def _same_as_load_file(path, got, device="cpu"):
     try:
         from safetensors.torch import load_file
@@ -140,7 +137,8 @@ def _same_as_load_file(path, got, device="cpu"):
         return
     expected = load_file(path, device=str(device))
     assert got.keys() == expected.keys()
-    _same(_nonempty(expected), _nonempty(got), device)
+    # tensors of no bytes share an offset, and ``load_file`` returns them in a random order: compare by name
+    _same(dict(sorted(expected.items())), dict(sorted(got.items())), device)
 
 
 def _have_gpu():
@@ -157,7 +155,7 @@ def test_load_equals_load_file_and_reads_with_deepnvme(make_reader, tmp_path, wi
     tensors = _tensors()
     path = _save(tmp_path, tensors, metadata={"format": "pt"})
     got = reader.load(path)
-    _same(_nonempty(_in_file_order(tensors)), _nonempty(got))
+    _same(_in_file_order(tensors), got)
     assert got.keys() == tensors.keys()
     _same_as_load_file(path, got)
     assert reader.stat["bytes"] == _nbytes(tensors) > 0
@@ -169,7 +167,7 @@ def test_direct_reads(make_reader, tmp_path, direct_min_bytes):
     tensors = _tensors()
     path = _save(tmp_path, tensors)
     got = reader.load(path)
-    _same(_nonempty(_in_file_order(tensors)), _nonempty(got))
+    _same(_in_file_order(tensors), got)
     _same_as_load_file(path, got)
     assert reader.stat["bytes"] == _nbytes(tensors)
     assert (reader.dhandles is None) == (direct_min_bytes == 0)
@@ -183,7 +181,7 @@ def test_single_and_double_buffering_give_the_same_result(make_reader, tmp_path,
     tensors = _tensors()
     path = _save(tmp_path, tensors)
     got = reader.load(path, device=device)
-    _same(_nonempty(_in_file_order(tensors)), _nonempty(got), device)
+    _same(_in_file_order(tensors), got, device)
     _same_as_load_file(path, got, device)
     assert len(reader.lbuf) == (2 if double_buffer else 1) and reader.stat["bytes"] == _nbytes(tensors)
 
@@ -231,6 +229,12 @@ def test_metadata_and_files_without_tensors(reader, tmp_path):
     _same(tensors, got)
     assert reader.load(_save(tmp_path, {}, "empty.safetensors")) == {}
     assert reader.load(_save(tmp_path, {}, "empty_md.safetensors", {"a": "b"})) == {}
+    # `save_file` writes a header that safetensors cannot read for empty metadata and no tensors; FastSafeWriter does not
+    path = str(tmp_path / "empty_empty_md.safetensors")
+    with FastSafeWriter(par=1, window_bytes=4 << 20) as writer:
+        writer.save({}, path, {})
+    assert safetensors_format.read_header(path)[1:] == ([], {})
+    assert reader.load(path) == {}
 
 
 class _BytesPath:
@@ -392,6 +396,17 @@ MALFORMED = {
     }, bytes(2), None, "not those of its dtype"),
     "trailing data": (_OK, bytes(12), None, "describes 8 bytes of data"),
     "missing data": (_OK, bytes(4), None, "describes 8 bytes of data"),
+    "a field of an entry twice":
+    (b'{"a":{"dtype":"F32","dtype":"F32","shape":[2],"data_offsets":[0,8]}}', bytes(8), None, "more than once"),
+    "data_offsets of an entry twice":
+    (b'{"a":{"dtype":"F32","shape":[2],"data_offsets":[0,8],"data_offsets":[0,8]}}', bytes(8), None, "more than once"),
+    "metadata twice": (b'{"__metadata__":{},"__metadata__":{},"a":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}}',
+                       bytes(8), None, "twice"),
+    "a lone surrogate in a name":
+    (b'{"\\ud800":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}}', bytes(8), None, "lone surrogate"),
+    "a lone surrogate in the metadata":
+    (b'{"__metadata__":{"k":"\\udc00"},"a":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}}', bytes(8), None,
+     "lone surrogate"),
     "an F6 dtype": ({
         "a": _entry("F6_E2M3", [4], 0, 3)
     }, bytes(3), None, "no torch dtype"),
@@ -418,7 +433,8 @@ def test_a_malformed_header_raises_as_in_load_file(reader, tmp_path, case):
         load_file(path)
 
 
-@pytest.mark.parametrize("case", ["unpadded", "null metadata", "an extra key", "leading whitespace"])
+@pytest.mark.parametrize("case",
+                         ["unpadded", "null metadata", "an extra key", "leading whitespace", "a tensor name twice"])
 def test_headers_that_load_file_accepts_load(reader, tmp_path, case):
     data = struct.pack("<2f", 1.5, -2.0)
     if case == "unpadded":
@@ -430,6 +446,9 @@ def test_headers_that_load_file_accepts_load(reader, tmp_path, case):
         path = _file(tmp_path, {"__metadata__": None, **_OK}, data)
     elif case == "an extra key":
         path = _file(tmp_path, {"a": dict(_OK["a"], x=1)}, data)
+    elif case == "a tensor name twice":  # the last entry counts, as in load_file
+        path = _file(tmp_path, b'{"a":{"dtype":"U8","shape":[1],"data_offsets":[0,1]},' + json.dumps(_OK)[1:].encode(),
+                     data)
     else:
         path = _file(tmp_path, b' {"a":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}}', data)
     got = reader.load(path)
@@ -539,7 +558,7 @@ def test_load_to_the_gpu(make_reader, tmp_path, device):
     tensors = _tensors()
     path = _save(tmp_path, tensors)
     got = reader.load(path, device=device)
-    _same_on_another_stream(_nonempty(_in_file_order(tensors)), _nonempty(got), device)
+    _same_on_another_stream(_in_file_order(tensors), got, device)
     _same_as_load_file(path, got, device)
     assert reader.stat["bytes"] == _nbytes(tensors) and reader.dhandles is None
 

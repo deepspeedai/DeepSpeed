@@ -13,8 +13,10 @@ safetensors does.
 """
 
 import bisect
+import collections
 import json
 import os
+import re
 import struct
 import sys
 
@@ -86,12 +88,14 @@ def check_little_endian():
 
 def _shared_memory(tensors):
     """Groups of names whose tensors share at least one byte of a storage, as ``safetensors.torch.save_file`` finds
-    them: views of one storage that do not overlap, and empty tensors, share nothing."""
+    them: views of one storage that do not overlap, and empty tensors, share nothing. A tensor spans the bytes from its
+    first element to the end of its last, so that a strided view (which ``check_tensors`` rejects as not contiguous
+    only after this check, as ``save_file`` does) overlaps what lies between its elements."""
     storages = {}
     for name, t in tensors.items():
-        nbytes = t.numel() * t.element_size()
         s = t.untyped_storage()
-        if nbytes and s.data_ptr() and s.nbytes():
+        if t.numel() and s.data_ptr() and s.nbytes():
+            nbytes = (1 + sum((n - 1) * stride for n, stride in zip(t.shape, t.stride()))) * t.element_size()
             storages.setdefault((t.device, s.data_ptr(), s.nbytes()), []).append((t.data_ptr(), nbytes, name))
     groups = []
     for spans in storages.values():
@@ -167,7 +171,9 @@ class Plan:
     that threads can share out, and ``fill`` copies the header and those parts into the window.
 
     Raises what ``check_tensors`` raises, and ``ValueError`` for a header of more than 100 MB. Metadata is written in
-    the order of its dict; ``save_file`` writes several entries in an order that changes from call to call."""
+    the order of its dict; ``save_file`` writes several entries in an order that changes from call to call. With empty
+    metadata (``{}``) and no tensors the header is ``{"__metadata__":{}}``: ``save_file`` of the same writes
+    ``{},"__metadata__":{}}``, which safetensors cannot read (safetensors/safetensors#1127)."""
 
     def __init__(self, tensors, metadata=None, piece=PIECE_BYTES):
         check_tensors(tensors, metadata)
@@ -237,12 +243,29 @@ def _is_count(x):
     return isinstance(x, int) and not isinstance(x, bool) and x >= 0
 
 
+class _Object(dict):
+    """A JSON object (the last of the values of a repeated key, as in ``json``) that knows which keys it was given more
+    than once, which safetensors rejects in the entry of a tensor and for ``__metadata__``."""
+
+    def __init__(self, pairs):
+        super().__init__(pairs)
+        self.repeated = []
+        if len(self) != len(pairs):
+            self.repeated = [k for k, n in collections.Counter(k for k, _ in pairs).items() if n > 1]
+
+
+# serde_json rejects a ``\ud800``-``\udfff`` escape that is not half of a pair, which ``json`` turns into a lone surrogate
+_SURROGATE = re.compile("[\ud800-\udfff]")
+
+
 def read_header(path):
     """``(file offset of the tensor data, [(name, info)] in the order of their data, metadata or None)`` of the
     safetensors file ``path``, where ``info`` is the header's ``{"dtype", "shape", "data_offsets"}``. Raises
     ``ValueError`` for what safetensors rejects: a short or oversized header, a header that is not a JSON object of
-    tensor entries (and string metadata), an unknown dtype, and offsets that do not cover the data exactly, or that do
-    not match the dtype and shape."""
+    tensor entries (and string metadata), a field given twice in a tensor entry or a second ``__metadata__``, a lone
+    surrogate in a name or in the metadata, an unknown dtype, and offsets that do not cover the data exactly, or that
+    do not match the dtype and shape. Like safetensors 0.7, it accepts a tensor name given twice (the last entry
+    counts)."""
     size = os.path.getsize(path)
     with open(path, "rb") as f:
         prefix = f.read(8)
@@ -255,16 +278,23 @@ def read_header(path):
             raise ValueError(f"{path}: a header of {n} bytes is longer than the file")
         text = f.read(n)
     try:
-        header = json.loads(text.decode("utf-8"))
+        header = json.loads(text.decode("utf-8"), object_pairs_hook=_Object)
     except ValueError as e:  # UnicodeDecodeError and json.JSONDecodeError
         raise ValueError(f"{path}: the header is not UTF-8 JSON: {e}") from e
     if not isinstance(header, dict):
         raise ValueError(f"{path}: the header is not a JSON object")
+    if METADATA_KEY in header.repeated:
+        raise ValueError(f"{path}: the header has {METADATA_KEY!r} twice")
     metadata = header.pop(METADATA_KEY, None)
     if metadata is not None and not (isinstance(metadata, dict)
                                      and all(isinstance(k, str) and isinstance(v, str) for k, v in metadata.items())):
         raise ValueError(f"{path}: the metadata is not a map of strings to strings")
+    for text in [*header, *(metadata or ()), *(metadata or {}).values()]:
+        if _SURROGATE.search(text):
+            raise ValueError(f"{path}: {text!r} has a lone surrogate, which safetensors rejects")
     for name, info in header.items():
+        if isinstance(info, _Object) and info.repeated:
+            raise ValueError(f"{path}: {name!r} has {info.repeated} more than once")
         if not (isinstance(info, dict) and isinstance(info.get("dtype"), str) and isinstance(info.get("shape"), list)
                 and all(_is_count(d) for d in info["shape"]) and isinstance(info.get("data_offsets"), list)
                 and len(info["data_offsets"]) == 2 and all(_is_count(x) for x in info["data_offsets"])):
