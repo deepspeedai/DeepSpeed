@@ -6,6 +6,7 @@
 import pytest
 import torch
 import deepspeed.comm as dist
+from deepspeed.checkpoint.constants import OPTIMIZER_STATE_DICT, ZENFLOW_TRANSPOSED
 from deepspeed.accelerator import get_accelerator
 from deepspeed.runtime.zenflow.zenflow_stage_1_and_2 import _num_selected_columns
 from deepspeed.ops.adam.zenflow_torch_adam import ZenFlowSelectiveAdamW, ZenFlowSelectiveAdamW_stage3
@@ -219,6 +220,36 @@ class TestZenFlowInitialWeights(DistributedTest, BaseZenFlowTest):
         for param, want in zip(engine.module.parameters(), expected):
             torch.testing.assert_close(param.detach().cpu(), want.to(param.dtype))
         engine.destroy()
+
+
+@pytest.mark.parametrize("stage", [1, 2])
+class TestZenFlowCheckpointLayout(DistributedTest, BaseZenFlowTest):
+    world_size = 1
+
+    def _init_engine(self, stage):
+        config_dict = self.get_config_dict(stage, False, "step", 1, 1, 1)
+        # With lr 0 the CPU step only copies its fp32 weights back, so any change comes from their layout.
+        config_dict["optimizer"]["params"]["lr"] = 0.0
+        model = SimpleModel(self.hidden_dim)
+        return deepspeed.initialize(model=model, model_parameters=model.parameters(), config=config_dict)[0]
+
+    def test_resume_needs_transposed_weights(self, tmpdir, stage):
+        saved = self._init_engine(stage)
+        saved.save_checkpoint(tmpdir, tag="ckpt")
+        engine = self._init_engine(stage)
+        engine.load_checkpoint(tmpdir, tag="ckpt")
+        x, y = next(iter(random_dataloader(engine, self.batch_size, self.hidden_dim, engine.device)))
+        engine.backward(engine(x, y))
+        engine.step()
+        for param, want in zip(engine.module.parameters(), saved.module.parameters()):
+            torch.testing.assert_close(param, want)
+
+        optim_file = next(path for path in tmpdir.join("ckpt").listdir() if "optim_states" in path.basename)
+        checkpoint = torch.load(optim_file, weights_only=False)
+        checkpoint[OPTIMIZER_STATE_DICT].pop(ZENFLOW_TRANSPOSED, None)
+        torch.save(checkpoint, optim_file)
+        with pytest.raises(RuntimeError, match="load_module_only=True"):
+            engine.load_checkpoint(tmpdir, tag="ckpt")
 
 
 @pytest.mark.parametrize("offload", [False, True])

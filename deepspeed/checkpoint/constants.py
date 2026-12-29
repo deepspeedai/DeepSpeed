@@ -19,6 +19,7 @@ SINGLE_PARTITION_OF_FP32_GROUPS = "single_partition_of_fp32_groups"
 PARAM_GROUPS = 'param_groups'
 GROUP_PADDINGS = 'group_paddings'
 PARAM_ALIGNMENT_PADDINGS = 'param_alignment_paddings'
+ZENFLOW_TRANSPOSED = 'zenflow_transposed'
 PARTITION_COUNT = 'partition_count'
 ZERO_STAGE = 'zero_stage'
 ZERO3_SUB_GROUP_PARAMS = 'zero3_sub_group_params'
