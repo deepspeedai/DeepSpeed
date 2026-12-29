@@ -85,8 +85,16 @@ def _flat_p_norm(gradients, norm_type):
     return torch.cat([g.reshape(-1) for g in gradients]).double().norm(float(norm_type))
 
 
-def _assert_norm_matches(gradients, params, optimizer, norm_type, zero_stage):
+def _to_device(tensors, device):
+    """Leave the tensors on the CPU, or move them to the accelerator."""
+    return [t.to(device) for t in tensors] if device != "cpu" else tensors
+
+
+def _assert_norm_matches(gradients, params, optimizer, norm_type, zero_stage, grad_device="cpu"):
+    # The fp64 reference is taken before the transfer: MPS has no float64, so the reference
+    # must not depend on the gradient's device.
     expected = _flat_p_norm(gradients, norm_type)
+    gradients = _to_device(gradients, grad_device)
     raw = torch.as_tensor(optimizer.get_grad_norm_direct(gradients, params, norm_type=norm_type))
     if zero_stage == 3:
         # Pin the precision contract of the stage-3 path: it must accumulate in
@@ -101,12 +109,21 @@ def _assert_norm_matches(gradients, params, optimizer, norm_type, zero_stage):
     torch_assert_close(raw.cpu().double(), expected.cpu(), rtol=rtol, atol=0)
 
 
+# Stage 3 only batches the norms of gradients that are already on the compute device; CPU
+# gradients take the streaming path. Both are checked against the same fp64 reference, so the
+# on-device reduction needs the accelerator as well.
+_GRAD_DEVICES = ["cpu"]
+if get_accelerator().device_name() != "cpu":
+    _GRAD_DEVICES.append(get_accelerator().device_name())
+
+
+@pytest.mark.parametrize("grad_device", _GRAD_DEVICES)
 @pytest.mark.parametrize("zero_stage", [1, 2, 3])
 @pytest.mark.parametrize("norm_type", [1, 2, 3])
 class TestZeroGradNormPNorm(DistributedTest):
     world_size = 1
 
-    def test_matches_flat_norm(self, zero_stage, norm_type):
+    def test_matches_flat_norm(self, zero_stage, norm_type, grad_device):
         # get_grad_norm_direct returns the norm of the gradients viewed as a single vector,
         # so on one rank with no model parallelism it must equal the p-norm of the
         # concatenation. norm_type 2 is the control: it is right on both sides.
@@ -114,9 +131,9 @@ class TestZeroGradNormPNorm(DistributedTest):
 
         gradients = [torch.Tensor([3.0, -4.0]), torch.Tensor([2.0])]
         params = list(model.parameters())[:len(gradients)]
-        _assert_norm_matches(gradients, params, optimizer, norm_type, zero_stage)
+        _assert_norm_matches(gradients, params, optimizer, norm_type, zero_stage, grad_device)
 
-    def test_matches_flat_norm_many_tensors(self, zero_stage, norm_type):
+    def test_matches_flat_norm_many_tensors(self, zero_stage, norm_type, grad_device):
         # More than two tensors: the norm of every tensor is computed in one batched
         # reduction when the order is supported, and the total must stay the norm of
         # the concatenation. This is the case the batching changes.
@@ -129,9 +146,9 @@ class TestZeroGradNormPNorm(DistributedTest):
         # Shaped like their parameters: stage 3 norms only the first ds_numel elements of a
         # gradient partition, so a larger gradient would be cut off and change the norm.
         gradients = [torch.randn(p.ds_numel if hasattr(p, "ds_numel") else p.numel()) for p in params]
-        _assert_norm_matches(gradients, params, optimizer, norm_type, zero_stage)
+        _assert_norm_matches(gradients, params, optimizer, norm_type, zero_stage, grad_device)
 
-    def test_matches_flat_norm_zero_numel_tensor(self, zero_stage, norm_type):
+    def test_matches_flat_norm_zero_numel_tensor(self, zero_stage, norm_type, grad_device):
         # A zero-element gradient contributes nothing to the norm, and the values of the
         # other tensors must not change. Whether such lists are routed to the loop is
         # pinned separately in TestPerTensorNormFallback.
@@ -139,7 +156,7 @@ class TestZeroGradNormPNorm(DistributedTest):
 
         gradients = [torch.Tensor([3.0, -4.0]), torch.empty(0), torch.Tensor([2.0])]
         params = list(model.parameters())[:len(gradients)]
-        _assert_norm_matches(gradients, params, optimizer, norm_type, zero_stage)
+        _assert_norm_matches(gradients, params, optimizer, norm_type, zero_stage, grad_device)
 
 
 class TestPerTensorNormFallback:
@@ -207,7 +224,8 @@ class TestPerTensorNormFallback:
         monkeypatch.setattr(torch, "_foreach_norm", raise_not_implemented)
         self._assert_same_as_loop([torch.randn(4), torch.randn(7)])
 
-    def test_batched_path_is_used_for_many_tensors(self, monkeypatch):
+    @pytest.mark.parametrize("grad_device", _GRAD_DEVICES)
+    def test_batched_path_is_used_for_many_tensors(self, monkeypatch, grad_device):
         # Positive counterpart of the fallback tests: batching must actually happen for
         # p = 2 with more than one non-empty tensor, and not for the fallback cases.
         calls = []
@@ -219,6 +237,7 @@ class TestPerTensorNormFallback:
 
         monkeypatch.setattr(torch, "_foreach_norm", spy)
         tensors = [torch.randn(3), torch.randn(4), torch.randn(5)]
+        tensors = _to_device(tensors, grad_device)
         actual = self._per_tensor_norm()(tensors, 2.0)
         assert calls == [3], f"expected one batched call over 3 tensors, got {calls}"
         expected = self._loop(tensors)
@@ -228,7 +247,7 @@ class TestPerTensorNormFallback:
         calls.clear()
         self._per_tensor_norm()(tensors, 1.0)
         self._per_tensor_norm()(tensors[:1], 2.0)
-        self._per_tensor_norm()([tensors[0], torch.empty(0)], 2.0)
+        self._per_tensor_norm()([tensors[0], torch.empty(0, device=tensors[0].device)], 2.0)
         assert calls == [], f"batched path used for a fallback case: {calls}"
 
     def test_zero_numel_tensor_is_not_batched(self, monkeypatch):
