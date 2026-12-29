@@ -590,7 +590,12 @@ own; a route that names the node instead prices that::
             return (('network_send', source), ('network_receive', target))
         return (('device_pair', sender, receiver), )
 
-Maintenance contact: ``@Achyuthan-S``.
+The model has one speed for the links inside a node. Measure it in the group the
+second call runs over, with ``calibrate_links(group=node_group)`` when that is a
+group of the node; measured over all nodes, it can make a relay look slower than
+it is. Each node then has a result of its own, so share one of them with every
+process: all of them must build the same model. Maintenance contact:
+``@Achyuthan-S``.
 
 Refreshing an inference copy
 ----------------------------

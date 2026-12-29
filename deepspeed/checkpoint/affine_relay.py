@@ -132,7 +132,11 @@ class RelayPlans:
                budget: StagingBudget = StagingBudget(),
                order: Optional[Sequence[str]] = None,
                **options) -> List[TransferStage]:
-        """The two calls as the cost model takes them; ``options`` are ``TransferStage``'s, such as ``prepared``."""
+        """The two calls as the cost model takes them; ``options`` are ``TransferStage``'s, such as ``prepared``.
+
+        A model has one speed for the links inside a node. When the second call runs over a group of its node, as with
+        ``node_processes`` in :meth:`requests`, give it the speed measured in such a group.
+        """
         names = sorted(self.first) if order is None else order
         return [
             TransferStage([plans[name] for name in names if name in plans], endpoints, element_size, budget, **options)
