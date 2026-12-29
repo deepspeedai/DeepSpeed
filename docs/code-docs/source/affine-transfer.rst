@@ -548,6 +548,50 @@ moves one dtype. ``order`` names the parameters in the order they are handed to
 ``execute_transfers``, since that order packs their chunks into rounds; it
 defaults to sorted names. Maintenance contact: ``@Achyuthan-S``.
 
+Relaying inside a node
+----------------------
+
+When several processes of a node need the same block, as the engines of a
+rollout do, a direct plan sends it across the network once for each of them.
+``affine_relay`` plans the same move as two calls: the first brings each element
+to every node that needs it once, and the second spreads it inside the nodes::
+
+    from deepspeed.checkpoint.affine_relay import plan_relay_transfers
+
+    relay = plan_relay_transfers(pairs, node_of_process, source_processes=source_processes,
+                                 target_processes=target_processes)
+    calls = relay.requests(sources, targets, node_processes=node_processes)
+    handles = [prepare_transfers(requests, endpoints, dtype, group=group)
+               for (requests, endpoints), group in zip(calls, [None, node_group])]
+    for handle in handles:
+        handle.run()
+
+``pairs`` and the process mappings are those of ``plan_transfers``, and
+``node_of_process`` maps every process to its node. The first call puts a part of
+each block in its final place in every target that needs it, and the second one
+copies the parts between them, so a relay needs no buffers of its own beside the
+staging. A parameter that no node needs twice goes directly, in the first call.
+
+``node_processes`` lists the processes of this process's node, and ``node_group``
+is a group of just those (``dist.new_group``). A node without targets has no
+second call. Without ``node_processes``, the second call runs over the same group
+as the first. With NCCL that can be slower, because a group in which some peers
+are behind the network can give each pair of GPUs fewer channels, also inside a
+node.
+
+A relay pays when the network is the slower link. ``relay.stages(element_size)``
+gives its two calls in the form ``cheapest`` compares with a direct plan. The
+GPUs of a node often share one network card, while ``node_route`` gives each its
+own; a route that names the node instead prices that::
+
+    def route(sender, receiver):
+        source, target = node_of_process[sender], node_of_process[receiver]
+        if source != target:
+            return (('network_send', source), ('network_receive', target))
+        return (('device_pair', sender, receiver), )
+
+Maintenance contact: ``@Achyuthan-S``.
+
 Refreshing an inference copy
 ----------------------------
 
