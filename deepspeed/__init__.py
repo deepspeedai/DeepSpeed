@@ -430,6 +430,13 @@ def resolve_per_head_muon_after_sharding(model: torch.nn.Module) -> None:
     logger.info("per_head_muon: after sharding, tagged %s", dict(sorted(tagged.items())))
 
 
+def _autosp_sequence_parallel_size(config):
+    passes = config.get("compile", {}).get("passes", None) or []
+    if "autosp" not in passes:
+        return 1
+    return config.get("sequence_parallel_size", 1)
+
+
 def initialize(
     args: Any = None,
     model: torch.nn.Module = None,
@@ -501,7 +508,22 @@ def initialize(
 
     # Disable zero.Init context if it's currently enabled
     zero.partition_parameters.shutdown_init_context()
+    from deepspeed.module_inject.layers import is_autotp_training_mode
+    autotp_training_mode = is_autotp_training_mode()
+    try:
+        return _initialize(args, model, optimizer, model_parameters, training_data, lr_scheduler, distributed_port,
+                           mpu, dist_init_required, collate_fn, config, mesh_param, config_params)
+    except Exception:
+        # A rejected engine leaves the process-wide AutoTP mode as it found it.
+        set_autotp_mode(training=autotp_training_mode)
+        raise
+    finally:
+        # Restore zero.Init context if necessary
+        zero.partition_parameters.restore_init_context()
 
+
+def _initialize(args, model, optimizer, model_parameters, training_data, lr_scheduler, distributed_port, mpu,
+                dist_init_required, collate_fn, config, mesh_param, config_params):
     assert model is not None, "deepspeed.initialize requires a model"
 
     global dist
@@ -534,6 +556,20 @@ def initialize(
     if not isinstance(config, dict):
         config = load_ds_config(config)
 
+    if _autosp_sequence_parallel_size(config) > 1:
+        # Without the AutoSP backend each rank trains on its full sequence, while the engine still sums
+        # gradients over the sequence parallel ranks. Only DeepCompile runs that backend, and not with ZeRO 2/3.
+        if not config.get("compile", {}).get("deepcompile", False):
+            raise ValueError("AutoSP requires DeepCompile; set compile.deepcompile to true")
+        zero_config = config.get("zero_optimization", {})
+        if isinstance(zero_config, bool):
+            # The deprecated boolean form selects stage 1 or 0.
+            zero_stage = int(zero_config)
+        else:
+            zero_stage = zero_config.get("stage", 0)
+        if zero_stage >= 2:
+            raise ValueError(f"AutoSP does not support ZeRO stage {zero_stage}; use ZeRO stage 0 or 1")
+
     mesh_device = None
     if mesh_param:
         logger.info(f"mesh_param to Initialize mesh device: {mesh_param}")
@@ -544,14 +580,25 @@ def initialize(
             logger.info(f"config to Initialize mesh device: {config}")
             mesh_device = dist.initialize_mesh_device((config["data_parallel_size"], config["sequence_parallel_size"]), \
             ("data_parallel", "sequence_parallel"))
+        elif mpu is None and _autosp_sequence_parallel_size(config) > 1:
+            # AutoSP shards the sequence inside the compiled graph, but the engine still needs the sequence
+            # parallel dimension to sum gradients over SP ranks while averaging them over DP ranks.
+            sp_size = _autosp_sequence_parallel_size(config)
+            if dist.get_world_size() % sp_size != 0:
+                raise ValueError(f"world size {dist.get_world_size()} is not divisible by "
+                                 f"sequence_parallel_size {sp_size}")
+            mesh_device = dist.initialize_mesh_device((dist.get_world_size() // sp_size, sp_size),
+                                                      ("data_parallel", "sequence_parallel"))
 
-    merge_tp_model_init_into_config(config, mpu, mesh_param, dist)
+    config, init_tp_group = merge_tp_model_init_into_config(config, mpu, mesh_device, dist, model=model, args=args)
 
     autotp_size = config.get("tensor_parallel", {}).get("autotp_size", 0)
     if autotp_size and autotp_size > 0:
         set_autotp_mode(training=True)
     if not isinstance(model, PipelineModule):
         config_class = DeepSpeedConfig(config, mpu, mesh_device=mesh_device)
+        if init_tp_group is not None:
+            config_class.tensor_parallel_config.tensor_parallel.tp_group = init_tp_group
         set_optimizer_flags(config_class, model)
         if config_class.hybrid_engine.enabled:
             engine = DeepSpeedHybridEngine(args=args,
@@ -564,6 +611,7 @@ def initialize(
                                            dist_init_required=dist_init_required,
                                            collate_fn=collate_fn,
                                            config=config,
+                                           mesh_device=mesh_device,
                                            config_class=config_class)
         else:
             engine = DeepSpeedEngine(args=args,
@@ -582,6 +630,8 @@ def initialize(
         assert mpu is None, "mpu must be None with pipeline parallelism"
         mpu = model.mpu()
         config_class = DeepSpeedConfig(config, mpu)
+        if init_tp_group is not None:
+            config_class.tensor_parallel_config.tensor_parallel.tp_group = init_tp_group
         set_optimizer_flags(config_class, model)
         engine_cls = DualPipeVEngine if isinstance(model, DualPipeVModule) else PipelineEngine
         engine = engine_cls(args=args,
@@ -595,9 +645,6 @@ def initialize(
                             collate_fn=collate_fn,
                             config=config,
                             config_class=config_class)
-
-    # Restore zero.Init context if necessary
-    zero.partition_parameters.restore_init_context()
 
     engine._configure_python_gc()
 
@@ -810,7 +857,7 @@ def tp_model_init(model: torch.nn.Module,
         logger.warning("ds_autotp_parsed' attribute already exists in the model; tp_model_init is now record-only.")
 
     tp_group = kwargs.get("tp_group")
-    record_tp_model_init_args(tp_size=tp_size, dtype=dtype, tp_group=tp_group, dist_module=dist)
+    record_tp_model_init_args(tp_size=tp_size, dtype=dtype, tp_group=tp_group, dist_module=dist, model=model)
 
     # Keep AutoTP training mode active for backward compatibility.
     set_autotp_mode(training=True)

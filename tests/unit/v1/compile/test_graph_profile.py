@@ -3,11 +3,45 @@
 
 # DeepSpeed Team
 
+import sys
+from ctypes import c_char_p, c_uint
+from types import SimpleNamespace
+
 import pytest
 import torch
 from torch.fx import Graph, GraphModule
 
 import deepspeed.compile.profilers.graph_profile as graph_profile
+from accelerator.cuda_accelerator import CUDA_Accelerator
+
+
+@pytest.mark.parametrize("visible_devices,expected_device", [
+    ("5,7", 7),
+    ("GPU-other,GPU-1234", b"GPU-1234"),
+    ("MIG-other,MIG-5678", b"MIG-5678"),
+    (None, 1),
+])
+def test_external_memory_respects_visible_devices(monkeypatch, visible_devices, expected_device):
+    accelerator = object.__new__(CUDA_Accelerator)
+    monkeypatch.setattr(accelerator, "current_device", lambda: 1)
+    monkeypatch.setattr(accelerator, "memory_reserved", lambda: 256)
+    monkeypatch.setattr(graph_profile, "get_accelerator", lambda: accelerator)
+    if visible_devices is None:
+        monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    else:
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", visible_devices)
+
+    handles = {expected_device: "selected-device"}
+    # Legacy NVML bindings pass UUIDs directly to ctypes without encoding strings.
+    fake_pynvml = SimpleNamespace(
+        nvmlInit=lambda: None,
+        nvmlDeviceGetHandleByIndex=lambda index: handles[c_uint(index).value],
+        nvmlDeviceGetHandleByUUID=lambda uuid: handles[c_char_p(uuid).value],
+        nvmlDeviceGetMemoryInfo=lambda handle: SimpleNamespace(used={"selected-device": 1024}[handle]),
+    )
+    monkeypatch.setitem(sys.modules, "pynvml", fake_pynvml)
+
+    assert graph_profile._get_mem_usage_out_of_torch() == 768
 
 
 class FakeRandom:

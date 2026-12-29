@@ -48,19 +48,15 @@ def init_decoupled_checkpoint(config_params, dp_writer_config, save_event, save_
             (save_info, event_type) = save_queue.get()
             if event_type == DecoupledEvent.SAVE_EVENT and save_info is not None:
                 state_dict, save_path = save_info
-                # print(f'Received decoupled checkpoint request for {save_path=}')
                 save_path_list.append(save_path)
                 checkpoint_engine.save(state_dict, save_path)
                 del state_dict
-                # print(f'Completed decoupled checkpoint request for {save_path=}')
 
             if event_type == DecoupledEvent.COMMIT_EVENT:
-                # print(f'Recieved commit request for {save_path_list=}')
                 save_path_list = []
                 save_event.set()
 
             if event_type == DecoupledEvent.EXIT_EVENT:
-                # print(f'Received decoupled exit request')
                 break
     except Exception as e:
         print(f'[{ENGINE_NAME}] Checkpoint subprocess crashed with error: {e}')
@@ -86,6 +82,7 @@ class DecoupledCheckpointEngine(CheckpointEngine):
         super().__init__(config_params)
         self.name = ENGINE_NAME
         self.dp_writer_config = dp_writer_config
+        self._model_states = dp_writer_config is not None and dp_writer_config.model_states
         self.commit_info = None
         self.checkpoint_size = CheckpointSize()
         self.global_rank = dist.get_rank()
@@ -151,7 +148,7 @@ class DecoupledCheckpointEngine(CheckpointEngine):
             self.checkpoint_size.set_pre_size(pre_size)
 
     def load(self, path: str, map_location=None):
-        sd = torch.load(path, map_location=map_location)
+        sd = torch.load(path, map_location=map_location, weights_only=False)
         return sd
 
     def save(self, state_dict, path: str):
@@ -198,7 +195,6 @@ class DecoupledCheckpointEngine(CheckpointEngine):
         return True
 
     def get_commit_info(self):
-        # print(f'getting commit info {self.commit_info=}')
         return self.commit_info
 
     def is_decoupled(self):
@@ -240,4 +236,5 @@ class DecoupledCheckpointEngine(CheckpointEngine):
             self.save_queue = None
 
     def is_data_parallel_writer(self, dp_rank):
-        return self.ckpt_process is not None
+        # A rank may hold a writer only for its own ZeRO state; the model and expert files are written by the others.
+        return self.ckpt_process is not None and self._model_states

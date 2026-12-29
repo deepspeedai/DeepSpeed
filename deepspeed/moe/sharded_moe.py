@@ -683,7 +683,10 @@ class MOELayer(Base):
         if self.wall_clock_breakdown:
             self.timers(FIRST_ALLTOALL_TIMER).start()
 
-        tensor_model_world_size = bwc_tensor_model_parallel_world_size(groups.mpu)
+        # A Ulysses sequence-parallel mpu reports its sequence-parallel group through the model-parallel
+        # accessors, but its ranks hold different tokens, so there are no duplicate tokens to drop.
+        mpu = None if hasattr(groups.mpu, 'initialize_sequence_parallel') else groups.mpu
+        tensor_model_world_size = bwc_tensor_model_parallel_world_size(mpu)
         if tensor_model_world_size > 1:
             # If the non-expert is tensor-parallel,
             # Whether expert is tensor-parallel or not , it will create

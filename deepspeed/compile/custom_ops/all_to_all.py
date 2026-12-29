@@ -3,8 +3,11 @@
 
 # DeepSpeed Team
 
+from typing import Tuple
+
 import torch
 import deepspeed.comm as dist
+from deepspeed.sequence._autosp_gather import _all_gather_sequence, _reduce_scatter_sequence
 from .sp_dp_registry import get_group, is_setup, sp_size
 
 
@@ -97,17 +100,59 @@ def _all_to_all_backward(ctx, grad):
 torch.library.register_autograd("autosp::all_to_all", _all_to_all_backward, setup_context=_all_to_all_backward_setup)
 
 
+@torch.library.custom_op("autosp::aggregate_loss", mutates_args=())
+def aggregate_loss(local_loss_sum: torch.Tensor, local_valid_tokens: torch.Tensor,
+                   average: bool) -> Tuple[torch.Tensor, torch.Tensor]:
+    """
+    Combine the per-shard summed loss of a sequence-parallel group into the full-sequence loss.
+
+    Returns the full-sequence loss (summed, or averaged over the valid tokens of the group)
+    and the factor that backward applies to the incoming gradient.
+    """
+    assert is_setup(), 'Incorrect initialization of SP/DP mesh.'
+    group = get_group(dist.get_rank() // sp_size())
+
+    loss = local_loss_sum.clone()
+    dist.all_reduce(loss, group=group)
+    # The engine sums gradients over the SP group, which adds up the contribution of every shard.
+    grad_scale = torch.ones_like(loss)
+    if average:
+        valid_tokens = local_valid_tokens.clone()
+        dist.all_reduce(valid_tokens, group=group)
+        valid_tokens = valid_tokens.to(loss.dtype)
+        loss = loss / valid_tokens
+        grad_scale = grad_scale / valid_tokens
+    return loss, grad_scale
+
+
+@torch.library.register_fake("autosp::aggregate_loss")
+def aggregate_loss_fake(local_loss_sum: torch.Tensor, local_valid_tokens: torch.Tensor, average: bool):
+    return torch.empty_like(local_loss_sum), torch.empty_like(local_loss_sum)
+
+
+def _aggregate_loss_backward_setup(ctx, inputs, output):
+    _, grad_scale = output
+    ctx.mark_non_differentiable(grad_scale)
+    ctx.save_for_backward(grad_scale)
+
+
+def _aggregate_loss_backward(ctx, grad_loss, grad_scale_grad):
+    (grad_scale, ) = ctx.saved_tensors
+    return grad_loss * grad_scale, None, None
+
+
+torch.library.register_autograd("autosp::aggregate_loss",
+                                _aggregate_loss_backward,
+                                setup_context=_aggregate_loss_backward_setup)
+
+
 @torch.library.custom_op("autosp::all_gather_sequence", mutates_args=())
 def all_gather_sequence(input: torch.Tensor, dim: int) -> torch.Tensor:
     """Concatenate the local sequence shards of `input` along `dim` across the SP group."""
     assert is_setup(), 'Incorrect initialization of SP/DP mesh.'
     gid = dist.get_rank() // sp_size()
     group = get_group(gid)
-
-    input = input.contiguous()
-    shards = [torch.empty_like(input) for _ in range(sp_size())]
-    dist.all_gather(shards, input, group=group)
-    return torch.cat(shards, dim=dim)
+    return _all_gather_sequence(input, group, sp_size(), dim=dim)
 
 
 @torch.library.register_fake("autosp::all_gather_sequence")
@@ -122,12 +167,7 @@ def reduce_scatter_sequence(input: torch.Tensor, dim: int) -> torch.Tensor:
     """Sum `input` over the SP group and keep this rank's shard along `dim`; the adjoint of all_gather_sequence."""
     assert is_setup(), 'Incorrect initialization of SP/DP mesh.'
     group = get_group(dist.get_rank() // sp_size())
-
-    dim = dim % input.dim()
-    input = input.movedim(dim, 0).contiguous()
-    output = input.new_empty((input.shape[0] // sp_size(), ) + tuple(input.shape[1:]))
-    dist.reduce_scatter_tensor(output, input, group=group)
-    return output.movedim(0, dim).contiguous()
+    return _reduce_scatter_sequence(input, group, sp_size(), dim=dim)
 
 
 @torch.library.register_fake("autosp::reduce_scatter_sequence")

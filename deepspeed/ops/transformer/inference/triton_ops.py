@@ -75,22 +75,19 @@ def _fwd_kernel(
     # don't work as expected with `exp` in the loop
     qk_scale = sm_scale * 1.44269504
     # load q: it will stay in SRAM throughout
-    q = tl.load(Q_block_ptr)
+    q = tl.load(Q_block_ptr, boundary_check=(0, ), padding_option="zero")
     q = (q * qk_scale).to(tl.float16)
     # loop over k, v and update accumulator
     lo = 0
-    #hi = (start_m + 1) * BLOCK_M if IS_CAUSAL else N_CTX
     hi = N_CTX
-    #hi = (start_m + 1) * BLOCK_M
     for start_n in range(lo, hi, BLOCK_N):
         # -- load k, v --
-        k = tl.load(K_block_ptr)
-        v = tl.load(V_block_ptr)
+        k = tl.load(K_block_ptr, boundary_check=(1, ), padding_option="zero")
+        v = tl.load(V_block_ptr, boundary_check=(0, ), padding_option="zero")
         # -- compute qk ---
         qk = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
-        #if IS_CAUSAL:
-        #qk = tl.where(offs_m[:, None] >= (start_n + offs_n[None, :]), qk, float("-inf"))
         qk += tl.dot(q, k)
+        qk = tl.where((start_n + offs_n)[None, :] < N_CTX, qk, float("-inf"))
         # -- compute scaling constant ---
         m_i_new = tl.maximum(m_i, tl.max(qk, 1))
         alpha = tl.math.exp2(m_i - m_i_new)
@@ -107,8 +104,6 @@ def _fwd_kernel(
         V_block_ptr = tl.advance(V_block_ptr, (BLOCK_N, 0))
     # write back l and m
     acc = acc / l_i[:, None]
-    #l_ptrs = L + off_hz * N_CTX + offs_m
-    #tl.store(l_ptrs, m_i + tl.math.log2(l_i))
     # write back O
     O_block_ptr = tl.make_block_ptr(base=Out + qvk_offset,
                                     shape=(N_CTX, BLOCK_DMODEL),
@@ -116,7 +111,7 @@ def _fwd_kernel(
                                     offsets=(start_m * BLOCK_M, 0),
                                     block_shape=(BLOCK_M, BLOCK_DMODEL),
                                     order=(1, 0))
-    tl.store(O_block_ptr, acc.to(tl.float16))
+    tl.store(O_block_ptr, acc.to(tl.float16), boundary_check=(0, ))
 
 
 class triton_flash_attn(torch.nn.Module):

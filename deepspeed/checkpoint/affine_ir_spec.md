@@ -97,11 +97,15 @@ divided — off by 16× — and silently change the trajectory after a resume.
 **Optimizer states are refused for now.** The moment powers above are correct — verified
 end to end on real training in #8385 — but they are not sufficient. Adam's update also
 depends on `lr` and `eps`, and those live in the coordinate the optimizer was training in:
-resuming a rescaled parameter needs `lr / s` and `eps * s`. Keeping the source values
-resumes on a different trajectory, with an error that grows every step and nothing to
-signal it. Since that transform is a property of the optimizer rather than of the
-parameter's geometry, it is outside this IR, and `rebuild` refuses a scaled optimizer
-state until the checkpoint contract covers it. A scaled *parameter* converts normally.
+resuming a rescaled parameter needs `lr / |s|` and `eps * |s|`, and with weight decay the
+coupled decay (Adam's `weight_decay`) times `s²` or the decoupled decay (AdamW's) times
+`|s|`. The two runs must also start from matching states, that is, the moments at the powers
+above and the same step count, and the whole parameter must have one `s`, because an
+optimizer applies these settings to whole parameters. Keeping the source values resumes on a
+different trajectory, with an error that grows every step and nothing to signal it. Since
+that transform is a property of the optimizer rather than of the parameter's geometry, it is
+outside this IR, and `rebuild` refuses a scaled optimizer state until the checkpoint contract
+covers it. A scaled *parameter* converts normally.
 
 **Homogeneity.** A piece must cover elements that are all held by the same set of ranks and
 all carry the same scale. This is what makes `locations` exact rather than advisory, and it
@@ -172,10 +176,11 @@ and well defined as a relation.
 
 **P4 — Composability.** `M_t ∘ M_s⁻¹` is again a set of affine pieces, so a transfer plan
 can be computed without materialising `F`. This is not assumed: §8.2 measures it against
-the real partition functions for every in-tree layout. It holds, but only for a composer
-that folds pieces in N dimensions and groups them by source rank — §8.2 states both as
-normative, because a composer missing either produces a correct map whose size grows with
-model size.
+the real partition functions for every in-tree layout. How many pieces it takes depends on
+the composer. One that intersects pieces as boxes, as the transfer planner does, gets at
+most one intersection per pair of a target piece and a source region. One that starts from
+element runs has to fold them in N dimensions and group them by source rank (§8.2): missing
+either, it produces a correct map whose size grows with model size.
 
 The phase-2 transfer planner validates logical intersections before choosing concrete
 source holders. Its output is a list of resolved shard-to-shard copies, not another
@@ -367,10 +372,10 @@ exact-match patterns `collect_autotp_universal_checkpoint_info` already emits �
       "^transformer.h.0.attn.c_attn.weight$": {
         "logical_shape": [48, 8],
         "ranks": {
-          0: {"shard_shape": [16, 8],
+          0: {"shard_shape": [24, 8],
               "pieces": [
                 {"shape": [8, 8],  "source": [0,   [8, 1]], "dest": [0,  [8, 1]], "locations": [0]},
-                {"shape": [8, 8],  "source": [256, [8, 1]], "dest": [64, [8, 1]], "locations": [0,1,2,3]}
+                {"shape": [16, 8], "source": [256, [8, 1]], "dest": [64, [8, 1]], "locations": [0,1,2,3]}
               ]},
           ...
         }
@@ -555,8 +560,9 @@ expressible with affine pieces at bounded count (§5), and composition `M_t ∘ 
 two TP degrees stays affine for all of them, verified against the real partition functions
 with `F` never materialised. No escape hatch to explicit index lists is needed.
 
-Two rules are **normative for any composer**, because getting either wrong yields a piece
-count that grows with model size — which looks like evidence the language is insufficient:
+Two rules are **normative for a composer that starts from element runs**, because getting
+either wrong yields a piece count that grows with model size — which looks like evidence the
+language is insufficient:
 
 - **Compress in N dimensions.** A column split emits one run per row with identical strides
   and constant start deltas; that is an outer dimension, and the stack is one piece. In 1-D
@@ -568,6 +574,13 @@ count that grows with model size — which looks like evidence the language is i
 
 Grouping is only legal because a piece carries its own destination offset (§2.1), so pieces
 may be reordered freely.
+
+A composer that keeps the pieces as boxes needs neither rule. The transfer planner accepts
+only pieces that are axis-aligned boxes, and intersects each target piece with each distinct
+source region. Two boxes meet in one box, so there are at most
+`target pieces × source regions` intersections, however many elements they hold, and both
+counts are bounded for the in-tree layouts (§5). The maps it reads were already folded by
+their writer (§6.3).
 
 Map-piece counts here and resolved-copy segment counts are different metrics. For the
 BigCode TP2→TP4 transfer fixture with 48×8 logical elements, the default lowest-holder
@@ -582,10 +595,15 @@ communication speedup.
 Measured piece counts are bounded by topology and block structure, not model size: across
 an 8× hidden sweep, codegen 4→8 holds at 40, bigcode 2→4 at 7, Yuan o_proj at 4.
 
-**8.3 Scale and floating point.** `(x / N) * N` is exact for power-of-two `N` in fp32, bf16
-and fp16 alike, because dividing by `2^k` only shifts the exponent — so a bias round-trips
-bit-exactly at every TP degree in normal use. It is lossy for non-power-of-two `N` (3, 6,
-12), where a converted-and-restored bias may differ in the last bits from the original.
+**8.3 Scale and floating point.** For power-of-two `N`, `(x / N) * N` returns `x` exactly
+while `x / N` is still a normal number, because dividing by `2^k` then only shifts the
+exponent. The smallest normal number is about 1.2e-38 in fp32 and bf16, so only values below
+`N × 1.2e-38` can lose bits there. In fp16 it is 6.1e-5, so a value below `N × 6.1e-5` may:
+at `N = 4`, `1.000e-04` comes back as `1.001e-04`. A bias therefore round-trips bit-exactly at
+a power-of-two TP degree when its nonzero entries are at least `N` times the smallest normal
+number: in practice always in fp32 and bf16, but not for small entries in fp16. It is lossy
+for non-power-of-two `N` (3, 6, 12), where a converted-and-restored bias may differ in the
+last bits from the original.
 
 **8.4 AutoEP, ZeRO, and offload placement.** AutoEP persists a versioned
 `ParamAffineMap` for each expert parameter in addition to a versioned placement
@@ -608,6 +626,33 @@ subset of a parameter combined with a list of ranks holding this subset" — is 
 §2.1's exact `locations` implements, and the same mechanism can later describe normalized
 ZeRO/offload placement without introducing another geometry IR.
 
+At runtime, `AutoEPMoELayer.expert_affine_maps()` returns the maps of the live packed
+expert parameters, and `AutoEPMoELayer.plan_expert_transfer(target_placement)` composes
+them with a target descriptor through `plan_transfer` into shard-to-shard copies. Plan
+ranks are EP-local ranks of the respective placements; the plan is not executed, and ZeRO
+and EDP storage must still be normalized before its offsets apply.
+`AutoEPMoELayer.expert_storage_affine_maps()` describes that storage in global ranks, and
+`expert_optimizer_storage_affine_maps()` that of the fp32 master copy and optimizer states
+(§10).
+
+`deepspeed/checkpoint/zero_affine.py` takes the first step for live training storage. It
+describes, in global ranks, where ZeRO keeps each element of a parameter: the low-precision
+copy (`zero_param_storage_affine_map`: replicas under ZeRO-0/1/2, `ds_tensor` partitions
+under ZeRO-3, padding excluded), and the fp32 master copy with its optimizer states
+(`zero_optimizer_storage_affine_maps`: ZeRO-1/2 fragments gathered from each rank's
+`_hp_mapping`, which may cut a parameter mid-row, and the ZeRO-3 fp32 partition). The
+matching `*_storage_shard` accessors return the flat views of ZeRO's own buffers, so a
+plan's writes land in the optimizer. Optimizer states offloaded to the CPU have the same maps,
+and their shards are host tensors. NVMe-offloaded states, the moments SuperOffload keeps under
+ZeRO-3, MiCS and hpZ have no map yet.
+Both parameter storage accessors reject quantized ZeRO-3 storage (`ds_quant_scale`):
+its encoded values and separate quantization scales cannot be treated as ordinary
+parameter elements. They reject NVMe-offloaded ZeRO-3 storage too, whose partition is a
+placeholder while swapped out. `zero_param_storage_shard` also rejects a gathered ZeRO-3
+parameter: the forward reads the gathered copy, which persistent parameters keep between
+steps, so a write to the partition alone would be lost. `engine.empty_partition_cache()`
+releases every gathered copy first.
+
 ---
 
 ## 9. Staging
@@ -623,3 +668,113 @@ ZeRO/offload placement without introducing another geometry IR.
 
 Steps 1–3 change no behaviour: they add a representation and prove it agrees with the
 current one. Only step 4 changes what a checkpoint contains, and only by adding a key.
+
+---
+
+## 10. Phase 2 — live storage maps
+
+Phase 2 plans `M_t ∘ M_s⁻¹` between two live topologies. A live topology is what each process
+actually holds, so its map must describe storage, not only the parallel layout.
+
+**10.1 Two kinds of map.**
+- *Layout map*: the parameter's N-D logical shape, keyed by ranks of the parallel group that
+  defines the layout (TP, EP). The layer builds it from its own semantics, checkpoints persist
+  it, and it remains the only geometry contract.
+- *Storage map*: keyed by global rank; each shard is a process's flat buffer (`param.data`,
+  ZeRO-3 `ds_tensor`, an fp32 or optimizer-state fragment). It exists at runtime only and is
+  never persisted. Built from a layout map (10.3), it keeps the layout's N-D logical shape;
+  without a layout it describes the flattened parameter `(numel,)`.
+
+Both satisfy P1–P5. A plan's endpoints must be the same kind and the same logical shape;
+`plan_transfer` rejects different logical shapes, so a flat storage map cannot be planned
+against an N-D one of the same parameter. Matching rank namespaces is the caller's job.
+
+**10.2 N-D boxes in flat storage.** A ZeRO partition of an N-D layout shard is a contiguous
+interval of its flattened buffer, which is generally not one box of the N-D parameter: it is
+a partial row, then whole rows, then a partial row, recursively over the axes, so at most
+`2 * ndim - 1` boxes. Each box is dense in the buffer (its storage strides are its own
+row-major strides). Describing the flattened parameter instead would cut a column of a
+row-major weight, such as a row-parallel shard, into one piece per row.
+
+`plan_transfer` accepts a multi-axis piece in a 1-D shard in two forms; any other shard must
+have the logical parameter's rank.
+- *Dense*: the storage strides are the box's own row-major strides, as above. Its storage is
+  the interval `[dest_offset, dest_offset + numel)`, and the shard is tiled when these
+  intervals are disjoint and their lengths sum to the shard's size.
+- *In parameter order*: the storage strides are the logical parameter's row-major strides, so
+  the element at row-major index `i` of the parameter sits at address `i + s`, where the shift
+  `s` is `dest_offset` minus the row-major index of the box's origin. A box narrower than the
+  rows a flat shard stores, such as a column block of a ZeRO-3 partition of the whole
+  parameter, is stored this way, and the address ranges of such boxes interleave. With one
+  shift for the whole shard, `i -> i + s` is injective, so the shard is tiled when every box
+  lies inside the parameter along every axis, the boxes are disjoint, every address lies in the
+  shard and the volumes sum to its size.
+
+If any piece of a shard is in parameter order, every piece of that shard must be at the
+parameter's strides with the same shift (a box of whole rows is both dense and in parameter
+order); a shard that mixes the forms, or holds several shifts, is refused.
+
+**10.3 Derivation.** A storage map is derived, never hand-built:
+`storage = nest_affine_maps(layout, {layout rank: inner})`, where `inner` describes how one
+flattened layout shard is stored over its data-parallel group (`zero_storage_affine_map`:
+replicas, or ZeRO-3 partitions `[d*n, (d+1)*n)` without padding). Nesting keeps P5: layout
+pieces that describe the same block on several layout ranks are one block whose holders are
+the union of every rank's holders, and the block is cut wherever any of those holders'
+storage begins or ends; each resulting interval becomes the boxes of 10.2. A layout piece
+that is not dense within its layout shard, such as a block narrower than the shard's rows,
+cannot be merged across those rows and keeps one piece per row: nesting emits dense boxes
+only. The parameter-order form of 10.2 fits such a block only when the shard's flattening is
+a run of the parameter's own, that is, when the shard is the whole parameter or a split along
+its first axis; inside any other layout shard the row stride differs from the parameter's.
+Callers:
+- `zero_param_storage_affine_map` and `zero_optimizer_storage_affine_maps` describe a dense
+  parameter (no layout, so they are already the storage map).
+- `autotp_storage_affine_maps(model)` nests each parameter's published AutoTP layout map
+  with the storage of every TP shard. A parameter AutoTP leaves whole in a model built under
+  `zero.Init` stays partitioned over the whole world, so every TP rank reports the storage of
+  one shared copy; that storage describes the parameter on its own, without nesting. The
+  experts of an AutoEP layer are whole on every TP rank and differ by EP rank; their maps
+  are the layer's `expert_storage_affine_maps()`.
+- AutoEP expert storage nests the placement's layout map with each EP rank's EDP storage.
+  It needs no communication: the placement, the EDP group table and the ZeRO-3 even split
+  are known to every rank. The experts' fp32 master copy and optimizer states nest the same
+  way, but under ZeRO-1/2 only a range's owner knows it, so the EDP ranks exchange their
+  ranges and the EP ranks their maps.
+
+**10.4 Replica choice** stays with the planner (§2.4): every holder appears in `locations`,
+and the planner's default or a `replica_selector` picks one.
+
+**10.5 Plan lifetime.** Maps and plans depend only on layout and partitioning, not on values.
+A caller builds them once and executes the plan for every sync, until either side's
+placement, parallel sizes or ZeRO partitioning changes. A parameter whose buffer is
+reallocated keeps its plan; only the shard views must be fetched again.
+
+**10.6 Authoritative and derived copies.** A storage map lists only *authoritative* copies:
+storage that the optimizer step updates and the next forward reads, such as `param.data` or
+a ZeRO-3 `ds_tensor`. A write through the map therefore lasts. The runtime also keeps
+*derived* copies that it regenerates from authoritative ones: the gathered copy of a
+persistent ZeRO-3 parameter, ZeRO++ hpZ secondary partitions, fused inference weights.
+Writing a derived copy alone is lost or leaves the authoritative copy stale, so maps leave
+it out and shard accessors refuse it (`zero_param_storage_shard` on a gathered parameter).
+The gathered copy of a persistent ZeRO-3 parameter is current again after every step, so it can
+be a source: `zero3_gathered_copy_affine_map` describes it, to be read and never written.
+Whether a copy is authoritative depends on the side: the low-precision parameters are
+authoritative for a rollout engine, but on a training engine they are derived from the fp32
+master weights, which the next step casts back over them.
+
+**10.7 Not described.** NVMe-offloaded storage, SuperOffload's ZeRO-3 moments, MiCS / hpZ, the
+storage of tensor-sharded experts (`autoep_placement_to_affine_map` describes only their
+layout), quantized ZeRO-3 storage, non-elementwise transforms, and derived copies other than the
+one in 10.6.
+
+**10.8 One parameter in several layouts.** A parameter can be held in two layouts at once, such
+as a trainer's ZeRO-3 partitions and a rollout replica's tensor-parallel shard that is still
+current. `union_affine_maps([storage, shard])` describes both as one source. The layouts use
+disjoint locations, one per buffer; the transfer's endpoints may bind several locations to one
+process. Every piece is cut at the edges of every block held over it, in any layout (replicas
+within one layout may cut a region at different edges), and each cut piece lists the holders from
+every layout, so P5 holds and the planner may read either copy.
+A cut keeps a piece's strides and moves its offsets, so every location keeps its storage. A
+ZeRO-3 block of several rows cut at a column edge keeps its row-major strides and its partition's
+offset, so it is not dense in its 1-D shard: it is stored in parameter order (10.2), which the
+planner reads, so a column cut is planned as well as described.

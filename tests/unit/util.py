@@ -15,6 +15,24 @@ import sys
 import torch
 
 
+def set_fused_glu_builder(monkeypatch, op):
+    """Provide a backend through the accelerator, preserving other builder lookups."""
+    accelerator = get_accelerator()
+    lookup = accelerator.get_op_builder
+
+    class Builder:
+
+        def load(self):
+            return op
+
+    def get_builder(name):
+        if name == "FusedGLUBuilder":
+            return Builder if op is not None else None
+        return lookup(name)
+
+    monkeypatch.setattr(accelerator, "get_op_builder", get_builder)
+
+
 def skip_on_arch(min_arch=7):
     if get_accelerator().device_name() == 'cuda':
         if torch.cuda.get_device_capability()[0] < min_arch:  #ignore-cuda

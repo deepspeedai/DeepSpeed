@@ -4,6 +4,7 @@
 # DeepSpeed Team
 
 import torch
+from deepspeed.runtime.utils import validate_muon_tp_replicated_param
 from deepspeed.utils import logger
 try:
     from deepspeed.runtime.zero.muon.original_muon import MuonWithAuxAdam as BaseMuonWithAuxAdam
@@ -62,6 +63,13 @@ class MuonWithAuxAdam(BaseMuonWithAuxAdam):
         for group in self.param_groups:
             if group["use_muon"]:
                 for p in group["params"]:
+                    if p.dim() >= 2 and p.requires_grad:
+                        validate_muon_tp_replicated_param(p)
+        for group in self.param_groups:
+            if group["use_muon"]:
+                for p in group["params"]:
+                    if p.dim() >= 2 and not p.requires_grad:
+                        continue
                     if p.grad is None:
                         p.grad = torch.zeros_like(p)  # force synchronization
                     if p.dim() < 2:
@@ -79,7 +87,8 @@ class MuonWithAuxAdam(BaseMuonWithAuxAdam):
                                              state["momentum_buffer"],
                                              beta=group["momentum"],
                                              ns_method=group.get("ns_method", "gram"),
-                                             is_expert_group=getattr(p, "is_expert_group", False))
+                                             is_expert_group=getattr(p, "is_expert_group", False),
+                                             num_heads=getattr(p, "muon_num_heads", None))
                     p.mul_(1 - group["lr"] * group["weight_decay"])
                     p.add_(update.reshape(p.shape), alpha=-group["lr"])
 

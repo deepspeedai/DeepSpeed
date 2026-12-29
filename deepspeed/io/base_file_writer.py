@@ -3,6 +3,8 @@
 
 # DeepSpeed Team
 
+import torch
+
 from .constants import *
 
 BASE_STAT_KEYS = [
@@ -28,6 +30,10 @@ class BaseFileWriter(object):
 
     def write(self, buffer):
         pass
+
+    def save(self, obj, use_zipfile=True):
+        """Write ``torch.save(obj)`` as this writer's file, using the writer as the stream."""
+        torch.save(obj=obj, f=self, _use_new_zipfile_serialization=use_zipfile)
 
     def file_path(self):
         return self._file_path

@@ -8,19 +8,21 @@ This file is adapted from FP16_Optimizer in NVIDIA/apex
 """
 
 import torch
-from torch._utils import _flatten_dense_tensors, _unflatten_dense_tensors
+from torch._utils import _unflatten_dense_tensors
+from deepspeed.runtime.utils import flatten_dense_tensors as _flatten_dense_tensors, set_tensor_data
 from deepspeed.runtime.base_optimizer import DeepSpeedOptimizer
-from deepspeed.runtime.utils import (CheckOverflow, get_flattened_grad_norm, get_global_norm, get_norm_with_moe_layers,
-                                     get_weight_norm, is_invalid_grad_norm, is_model_parallel_parameter,
-                                     is_optimized_parameter)
+from deepspeed.runtime.utils import (CheckOverflow, _get_local_norm_contribution, get_flattened_grad_norm,
+                                     get_global_norm, get_global_norm_of_tensors, get_norm_with_moe_layers,
+                                     get_tp_replicated_flat_range, is_invalid_grad_norm, is_model_parallel_parameter,
+                                     is_optimized_parameter, nonfinite_sentinel_for_slices, split_tp_replicated_tensor)
 from deepspeed.runtime.fp16.loss_scaler import LossScaleConfig, LossScaleProfile
-from deepspeed.utils import logger
+from deepspeed.utils import groups, logger
 from deepspeed.utils.torch import required_torch_version
 from deepspeed.checkpoint.constants import OPTIMIZER_STATE_DICT, CLIP_GRAD
 from deepspeed.accelerator import get_accelerator
 from deepspeed.moe.utils import is_moe_param_group
 from deepspeed.runtime.constants import PIPE_REPLICATED
-from deepspeed.utils.bwc import bwc_tensor_model_parallel_rank
+from deepspeed.utils.bwc import bwc_pipeline_parallel_world_size, bwc_tensor_model_parallel_rank
 
 OVERFLOW_CHECK_TIMER = 'overflow_check'
 COMPUTE_NORM_TIMER = 'compute_norm'
@@ -95,7 +97,7 @@ class FP16_Optimizer(DeepSpeedOptimizer):
             # set model fp16 weight to slices of flattened buffer
             updated_params = _unflatten_dense_tensors(self.fp16_groups_flat[i], self.fp16_groups[i])
             for p, q in zip(self.fp16_groups[i], updated_params):
-                p.data = q.data
+                set_tensor_data(p, q)
             # init master weight, flattened
             self.fp32_groups_flat.append(self.fp16_groups_flat[i].clone().float().detach())
             # modify optimizer of have flat master weight
@@ -160,6 +162,24 @@ class FP16_Optimizer(DeepSpeedOptimizer):
             group.grad = None
         return self.overflow
 
+    def _group_grad_slices(self, group):
+        tensor_mp_rank = bwc_tensor_model_parallel_rank(mpu=self.mpu)
+        grads = []
+        for p in group:
+            if p.grad is None:
+                continue
+            if self._require_avoid_recompute_norm(p, tensor_mp_rank):
+                sentinel = nonfinite_sentinel_for_slices([p.grad], dtype=torch.float32, device=p.grad.device)
+                if sentinel is not None:
+                    grads.append(sentinel)
+                continue
+            included, excluded = split_tp_replicated_tensor(p.grad, p, tensor_mp_rank)
+            grads.extend(included)
+            sentinel = nonfinite_sentinel_for_slices(excluded, dtype=torch.float32, device=p.grad.device)
+            if sentinel is not None:
+                grads.append(sentinel)
+        return grads
+
     def step_fused_adam(self, closure=None):
         """
         Not supporting closure.
@@ -167,19 +187,68 @@ class FP16_Optimizer(DeepSpeedOptimizer):
 
         # First compute norm for all group so we know if there is overflow
         grads_groups_flat = []
-        norm_groups = []
-        for i, group in enumerate(self.fp16_groups):
+        assert len(self.fp16_groups) == len(self.optimizer.param_groups)
+        for group in self.fp16_groups:
             grads_groups_flat.append(
                 _flatten_dense_tensors([
                     torch.zeros(p.size(), dtype=p.dtype, device=p.device) if p.grad is None else p.grad for p in group
                 ]))
-            norm_groups.append(get_weight_norm(grads_groups_flat[i], mpu=self.mpu))
 
-        self.overflow = self.overflow_checker.check_using_norm(norm_groups)
+        norm_groups = [0.0] * len(self.fp16_groups)
+        if bwc_pipeline_parallel_world_size(self.mpu) > 1:
+            device = get_accelerator().current_device_name()
+            dense_grads = []
+            expert_grads_by_name = {}
+            for i, group in enumerate(self.fp16_groups):
+                param_group = self.optimizer.param_groups[i]
+                if self.has_moe_layers and is_moe_param_group(param_group):
+                    group_slices = [grads_groups_flat[i]]
+                    expert_grads_by_name.setdefault(param_group['name'], []).append(grads_groups_flat[i])
+                else:
+                    group_slices = self._group_grad_slices(group)
+                    dense_grads.extend(group_slices)
+                local_norm = _get_local_norm_contribution(group_slices, float(self.norm_type), device)
+                norm_groups[i] = (local_norm
+                                  if self.norm_type == float("inf") else local_norm.pow(1. / self.norm_type)).item()
+
+            # Pipeline stages may hold different numbers of dense and MoE param groups
+            # (including dense-only stages with has_moe_layers=False), so reduce all dense
+            # slices once and every registered EP group once in deterministic name order
+            # to keep collective calls aligned across ranks.
+            overflow_norms = [get_global_norm_of_tensors(dense_grads, norm_type=self.norm_type, mpu=self.mpu).item()]
+            ep_registry = groups._get_expert_parallel_group_dict()
+            for exp_name in sorted(ep_registry):
+                overflow_norms.append(
+                    get_global_norm_of_tensors(input_tensors=expert_grads_by_name.get(exp_name, []),
+                                               mpu=self.mpu,
+                                               norm_type=self.norm_type,
+                                               moe_ep_group=ep_registry[exp_name]).item())
+        else:
+            moe_group_indices = []
+            for i, group in enumerate(self.fp16_groups):
+                param_group = self.optimizer.param_groups[i]
+                if self.has_moe_layers and is_moe_param_group(param_group):
+                    moe_group_indices.append((param_group['name'], i))
+                else:
+                    norm_groups[i] = get_global_norm_of_tensors(self._group_grad_slices(group),
+                                                                norm_type=self.norm_type,
+                                                                mpu=self.mpu).item()
+
+            # Reduce expert groups in deterministic name order so hash-seeded
+            # param_group ordering differences across ranks cannot deadlock EP collectives.
+            for exp_name, i in sorted(moe_group_indices):
+                norm_groups[i] = get_global_norm_of_tensors(
+                    input_tensors=[grads_groups_flat[i]],
+                    mpu=self.mpu,
+                    norm_type=self.norm_type,
+                    moe_ep_group=groups._get_expert_parallel_group(exp_name)).item()
+            overflow_norms = norm_groups
+
+        self.overflow = self.overflow_checker.check_using_norm(overflow_norms)
         if self.overflow:
             return self._skip_invalid_grad_norm()
 
-        scaled_grad_norm = get_global_norm(norm_list=norm_groups)
+        scaled_grad_norm = get_global_norm(norm_list=overflow_norms)
         if is_invalid_grad_norm(scaled_grad_norm):
             return self._skip_invalid_grad_norm()
         if self.loss_scale_config.use_grad_scaling:
@@ -199,7 +268,7 @@ class FP16_Optimizer(DeepSpeedOptimizer):
         for i in range(len(norm_groups)):
             updated_params = _unflatten_dense_tensors(self.fp16_groups_flat[i], self.fp16_groups[i])
             for p, q in zip(self.fp16_groups[i], updated_params):
-                p.data = q.data
+                set_tensor_data(p, q)
         return self.overflow
 
     def set_lr(self, lr):
@@ -240,15 +309,27 @@ class FP16_Optimizer(DeepSpeedOptimizer):
         group_mask_idx_list = []
         grad_flat_st_idx = 0
         grad_flat_en_idx = 0
+        tensor_mp_rank = bwc_tensor_model_parallel_rank(self.mpu)
+
+        def append_mask_range(mask_start, mask_end):
+            if mask_start >= mask_end:
+                return
+            if len(group_mask_idx_list) > 0 and mask_start == group_mask_idx_list[-1][-1]:
+                group_mask_idx_list[-1][-1] = mask_end
+            else:
+                group_mask_idx_list.append([mask_start, mask_end])
 
         for p in group:
             grad_flat_en_idx = grad_flat_st_idx + p.numel()
-            if p.grad is not None and self._require_avoid_recompute_norm(p, bwc_tensor_model_parallel_rank(self.mpu)):
-                # merge range
-                if len(group_mask_idx_list) > 0 and grad_flat_st_idx == group_mask_idx_list[-1][-1]:
-                    group_mask_idx_list[-1][-1] = grad_flat_en_idx
-                else:
-                    group_mask_idx_list.append([grad_flat_st_idx, grad_flat_en_idx])
+            if self._require_avoid_recompute_norm(p, tensor_mp_rank):
+                append_mask_range(grad_flat_st_idx, grad_flat_en_idx)
+            elif tensor_mp_rank > 0:
+                rep_range = get_tp_replicated_flat_range(p)
+                if rep_range is not None:
+                    rep_start, rep_end = rep_range
+                    ov_start = max(0, rep_start)
+                    ov_end = min(p.numel(), rep_end)
+                    append_mask_range(grad_flat_st_idx + ov_start, grad_flat_st_idx + ov_end)
             grad_flat_st_idx = grad_flat_en_idx
 
         return torch.tensor(group_mask_idx_list, device=get_accelerator().current_device_name())
@@ -405,17 +486,28 @@ class FP16_Optimizer(DeepSpeedOptimizer):
         if self.loss_scale_config.dynamic_loss_scale:
             prev_scale = self.loss_scale_config.cur_scale
             if skip:
-                self.loss_scale_config.cur_scale = max(
-                    self.loss_scale_config.cur_scale / self.loss_scale_config.scale_factor,
-                    self.loss_scale_config.min_loss_scale)
+                if self.loss_scale_config.cur_hysteresis > 1:
+                    self.loss_scale_config.cur_hysteresis -= 1
+                else:
+                    self.loss_scale_config.cur_scale = max(
+                        self.loss_scale_config.cur_scale / self.loss_scale_config.scale_factor,
+                        self.loss_scale_config.min_loss_scale)
                 self.loss_scale_config.last_overflow_iter = self.loss_scale_config.cur_iter
                 if self.verbose:
                     logger.info(f"\nGrad overflow on iteration {self.loss_scale_config.cur_iter}")
-                    logger.info(f"Reducing dynamic loss scale from {prev_scale} to {self.loss_scale_config.cur_scale}")
+                    if self.loss_scale_config.cur_scale == prev_scale:
+                        logger.info(f"Keeping dynamic loss scale at {prev_scale}, "
+                                    f"hysteresis now {self.loss_scale_config.cur_hysteresis}")
+                    else:
+                        logger.info(
+                            f"Reducing dynamic loss scale from {prev_scale} to {self.loss_scale_config.cur_scale}")
             else:
+                if self.loss_scale_config.consecutive_hysteresis:
+                    self.loss_scale_config.cur_hysteresis = self.loss_scale_config.delayed_shift
                 # Ensure self.loss_scale_config.scale_window updates since last overflow
                 stable_interval = (self.loss_scale_config.cur_iter - self.loss_scale_config.last_overflow_iter) - 1
                 if (stable_interval > 0) and (stable_interval % self.loss_scale_config.scale_window == 0):
+                    self.loss_scale_config.cur_hysteresis = self.loss_scale_config.delayed_shift
                     self.loss_scale_config.cur_scale *= self.loss_scale_config.scale_factor
                     if self.verbose:
                         logger.info(f"No Grad overflow for {self.loss_scale_config.scale_window} iterations")
@@ -467,6 +559,7 @@ class FP16_Optimizer(DeepSpeedOptimizer):
                 state_dict['last_overflow_iter'] = self.loss_scale_config.last_overflow_iter
                 state_dict['scale_factor'] = self.loss_scale_config.scale_factor
                 state_dict['scale_window'] = self.loss_scale_config.scale_window
+                state_dict['cur_hysteresis'] = self.loss_scale_config.cur_hysteresis
         state_dict[OPTIMIZER_STATE_DICT] = self.optimizer.state_dict()
         state_dict['fp32_groups_flat'] = self.fp32_groups_flat
         state_dict[CLIP_GRAD] = self.clip_grad
@@ -502,6 +595,9 @@ class FP16_Optimizer(DeepSpeedOptimizer):
                 self.loss_scale_config.last_overflow_iter = state_dict['last_overflow_iter']
                 self.loss_scale_config.scale_factor = state_dict['scale_factor']
                 self.loss_scale_config.scale_window = state_dict['scale_window']
+                # Checkpoints written before hysteresis was honored here carry no counter.
+                self.loss_scale_config.cur_hysteresis = state_dict.get('cur_hysteresis',
+                                                                       self.loss_scale_config.delayed_shift)
         if load_optimizer_states:
             self.optimizer.load_state_dict(state_dict[OPTIMIZER_STATE_DICT])
         self.clip_grad = state_dict[CLIP_GRAD]

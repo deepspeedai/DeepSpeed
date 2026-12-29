@@ -12,7 +12,6 @@ import torch
 from deepspeed import comm as dist
 
 from deepspeed.utils import logger
-from deepspeed.utils.timer import ThroughputTimer
 from deepspeed.runtime.bf16_optimizer import BF16_Optimizer
 
 from ..engine import DeepSpeedEngine, MEMORY_OPT_ALLREDUCE_SIZE
@@ -114,12 +113,6 @@ class PipelineEngine(DeepSpeedEngine):
         self.batch_fn = None
 
         self._force_grad_boundary = False
-
-        self.batch_timer = ThroughputTimer(self._config.timers_config,
-                                           batch_size=self.train_batch_size(),
-                                           logging_fn=self.tput_log,
-                                           monitor_memory=False,
-                                           steps_per_output=self.steps_per_print())
 
         # PipelineEngine needs to handle data loading specially due to only the first
         # and last stages loading inputs/labels. We construct a sampler that uses
@@ -376,7 +369,7 @@ class PipelineEngine(DeepSpeedEngine):
 
         if self.steps_per_print() is not None and self.global_steps % self.steps_per_print() == 0:
             if self.global_rank == 0:
-                elapsed = self.timers(TRAIN_BATCH_TIMER).elapsed(reset=True) / 1000.0
+                elapsed = self.timers(TRAIN_BATCH_TIMER).elapsed_total(reset=True) / 1000.0
                 iter_time = elapsed / self.steps_per_print()
                 tput = self.train_batch_size() / iter_time
                 log_str = f'steps: {self.global_steps} loss: {self.agg_train_loss:0.4f} '
@@ -584,7 +577,6 @@ class PipelineEngine(DeepSpeedEngine):
 
             self.dp_group_loss = loss.clone().detach()
             agg_loss = self.dp_group_loss.clone().detach()
-            #print(f'RANK={self.global_rank} bcast SENDER src={self.global_rank} group={self.grid.pp_group}', flush=True)
 
             # Average loss across all data-parallel groups
             if self.is_data_parallel:
@@ -680,10 +672,6 @@ class PipelineEngine(DeepSpeedEngine):
                     *msg,
                     flush=True)
 
-    def tput_log(self, *msg):
-        if self.global_rank == 0 and self.global_steps % self.steps_per_print() == 0:
-            print(*msg)
-
     def _next_batch(self):
         # If using 3D parallelism, only some first-stage ranks may do IO
         batch = None
@@ -697,8 +685,6 @@ class PipelineEngine(DeepSpeedEngine):
         return batch
 
     def _exec_forward_pass(self, buffer_id):
-        self.tput_timer.start()
-
         if isinstance(self.pipe_buffers['inputs'][buffer_id], tuple):
             inputs = tuple(t.clone() for t in self.pipe_buffers['inputs'][buffer_id])
         else:
@@ -797,6 +783,9 @@ class PipelineEngine(DeepSpeedEngine):
         # mechanisms.
         if self.is_last_stage():
             super().backward(self.loss)
+            # Free up the memory from the output of forward()
+            self.pipe_buffers['output_tensors'][buffer_id] = None
+            self.pipe_buffers['outputs'][buffer_id] = None
             return
 
         outputs = self.pipe_buffers['outputs'][buffer_id]
@@ -825,7 +814,6 @@ class PipelineEngine(DeepSpeedEngine):
 
         grad_tensors = self.grad_layer
         if self.is_grad_partitioned:
-            #print(f'RANK={self.global_rank} BEFORE-BWD restoring grad={self.grad_layer[0].size()} {self.grad_layer[1].size()}')
             if self.grad_partition_grad_layer_meta_cache is None:
                 self.grad_partition_grad_layer_meta_cache = self.grad_layer[0].to('cpu')
             part_grad = PartitionedTensor.from_meta(meta=self.grad_partition_grad_layer_meta_cache,
@@ -833,7 +821,6 @@ class PipelineEngine(DeepSpeedEngine):
                                                     group=self.grid.get_slice_parallel_group())
             grad_tensors = (part_grad.full(), *grad_tensors[2:])
             part_grad = None
-            #print(f'RANK={self.global_rank} BEFORE-BWD restored grad={self.grad_layer[0].size()} {self.grad_layer[1].size()}')
 
         if self.using_bf16_optimizer and not self.is_last_stage():
             # manually call because we don't call optimizer.backward()
@@ -974,12 +961,6 @@ class PipelineEngine(DeepSpeedEngine):
 
         else:
             raise NotImplementedError(f'Could not send meta type {type(buffer)}')
-
-        # Useful for performance debugging.
-        '''
-        if self.grid.data_parallel_id == 0:
-            print(f'STAGE={self.stage_id} pipe-send-volume: {send_bytes/1024**2:0.2f}MB')
-        '''
 
     def _recv_tensor_meta(self, send_stage):
         """Receive metadata about upcoming p2p transfers and return allocated buffers.

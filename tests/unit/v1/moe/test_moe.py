@@ -8,6 +8,7 @@ import deepspeed
 import pytest
 import gc
 import random
+import copy
 from unit.common import DistributedTest
 from unit.simple_model import SimplePRMoEModel, SimpleMoEModel, sequence_dataloader
 import deepspeed.comm as dist
@@ -18,6 +19,7 @@ from deepspeed.moe.sharded_moe import (top1gating, top2gating, topkgating, _rout
                                        _sparse_decode)
 from deepspeed.moe.utils import split_params_into_different_moe_groups_for_optimizer, is_moe_param
 from deepspeed.runtime.fp16.fused_optimizer import FP16_Optimizer
+import deepspeed.runtime.sequence_parallel.parallel_state_sp as sp_mpu
 from deepspeed.utils.torch import required_torch_version
 
 
@@ -649,3 +651,54 @@ class TestExpertWeightGradWithZero(DistributedTest):
         assert len(expert_weight_grad_ep1) == len(expert_weight_grad_ep2)
         for grad_from_ep1, grad_from_ep2 in zip(expert_weight_grad_ep1, expert_weight_grad_ep2):
             assert torch.allclose(grad_from_ep1, grad_from_ep2, atol=0, rtol=1e-4)
+
+
+@pytest.mark.parametrize("zero_stage", [0, 1, 2])
+class TestMoEUlyssesSequenceParallel(DistributedTest):
+    world_size = 2
+
+    def test(self, zero_stage):
+        # With DeepSpeed's Ulysses mpu, each rank holds half of one 8-token sequence. Both halves fit the default
+        # capacity of 4, so the output and gradients must match a top-1 MoE over the whole sequence with no drops.
+        sp_mpu.initialize_sequence_parallel(self.world_size)
+        torch.manual_seed(0)
+        moe = MoE(hidden_size=4, expert=torch.nn.Linear(4, 4), num_experts=2)
+        with torch.no_grad():
+            for parameter in moe.parameters():
+                # The experts start as copies of one Linear; make them differ.
+                parameter.normal_()
+        tokens = torch.randn(8, 4)
+
+        reference_moe = copy.deepcopy(moe).double()
+        gate = reference_moe.deepspeed_moe.gate.wg
+        experts = reference_moe.deepspeed_moe.experts.deepspeed_experts
+        probs = torch.softmax(gate(tokens.double()), dim=1)
+        top1 = probs.argmax(dim=1).tolist()
+        expected = torch.stack([probs[i, e] * experts[e](tokens[i].double()) for i, e in enumerate(top1)])
+        expected.square().sum().div(8).backward()
+
+        config = {
+            "train_micro_batch_size_per_gpu": 1,
+            "sequence_parallel_size": self.world_size,
+            "zero_optimization": {
+                "stage": zero_stage
+            },
+            "zero_allow_untested_optimizer": True
+        }
+        param_groups = split_params_into_different_moe_groups_for_optimizer({
+            "params": list(moe.parameters()),
+            "name": "moe"
+        })
+        engine, _, _, _ = deepspeed.initialize(model=moe,
+                                               optimizer=torch.optim.SGD(param_groups, lr=0.1),
+                                               config=config,
+                                               mpu=sp_mpu)
+        shard = slice(4 * dist.get_rank(), 4 * dist.get_rank() + 4)
+        output = engine(tokens[shard].to(engine.device))[0]
+        torch.testing.assert_close(output.cpu(), expected[shard].detach().float())
+
+        # Each rank backpropagates its share of the sequence's mean loss.
+        engine.backward(output.square().sum() / 8)
+        for (name, parameter), reference in zip(moe.named_parameters(), reference_moe.parameters()):
+            grad = deepspeed.utils.safe_get_full_grad(parameter)
+            torch.testing.assert_close(grad.cpu(), reference.grad.float(), msg=lambda msg: f"{name}: {msg}")

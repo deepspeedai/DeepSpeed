@@ -15,6 +15,8 @@ import torch.nn as nn
 import deepspeed
 import deepspeed.comm as dist
 import deepspeed.checkpoint.ds_to_universal as ds_to_universal
+from deepspeed.accelerator import get_accelerator
+from deepspeed.checkpoint.affine import replicated_map
 from deepspeed.checkpoint.constants import (
     AUTOTP_UNSUPPORTED_PARAMETER_PATTERNS, CAT_DIM, FP32_FLAT_GROUPS, FP32_WEIGHT_KEY, OPTIMIZER_STATE_DICT, PARAM,
     PARAM_GROUPS, PARAM_SHAPES, PARAMETER_WITH_ROW_PARALLELISM_PATTERNS, PARAMETER_WITH_SUB_PARAMS, SUB_PARAM_SHAPE,
@@ -28,6 +30,7 @@ from deepspeed.checkpoint.universal_checkpoint import (_get_param_uc_restore_met
 from deepspeed.pipe import PipelineModule
 from deepspeed.runtime.bf16_optimizer import BF16_Optimizer
 from deepspeed.runtime.pipe.topology import PipeModelDataParallelTopology
+from deepspeed.runtime.zero import stage3
 from deepspeed.runtime.zero.stage_1_and_2 import DeepSpeedZeroOptimizer
 from deepspeed.utils import RepeatingLoader, groups
 from deepspeed.module_inject.tp_shard import get_shard_size_list
@@ -354,6 +357,29 @@ def test_load_hp_checkpoint_state_prefers_autotp_metadata(tmp_path, monkeypatch)
     assert torch.equal(param.data.flatten(), expected)
 
 
+def test_zero3_restore_refuses_the_moments_of_a_scaled_parameter(tmp_path, monkeypatch):
+    # The parameter's own factor would be wrong for a moment, with nothing to show for it, so a moment of a scaled
+    # parameter is refused in ZeRO-3 as in ZeRO-1/2.
+    affine_map = replicated_map((4, ), tp_degree=2, scale=0.5)
+    param = _make_param((4, ), {'conversion': {'affine_map': affine_map.to_dict()}})
+    param.ds_numel = param.numel()
+    mpu = SimpleNamespace(get_tensor_model_parallel_group=lambda: None)
+    optimizer = SimpleNamespace(_get_param_partition_group=lambda _: None, _tensor_parallel_mpu=mpu)
+    monkeypatch.setattr(stage3.dist, "get_rank", lambda group=None: 0)
+    monkeypatch.setattr(stage3.dist, "get_world_size", lambda group=None: 1)
+    full = torch.arange(4.)
+    for state in (FP32_WEIGHT_KEY, "exp_avg", "exp_avg_sq"):
+        torch.save({PARAM: full}, tmp_path / f"{state}.pt")
+
+    def load(state):
+        return stage3.DeepSpeedZeroOptimizer_Stage3.load_hp_checkpoint_state(optimizer, str(tmp_path), state, param)
+
+    assert torch.equal(load(FP32_WEIGHT_KEY), full * 0.5)
+    for moment in ("exp_avg", "exp_avg_sq"):
+        with pytest.raises(NotImplementedError, match='source coordinate'):
+            load(moment)
+
+
 def test_load_hp_checkpoint_state_keeps_tp_topology_for_single_kv_head(tmp_path, monkeypatch):
     # MQA: a single key/value head lives entirely on tp rank 0, so that rank's local shape
     # matches the universal tensor. The recorded per-rank widths must still be honored.
@@ -612,6 +638,41 @@ def test_merge_tp_slices_uses_row_parallel_cat_dim(tmp_path):
     assert torch.equal(ckpt[PARAM], torch.cat([tp0, tp1], dim=1))
 
 
+def test_merge_tp_slices_keeps_each_vocabulary_size(tmp_path):
+    # An untied input embedding and an output head may have different vocabularies, but the
+    # published original_vocab_size is only the first one's. Cutting the head to it would drop rows.
+    from deepspeed.checkpoint.affine import AFFINE_MAP_FORMAT_VERSION, contiguous_split_map
+    from deepspeed.checkpoint.constants import AFFINE_MAP, AFFINE_MAP_PARAMS, AFFINE_MAP_VERSION, ORIGINAL_VOCAB_SIZE
+
+    slice_dir = tmp_path / "slices"
+    output_dir = tmp_path / "out"
+    param_name = "module.lm_head.weight"
+    full = torch.arange(30, dtype=torch.float32).view(10, 3)
+    _write_tp_states(slice_dir, param_name, 0, full[:5])
+    _write_tp_states(slice_dir, param_name, 1, full[5:])
+
+    pattern = rf"^{param_name}$"
+    uc_info = {
+        PARAMETER_WITH_ROW_PARALLELISM_PATTERNS: [],
+        TP_REPLICATED_PARAMETER_PATTERNS: [],
+        PARAMETER_WITH_SUB_PARAMS: [],
+        VOCABULARY_PARAMETER_PATTERNS: [r"^module\.embed_tokens\.weight$", pattern],
+        ORIGINAL_VOCAB_SIZE: 6,  # the input embedding's vocabulary
+        AFFINE_MAP: {
+            AFFINE_MAP_VERSION: AFFINE_MAP_FORMAT_VERSION,
+            AFFINE_MAP_PARAMS: {
+                pattern: contiguous_split_map((10, 3), [5, 5], 0).to_dict()
+            },
+        },
+    }
+
+    merge_tp_slices(uc_info, str(output_dir), str(slice_dir), 2,
+                    (param_name, [torch.Size([5, 3]), torch.Size([5, 3])]))
+
+    ckpt = torch.load(output_dir / param_name / "fp32.pt", weights_only=False)
+    assert torch.equal(ckpt[PARAM], full)
+
+
 def test_zero_optimizer_uc_info_comes_from_cached_state():
     param = _make_param((2, 2))
     expected_uc_info = {"key": "value"}
@@ -764,6 +825,18 @@ def test_stage3_autotp_universal_conversion_uneven_tp(tmp_path):
         torch.testing.assert_close(ckpt[PARAM], (full_weight * scale).reshape(5, 4))
 
 
+def test_stage3_conversion_rejects_partially_empty_optimizer_state(tmp_path):
+    checkpoint = tmp_path / "checkpoint"
+    _write_stage3_checkpoint(checkpoint, {"fc.weight": [torch.arange(8, dtype=torch.float32)]}, 2, {})
+    shard = checkpoint / "zero_pp_rank_1_mp_rank_00_optim_states.pt"
+    saved = torch.load(shard, weights_only=False)
+    saved[OPTIMIZER_STATE_DICT][OPTIMIZER_STATE_DICT]["state"] = {}
+    torch.save(saved, shard)
+
+    with pytest.raises(ValueError, match="optimizer state"):
+        _convert_to_universal(str(checkpoint), str(tmp_path / "universal"))
+
+
 def test_stage3_no_tp_universal_conversion_unchanged(tmp_path):
     # Regression guard: plain ZeRO-3 (tp_degree == 1) must keep using the DP-only path,
     # producing a plain {PARAM: tensor} entry with no TP merge metadata.
@@ -890,23 +963,26 @@ def test_group_per_tp_shapes_rejects_disagreeing_pipeline_replicas():
 
 
 class TestRealCheckpointUniversalConversionTPxPP(DistributedTest):
-    # Generate a real ZeRO-1 checkpoint with TP=2, PP=2 on CPU (gloo) using the
-    # production DeepSpeed writer, then convert it to a universal checkpoint.
-    # The writer numbers mp_rank files PP-major (mp_rank = pp * tp_degree + tp,
-    # matching reshape_meg_2d.simple_init); _group_per_tp_shapes must use the same
-    # ordering. The TP-major index bug dropped a shape (None) for one TP rank of
-    # every parameter, so the assertion below fails fast on regression and the
-    # converter would crash on its reshape.
+    # Generate a real ZeRO-1 checkpoint with TP=2, PP=2, then convert it to a
+    # universal checkpoint. The writer numbers mp_rank files PP-major
+    # (mp_rank = pp * tp_degree + tp, matching reshape_meg_2d.simple_init);
+    # _group_per_tp_shapes must use the same ordering. The TP-major index bug
+    # dropped a shape (None) for one TP rank of every parameter, so the assertion
+    # below fails fast on regression and the converter would crash on its reshape.
     world_size = 4
-    backend = "gloo"
     requires_cuda_env = False
 
     def _launch_procs(self, num_procs, init_method):
-        # CPU/gloo test: the number of processes is not bound to the accelerator's
+        # On CPU, the number of processes is not bound to the accelerator's
         # device_count() (CPU sockets), so bypass the base class's per-device gate
         # that would otherwise skip a 4-process test on a single-socket CPU box.
-        torch.multiprocessing.set_start_method('forkserver', force=True)
-        self._launch_daemonic_procs(num_procs, init_method)
+        # On accelerators, use the base class so missing devices skip instead of
+        # oversubscribing.
+        if get_accelerator().device_name() == "cpu":
+            torch.multiprocessing.set_start_method('forkserver', force=True)
+            self._launch_daemonic_procs(num_procs, init_method)
+        else:
+            super()._launch_procs(num_procs, init_method)
 
     def test(self, tmpdir):
         hidden = 8
@@ -1581,13 +1657,13 @@ class AffineResumeModel(torch.nn.Module):
         return self.fc2(torch.tanh(self.fc1(x)))
 
 
-def _affine_resume_engine(tp_size, load_universal=False):
+def _affine_resume_engine(tp_size, load_universal=False, zero_stage=1):
     torch.manual_seed(1234)
     model = AffineResumeModel()
     config = {
         "train_micro_batch_size_per_gpu": 2,
         "zero_optimization": {
-            "stage": 1
+            "stage": zero_stage
         },
         "zero_allow_untested_optimizer": True,
         "checkpoint": {
@@ -1624,11 +1700,11 @@ def _affine_resume_batch(engine, step):
     return x, target
 
 
-def _affine_resume_full_tensor(name, value, tp_size):
+def _affine_resume_full_tensor(name, value, tp_size, tp_group):
     if tp_size == 1:
         return value.detach().cpu().clone()
     shards = [torch.empty_like(value) for _ in range(tp_size)]
-    dist.all_gather(shards, value.contiguous(), group=groups.get_tensor_model_parallel_group())
+    dist.all_gather(shards, value.contiguous(), group=tp_group)
     if name == "fc2.bias":
         for shard in shards[1:]:
             torch.testing.assert_close(shard, shards[0])
@@ -1641,6 +1717,8 @@ def _affine_resume_full_tensor(name, value, tp_size):
 def _affine_resume_state(engine, tp_size, gradients=False):
     from deepspeed.utils import safe_get_full_fp32_param, safe_get_full_grad, safe_get_full_optimizer_state
 
+    # The engine's own TP group, which is not the process-wide one when an earlier engine has another TP size.
+    tp_group = engine.mpu.get_tensor_model_parallel_group() if tp_size > 1 else None
     result = {}
     for name, param in engine.module.named_parameters():
         if gradients:
@@ -1653,7 +1731,7 @@ def _affine_resume_state(engine, tp_size, gradients=False):
             }
         for key, value in values.items():
             assert value is not None, (name, key)
-            result[f"{name}/{key}"] = _affine_resume_full_tensor(name, value, tp_size)
+            result[f"{name}/{key}"] = _affine_resume_full_tensor(name, value, tp_size, tp_group)
     result["global_steps"] = engine.global_steps
     if not gradients:
         steps = [state["step"].item() for state in engine.optimizer.optimizer.state.values()]
@@ -1729,6 +1807,135 @@ class TestAffineUniversalCheckpointResume(DistributedTest):
                                            rtol=2e-5,
                                            msg=lambda message: f"snapshot {index}, {name}: {message}")
         engine.destroy()
+
+
+class zero3_no_tp_checkpoint(DistributedFixture):
+    world_size = 1
+
+    def run(self, tmpdir):
+        engine = _affine_resume_engine(1, zero_stage=3)
+        for step in range(4):
+            _affine_resume_step(engine, 1, step)
+        engine.save_checkpoint(tmpdir, tag="zero3_no_tp")
+        _convert_to_universal(os.path.join(tmpdir, "zero3_no_tp"), os.path.join(tmpdir, "zero3_universal"))
+        torch.save(_affine_resume_state(engine, 1), os.path.join(tmpdir, "zero3_saved_state.pt"))
+        engine.destroy()
+
+
+@pytest.mark.parametrize("world_size", [1, 2], ids=["tp1", "tp2"])
+class TestZero3UniversalCheckpointWithoutTp(DistributedTest):
+    """ZeRO-3 conversion without TP stores each state as a bare tensor, not a dict.
+    An AutoTP target must still take its TP shard of it.
+    """
+
+    def test_restores_saved_state(self, zero3_no_tp_checkpoint, tmpdir, world_size):
+        tp_size = dist.get_world_size()
+        expected = torch.load(os.path.join(tmpdir, "zero3_saved_state.pt"), weights_only=False)
+        engine = _affine_resume_engine(tp_size, load_universal=True, zero_stage=3)
+        engine.load_checkpoint(tmpdir, tag="zero3_universal", load_optimizer_states=True)
+        restored = _affine_resume_state(engine, tp_size)
+        assert restored.keys() == expected.keys()
+        # Conversion and restore only copy elements, so every state must come back bit for bit.
+        for name in expected:
+            assert torch.equal(torch.as_tensor(restored[name]), torch.as_tensor(expected[name])), name
+        engine.destroy()
+
+
+@pytest.mark.parametrize("tp_sizes", [(2, 4), (4, 2)], ids=["tp2_then_tp4", "tp4_then_tp2"])
+class TestZero3UniversalCheckpointOnOwnTpGroups(DistributedTest):
+    """An engine built after one with another TP size runs on TP groups of its own (#9081).
+    Its ZeRO-3 universal load must take its TP shard with those groups, not the process-wide ones.
+    """
+    world_size = 4
+    reuse_dist_env = False
+
+    def test_restores_saved_state(self, zero3_no_tp_checkpoint, tmpdir, tp_sizes):
+        first_tp_size, tp_size = tp_sizes
+        expected = torch.load(os.path.join(tmpdir, "zero3_saved_state.pt"), weights_only=False)
+        first = _affine_resume_engine(first_tp_size)
+        engine = _affine_resume_engine(tp_size, load_universal=True, zero_stage=3)
+        assert not engine.mpu.process_wide
+        assert groups.get_tensor_model_parallel_world_size() == first_tp_size
+        engine.load_checkpoint(tmpdir, tag="zero3_universal", load_optimizer_states=True)
+        restored = _affine_resume_state(engine, tp_size)
+        assert restored.keys() == expected.keys()
+        # Conversion and restore only copy elements, so every state must come back bit for bit.
+        for name in expected:
+            assert torch.equal(torch.as_tensor(restored[name]), torch.as_tensor(expected[name])), name
+        engine.destroy()
+        first.destroy()
+
+    def test_restores_onto_the_groups_of_an_explicit_mpu(self, zero3_no_tp_checkpoint, tmpdir, tp_sizes):
+        # A model sharded over the tensor parallel groups of a caller's mpu took its shard with the process-wide
+        # groups, which have another size.
+        from deepspeed.module_inject.layers import LinearAllreduce, LinearLayer
+        first_tp_size, tp_size = tp_sizes
+        expected = torch.load(os.path.join(tmpdir, "zero3_saved_state.pt"), weights_only=False)
+        first = _affine_resume_engine(first_tp_size)
+        mpu = ConsecutiveTensorParallelMPU(tp_size)
+        torch.manual_seed(1234)
+        model = AffineResumeModel()
+        model.fc1 = LinearLayer(model.fc1, mpu.get_tensor_model_parallel_group(), name="fc1")
+        model.fc2 = LinearAllreduce(model.fc2, mpu.get_tensor_model_parallel_group(), name="fc2")
+        optimizer = torch.optim.Adam(model.parameters(), lr=1e-3, betas=(0.8, 0.95), eps=1e-6)
+        config = {
+            "train_micro_batch_size_per_gpu": 2,
+            "zero_optimization": {
+                "stage": 3
+            },
+            "zero_allow_untested_optimizer": True,
+            "checkpoint": {
+                "load_universal": True
+            },
+        }
+        engine, _, _, _ = deepspeed.initialize(model=model, optimizer=optimizer, config=config, mpu=mpu)
+        engine.load_checkpoint(tmpdir, tag="zero3_universal", load_optimizer_states=True)
+        restored = _affine_resume_state(engine, tp_size)
+        assert restored.keys() == expected.keys()
+        for name in expected:
+            assert torch.equal(torch.as_tensor(restored[name]), torch.as_tensor(expected[name])), name
+        engine.destroy()
+        first.destroy()
+
+
+class ConsecutiveTensorParallelMPU:
+    """A caller's mpu whose tensor parallel groups are consecutive ranks."""
+
+    def __init__(self, tp_size):
+        rank = dist.get_rank()
+        world_size = dist.get_world_size()
+        # new_group is collective, so every rank creates every group in the same order.
+        for start in range(0, world_size, tp_size):
+            ranks = list(range(start, start + tp_size))
+            group = dist.new_group(ranks=ranks)
+            if rank in ranks:
+                self.tp_group = group
+        for tp_rank in range(tp_size):
+            ranks = list(range(tp_rank, world_size, tp_size))
+            group = dist.new_group(ranks=ranks)
+            if rank in ranks:
+                self.dp_group = group
+
+    def get_tensor_model_parallel_group(self):
+        return self.tp_group
+
+    def get_model_parallel_group(self):
+        return self.tp_group
+
+    def get_model_parallel_world_size(self):
+        return dist.get_world_size(group=self.tp_group)
+
+    def get_model_parallel_rank(self):
+        return dist.get_rank(group=self.tp_group)
+
+    def get_data_parallel_group(self):
+        return self.dp_group
+
+    def get_data_parallel_world_size(self):
+        return dist.get_world_size(group=self.dp_group)
+
+    def get_data_parallel_rank(self):
+        return dist.get_rank(group=self.dp_group)
 
 
 class TestAffineMapProducer(DistributedTest):

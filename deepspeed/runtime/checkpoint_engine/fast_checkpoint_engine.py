@@ -20,6 +20,7 @@ class FastCheckpointEngine(CheckpointEngine):
         self.name = 'FastCheckpointEngine'
         self.serialization_enabled = config_params.checkpoint_config[CHECKPOINT_SERIALIZATION]
         self.optimize_dp_state = optimize_dp_state
+        self._model_states = dp_writer_config is not None and dp_writer_config.model_states
         if dp_writer_config is None:
             self._writer = None
         else:
@@ -34,17 +35,17 @@ class FastCheckpointEngine(CheckpointEngine):
         if self._writer is None:
             return
 
-        torch.save(obj=state_dict,
-                   f=self._writer.create_writer(path, self.optimize_dp_state),
-                   _use_new_zipfile_serialization=self.serialization_enabled)
+        self._writer.create_writer(path, self.optimize_dp_state).save(state_dict,
+                                                                      use_zipfile=self.serialization_enabled)
         self._writer.release_writer()
 
     def load(self, path: str, map_location=None):
-        sd = torch.load(path, map_location=map_location)
+        sd = torch.load(path, map_location=map_location, weights_only=False)
         return sd
 
     def commit(self, info: CheckpointCommitInfo):
         return True
 
     def is_data_parallel_writer(self, dp_rank):
-        return self._writer is not None
+        # A rank may hold a writer only for its own ZeRO state; the model and expert files are written by the others.
+        return self._writer is not None and self._model_states

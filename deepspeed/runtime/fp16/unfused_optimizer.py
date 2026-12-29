@@ -7,15 +7,18 @@ Copyright NVIDIA/apex
 This file is adapted from FP16_Optimizer in NVIDIA/apex
 """
 
-from deepspeed.moe.utils import split_params_grads_into_shared_and_expert_params
+from deepspeed.moe.utils import is_moe_param, split_params_grads_into_shared_and_expert_params
 import torch
 from torch._utils import _flatten_dense_tensors
 
 from deepspeed.runtime.base_optimizer import DeepSpeedOptimizer
-from deepspeed.runtime.utils import (CheckOverflow, get_global_norm, get_weight_norm, is_invalid_grad_norm,
-                                     is_optimized_parameter)
+from deepspeed.runtime.utils import (CheckOverflow, get_global_norm, get_global_norm_of_tensors, get_weight_norm,
+                                     is_invalid_grad_norm, is_model_parallel_parameter, is_optimized_parameter,
+                                     nonfinite_sentinel_for_slices, split_tp_replicated_tensor)
+from deepspeed.runtime.constants import PIPE_REPLICATED
 from deepspeed.runtime.fp16.loss_scaler import LossScaleConfig, LossScaleProfile
 from deepspeed.utils import logger
+from deepspeed.utils.bwc import bwc_tensor_model_parallel_rank
 from deepspeed.utils.torch import required_torch_version
 from deepspeed.checkpoint.constants import OPTIMIZER_STATE_DICT
 from deepspeed.accelerator import get_accelerator
@@ -132,6 +135,33 @@ class FP16_UnfusedOptimizer(DeepSpeedOptimizer):
                 param.grad = None
         return self.overflow
 
+    def _shared_grads_norm(self, group):
+        """The norm of the non-expert gradients of ``group`` over the model-parallel group.
+
+        Every rank adds its model-parallel shards (excluding slices replicated across all tensor-parallel ranks on
+        ranks > 0), and only tensor-parallel rank 0 adds the parameters each rank holds whole. That choice is made on
+        the parameters, because their gradients do not carry the model-parallel attribute: handed the gradients,
+        ``get_weight_norm`` counts tensor-parallel rank 0's alone.
+        """
+        tensor_mp_rank = bwc_tensor_model_parallel_rank(mpu=self.mpu)
+        grads = []
+        for param in group:
+            if param.grad is None or is_moe_param(param):
+                continue
+            if (hasattr(param, PIPE_REPLICATED)
+                    and param.ds_pipe_replicated) or (tensor_mp_rank > 0 and not is_model_parallel_parameter(param)):
+                sentinel = nonfinite_sentinel_for_slices([param.grad], dtype=torch.float32, device=param.grad.device)
+                if sentinel is not None:
+                    grads.append(sentinel)
+                continue
+            included, excluded = split_tp_replicated_tensor(param.grad, param, tensor_mp_rank)
+            grads.extend(included)
+            sentinel = nonfinite_sentinel_for_slices(excluded, dtype=torch.float32, device=param.grad.device)
+            if sentinel is not None:
+                grads.append(sentinel)
+        # Every rank joins the reduction, also with nothing to add, since the others wait in it.
+        return get_global_norm_of_tensors(grads, mpu=self.mpu).item()
+
     def step_fused_lamb(self, closure=None):
         """
         Not supporting closure.
@@ -147,11 +177,8 @@ class FP16_UnfusedOptimizer(DeepSpeedOptimizer):
             ]
             grads_groups.append(grads)
             grads_groups_flat.append(_flatten_dense_tensors(grads))
-            grads_for_norm, expert_grads_for_norm = split_params_grads_into_shared_and_expert_params(group)
-            norm_group_value = 0.0
-            if len(grads_for_norm) > 0:
-                norm_group_value = get_weight_norm(_flatten_dense_tensors(grads_for_norm), mpu=self.mpu)
-            norm_groups.append(norm_group_value)
+            _, expert_grads_for_norm = split_params_grads_into_shared_and_expert_params(group)
+            norm_groups.append(self._shared_grads_norm(group))
             expert_norm_group_value = 0.0
             if len(expert_grads_for_norm) > 0:
                 expert_norm_group_value = get_weight_norm(_flatten_dense_tensors(expert_grads_for_norm), mpu=self.mpu)
@@ -208,11 +235,7 @@ class FP16_UnfusedOptimizer(DeepSpeedOptimizer):
 
         norm_groups = []
         for i, group in enumerate(self.fp16_groups):
-            grads_for_norm, _ = split_params_grads_into_shared_and_expert_params(group)
-            norm_group_value = 0.0
-            if len(grads_for_norm) > 0:
-                norm_group_value = get_weight_norm(grads_for_norm, mpu=self.mpu)
-            norm_groups.append(norm_group_value)
+            norm_groups.append(self._shared_grads_norm(group))
 
             # copying gradients to fp32 to work with fp32 parameters
             for fp32_param, fp16_param in zip(self.fp32_groups[i], self.fp16_groups[i]):
@@ -278,17 +301,28 @@ class FP16_UnfusedOptimizer(DeepSpeedOptimizer):
         if self.loss_scale_config.dynamic_loss_scale:
             prev_scale = self.loss_scale_config.cur_scale
             if skip:
-                self.loss_scale_config.cur_scale = max(
-                    self.loss_scale_config.cur_scale / self.loss_scale_config.scale_factor,
-                    self.loss_scale_config.min_loss_scale)
+                if self.loss_scale_config.cur_hysteresis > 1:
+                    self.loss_scale_config.cur_hysteresis -= 1
+                else:
+                    self.loss_scale_config.cur_scale = max(
+                        self.loss_scale_config.cur_scale / self.loss_scale_config.scale_factor,
+                        self.loss_scale_config.min_loss_scale)
                 self.loss_scale_config.last_overflow_iter = self.loss_scale_config.cur_iter
                 if self.verbose:
                     logger.info("Grad overflow on iteration: %s", self.loss_scale_config.cur_iter)
-                    logger.info(f"Reducing dynamic loss scale from {prev_scale} to {self.loss_scale_config.cur_scale}")
+                    if self.loss_scale_config.cur_scale == prev_scale:
+                        logger.info(f"Keeping dynamic loss scale at {prev_scale}, "
+                                    f"hysteresis now {self.loss_scale_config.cur_hysteresis}")
+                    else:
+                        logger.info(
+                            f"Reducing dynamic loss scale from {prev_scale} to {self.loss_scale_config.cur_scale}")
             else:
+                if self.loss_scale_config.consecutive_hysteresis:
+                    self.loss_scale_config.cur_hysteresis = self.loss_scale_config.delayed_shift
                 # Ensure self.loss_scale_config.scale_window updates since last overflow
                 stable_interval = (self.loss_scale_config.cur_iter - self.loss_scale_config.last_overflow_iter) - 1
                 if (stable_interval > 0) and (stable_interval % self.loss_scale_config.scale_window == 0):
+                    self.loss_scale_config.cur_hysteresis = self.loss_scale_config.delayed_shift
                     self.loss_scale_config.cur_scale *= self.loss_scale_config.scale_factor
                     if self.verbose:
                         logger.info(f"No Grad overflow for {self.loss_scale_config.scale_window} iterations")
@@ -351,6 +385,7 @@ class FP16_UnfusedOptimizer(DeepSpeedOptimizer):
             state_dict['last_overflow_iter'] = self.loss_scale_config.last_overflow_iter
             state_dict['scale_factor'] = self.loss_scale_config.scale_factor
             state_dict['scale_window'] = self.loss_scale_config.scale_window
+            state_dict['cur_hysteresis'] = self.loss_scale_config.cur_hysteresis
         state_dict[OPTIMIZER_STATE_DICT] = self.optimizer.state_dict()
         state_dict['fp32_groups'] = self.fp32_groups
         return state_dict
@@ -385,6 +420,9 @@ class FP16_UnfusedOptimizer(DeepSpeedOptimizer):
             self.loss_scale_config.last_overflow_iter = state_dict['last_overflow_iter']
             self.loss_scale_config.scale_factor = state_dict['scale_factor']
             self.loss_scale_config.scale_window = state_dict['scale_window']
+            # Checkpoints written before hysteresis was honored here carry no counter.
+            self.loss_scale_config.cur_hysteresis = state_dict.get('cur_hysteresis',
+                                                                   self.loss_scale_config.delayed_shift)
 
         if load_optimizer_states:
             self.optimizer.load_state_dict(state_dict[OPTIMIZER_STATE_DICT])
@@ -412,15 +450,11 @@ class FP16_UnfusedOptimizer(DeepSpeedOptimizer):
     def initialize_optimizer_states(self):
         for i, group in enumerate(self.fp16_groups):
             for param in group:
-                param.grad = torch.zeros(param.size(),
-                                         dtype=param.dtype,
-                                         device=get_accelerator().current_device_name())
+                param.grad = torch.zeros(param.size(), dtype=param.dtype, device=param.device)
 
         for i, group in enumerate(self.fp32_groups):
             for param in group:
-                param.grad = torch.zeros(param.size(),
-                                         dtype=param.dtype,
-                                         device=get_accelerator().current_device_name())
+                param.grad = torch.zeros(param.size(), dtype=param.dtype, device=param.device)
 
         self.optimizer.step()
 

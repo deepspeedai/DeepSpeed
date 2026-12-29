@@ -254,12 +254,14 @@ nccl_version = "0.0"
 hip_version = "0.0"
 if torch_available and torch.version.cuda is not None:
     cuda_version = ".".join(torch.version.cuda.split('.')[:2])
-    if sys.platform != "win32":
-        if isinstance(torch.cuda.nccl.version(), int):
+    # CUDA builds without NCCL lack the version binding used by torch.cuda.nccl.version().
+    if sys.platform != "win32" and hasattr(torch._C, "_nccl_version"):
+        nccl = torch.cuda.nccl.version()
+        if isinstance(nccl, int):
             # This will break if minor version > 9.
-            nccl_version = ".".join(str(torch.cuda.nccl.version())[:2])
+            nccl_version = ".".join(str(nccl)[:2])
         else:
-            nccl_version = ".".join(map(str, torch.cuda.nccl.version()[:2]))
+            nccl_version = ".".join(map(str, nccl[:2]))
     if hasattr(torch.cuda, 'is_bf16_supported') and torch.cuda.is_available():
         bf16_support = torch.cuda.is_bf16_supported()
 if torch_available and hasattr(torch.version, 'hip') and torch.version.hip is not None:
@@ -293,8 +295,8 @@ if sys.platform == "win32":
     scripts = ['bin/deepspeed.bat', 'bin/ds', 'bin/ds_report.bat', 'bin/ds_report']
 else:
     scripts = [
-        'bin/deepspeed', 'bin/deepspeed.pt', 'bin/ds', 'bin/ds_ssh', 'bin/ds_report', 'bin/ds_bench', 'bin/dsr',
-        'bin/ds_nvme_tune', 'bin/ds_io'
+        'bin/deepspeed', 'bin/deepspeed.pt', 'bin/ds', 'bin/ds_ssh', 'bin/ds_report', 'bin/dsr', 'bin/ds_nvme_tune',
+        'bin/ds_io'
     ]
 
 start_time = time.time()
@@ -316,12 +318,14 @@ setup(name='deepspeed',
       packages=find_packages(include=['deepspeed', 'deepspeed.*']),
       include_package_data=True,
       scripts=scripts,
+      entry_points={'pytest_randomly.random_seeder': ['deepspeed = deepspeed.runtime.utils:set_random_seed']},
       classifiers=[
           'Programming Language :: Python :: 3.8', 'Programming Language :: Python :: 3.9',
           'Programming Language :: Python :: 3.10', 'Programming Language :: Python :: 3.11',
           'Programming Language :: Python :: 3.12'
       ],
       license='Apache Software License 2.0',
+      license_files=['LICENSE', 'THIRD_PARTY_NOTICES.md'],
       ext_modules=ext_modules,
       cmdclass=cmdclass)
 
