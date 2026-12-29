@@ -38,7 +38,7 @@ Preflight refusal leaves targets untouched. Return guarantees target readiness;
 a transport failure after payload begins can leave partially written targets.
 The budget applies to each peer direction, not total device memory. Weights must
 remain frozen during transfer; optimizer migration and live AutoEP swaps are outside
-this API. Maintenance contact: ``@00z5a``.
+this API. Maintenance contact: ``@000z5a``.
 
 Repeated transfers
 ------------------
@@ -639,6 +639,25 @@ with ``_new_process_group_helper``. Both worlds number their ranks from 0, so
 pass ``ranks='group'``: ``replicas`` are then ranks of that group, and the
 engine's storage maps are keyed by each trainer rank's rank in it. There the
 trainer's world holds only the trainer, so its engine needs no ``mpu``.
+
+Between two small optimizer steps, most bf16 weights round back to the same bits.
+With ``weight_sync(..., delta=True)`` the first call is a full sync, and each
+later one sends only the elements that changed since the last, as positions and
+values. The targets are then exact if and only if every element that was not sent
+already matched. To check that, every rank digests everything it holds from other
+ranks and compares it with the sender's digest. One wrong fp16, bf16 or fp32
+element in a 4 MiB block always changes the digest; several could in principle
+cancel out. All ranks run a full sync instead if a digest differs, if the changes
+would take more than half the bytes, as after a large step or in fp32, or if a
+rank cannot use a shard it was given. The call returns ``DeltaStats``, whose
+``full`` and ``reason`` say whether and why that happened.
+
+A delta still reads all the weights, to compare and to digest them, so it pays
+where the link is slower than that. On A100s, with 1.0 to 1.5% of the elements
+changed, a sync of Qwen3-4B between two nodes took 85 ms instead of 352 ms. Over
+NVLink inside one node it took 119 ms instead of 71 ms, or 149 ms with ``verify``.
+It keeps a copy of each rank's source shards and two buffers of up to 64 MiB on
+the device; ``release()`` drops them, and the next call is then a full sync.
 Maintenance contact: ``@Achyuthan-S``.
 
 Changing a ZeRO-3 engine's data-parallel ranks
