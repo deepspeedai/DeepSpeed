@@ -16,6 +16,7 @@ import deepspeed
 import deepspeed.comm as dist
 import deepspeed.checkpoint.ds_to_universal as ds_to_universal
 from deepspeed.accelerator import get_accelerator
+from deepspeed.checkpoint.affine import replicated_map
 from deepspeed.checkpoint.constants import (
     AUTOTP_UNSUPPORTED_PARAMETER_PATTERNS, CAT_DIM, FP32_FLAT_GROUPS, FP32_WEIGHT_KEY, OPTIMIZER_STATE_DICT, PARAM,
     PARAM_GROUPS, PARAM_SHAPES, PARAMETER_WITH_ROW_PARALLELISM_PATTERNS, PARAMETER_WITH_SUB_PARAMS, SUB_PARAM_SHAPE,
@@ -29,6 +30,7 @@ from deepspeed.checkpoint.universal_checkpoint import (_get_param_uc_restore_met
 from deepspeed.pipe import PipelineModule
 from deepspeed.runtime.bf16_optimizer import BF16_Optimizer
 from deepspeed.runtime.pipe.topology import PipeModelDataParallelTopology
+from deepspeed.runtime.zero import stage3
 from deepspeed.runtime.zero.stage_1_and_2 import DeepSpeedZeroOptimizer
 from deepspeed.utils import RepeatingLoader, groups
 from deepspeed.module_inject.tp_shard import get_shard_size_list
@@ -353,6 +355,29 @@ def test_load_hp_checkpoint_state_prefers_autotp_metadata(tmp_path, monkeypatch)
     assert step is None
     expected = full_hp_param.chunk(2, dim=1)[1].flatten()
     assert torch.equal(param.data.flatten(), expected)
+
+
+def test_zero3_restore_refuses_the_moments_of_a_scaled_parameter(tmp_path, monkeypatch):
+    # The parameter's own factor would be wrong for a moment, with nothing to show for it, so a moment of a scaled
+    # parameter is refused in ZeRO-3 as in ZeRO-1/2.
+    affine_map = replicated_map((4, ), tp_degree=2, scale=0.5)
+    param = _make_param((4, ), {'conversion': {'affine_map': affine_map.to_dict()}})
+    param.ds_numel = param.numel()
+    mpu = SimpleNamespace(get_tensor_model_parallel_group=lambda: None)
+    optimizer = SimpleNamespace(_get_param_partition_group=lambda _: None, _tensor_parallel_mpu=mpu)
+    monkeypatch.setattr(stage3.dist, "get_rank", lambda group=None: 0)
+    monkeypatch.setattr(stage3.dist, "get_world_size", lambda group=None: 1)
+    full = torch.arange(4.)
+    for state in (FP32_WEIGHT_KEY, "exp_avg", "exp_avg_sq"):
+        torch.save({PARAM: full}, tmp_path / f"{state}.pt")
+
+    def load(state):
+        return stage3.DeepSpeedZeroOptimizer_Stage3.load_hp_checkpoint_state(optimizer, str(tmp_path), state, param)
+
+    assert torch.equal(load(FP32_WEIGHT_KEY), full * 0.5)
+    for moment in ("exp_avg", "exp_avg_sq"):
+        with pytest.raises(NotImplementedError, match='source coordinate'):
+            load(moment)
 
 
 def test_load_hp_checkpoint_state_keeps_tp_topology_for_single_kv_head(tmp_path, monkeypatch):

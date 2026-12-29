@@ -73,12 +73,15 @@ def _softmax_stats(logits_2d_list, tp_group):
     ``[len(logits_2d_list), rows]``. They are kept separate rather than summed into a single
     logsumexp because adding a small normalizer to a large max rounds it away in fp32.
     """
-    if _use_triton(*logits_2d_list):
-        return _triton_softmax_stats(logits_2d_list, tp_group)
+    sum_exp = logits_2d_list[0].new_empty((len(logits_2d_list), logits_2d_list[0].shape[0]), dtype=torch.float32)
+    global_max = _eager_partial_stats(logits_2d_list, tp_group, sum_exp)
+    if pg_utils.is_parallel(tp_group):
+        dist.all_reduce(sum_exp, op=dist.ReduceOp.SUM, group=tp_group)
+    return global_max, torch.log(sum_exp)
 
-    num_rows = logits_2d_list[0].shape[0]
-    device = logits_2d_list[0].device
-    global_max = torch.empty(len(logits_2d_list), num_rows, dtype=torch.float32, device=device)
+
+def _eager_partial_stats(logits_2d_list, tp_group, sum_exp):
+    global_max = torch.empty_like(sum_exp)
     for i, logits in enumerate(logits_2d_list):
         # An empty local shard still joins both collectives, contributing -inf and 0, so no TP
         # rank is left waiting; amax itself rejects an empty dimension.
@@ -90,30 +93,30 @@ def _softmax_stats(logits_2d_list, tp_group):
     if pg_utils.is_parallel(tp_group):
         dist.all_reduce(global_max, op=dist.ReduceOp.MAX, group=tp_group)
 
-    sum_exp = torch.empty_like(global_max)
     for i, logits in enumerate(logits_2d_list):
         for rows in _row_chunks(logits):
             sum_exp[i, rows] = torch.exp(logits[rows].float() - global_max[i, rows].unsqueeze(-1)).sum(dim=-1)
-    if pg_utils.is_parallel(tp_group):
-        dist.all_reduce(sum_exp, op=dist.ReduceOp.SUM, group=tp_group)
-    return global_max, torch.log(sum_exp)
+    return global_max
 
 
-def _triton_softmax_stats(logits_2d_list, tp_group, local_stats=None):
+def _triton_softmax_stats(local_stats, tp_group):
     # Each shard's sum-exp is taken against its own max in the same read, then rescaled to the
     # global max, so this still needs only one MAX and one SUM all-reduce.
-    if local_stats is None:
-        local_stats = [vocab_parallel_softmax.local_softmax_stats(logits) for logits in logits_2d_list]
     local_max = torch.stack([stats[0] for stats in local_stats])
     local_sum = torch.stack([stats[1] for stats in local_stats])
+    global_max = _rescale_local_sum(local_max, local_sum, tp_group)
+    if pg_utils.is_parallel(tp_group):
+        dist.all_reduce(local_sum, op=dist.ReduceOp.SUM, group=tp_group)
+    return global_max, torch.log(local_sum)
+
+
+def _rescale_local_sum(local_max, local_sum, tp_group):
     global_max = local_max.clone()
     if pg_utils.is_parallel(tp_group):
         dist.all_reduce(global_max, op=dist.ReduceOp.MAX, group=tp_group)
     _, rescale = _rescale_to_global_max(local_max, global_max)
-    sum_exp = local_sum * rescale
-    if pg_utils.is_parallel(tp_group):
-        dist.all_reduce(sum_exp, op=dist.ReduceOp.SUM, group=tp_group)
-    return global_max, torch.log(sum_exp)
+    local_sum.mul_(rescale)
+    return global_max
 
 
 def _rescale_to_global_max(local_max, global_max):
@@ -202,24 +205,33 @@ class _VocabParallelLogProbs(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, vocab_parallel_logits, index, tp_group, vocab_start_index, ignore_index):
-        # The Triton kernels read rows in place; the eager path needs a [rows, vocab] view.
+        index = index.reshape(vocab_parallel_logits.shape[:-1].numel(), index.shape[-1])
+        # Both contributions use the same global max and can share one SUM. Keep the
+        # normalizer contiguous for backward, even when each row selects multiple ids.
+        rows = index.shape[0]
+        packed = vocab_parallel_logits.new_empty(rows + index.numel(), dtype=torch.float32)
+        sum_exp = packed[:rows]
+        shifted_logits = packed[rows:].view_as(index)
         if _use_triton(vocab_parallel_logits):
             logits = _triton_rows(vocab_parallel_logits)
+            local_max = vocab_parallel_softmax.local_softmax_stats(logits, sum_exp)
+            global_max = _rescale_local_sum(local_max, sum_exp, tp_group)
         else:
             logits = _flatten(vocab_parallel_logits)
-        index = index.reshape(vocab_parallel_logits.shape[:-1].numel(), index.shape[-1])
-        local_vocab_size = logits.shape[-1]
-        global_max, log_sum_exp = (stat[0] for stat in _softmax_stats([logits], tp_group))
+            global_max = _eager_partial_stats([logits], tp_group, sum_exp.unsqueeze(0))[0]
 
+        local_vocab_size = logits.shape[-1]
         valid_index = index != ignore_index
         local_index = index - vocab_start_index
         index_in_partition = valid_index & (local_index >= 0) & (local_index < local_vocab_size)
         local_index = local_index.clamp(min=0, max=local_vocab_size - 1)
         gathered = logits.gather(-1, local_index.view(*logits.shape[:-1], local_index.shape[-1]))
-        shifted_logits = gathered.reshape(local_index.shape).float() - global_max.unsqueeze(-1)
-        shifted_logits = torch.where(index_in_partition, shifted_logits, torch.zeros_like(shifted_logits))
+        shifted_logits.copy_(gathered.reshape(local_index.shape))
+        shifted_logits.sub_(global_max.unsqueeze(-1))
+        shifted_logits.masked_fill_(~index_in_partition, 0.)
         if pg_utils.is_parallel(tp_group):
-            dist.all_reduce(shifted_logits, op=dist.ReduceOp.SUM, group=tp_group)
+            dist.all_reduce(packed, op=dist.ReduceOp.SUM, group=tp_group)
+        log_sum_exp = sum_exp.log()
 
         logprobs = shifted_logits - log_sum_exp.unsqueeze(-1)
         logprobs = torch.where(valid_index, logprobs, torch.zeros_like(logprobs))
@@ -400,7 +412,7 @@ class _VocabParallelJSD(torch.autograd.Function):
         if ctx.use_triton:
             student, teacher = _triton_rows(student_logits), _triton_rows(teacher_logits)
             local_stats = vocab_parallel_softmax.jsd_softmax_stats(student, teacher)
-            global_max, log_sum_exp = _triton_softmax_stats([student, teacher], tp_group, local_stats)
+            global_max, log_sum_exp = _triton_softmax_stats(local_stats, tp_group)
             kl_to_mixture = vocab_parallel_softmax.jsd_forward(student, teacher, global_max, log_sum_exp, beta)
         else:
             student, teacher = _flatten(student_logits), _flatten(teacher_logits)
