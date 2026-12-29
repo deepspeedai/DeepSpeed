@@ -72,6 +72,7 @@ import sys
 import weakref
 import zlib
 from bisect import bisect_right
+from collections import Counter
 from dataclasses import dataclass, field
 from itertools import count, product
 from typing import AbstractSet, Callable, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
@@ -85,7 +86,7 @@ from .affine_transfer import TransferPlan, TransferSegment
 __all__ = [
     'AffineTransferExecutionError', 'TransferEndpoints', 'StagingBudget', 'TransferStats', 'TransferRequest',
     'plan_digest', 'execute_transfer', 'execute_transfers', 'prepare_transfers', 'PreparedTransfer', 'ScheduledRound',
-    'ProcessSchedule', 'schedule_transfers', 'TransferWindow'
+    'ProcessSchedule', 'schedule_transfers', 'TransferWindow', 'NodeGroup', 'make_node_group'
 ]
 
 # The host waits for the messages it has posted after this many rounds, and at the end of a move.
@@ -111,6 +112,42 @@ class StagingBudget:
     A property of the current torch point-to-point transport rather than of the plan; see the module
     docstring."""
     bytes_per_peer: int = 8 << 20
+
+
+@dataclass(frozen=True)
+class NodeGroup:
+    """A process group for the messages between this process and some others, such as those of its node.
+
+    ``processes`` are the members' ranks in the transfer's group, in the order of their ranks in ``group``.
+
+    NCCL connects all pairs of a group through the same number of channels, the lowest that any pair needs. In a group
+    that spans nodes, that can leave the GPUs of one node a part of what NVLink carries, and in a group of their own
+    it does not. ``make_node_group`` builds one for each node.
+    """
+    processes: Tuple[int, ...]
+    group: object
+
+
+def make_node_group() -> Optional[NodeGroup]:
+    """The group of this host's processes, or None when it has one process or there is only one host.
+
+    Collective over the default world, whose ranks ``processes`` are: every process must call it, also one that gets
+    None. It is for transfers over the default world.
+    """
+    import deepspeed.comm as dist
+    names = [None] * dist.get_world_size()
+    dist.all_gather_object(names, socket.gethostname())
+    processes_by_host: Dict[str, List[int]] = {}
+    for process, name in enumerate(names):
+        processes_by_host.setdefault(name, []).append(process)
+    mine = None
+    if len(processes_by_host) > 1:
+        for processes in processes_by_host.values():
+            if len(processes) > 1:
+                group = dist.new_group(processes)
+                if dist.get_rank() in processes:
+                    mine = NodeGroup(tuple(processes), group)
+    return mine
 
 
 @dataclass(frozen=True)
@@ -1297,7 +1334,8 @@ def execute_transfers(requests: Sequence[TransferRequest],
                       dtype: torch.dtype,
                       budget: StagingBudget = StagingBudget(),
                       group: Optional[object] = None,
-                      window: Optional[TransferWindow] = None) -> TransferStats:
+                      window: Optional[TransferWindow] = None,
+                      node_group: Optional[NodeGroup] = None) -> TransferStats:
     """Move a frozen parameter batch with collective preflight and bounded peer messages.
 
     Each direction stages at most ``bytes_per_peer`` per active peer. All requests and staging
@@ -1308,17 +1346,24 @@ def execute_transfers(requests: Sequence[TransferRequest],
     The caller stream's final unpack and local copies complete before this function returns.
     With a ``window`` (the same one on every process), operations touching window shards are copied
     in place and the call ends with a group barrier, so no peer reads or writes them after return.
+    With a ``node_group``, messages between its processes go through it instead of ``group``. Each process passes its
+    own, and the processes of one must all pass it.
     A batch moved repeatedly can be prepared once with ``prepare_transfers`` instead.
     """
-    agreed = _agree(requests, endpoints, dtype, budget, group, keep=False, window=window)
+    agreed = _agree(requests, endpoints, dtype, budget, group, keep=False, window=window, node_group=node_group)
     lane = agreed.lane
     # The local and the mapped copy views were resolved inside the agreement, so a map that fails on one
     # process after everyone else agreed refused the batch before data moved, as it does in prepare; all
     # that is left to build is each round's views, made when the move reaches them, on top of the copy
     # views the round before may still read.
     rounds = _round_views(lane, agreed.recv_arenas, agreed.send_arenas, requests, dtype)
-    sent, received, copied = _run_rounds(rounds, _round_count(lane), agreed.local_copies, group, agreed.element_size,
-                                         agreed.stream_ordered)
+    sent, received, copied = _run_rounds(rounds,
+                                         _round_count(lane),
+                                         agreed.local_copies,
+                                         group,
+                                         agreed.element_size,
+                                         agreed.stream_ordered,
+                                         node_group=node_group)
     _run_mapped(agreed.mapped_copies, None, agreed.mapped_total, group, agreed.stream_ordered, window, agreed.puts,
                 agreed.put_counts, agreed.pack_copies, agreed.unpack_copies)
     return TransferStats(agreed.segments, agreed.chunks, _round_count(lane), copied, sent, received,
@@ -1399,7 +1444,8 @@ def _agree(requests: Sequence[TransferRequest],
            group: Optional[object],
            keep: bool,
            copier: Optional[Copier] = None,
-           window: Optional[TransferWindow] = None) -> _Agreement:
+           window: Optional[TransferWindow] = None,
+           node_group: Optional[NodeGroup] = None) -> _Agreement:
     """Validate a batch, lay out this process's share and agree on it with every process.
 
     Collective. With ``keep``, the views a prepared handle keeps are built here too, before the
@@ -1423,6 +1469,7 @@ def _agree(requests: Sequence[TransferRequest],
     indexed, rounds, local_copies, layout = [], [], (), ()
     packs, unpacks, local_copy = [], [], None
     element_size, digest, rejected = 0, 0, 0
+    members, member_digest = 0, 0
     error = None
     mapped, mapped_bytes, mapped_total, mapped_copies, mapped_copy = (), 0, 0, (), None
     puts, put_counts = (), {}
@@ -1460,6 +1507,8 @@ def _agree(requests: Sequence[TransferRequest],
         if (not isinstance(budget.bytes_per_peer, int) or isinstance(budget.bytes_per_peer, bool)
                 or budget.bytes_per_peer < element_size):
             raise AffineTransferExecutionError('the staging budget must hold at least one element')
+        if node_group is not None:
+            members, member_digest = _node_group_fingerprint(node_group, rank)
         for bindings in (endpoints.source, endpoints.target):
             for location, process in bindings.items():
                 if (not isinstance(location, int) or isinstance(location, bool) or location < 0
@@ -1584,8 +1633,8 @@ def _agree(requests: Sequence[TransferRequest],
     preparations = [preparation]
     # Invalid metadata must not be inspected again while constructing the agreement payload.
     if world_size > 1:
-        local = torch.tensor([digest, rejected, preparation], dtype=torch.int64, device=device)
-        seen = torch.empty((world_size, 3), dtype=torch.int64, device=device)
+        local = torch.tensor([digest, rejected, preparation, members, member_digest], dtype=torch.int64, device=device)
+        seen = torch.empty((world_size, 5), dtype=torch.int64, device=device)
         dist.all_gather(list(seen.unbind(0)), local, group=group)
         # Read the complete decision once instead of synchronizing each rank's scalar separately.
         decisions = seen.cpu().tolist()
@@ -1594,7 +1643,15 @@ def _agree(requests: Sequence[TransferRequest],
                 'a rank rejected the transfer batch before it began; no data moved') from error
         if len({row[0] for row in decisions}) != 1:
             raise AffineTransferExecutionError('ranks disagree about the transfer schedule (batch schedule)')
+        # Each process has its own place in the list it passed, so all of a list's processes are there when as many
+        # processes passed it as it has places.
+        passed = Counter((row[3], row[4]) for row in decisions if row[3])
+        if any(times != size for (size, _), times in passed.items()):
+            raise AffineTransferExecutionError('the processes of a node group did not all pass it; no data moved')
         preparations = [row[2] for row in decisions]
+        if members > 1:
+            # Not every member has a message in every round, but all of them must take part in a group's first call.
+            dist.all_reduce(torch.zeros(1, device=device), group=node_group.group)
     elif rejected:
         raise AffineTransferExecutionError(f'the transfer batch was rejected before data moved: {error}') from error
 
@@ -1738,7 +1795,8 @@ def prepare_transfers(requests: Sequence[TransferRequest],
                       budget: StagingBudget = StagingBudget(),
                       group: Optional[object] = None,
                       copier: Optional[Copier] = None,
-                      window: Optional[TransferWindow] = None) -> 'PreparedTransfer':
+                      window: Optional[TransferWindow] = None,
+                      node_group: Optional[NodeGroup] = None) -> 'PreparedTransfer':
     """Everything ``execute_transfers`` does before data moves, done once for repeated runs.
 
     Collective, with the same preflight and refusal contract as ``execute_transfers``. The handle keeps
@@ -1755,8 +1813,18 @@ def prepare_transfers(requests: Sequence[TransferRequest],
 
     With a ``window``, created over ``group``, every process must pass the same one; the handle also
     keeps a view of every region this process copies in place through it, peer memory included.
+
+    ``node_group`` is as in ``execute_transfers``.
     """
-    agreed = _agree(requests, endpoints, dtype, budget, group, keep=True, copier=copier, window=window)
+    agreed = _agree(requests,
+                    endpoints,
+                    dtype,
+                    budget,
+                    group,
+                    keep=True,
+                    copier=copier,
+                    window=window,
+                    node_group=node_group)
     return PreparedTransfer(_requests=tuple(requests),
                             _layout=agreed.layout,
                             _rounds=agreed.rounds,
@@ -1782,6 +1850,7 @@ def prepare_transfers(requests: Sequence[TransferRequest],
                             _element_size=agreed.element_size,
                             _identity=agreed.identity,
                             _group=group,
+                            _node_group=node_group,
                             _world_size=agreed.world_size,
                             _device=agreed.device,
                             _stream_ordered=agreed.stream_ordered)
@@ -1833,6 +1902,7 @@ class PreparedTransfer:
     # Differs between any two prepare_transfers calls, even for the same batch; see _preparations.
     _identity: int
     _group: Optional[object]
+    _node_group: Optional[NodeGroup]
     _world_size: int
     _device: torch.device
     _stream_ordered: bool
@@ -1962,7 +2032,8 @@ class PreparedTransfer:
                                              self._stream_ordered,
                                              packs=self._packs,
                                              unpacks=self._unpacks,
-                                             local_copy=self._local_copy)
+                                             local_copy=self._local_copy,
+                                             node_group=self._node_group)
         _run_mapped(self._mapped_copies, self._mapped_copy, self._mapped_total, self._group, self._stream_ordered,
                     self._window, self._puts, self._put_counts, self._pack_copy, self._unpack_copy)
         self._runs += 1
@@ -2013,6 +2084,22 @@ def _copy_all(copies) -> None:
             target.copy_(source)
 
 
+def _node_group_fingerprint(node_group: NodeGroup, rank: int) -> Tuple[int, int]:
+    """How many processes ``node_group`` has and a digest of which, once it is known to be this process's group."""
+    import deepspeed.comm as dist
+    processes, group = tuple(node_group.processes), node_group.group
+    if callable(getattr(group, 'rank', None)):
+        place, size = group.rank(), group.size()
+    else:
+        place, size = dist.get_rank(group=group), dist.get_world_size(group=group)
+    # A process outside the group has rank -1 in it, which names no place in the list.
+    if size != len(processes) or processes[place:place + 1] != (rank, ):
+        raise AffineTransferExecutionError(f'process {rank} has rank {place} of {size} in its node group, which does '
+                                           f'not fit the processes {processes}')
+    digest = hashlib.blake2b(repr(processes).encode(), digest_size=8).digest()
+    return len(processes), int.from_bytes(digest, 'big', signed=True)
+
+
 def _run_rounds(rounds,
                 round_count: int,
                 local_copies,
@@ -2021,13 +2108,25 @@ def _run_rounds(rounds,
                 stream_ordered: bool,
                 packs: Optional[Sequence[Callable[[], None]]] = None,
                 unpacks: Optional[Sequence[Callable[[], None]]] = None,
-                local_copy: Optional[Callable[[], None]] = None) -> Tuple[int, int, int]:
+                local_copy: Optional[Callable[[], None]] = None,
+                node_group: Optional[NodeGroup] = None) -> Tuple[int, int, int]:
     """Move the rounds in order, then the local copies; returns the bytes sent, received and copied.
 
     ``packs``, ``unpacks`` and ``local_copy`` are a prepared handle's copier callables; without them,
     each region is copied with ``copy_``.
     """
     import deepspeed.comm as dist
+    node_ranks = {} if node_group is None else {process: r for r, process in enumerate(node_group.processes)}
+
+    def message(direction, staged):
+        through, peer = group, staged.peer
+        if peer in node_ranks:
+            through, peer = node_group.group, node_ranks[peer]
+        return dist.P2POp(direction,
+                          staged.payload,
+                          dist.get_global_rank(through, peer) if through is not None else peer,
+                          group=through)
+
     sent = received = copied = 0
     pending = []
     for round_index, (recvs, sends) in enumerate(rounds):
@@ -2038,14 +2137,11 @@ def _run_rounds(rounds,
                 for destination, source in staged.copies:
                     destination.copy_(source)
         p2p = [(dist.irecv, staged) for staged in recvs] + [(dist.isend, staged) for staged in sends]
-        operations = [
-            dist.P2POp(direction,
-                       staged.payload,
-                       dist.get_global_rank(group, staged.peer) if group is not None else staged.peer,
-                       group=group) for direction, staged in p2p
-        ]
-        if operations:
-            for handle in dist.batch_isend_irecv(operations):
+        # A batch goes through one group. Every process posts those of its node first, so no two wait for each other.
+        inside = [message(direction, staged) for direction, staged in p2p if staged.peer in node_ranks]
+        outside = [message(direction, staged) for direction, staged in p2p if staged.peer not in node_ranks]
+        for operations in (inside, outside):
+            for handle in dist.batch_isend_irecv(operations) if operations else ():
                 block_stream = getattr(handle, 'block_current_stream', None)
                 if stream_ordered and callable(block_stream):
                     # Order arena reuse on the caller stream; transport errors surface at the bounded drain below.

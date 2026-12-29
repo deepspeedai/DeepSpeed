@@ -18,10 +18,11 @@ from deepspeed.accelerator import get_accelerator
 from deepspeed.checkpoint.affine import (ParamAffineMap, contiguous_split_map, nest_affine_maps, replicated_map,
                                          union_affine_maps)
 from deepspeed.checkpoint.affine_transfer import PlanBudget, plan_transfer
-from deepspeed.checkpoint.affine_transfer_executor import (AffineTransferExecutionError, StagingBudget,
+from deepspeed.checkpoint.affine_transfer_executor import (AffineTransferExecutionError, NodeGroup, StagingBudget,
                                                            TransferEndpoints, TransferRequest, TransferWindow,
                                                            _is_packed, _registered_locations, execute_transfer,
-                                                           execute_transfers, prepare_transfers, schedule_transfers)
+                                                           execute_transfers, make_node_group, prepare_transfers,
+                                                           schedule_transfers)
 from deepspeed.checkpoint.affine_transfer_copy import fused_copies, sequential_copies
 from deepspeed.checkpoint.zero_affine import zero_storage_affine_map
 from unit.common import DistributedTest
@@ -740,6 +741,99 @@ def _window_batch(window, placement, dtype):
     request = TransferRequest('weight', plan_transfer(target, source, PlanBudget()), sources, targets)
     windowed = (set(source.shard_shapes) if in_source else set(), set(target.shard_shapes) if in_target else set())
     return endpoints, request, source, target, windowed
+
+
+class TestNodeGroup(DistributedTest):
+    world_size = 4
+
+    def _node_group(self):
+        """This process's group, with processes 0 and 3 on one node and 1 and 2 on the other."""
+        groups = {node: dist.new_group(list(node)) for node in ((0, 3), (1, 2))}
+        node = (0, 3) if dist.get_rank() in (0, 3) else (1, 2)
+        return NodeGroup(node, groups[node])
+
+    @pytest.mark.parametrize('runs', [0, 2], ids=['one-shot', 'prepared'])
+    def test_only_messages_inside_a_node_go_through_its_group(self, runs):
+        _join_transfer_group()
+        rank = dist.get_rank()
+        endpoints, requests, checks, guards = _mixed_batch(self.world_size, rank)
+        node_group = self._node_group()
+        messages = []
+
+        def recorded(op, tensor, peer, group=None, tag=0):
+            messages.append((peer, group))
+            return dist_p2p(op, tensor, peer, group, tag)
+
+        dist_p2p = dist.P2POp
+        with mock.patch.object(dist, 'P2POp', recorded):
+            if runs:
+                prepared = prepare_transfers(requests, endpoints, torch.float32, node_group=node_group)
+                for _ in range(runs):
+                    for targets, _, _ in checks:
+                        for buffer in targets.values():
+                            buffer.fill_(UNWRITTEN)
+                    prepared.run()
+            else:
+                execute_transfers(requests, endpoints, torch.float32, node_group=node_group)
+
+        for targets, target_map, full in checks:
+            for location, buffer in targets.items():
+                assert torch.equal(buffer, target_map.extract(full, location))
+        for storage, size in guards:
+            assert (storage[:5] == -17.0).all() and (storage[5 + size:] == -17.0).all()
+        assert {peer for peer, _ in messages} == set(range(self.world_size)) - {rank}
+        for peer, group in messages:
+            assert group is (node_group.group if peer in node_group.processes else None)
+
+    @pytest.mark.parametrize('wrong', [
+        'missing on a peer', 'another set on a peer', 'wrong order on both', 'not a member', 'a larger group on both'
+    ])
+    def test_processes_that_disagree_about_the_groups_refuse_everywhere(self, wrong):
+        _join_transfer_group()
+        rank = dist.get_rank()
+        endpoints, requests, checks, _ = _mixed_batch(self.world_size, rank)
+        for targets, _, _ in checks:
+            for buffer in targets.values():
+                buffer.fill_(UNWRITTEN)
+        everyone = dist.new_group([0, 1, 2, 3])
+        node_group = self._node_group()
+        passed = {
+            'missing on a peer': {
+                3: None
+            },
+            'another set on a peer': {
+                3: NodeGroup((0, 1, 2, 3), everyone)
+            },
+            'wrong order on both': dict.fromkeys([0, 3], NodeGroup((3, 0), node_group.group)),
+            'not a member': {
+                3: NodeGroup((1, 2), node_group.group)
+            },
+            'a larger group on both': {
+                0: NodeGroup((0, 1), everyone),
+                1: NodeGroup((0, 1), everyone),
+                2: None,
+                3: None
+            },
+        }[wrong]
+        node_group = passed.get(rank, node_group)
+        with pytest.raises(AffineTransferExecutionError):
+            execute_transfers(requests, endpoints, torch.float32, node_group=node_group)
+        for targets, _, _ in checks:
+            for buffer in targets.values():
+                assert torch.isnan(buffer).all()
+
+    def test_one_group_is_made_for_each_host_of_several_processes(self):
+        _join_transfer_group()
+        rank = dist.get_rank()
+        for hosts, expected in (('abba', [(0, 3), (1, 2), (1, 2), (0, 3)]), ('abbc', [None, (1, 2), (1, 2),
+                                                                                      None]), ('aaaa', [None] * 4)):
+            with mock.patch('socket.gethostname', return_value=hosts[rank]):
+                made = make_node_group()
+            assert (None if made is None else made.processes) == expected[rank]
+            if made is not None:
+                total = torch.ones(1, device=_device())
+                dist.all_reduce(total, group=made.group)
+                assert total.item() == 2
 
 
 class TestWindowConstruction(DistributedTest):
