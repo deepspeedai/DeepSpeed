@@ -40,7 +40,7 @@ import torch.nn.functional as F
 # AutoTP layer classes whose forward performs an output all-reduce. These are
 # the canonical segment boundaries. Importing layers lazily keeps this module
 # importable in builds without AutoTP materialized.
-from deepspeed.module_inject.layers import LinearAllreduce, SubParamLinearAllreduce
+from deepspeed.module_inject.layers import ColumnParallel, LinearAllreduce, SubParamLinearAllreduce
 
 # Only list base classes here — isinstance() covers all subclasses
 # automatically (e.g., Yuan_LinearAllreduce and Conv_LinearALlreduce are
@@ -438,6 +438,11 @@ def _dual_weight_glu_forward(self, input):
     b>1 falls through to the original projections.  Gradients flow to the
     original Parameters through autograd.Function — train and generate share
     the same path with no forward switching."""
+    # Reading the weights directly skips the projections' own forwards. Under AutoTP those pass the
+    # input through ColumnParallel, whose backward sums the input gradient over the shards.
+    mp_group = getattr(self.gate_proj, "mp_group", None)
+    if torch.is_grad_enabled() and mp_group is not None:
+        input = ColumnParallel.apply(mp_group, input)
     # One hidden vector in any [*, 1, hidden] / [1, hidden] / [hidden]
     # shape — HF decode activations arrive as [1, 1, hidden], so keying on
     # dim()==2 would exclude the exact greedy-decode case this fusion
