@@ -356,8 +356,11 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
         self.low_precision_master_weights_and_grads = self.master_weights_and_grads_dtype != torch.float32
 
         self.store_param_remainders = store_param_remainders
+        # Chosen here, so the optimizer step has no per-step branch for this opt-in feature.
+        self._step_master_partition = self._step_fp32_master_partition
         if self.store_param_remainders:
             self._check_param_remainders_supported()
+            self._step_master_partition = self._step_with_param_remainders
 
         if self.reduce_scatter and self.partition_gradients:
             valid_reduce_scatter_dtypes = (torch.float16, torch.bfloat16, torch.float32)
@@ -3136,7 +3139,17 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
         # We need to link optimizer state after the first step() call
         self._lazy_init_hp_params_optimizer_state()
 
-    def _step_with_param_remainders(self, group_no, grad):
+    def _step_fp32_master_partition(self, group_no, partition_id, grad):
+        fp32_partition = self.single_partition_of_fp32_groups[group_no]
+        fp32_partition.grad = grad
+        self._optimizer_step(group_no)
+        # Step 4:- get rid of the fp32 gradients. Not needed anymore
+        fp32_partition.grad = None
+        bit16_partitions = self.parallel_partitioned_bit16_groups[group_no]
+        bit16_partitions[partition_id].data.copy_(fp32_partition.data)
+
+    def _step_with_param_remainders(self, group_no, partition_id, grad):
+        # Updates the bf16 partition in place; there is no fp32 copy to write back.
         self.optimizer.step_param_remainders(self.optimizer.param_groups[group_no],
                                              self.single_partition_of_fp32_groups[group_no], grad,
                                              self.param_remainder_groups[group_no])
@@ -3301,8 +3314,6 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
                     "averaged gradients have different number of elements that partition size {} {} {} {}".format(
                         single_grad_partition.numel(), self.partition_size[i], i, partition_id)
 
-                if not self.store_param_remainders:
-                    self.single_partition_of_fp32_groups[i].grad = single_grad_partition
                 # release all the gradient since we have already created a necessary copy in dp_grad_partition(ZeRO stage2)
                 self.free_grad_in_param_list(self.params_in_partition[i])
 
@@ -3315,18 +3326,8 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
 
                 # Step 3:- run the optimizer if no offloading
                 self.timers(OPTIMIZER_STEP_TIMER).start()
-                if self.store_param_remainders:
-                    # Updates the bf16 partition in place; there is no fp32 copy to write back.
-                    self._step_with_param_remainders(i, single_grad_partition)
-                    del single_grad_partition
-                else:
-                    self._optimizer_step(i)
-                    # Step 4:- get rid of the fp32 gradients. Not needed anymore
-                    self.single_partition_of_fp32_groups[i].grad = None
-                    del single_grad_partition
-                    bit16_partitions = self.parallel_partitioned_bit16_groups[i]
-                    fp32_partition = self.single_partition_of_fp32_groups[i]
-                    bit16_partitions[partition_id].data.copy_(fp32_partition.data)
+                self._step_master_partition(i, partition_id, single_grad_partition)
+                del single_grad_partition
                 self.timers(OPTIMIZER_STEP_TIMER).stop()
 
         see_memory_usage('After optimizer before all-gather')
