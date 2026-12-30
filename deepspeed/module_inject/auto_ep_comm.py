@@ -24,6 +24,7 @@ from __future__ import annotations
 import contextlib
 import itertools
 import os
+import threading
 import weakref
 
 import torch
@@ -397,8 +398,12 @@ class DeepEPExchange:
         self.buffer.destroy()
 
 
-# DeepEP's V2 buffers read this on every asynchronous call (DeepEP csrc/elastic/buffer.hpp).
+# DeepEP's V2 buffers read this on every asynchronous call (DeepEP csrc/elastic/buffer.hpp). DeepEP has no per-call
+# argument for it, so the setting is process-wide.
 _DEEPEP_AVOID_RECORD_STREAM = "EP_AVOID_RECORD_STREAM"
+# Serializes setting, calling and restoring: without it, a call in one thread could restore the user's value while
+# another thread's call is still inside DeepEP, and that call would run with the default.
+_DEEPEP_AVOID_RECORD_STREAM_LOCK = threading.RLock()
 
 
 @contextlib.contextmanager
@@ -410,16 +415,22 @@ def _event_holds_async_tensors():
     which the host, queueing the backward ahead of the GPU, does not wait for. The unusable blocks accumulate until an
     allocation fails and the allocator synchronizes and empties its cache, once per combine. Kept in the event, the
     tensors are released when the caller drops the event after waiting on it, and their blocks are reusable at once.
+
+    The environment is left untouched when the variable is already ``"1"``, for example set by the launcher.
     """
-    previous = os.environ.get(_DEEPEP_AVOID_RECORD_STREAM)
-    os.environ[_DEEPEP_AVOID_RECORD_STREAM] = "1"
-    try:
-        yield
-    finally:
-        if previous is None:
-            del os.environ[_DEEPEP_AVOID_RECORD_STREAM]
-        else:
-            os.environ[_DEEPEP_AVOID_RECORD_STREAM] = previous
+    with _DEEPEP_AVOID_RECORD_STREAM_LOCK:
+        previous = os.environ.get(_DEEPEP_AVOID_RECORD_STREAM)
+        if previous == "1":
+            yield
+            return
+        os.environ[_DEEPEP_AVOID_RECORD_STREAM] = "1"
+        try:
+            yield
+        finally:
+            if previous is None:
+                del os.environ[_DEEPEP_AVOID_RECORD_STREAM]
+            else:
+                os.environ[_DEEPEP_AVOID_RECORD_STREAM] = previous
 
 
 def run_with_sm_carveout(num_sms: int, compute):
