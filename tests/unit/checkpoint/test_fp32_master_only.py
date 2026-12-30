@@ -281,6 +281,7 @@ def test_nvme_master_only_load_copies_only_fp32_swap_files(tmpdir):
                              _load_checkpoint=lambda *args, **kwargs: ("model.pt", {}),
                              zero_optimization_partition_weights=lambda: True,
                              zero_optimization=lambda: True,
+                             _has_partitioned_optimizer_state=lambda: True,
                              zero_nvme_offload_optimizer=lambda: True,
                              use_node_local_storage=lambda: False,
                              global_rank=0,
