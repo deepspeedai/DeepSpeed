@@ -379,17 +379,13 @@ class _ZeroEmptyExpertGrad(torch.autograd.Function):
     def backward(ctx, grad):
         if grad is None:
             return None, None
+        from deepspeed.ops.triton_ops.autoep_fused_token_ops import zero_empty_expert_grad_
+
         (num_tokens_per_expert, ) = ctx.saved_tensors
-        inactive = num_tokens_per_expert == 0
-        # Every expert is live on the common path. masked_fill would still copy each
-        # weight gradient; return the buffer the grouped GEMM already produced.
-        if not bool(inactive.any()):
-            return grad, None
         # Zero only the empty-expert rows. A non-contiguous grad cannot be written in place.
         if not grad.is_contiguous():
             grad = grad.contiguous()
-        grad[inactive] = 0
-        return grad, None
+        return zero_empty_expert_grad_(grad, num_tokens_per_expert), None
 
 
 def _zero_empty_expert_grad(weight: torch.Tensor, num_tokens_per_expert: torch.Tensor) -> torch.Tensor:

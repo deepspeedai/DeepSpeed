@@ -26,6 +26,13 @@ _MAX_BLOCK_ELEMENTS = 2048
 if _TRITON_AVAILABLE:
 
     @triton.jit
+    def _zero_empty_expert_grad_kernel(grad, counts, count_stride, WIDTH: tl.constexpr, BLOCK: tl.constexpr):
+        expert = tl.program_id(1).to(tl.int64)
+        if tl.load(counts + expert * count_stride) == 0:
+            cols = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+            tl.store(grad + expert * WIDTH + cols, 0, mask=cols < WIDTH)
+
+    @triton.jit
     def _invert_index_kernel(
         index_ptr,
         inverse_ptr,
@@ -223,6 +230,30 @@ if _TRITON_AVAILABLE:
 def is_available() -> bool:
     """Whether this build can run the fused weighted restore at all."""
     return _TRITON_AVAILABLE
+
+
+def zero_empty_expert_grad_(grad: torch.Tensor, counts: torch.Tensor) -> torch.Tensor:
+    """Clear empty experts in a contiguous weight gradient without waiting for counts on the host."""
+    experts = grad.shape[0]
+    supported_device = (_TRITON_AVAILABLE and not torch.compiler.is_compiling() and grad.device.type == "cuda"
+                        and torch.version.cuda is not None
+                        and torch.cuda.get_device_capability(grad.device)[0] >= 8)  #ignore-cuda
+    supported_counts = (counts.device == grad.device and counts.dtype in (torch.int32, torch.int64)
+                        and counts.shape == (experts, ))
+    # CUDA grid.y indexes experts. Use PyTorch when autograd or the compiler needs to trace the mutation.
+    if (supported_device and supported_counts and grad.dtype in SUPPORTED_ROW_DTYPES and grad.numel()
+            and experts <= 65535 and not torch.is_grad_enabled() and not grad.is_inference()):
+        width = grad.numel() // experts
+        block = 4096
+        grid = (triton.cdiv(width, block), experts)
+        with torch.cuda.device(grad.device):  #ignore-cuda
+            _zero_empty_expert_grad_kernel[grid](grad, counts, counts.stride(0), width, block, num_warps=4)
+        # Raw Triton stores bypass PyTorch's in-place version bump, even when grad aliases another tensor.
+        torch.autograd.graph.increment_version(grad)
+        return grad
+
+    inactive = (counts == 0).view(-1, *([1] * (grad.dim() - 1)))
+    return grad.masked_fill_(inactive, 0)
 
 
 def assert_supported(rows: torch.Tensor, *, score_apply: str) -> None:
