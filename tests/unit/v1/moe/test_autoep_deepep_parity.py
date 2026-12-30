@@ -986,7 +986,7 @@ class TestDeepEPColdStart(DistributedTest):
                                        msg=f"cold-start gradient for {name}")
 
 
-def _assert_folded_results_close(actual, expected, *, rtol, atol):
+def _assert_folded_results_close(actual, expected, *, rtol, atol, relative_l2):
     """The folded DeepEP route against the folded collective route: same tokens, same split, same sums."""
     torch.testing.assert_close(actual["output"], expected["output"], rtol=rtol, atol=atol)
     torch.testing.assert_close(actual["input_gradient"], expected["input_gradient"], rtol=rtol, atol=atol)
@@ -1000,6 +1000,11 @@ def _assert_folded_results_close(actual, expected, *, rtol, atol):
                                    rtol=rtol,
                                    atol=atol,
                                    msg=f"gradient for {name}")
+        if ".router." in name or ".experts." in name:
+            assert reference.norm() > 0, f"the reference gradient for {name} is zero"
+    # In bfloat16 the router and expert gradients are smaller than atol, so the check above alone would also pass
+    # all-zero gradients.
+    _assert_gradients_match_relatively(actual, expected, tolerance=relative_l2)
 
 
 @pytest.mark.skipif(not _deepep_available(), reason="deep_ep is not installed")
@@ -1021,7 +1026,7 @@ class TestDeepEPFoldedMatchesCollective(DistributedTest):
         deepep = _run_one_step("deepep", 2, seed=1234, tp_size=2, zero_stage=zero_stage, validate_folding_routing=True)
 
         # bfloat16 with a different reduction order, as in TestDeepEPMatchesCollective.
-        _assert_folded_results_close(deepep, collective, rtol=5e-2, atol=5e-2)
+        _assert_folded_results_close(deepep, collective, rtol=5e-2, atol=5e-2, relative_l2=2e-2)
 
     def test_skip_recompute_combine_matches_the_folded_collective_path(self):
         skip_unless_h100_tests_enabled("DeepEP parity needs H100s and a DeepEP build")
@@ -1034,7 +1039,7 @@ class TestDeepEPFoldedMatchesCollective(DistributedTest):
                                decoder_layer_checkpointing=True,
                                skip_recompute_combine=True)
 
-        _assert_folded_results_close(deepep, collective, rtol=5e-2, atol=5e-2)
+        _assert_folded_results_close(deepep, collective, rtol=5e-2, atol=5e-2, relative_l2=2e-2)
 
     def test_fused_row_weighting_matches_the_folded_collective_path(self):
         _skip_unless_fused_row_weighting_enabled("DeepEP parity needs H100s and a DeepEP build")
@@ -1042,7 +1047,7 @@ class TestDeepEPFoldedMatchesCollective(DistributedTest):
         collective = _run_one_step("comm", 2, seed=2468, tp_size=2)
         deepep = _run_one_step("deepep", 2, seed=2468, tp_size=2, row_weighting_impl="fused")
 
-        _assert_folded_results_close(deepep, collective, rtol=5e-2, atol=5e-2)
+        _assert_folded_results_close(deepep, collective, rtol=5e-2, atol=5e-2, relative_l2=2e-2)
 
     def test_row_weighting_in_activation_matches_the_folded_collective_path(self):
         # Catches a folded DeepEP route whose experts weight rows inside the activation with another peer's share of
@@ -1052,7 +1057,7 @@ class TestDeepEPFoldedMatchesCollective(DistributedTest):
         collective = _run_one_step("comm", 2, seed=2468, tp_size=2)
         deepep = _run_one_step("deepep", 2, seed=2468, tp_size=2, row_weighting_impl="activation")
 
-        _assert_folded_results_close(deepep, collective, rtol=5e-2, atol=5e-2)
+        _assert_folded_results_close(deepep, collective, rtol=5e-2, atol=5e-2, relative_l2=2e-2)
 
 
 class _FakeDeepEPExchange:
@@ -1172,7 +1177,7 @@ def _cpu_folded_fake_deepep_worker(rank, world_size, _shared_tmpdir):
                                zero_stage=0,
                                validate_folding_routing=True)
 
-    _assert_folded_results_close(deepep, collective, rtol=1e-4, atol=1e-5)
+    _assert_folded_results_close(deepep, collective, rtol=1e-4, atol=1e-5, relative_l2=1e-4)
 
 
 def test_cpu_gloo_folded_deepep_route_matches_the_folded_collective_path(tmpdir):
