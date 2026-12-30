@@ -51,6 +51,21 @@ class TestDecoupledCheckpointDestroy(DistributedTest):
         assert (tmp_path / "final" / "mp_rank_00_model_states.pt").is_file()
         assert (tmp_path / "latest").read_text() == ("final" if save_latest else "previous")
 
+    def test_latest_publication_failure(self, tmp_path):
+        engine = self._create_engine()
+        engine.save_checkpoint(str(tmp_path), tag="final")
+        latest = tmp_path / "latest"
+        if dist.get_rank() == 0:
+            latest.mkdir()
+
+        with pytest.raises(RuntimeError, match="(?i)checkpoint") as exc_info:
+            engine.destroy()
+
+        dist.barrier()
+        assert latest.is_dir()
+        if dist.get_rank() == 0:
+            assert isinstance(exc_info.value.__cause__, OSError)
+
     @pytest.mark.parametrize("previous_checkpoint", [True, False])
     def test_dead_writer(self, tmp_path, previous_checkpoint):
         engine = self._engine_with_previous_checkpoint(tmp_path) if previous_checkpoint else self._create_engine()
