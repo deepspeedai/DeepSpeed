@@ -571,6 +571,9 @@ to every node that needs it once, and the second spreads it inside the nodes::
 each block in its final place in every target that needs it, and the second one
 copies the parts between them, so a relay needs no buffers of its own beside the
 staging. A parameter that no node needs twice goes directly, in the first call.
+Prepare both calls before running the first, as above: if the second were refused
+after the first has run, the targets would hold the new values only in part. The
+targets must not share memory with each other or with a source.
 
 ``node_processes`` lists the processes of this process's node, and ``node_group``
 is a group of just those (``dist.new_group``). A node without targets has no

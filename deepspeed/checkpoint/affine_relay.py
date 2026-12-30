@@ -27,7 +27,7 @@ from .affine_geometry import row_major_strides
 from .affine_transfer import (AffineTransferError, PlanBudget, ReplicaAnswer, ReplicaPolicy, ReplicaRequest,
                               TransferPlan, UnsupportedLayoutError, plan_transfers)
 from .affine_transfer_cost import TransferStage
-from .affine_transfer_executor import StagingBudget, TransferEndpoints, TransferRequest
+from .affine_transfer_executor import StagingBudget, TransferEndpoints, TransferRequest, _buffers_alias
 
 __all__ = ['RelayMap', 'RelayPlans', 'RelayShard', 'plan_relay_transfers', 'relay_map']
 
@@ -155,9 +155,21 @@ class RelayPlans:
         ``node_processes`` are the processes of this process's node, in the order of their ranks in a group of their
         own. The second call is then this node's part of it, to run over that group, and is left out on a node that
         has none. That is faster where NCCL connects the GPUs of a group through as many channels as its slowest pair
-        needs, so that a group with a peer behind the network uses only a part of NVLink.
+        needs, so that a group with a peer behind the network uses only a part of NVLink. Pass it on every process or
+        on none.
+
+        Prepare both calls before running the first one: if the second is refused after the first has run, the targets
+        hold the new values in part. A process whose targets share memory with its sources, or with each other, has the
+        first call refused on every process.
         """
         names = sorted(self.first) if order is None else order
+        # The second call does not read the sources, so it could write over one without noticing.
+        held = [
+            TransferRequest(name, None, source_buffers.get(name, {}), target_buffers.get(name, {})) for name in names
+        ]
+        error = None
+        if _buffers_alias(held):
+            error = 'a relay cannot take targets that share memory with a source or a target'
         second, second_endpoints = self.second, self.second_endpoints
         if node_processes is not None:
             second, second_endpoints = self._second_call_of(node_processes)
@@ -169,7 +181,7 @@ class RelayPlans:
                 firsts.append(TransferRequest(name, self.first[name], sources, targets))
                 continue
             relay = self.relays[name].buffers(targets)
-            firsts.append(TransferRequest(name, self.first[name], sources, relay))
+            firsts.append(TransferRequest(name, self.first[name], sources, relay, preflight_error=error))
             if name in second:
                 seconds.append(TransferRequest(name, second[name], relay, targets))
         calls.append((firsts, self.first_endpoints))

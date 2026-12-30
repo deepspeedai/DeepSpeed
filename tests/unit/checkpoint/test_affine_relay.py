@@ -17,7 +17,8 @@ from deepspeed.checkpoint.affine import (AffinePiece, ParamAffineMap, contiguous
 from deepspeed.checkpoint.affine_relay import plan_relay_transfers, relay_map
 from deepspeed.checkpoint.affine_transfer import AffineTransferError, UnsupportedLayoutError, plan_transfers
 from deepspeed.checkpoint.affine_transfer_cost import TransferCostModel, TransferStage, cheapest, node_route
-from deepspeed.checkpoint.affine_transfer_executor import StagingBudget, TransferEndpoints, execute_transfers
+from deepspeed.checkpoint.affine_transfer_executor import (AffineTransferExecutionError, StagingBudget,
+                                                           TransferEndpoints, execute_transfers)
 from deepspeed.checkpoint.zero_affine import zero_storage_affine_map
 from unit.common import DistributedTest
 
@@ -348,3 +349,35 @@ class TestRelayTransfers(DistributedTest):
         everyone = [None] * 4
         dist.all_gather_object(everyone, wrong)
         assert not any(everyone), everyone
+
+    @pytest.mark.parametrize('node_groups', [False, True])
+    def test_a_target_over_a_trainers_shard_is_refused_before_anything_moves(self, node_groups):
+        # Every rank trains and holds a whole copy. The shard lies in the part of the target that only the second call
+        # writes, and that call does not read any trainer's shard, so it cannot see the overlap.
+        rank = dist.get_rank()
+        shapes = {'a': (16, 4), 'b': (16, 4)}
+        processes = {process: process for process in range(4)}
+        pairs = {name: (replicas(replicated_map(shape, 1), 1, 4), zero3(shape, 4)) for name, shape in shapes.items()}
+        plans = plan_relay_transfers(pairs,
+                                     dict(enumerate([0, 0, 1, 1])),
+                                     source_processes=processes,
+                                     target_processes=processes,
+                                     min_split_elements=8)
+        device = get_accelerator().current_device_name()
+        sources = {name: {rank: torch.full((16, ), float(rank), device=device)} for name in shapes}
+        targets = {name: {rank: torch.full(shape, -1.0, device=device)} for name, shape in shapes.items()}
+        ((_, relayed), ) = [(location, shard) for location, shard in plans.relays['a'].shards.items()
+                            if shard.rank == rank]
+        shard = targets['a'][rank].view(-1).narrow(0, 32 - relayed.offset, 16)
+        sources['b'][rank] = shard.fill_(float(rank))
+        before = {name: held[rank].clone() for name, held in targets.items()}
+
+        node = [0, 1] if rank < 2 else [2, 3]
+        first = plans.requests(sources, targets, node_processes=node if node_groups else None)[0]
+        with pytest.raises(AffineTransferExecutionError):
+            execute_transfers(*first, torch.float32)
+
+        kept = [torch.equal(targets[name][rank], before[name]) for name in shapes]
+        everyone = [None] * 4
+        dist.all_gather_object(everyone, kept)
+        assert all(kept == [True, True] for kept in everyone), everyone
