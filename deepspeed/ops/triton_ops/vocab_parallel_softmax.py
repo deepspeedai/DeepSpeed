@@ -36,6 +36,8 @@ _SM_COUNT_CACHE = {}
 
 
 def _get_sm_count(device):
+    if device.type != "cuda":
+        return 0
     idx = device.index
     if idx not in _SM_COUNT_CACHE:
         _SM_COUNT_CACHE[idx] = torch.cuda.get_device_properties(device).multi_processor_count
