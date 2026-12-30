@@ -585,7 +585,8 @@ sync, the inference shards::
     from deepspeed.runtime.rollout.affine_weight_sync import WeightArena
     from deepspeed.runtime.rollout.weight_sync import weight_sync
 
-    sync = weight_sync(engine, layouts, replicas)  # engine is None off the trainer
+    # engine is None off the trainer
+    sync = weight_sync(engine=engine, target_layouts=layouts, replicas=replicas)
     arena = WeightArena({name: layouts[name].shard_shapes[tp_rank] for name in layouts},
                         torch.bfloat16, device)
     sync(dict(arena.items()))  # after each optimizer step; {} off the replicas
@@ -609,7 +610,7 @@ Make one sync for each set: while the engine is on other ranks than a sync was
 made for, every rank refuses that sync. Call its ``release()`` before the move
 too, so that the old partitions are freed.
 
-The engine's ``affine_transfer`` config, when enabled, sets how much each rank
+The engine's ``affine_transfer`` config sets how much each rank
 may stage per peer (``staging_bytes_per_peer``) and whether each sync is checked
 (``verify``). The ranks without an engine receive these settings with the storage
 maps. With ``verify``, every call ends by digesting each copied region where it was
@@ -641,8 +642,8 @@ engine's storage maps are keyed by each trainer rank's rank in it. There the
 trainer's world holds only the trainer, so its engine needs no ``mpu``.
 
 Between two small optimizer steps, most bf16 weights round back to the same bits.
-With ``weight_sync(..., delta=True)`` the first call is a full sync, and each
-later one sends only the elements that changed since the last, as positions and
+With ``delta`` in the ``affine_transfer`` config the first call is a full sync, and
+each later one sends only the elements that changed since the last, as positions and
 values. The targets are then exact if and only if every element that was not sent
 already matched. To check that, every rank digests everything it holds from other
 ranks and compares it with the sender's digest. One wrong fp16, bf16 or fp32
@@ -652,7 +653,7 @@ show at the next one. All ranks run a full sync instead if a digest differs, if
 the changes would take more than half the bytes, as after a large step or in
 fp32, or if a rank cannot use a shard it was given, or was given new ones that
 share memory. The call returns ``DeltaStats``, whose ``full`` and ``reason`` say
-whether and why that happened. Every rank must pass the same ``delta``.
+whether and why that happened.
 
 A delta still reads all the weights, to compare and to digest them, so it pays
 where the link is slower than that. On A100s, with 1.0 to 1.5% of the elements

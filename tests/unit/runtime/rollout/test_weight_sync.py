@@ -167,7 +167,7 @@ class TestWeightSync(DistributedTest):
         dtype = _dtype()
         engine = _engine(zero_stage, trainer_ranks, dtype)
         layouts = _layouts(len(replicas[0]))
-        sync = weight_sync(engine, layouts, replicas)
+        sync = weight_sync(engine=engine, target_layouts=layouts, replicas=replicas)
         tp_rank = _tp_rank(replicas, dist.get_rank())
         arena = _arena(layouts, tp_rank, dtype)
 
@@ -198,7 +198,7 @@ class TestWeightSync(DistributedTest):
         layouts = _layouts(1)
         arena = _arena(layouts, _tp_rank([[1]], dist.get_rank()), dtype)
         if dist.get_rank() != 0:
-            sync = weight_sync(engine, layouts, [[1]], group=group)
+            sync = weight_sync(engine=engine, target_layouts=layouts, replicas=[[1]], group=group)
             sync(dict(arena.items()) if arena is not None else {})
         full = _full_params(engine)
         if arena is not None:
@@ -225,7 +225,7 @@ class TestWeightSync(DistributedTest):
 
         dist.all_gather_object, dist.broadcast = counted_gather, counted_broadcast
         try:
-            weight_sync(engine, _layouts(2), [[0, 1], [2, 3]])
+            weight_sync(engine=engine, target_layouts=_layouts(2), replicas=[[0, 1], [2, 3]])
         finally:
             dist.all_gather_object, dist.broadcast = all_gather_object, broadcast
 
@@ -240,7 +240,7 @@ class TestWeightSync(DistributedTest):
         replicas = [[0, 1], [2, 3]]
         engine = _engine(3, [0, 1, 2, 3], dtype)
         layouts = _layouts(2)
-        sync = weight_sync(engine, layouts, replicas)
+        sync = weight_sync(engine=engine, target_layouts=layouts, replicas=replicas)
         tp_rank = _tp_rank(replicas, dist.get_rank())
         arena = _arena(layouts, tp_rank, dtype)
         sync(dict(arena.items()))
@@ -261,7 +261,7 @@ class TestWeightSync(DistributedTest):
         replicas = [[0, 1], [2, 3]]
         engine = _engine(3, [0, 1, 2, 3], dtype)
         layouts = _layouts(2)
-        sync = weight_sync(engine, layouts, replicas)
+        sync = weight_sync(engine=engine, target_layouts=layouts, replicas=replicas)
         tp_rank = _tp_rank(replicas, dist.get_rank())
         arena = _arena(layouts, tp_rank, dtype)
         sync(dict(arena.items()))
@@ -302,7 +302,7 @@ class TestWeightSync(DistributedTest):
         tp_rank = _tp_rank(replicas, dist.get_rank())
         arena = _arena(layouts, tp_rank, dtype)
         targets = dict(arena.items())
-        sync = weight_sync(engine, layouts, replicas)
+        sync = weight_sync(engine=engine, target_layouts=layouts, replicas=replicas)
         sync(targets)
         synced = arena.buffer.clone()
 
@@ -317,7 +317,7 @@ class TestWeightSync(DistributedTest):
             # The global batch is kept, so half the ranks take twice the micro-batches per step.
             for _ in range(2):
                 _train_step(engine, dtype)
-        half_sync = weight_sync(engine, layouts, replicas)
+        half_sync = weight_sync(engine=engine, target_layouts=layouts, replicas=replicas)
         half_sync(targets)
         _check(arena, layouts, tp_rank, _full_params(engine if holds_state else None))
         assert not torch.equal(arena.buffer, synced)
@@ -336,9 +336,9 @@ class TestWeightSync(DistributedTest):
         # release() the memory that offload_states() moves off the device would stay allocated.
         dtype = _dtype()
         replicas = [[0, 1], [2, 3]]
-        engine = _engine(2, [0, 1, 2, 3], dtype, affine_transfer={'enabled': True, 'verify': verify})
+        engine = _engine(2, [0, 1, 2, 3], dtype, affine_transfer={'verify': verify})
         layouts = _layouts(2)
-        sync = weight_sync(engine, layouts, replicas)
+        sync = weight_sync(engine=engine, target_layouts=layouts, replicas=replicas)
         tp_rank = _tp_rank(replicas, dist.get_rank())
         device = get_accelerator().current_device_name()
         targets = {
@@ -361,7 +361,7 @@ class TestWeightSync(DistributedTest):
 
 def test_the_default_config_changes_nothing():
     config = AffineTransferConfig()
-    assert not config.enabled and not config.verify and config.calibration_file is None
+    assert not config.verify and not config.delta and config.calibration_file is None
     assert config.staging_bytes_per_peer == StagingBudget().bytes_per_peer
 
 
@@ -373,7 +373,7 @@ def test_the_default_config_changes_nothing():
                          ids=['no staging', 'unknown key'])
 def test_a_config_that_cannot_work_is_refused(setting):
     with pytest.raises(ValueError):
-        AffineTransferConfig(enabled=True, **setting)
+        AffineTransferConfig(**setting)
 
 
 class TestWeightSyncConfig(DistributedTest):
@@ -385,7 +385,7 @@ class TestWeightSyncConfig(DistributedTest):
         replicas = [[2, 3]]
         engine = _engine(2, [0, 1], dtype, affine_transfer=affine_transfer)
         layouts = _layouts(2)
-        sync = weight_sync(engine, layouts, replicas)
+        sync = weight_sync(engine=engine, target_layouts=layouts, replicas=replicas)
         tp_rank = _tp_rank(replicas, dist.get_rank())
         arena = _arena(layouts, tp_rank, dtype)
         try:
@@ -398,12 +398,11 @@ class TestWeightSyncConfig(DistributedTest):
             if engine is not None:
                 engine.destroy()
 
-    @pytest.mark.parametrize('enabled', [True, False])
-    def test_the_staging_cap_reaches_every_rank_when_enabled(self, enabled):
+    def test_the_staging_cap_reaches_every_rank(self):
         # The executor refuses ranks that disagree on the cap, and a smaller cap takes more rounds.
         default = self._sync(None)
-        capped = self._sync({'enabled': enabled, 'staging_bytes_per_peer': 64})
-        assert (capped.rounds > default.rounds) == enabled
+        capped = self._sync({'staging_bytes_per_peer': 64})
+        assert capped.rounds > default.rounds
 
     # Colocated with a ZeRO-2 trainer, every rank copies from its own shards, so nothing crosses between ranks.
     @pytest.mark.parametrize('trainer_ranks, verify', [([0, 1], True), ([0, 1], False), ([0, 1, 2, 3], True)],
@@ -421,9 +420,9 @@ class TestWeightSyncConfig(DistributedTest):
 
         dtype = _dtype()
         replicas = [[2, 3]]
-        engine = _engine(2, trainer_ranks, dtype, affine_transfer={'enabled': True, 'verify': verify})
+        engine = _engine(2, trainer_ranks, dtype, affine_transfer={'verify': verify})
         layouts = _layouts(2)
-        sync = weight_sync(engine, layouts, replicas)
+        sync = weight_sync(engine=engine, target_layouts=layouts, replicas=replicas)
         arena = _arena(layouts, _tp_rank(replicas, dist.get_rank()), dtype)
         self.targets = dict(arena.items()) if arena is not None else {}
         sync(self.targets)  # intact, so it passes the check
@@ -451,11 +450,11 @@ class TestWeightSyncConfig(DistributedTest):
         dtype = _dtype()
         # Under ZeRO-2, ranks 0 and 1 each hold every parameter, and each shares a host with one rollout rank.
         replicas = [[2, 3]]
-        engine = _engine(2, [0, 1], dtype, affine_transfer={'enabled': True, 'calibration_file': str(path)})
+        engine = _engine(2, [0, 1], dtype, affine_transfer={'calibration_file': str(path)})
         layouts = _layouts(2)
         with monkeypatch.context() as patch:
             patch.setattr('socket.gethostname', lambda: hosts[dist.get_rank()])
-            sync = weight_sync(engine, layouts, replicas)
+            sync = weight_sync(engine=engine, target_layouts=layouts, replicas=replicas)
         tp_rank = _tp_rank(replicas, dist.get_rank())
         arena = _arena(layouts, tp_rank, dtype)
         stats = sync(dict(arena.items()) if arena is not None else {})
@@ -480,9 +479,9 @@ class TestWeightSyncConfig(DistributedTest):
         path = tmpdir.join(f'links_{dist.get_rank()}.json')
         if calibration is not None:
             path.write(json.dumps(calibration))
-        engine = _engine(2, [0, 1], _dtype(), affine_transfer={'enabled': True, 'calibration_file': str(path)})
+        engine = _engine(2, [0, 1], _dtype(), affine_transfer={'calibration_file': str(path)})
         with pytest.raises(ValueError, match='calibration_file'):
-            weight_sync(engine, _layouts(2), [[2, 3]])
+            weight_sync(engine=engine, target_layouts=_layouts(2), replicas=[[2, 3]])
         if engine is not None:
             engine.destroy()
 
@@ -502,15 +501,25 @@ def _change_one_element_each(engine):
 
 
 class TestWeightSyncDelta(DistributedTest):
-    """``delta=True``: after a full first sync, each sync sends only the elements that changed since the last one."""
+    """``delta``: after a full first sync, each sync sends only the elements that changed since the last one."""
     world_size = 4
 
-    def _start(self, zero_stage=3, trainer_ranks=(0, 1, 2, 3), replicas=((0, 1), (2, 3)), **engine_options):
+    def _start(self,
+               zero_stage=3,
+               trainer_ranks=(0, 1, 2, 3),
+               replicas=((0, 1), (2, 3)),
+               verify=False,
+               **engine_options):
         """A trainer and replicas that hold its weights after a first sync."""
         self.dtype = _dtype()
-        self.engine = _engine(zero_stage, list(trainer_ranks), self.dtype, **engine_options)
+        affine_transfer = {'delta': True, 'verify': verify}
+        self.engine = _engine(zero_stage,
+                              list(trainer_ranks),
+                              self.dtype,
+                              affine_transfer=affine_transfer,
+                              **engine_options)
         self.layouts = _layouts(len(replicas[0]))
-        self.sync = weight_sync(self.engine, self.layouts, replicas, delta=True)
+        self.sync = weight_sync(engine=self.engine, target_layouts=self.layouts, replicas=replicas)
         self.tp_rank = _tp_rank(replicas, dist.get_rank())
         self.arena = _arena(self.layouts, self.tp_rank, self.dtype)
         self.targets = dict(self.arena.items()) if self.arena is not None else {}
@@ -667,13 +676,8 @@ class TestWeightSyncDelta(DistributedTest):
         for name, value in _full_params(self.engine).items():
             assert torch.equal(value, weights[name]), name
 
-    def test_ranks_that_disagree_about_delta_are_refused_when_planning(self):
-        trainer = _engine(2, [0, 1], _dtype())
-        with pytest.raises(ValueError, match='delta'):
-            weight_sync(trainer, _layouts(2), [[2, 3]], delta=trainer is not None)
-
     def test_a_sync_that_fails_its_check_is_nothing_to_compare_with(self, monkeypatch):
-        self._start(affine_transfer={'enabled': True, 'verify': True})
+        self._start(verify=True)
         run = affine_delta.DeltaTransfer.run
 
         def run_and_corrupt(transfer, bind):

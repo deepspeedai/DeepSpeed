@@ -31,7 +31,6 @@ from deepspeed.checkpoint.affine_transfer_executor import (AffineTransferExecuti
                                                            StagingBudget, TransferRequest, TransferStats,
                                                            _buffers_alias)
 from deepspeed.checkpoint.zero_affine import zero_param_storage_shard
-from deepspeed.runtime.config import AffineTransferConfig
 from deepspeed.runtime.rollout.affine_weight_sync import (AffineWeightSync, replicated_layout_map,
                                                           zero_param_shaped_storage_map)
 from deepspeed.runtime.rollout.zero3_repartition import Zero3Repartition
@@ -39,18 +38,19 @@ from deepspeed.runtime.rollout.zero3_repartition import Zero3Repartition
 __all__ = ['weight_sync', 'WeightSync', 'DeltaStats']
 
 
-def weight_sync(engine,
+def weight_sync(*,
+                engine,
                 target_layouts: Mapping[str, ParamAffineMap],
                 replicas: Sequence[Sequence[int]],
                 group=None,
-                ranks: str = 'global',
-                delta: bool = False) -> 'WeightSync':
+                ranks: str = 'global') -> 'WeightSync':
     """Plan the copies of a ZeRO engine's parameters into every replica of an inference copy; move nothing yet.
 
     Collective over ``group``: every rank of it calls this with the same ``target_layouts`` and ``replicas``.
 
-    The engine's ``affine_transfer`` config, when enabled, sets the staging budget, whether each sync is verified and
-    the link calibration that decides which holder a replicated block is read from, on the ranks without an engine too.
+    The engine's ``affine_transfer`` config sets the staging budget, whether each sync is verified, whether it sends
+    only the elements that changed, and the link calibration that decides which holder a replicated block is read from,
+    on the ranks without an engine too.
 
     Args:
         engine: the DeepSpeed engine on the ranks that hold it, ``None`` on the other ranks of ``group``. ZeRO
@@ -66,8 +66,6 @@ def weight_sync(engine,
             weight-update group between a trainer and a rollout that each run in their own world. Both worlds number
             their ranks from 0, so ``replicas`` are then ranks of ``group``, and the engine's storage maps are keyed
             by each trainer rank's rank in ``group`` instead of its rank in the trainer's world.
-        delta: send only the elements that changed since the last sync; see :class:`WeightSync`. Every rank must pass
-            the same.
     """
     if ranks not in ('global', 'group'):
         raise ValueError(f"ranks must be 'global' or 'group', not {ranks!r}.")
@@ -79,8 +77,6 @@ def weight_sync(engine,
     if engine is not None:
         params = dict(engine.module.named_parameters())
         config = engine._config.affine_transfer_config
-        if not config.enabled:
-            config = AffineTransferConfig()
         capacity, unusable = None, None
         if config.calibration_file is not None:
             try:
@@ -89,7 +85,7 @@ def weight_sync(engine,
                 # Whatever is wrong with the file, the ranks without an engine must hear of it too, below.
                 reason = f'{type(error).__name__}: {error}'
                 unusable = f'calibration_file {config.calibration_file!r} cannot be used: {reason}'
-        settings = (config.staging_bytes_per_peer, config.verify, capacity, unusable)
+        settings = (config.staging_bytes_per_peer, config.verify, config.delta, capacity, unusable)
         dtypes = sorted({param.dtype for param in params.values()}, key=str)
         unsupported = None
         try:
@@ -100,16 +96,12 @@ def weight_sync(engine,
         described = (dtypes, unsupported, dist.get_rank(), settings)
     # Each description also carries its rank's global rank, for ranks='group'.
     gathered = [None] * dist.get_world_size(group=group)
-    dist.all_gather_object(gathered, (delta, described), group=group)
-    if len({entry[0] for entry in gathered}) != 1:
-        # The first sync would work, and the second would leave the ranks waiting in different collectives.
-        raise ValueError('Some ranks passed delta=True and others did not.')
-    gathered = [entry[1] for entry in gathered]
+    dist.all_gather_object(gathered, described, group=group)
     engine_ranks = [group_rank for group_rank, entry in enumerate(gathered) if entry is not None]
     if not engine_ranks:
         raise ValueError('No rank of the group passed an engine.')
     dtypes, unsupported, _, settings = gathered[engine_ranks[0]]
-    staging_bytes_per_peer, verify, capacity, unusable = settings
+    staging_bytes_per_peer, verify, delta, capacity, unusable = settings
     if unsupported is not None:
         raise NotImplementedError(unsupported)
     if unusable is not None:
