@@ -131,10 +131,11 @@ def test_cpu_gradient_scales_follow_parameters_in_mixed_buckets(dtype, stochasti
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("cautious,stochastic", [(False, False), (True, False), (False, True), (True, True)])
 @pytest.mark.parametrize("flavor", ["zipsr_a2o", "zero_exclusive_v4"])
-def test_cpu_native_matches_recipe_and_resumes(dtype, cautious, stochastic, flavor):
+@pytest.mark.parametrize("seed", [42, 43])
+def test_cpu_native_matches_recipe_and_resumes(dtype, cautious, stochastic, flavor, seed):
     from deepspeed.ops.adam import CPUAdamWLowPrecision, CPUZipSRA2OAdamW, CPUZeroExclusiveAdamW, ZeroExclusiveAdamW
 
-    torch.manual_seed(42)
+    torch.manual_seed(seed)
     params = [
         torch.nn.Parameter(torch.randn(shape, dtype=dtype)) for shape in ((257, 129), (513, 257), (257, ), (64, 128))
     ]
@@ -152,6 +153,12 @@ def test_cpu_native_matches_recipe_and_resumes(dtype, cautious, stochastic, flav
     previous_rng = torch.random.get_rng_state()
     for step in range(5):
         for index, (param, oracle) in enumerate(zip(params, expected)):
+            if step:
+                # FP32 arithmetic can change a stochastic code at a threshold.
+                # Compare updates from common moments, not diverging trajectories.
+                with torch.no_grad():
+                    oracle.copy_(param)
+                reference.state[oracle] = copy.deepcopy(actual.state[param])
             if step == 2 and index == 1:
                 continue
             gradient = torch.randn(param.shape)
@@ -161,6 +168,10 @@ def test_cpu_native_matches_recipe_and_resumes(dtype, cautious, stochastic, flav
         reference.step()
         for param, oracle in zip(params, expected):
             torch.testing.assert_close(param, oracle, rtol=0.008 if dtype == torch.bfloat16 else 2e-5, atol=1e-6)
+            for result, wanted in zip(actual.state[param]["segments"], reference.state[oracle]["segments"]):
+                for name in ("m_scale", "v_scale", "exp_avg", "exp_avg_sq"):
+                    if name in result:
+                        torch.testing.assert_close(result[name], wanted[name], rtol=2e-5, atol=1e-7)
         if step == 2:
             saved = copy.deepcopy(actual.state_dict())
             clone = [torch.nn.Parameter(p.detach().clone()) for p in params]
@@ -179,6 +190,7 @@ def test_cpu_native_matches_recipe_and_resumes(dtype, cautious, stochastic, flav
             torch.random.set_rng_state(rng)
             for param, other in zip(params, clone):
                 assert torch.equal(param, other)
+            torch.testing.assert_close(actual.state_dict()["state"], resumed.state_dict()["state"], rtol=0, atol=0)
         previous_rng = torch.random.get_rng_state()
     for state in actual.state.values():
         for segment in state["segments"]:
