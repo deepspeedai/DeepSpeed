@@ -245,9 +245,14 @@ class MicroBatchOverlap:
             self._forward_layer_alone(states[0], index)
         self._forward_loss(states[0])
 
+        from deepspeed.runtime.base_optimizer import ZeROOptimizer
         from deepspeed.runtime.utils import register_output_backward_hooks
         losses = []
         for position, state in enumerate(states):
+            if isinstance(self.engine.optimizer, ZeROOptimizer):
+                # engine.forward resets ZeRO's backward hook state before each micro-batch; without it the hook count
+                # and the queued post-backward callback of one backward would carry into the next.
+                self.engine.optimizer.clear_backward_seen_flag()
             loss = _OverlappedLoss.apply(self, state, self._anchor)
             # engine.forward attaches these to the model output; the layers here run outside it. Without them the
             # engine's backward prologue (ZeRO's backward_prologue and enter_backward) would never run.

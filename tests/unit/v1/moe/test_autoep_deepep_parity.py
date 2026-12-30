@@ -963,7 +963,8 @@ class TestDeepEPColdStart(DistributedTest):
 def _run_tiny_qwen3_moe_accumulation(ep_size, seed, *, micro_batch_overlap, skewed_routing, num_micro_batches=3):
     """One optimizer step of ``num_micro_batches`` micro-batches through a two-layer Qwen3-MoE on DeepEP.
 
-    Returns each micro-batch's loss and every parameter's accumulated gradient at the boundary, before the update.
+    Returns each micro-batch's loss, ZeRO's backward hook state at the start of each backward, and every parameter's
+    accumulated gradient at the boundary, before the update.
     """
     transformers = pytest.importorskip("transformers")
     from deepspeed.module_inject import auto_ep_microbatch_overlap
@@ -1030,16 +1031,26 @@ def _run_tiny_qwen3_moe_accumulation(ep_size, seed, *, micro_batch_overlap, skew
         paired["steps"] += 1
         return original_step(self, *args, **kwargs)
 
-    if micro_batch_overlap:
-        with mock.patch.object(auto_ep_microbatch_overlap.MicroBatchOverlap, "_paired_layer_step", counted_step):
-            losses = auto_ep_microbatch_overlap.MicroBatchOverlap(engine).forward_backward(micro_batches)
-    else:
-        losses = []
-        for position, micro_batch in enumerate(micro_batches):
-            loss = engine(input_ids=micro_batch["input_ids"], labels=micro_batch["labels"]).loss
-            engine.set_gradient_accumulation_boundary(position == num_micro_batches - 1)
-            engine.backward(loss)
-            losses.append(loss.detach())
+    hook_states = []
+    original_backward = engine.backward
+
+    def recorded_backward(loss, *args, **kwargs):
+        state = engine.optimizer._backward_hook_state
+        hook_states.append(
+            (state.backward_seen_this_step, state.hooks_fired_this_backward, state.post_backward_callback_queued))
+        return original_backward(loss, *args, **kwargs)
+
+    with mock.patch.object(engine, "backward", recorded_backward):
+        if micro_batch_overlap:
+            with mock.patch.object(auto_ep_microbatch_overlap.MicroBatchOverlap, "_paired_layer_step", counted_step):
+                losses = auto_ep_microbatch_overlap.MicroBatchOverlap(engine).forward_backward(micro_batches)
+        else:
+            losses = []
+            for position, micro_batch in enumerate(micro_batches):
+                loss = engine(input_ids=micro_batch["input_ids"], labels=micro_batch["labels"]).loss
+                engine.set_gradient_accumulation_boundary(position == num_micro_batches - 1)
+                engine.backward(loss)
+                losses.append(loss.detach())
     gradients = {}
     for name, parameter in engine.module.named_parameters():
         gradient = safe_get_full_grad(parameter)
@@ -1048,6 +1059,7 @@ def _run_tiny_qwen3_moe_accumulation(ep_size, seed, *, micro_batch_overlap, skew
     destroy_exchanges(engine.module)
     return {
         "losses": [loss.float().item() for loss in losses],
+        "hook_states": hook_states,
         "gradients": gradients,
         "paired_steps": paired["steps"]
     }
@@ -1074,6 +1086,9 @@ class TestMicroBatchOverlap(DistributedTest):
 
         # Three micro-batches over two layers: the second and third forwards each pair with a backward, layer by layer.
         assert overlapped["paired_steps"] == 4
+        # Private state, pinning a fixed bug: the schedule never calls engine.forward, which resets ZeRO's hook state
+        # before each micro-batch, so the hook count and the queued post-backward callback carried into the next one.
+        assert overlapped["hook_states"] == plain["hook_states"]
         for position, (actual, expected) in enumerate(zip(overlapped["losses"], plain["losses"])):
             assert abs(actual - expected) <= 1e-2 * abs(expected), f"micro-batch {position}: {actual} vs {expected}"
         for name, expected in plain["gradients"].items():
