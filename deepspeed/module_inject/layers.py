@@ -407,8 +407,6 @@ class TensorParallel_Layer(nn.Module, ABC):
         self.support_training: bool = False
         self.defer_collectives_to_compiler: bool = False
         self.mp_group = mp_group
-        mp_group_name = getattr(mp_group, "group_name", None)
-        self._mp_group_name: str = mp_group_name if isinstance(mp_group_name, str) else ""
         if mp_group is not None:
             self.tp_world_size: int = dist.get_world_size(self.mp_group)
             self.tp_index: int = dist.get_rank(self.mp_group)

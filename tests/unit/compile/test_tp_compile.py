@@ -937,6 +937,49 @@ def test_tp_collectives_threads_explicit_group_name_through_autograd():
     assert len(fallbacks) == 4
 
 
+def test_init_autotp_rejects_unusable_or_ambiguous_group_names():
+    from deepspeed.compile.init_tp import init_autotp
+    from deepspeed.module_inject.layers import LinearAllreduce, LinearLayer
+
+    class RaisingNameGroup:
+
+        @property
+        def group_name(self):
+            raise RuntimeError("ProcessGroup name not set")
+
+    def make_model(g0, g1):
+        model = torch.nn.Module()
+        model.column = _make_tp_layer(LinearLayer)
+        model.row = _make_tp_layer(LinearAllreduce)
+        model.column.mp_group = g0
+        model.row.mp_group = g1
+        return model
+
+    with patch.object(dist, "get_world_size", return_value=2), patch.object(dist, "get_rank", return_value=0):
+        LinearLayer(torch.nn.Linear(4, 4), mp_group=RaisingNameGroup(), skip_partition=True)
+
+    for bad_group in (SimpleNamespace(group_name=""), object(), RaisingNameGroup()):
+        model = make_model(SimpleNamespace(group_name="tp_0"), SimpleNamespace(group_name="tp_0"))
+        with pytest.raises(RuntimeError):
+            init_autotp(model, tp_group=bad_group)
+        assert not model.column.defer_collectives_to_compiler and not model.row.defer_collectives_to_compiler
+
+    for g0, g1, tp_group in (
+        (SimpleNamespace(group_name="tp_0"), SimpleNamespace(group_name="tp_1"), None),
+        (SimpleNamespace(group_name="tp_0"), object(), None),
+        (SimpleNamespace(group_name="tp_0"), SimpleNamespace(group_name="tp_1"), SimpleNamespace(group_name="tp_0")),
+    ):
+        model = make_model(g0, g1)
+        with pytest.raises(RuntimeError):
+            init_autotp(model, tp_group=tp_group)
+        assert not model.column.defer_collectives_to_compiler and not model.row.defer_collectives_to_compiler
+
+    legacy = make_model(object(), object())
+    init_autotp(legacy)
+    assert legacy.column.defer_collectives_to_compiler and legacy.row.defer_collectives_to_compiler
+    assert legacy.column._mp_group_name == "" and legacy.row._mp_group_name == ""
+
+
 class TestAutoTPCompileMultipleLayouts(DistributedTest):
     world_size = 4
     non_daemonic_procs = True

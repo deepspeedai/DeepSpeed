@@ -48,15 +48,29 @@ def _check_broken_transformers_moe(model):
 
 
 def _resolve_tp_group_name(model, tp_group=None) -> str:
-    if tp_group is not None:
-        return get_tp_group_name(tp_group)
-    names = {
-        getattr(module, "_mp_group_name", "")
+    layer_group_names = {
+        get_tp_group_name(module.mp_group)
         for module in model.modules()
-        if isinstance(module, TensorParallel_Layer) and getattr(module, "defer_collectives_to_compiler", False)
+        if isinstance(module, TensorParallel_Layer) and module.mp_group is not None
     }
-    names.discard("")
-    return next(iter(names)) if len(names) == 1 else ""
+    if tp_group is not None:
+        group_name = get_tp_group_name(tp_group)
+        if not group_name:
+            raise RuntimeError(
+                "AutoTP compile pass requires a named tensor-parallel ProcessGroup when tp_group is provided.")
+        if layer_group_names and layer_group_names != {group_name}:
+            raise RuntimeError(
+                f"AutoTP compile pass found tensor-parallel layers with group names {sorted(layer_group_names)} "
+                f"that do not match the engine TP group '{group_name}'.")
+        return group_name
+
+    if not layer_group_names:
+        return ""
+    if len(layer_group_names) > 1:
+        raise RuntimeError(
+            f"AutoTP compile pass found ambiguous tensor-parallel group names across deferred layers: "
+            f"{sorted(layer_group_names)}.")
+    return next(iter(layer_group_names))
 
 
 def init_autotp(model, tp_group=None):
@@ -66,9 +80,9 @@ def init_autotp(model, tp_group=None):
     suppresses the module-level collectives and returns a backend that emits them as graph nodes.
     """
     _check_autotp_compatibility(model)
+    tp_group_name = _resolve_tp_group_name(model, tp_group=tp_group)
     defer_collectives_to_compiler(model)
     deferred_names = getattr(model, DEFERRED_NAMES_ATTR, None)
-    tp_group_name = _resolve_tp_group_name(model, tp_group=tp_group)
 
     def backend_fn(gm: GraphModule, real_inputs):
         apply_autotp(gm, real_inputs, deferred_names=deferred_names, tp_group_name=tp_group_name)

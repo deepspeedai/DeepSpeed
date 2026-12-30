@@ -75,12 +75,12 @@ def defer_collectives_to_compiler(model) -> None:
             raise NotImplementedError("AutoTP compile pass does not support tp_overlap_comm. Set "
                                       "'tp_overlap_comm': false to emit the collectives into the graph.")
 
-        tp_modules.append(module)
+        tp_modules.append((module, get_tp_group_name(module.mp_group)))
         deferred_names.add(name)
 
-    for module in tp_modules:
+    for module, group_name in tp_modules:
         module.defer_collectives_to_compiler = True
-        module._mp_group_name = get_tp_group_name(module.mp_group)
+        module._mp_group_name = group_name
     setattr(model, DEFERRED_NAMES_ATTR, deferred_names)
 
 
