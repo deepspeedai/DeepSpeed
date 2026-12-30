@@ -5236,13 +5236,11 @@ class DeepSpeedEngine(Module):
         that module state. Buffers are not partitioned, so the source rank's copy is the whole buffer.
         """
         saved = checkpoint.get('module') or {}
-        live_buffers = dict(self.module.named_buffers())
         missing = []
-        for name in self._get_buffer_names():
+        for name, live in self._named_checkpoint_buffers():
             if name not in saved:
                 missing.append(name)
                 continue
-            live = live_buffers[name]
             if saved[name].shape != live.shape:
                 raise RuntimeError(f"Universal checkpoint buffer {name!r} has shape {tuple(saved[name].shape)}, but "
                                    f"the model's buffer has shape {tuple(live.shape)}")
@@ -5851,7 +5849,7 @@ class DeepSpeedEngine(Module):
 
     def _common_checkpoint_state(self, module_state_dict, zero_optimizer_state, save_frozen_param):
         return dict(module=module_state_dict,
-                    buffer_names=self._get_buffer_names(),
+                    buffer_names=[name for name, _ in self._named_checkpoint_buffers()],
                     optimizer=self.optimizer.state_dict() if self.optimizer and not zero_optimizer_state else None,
                     param_shapes=self._get_zero_param_shapes() if self.optimizer and zero_optimizer_state else None,
                     frozen_param_shapes=self._get_zero_frozen_param_attributes(self._get_param_shape_func)
@@ -6237,26 +6235,29 @@ class DeepSpeedEngine(Module):
         if self.save_non_zero_checkpoint:
             self.checkpoint_engine.save(state_dict=state, path=save_path)
 
-    def _get_buffer_names(self):
-        buffer_names = []
+    def _named_checkpoint_modules(self):
+        """Follow every state_dict path, skipping only cycles on the current path."""
+        visiting = set()
 
-        # we save buffer names so that we could extract later the real buffers from the saved
-        # state_dict["module"] in the non-zero checkpoint - the buffers are already there but they
-        # are intermixed with param placeholders
-
-        # have to traverse the tree to be able to skip non-persistent buffers
-        def get_layer_named_buffers(module, prefix=""):
-            for name, buf in module.named_buffers(recurse=False):
-                if buf is not None and name not in module._non_persistent_buffers_set:
-                    buffer_names.append(prefix + name)
-
-            for name, child in module.named_children():
+        def walk(module, prefix):
+            module_id = id(module)
+            if module_id in visiting:
+                return
+            visiting.add(module_id)
+            yield prefix, module
+            # named_children() would omit a second name for the same child.
+            for name, child in module._modules.items():
                 if child is not None:
-                    get_layer_named_buffers(child, prefix + name + ".")
+                    yield from walk(child, prefix + name + ".")
+            visiting.remove(module_id)
 
-        get_layer_named_buffers(self.module, prefix="")
+        return walk(self.module, "")
 
-        return buffer_names
+    def _named_checkpoint_buffers(self):
+        for prefix, module in self._named_checkpoint_modules():
+            for name, buf in module._buffers.items():
+                if buf is not None and name not in module._non_persistent_buffers_set:
+                    yield prefix + name, buf
 
     def _get_param_shape_func(self, param):
         return param.ds_shape if hasattr(param, 'ds_id') else param.shape
@@ -6350,15 +6351,17 @@ class DeepSpeedEngine(Module):
         e.g. in `zero_to_fp32`. Each dict entry is a pair of param names, where the key is the name
         of the variable that isn't stored and the value is the actual param holding data.
         """
+        if dist.get_rank() != 0:
+            return {}
+
         shared_index = {}
         shared_params_by_full_name = {}
 
         is_zero3_model = (self.zero_optimization_partition_weights()
                           and any(hasattr(param, "ds_id") for param in self.module.parameters()))
 
-        def get_layer_state_dict(module, prefix=""):
-            # handle params
-            for name, param in module.named_parameters(recurse=False):
+        for prefix, module in self._named_checkpoint_modules():
+            for name, param in module._parameters.items():
                 if param is None or (is_zero3_model and not hasattr(param, "ds_id")):
                     continue
                 key = prefix + name
@@ -6373,13 +6376,6 @@ class DeepSpeedEngine(Module):
                     shared_params_by_full_name[key] = shared_index[param_id]
                 else:
                     shared_index[param_id] = key
-
-            for name, child in module.named_children():
-                if child is not None:
-                    get_layer_state_dict(child, prefix + name + ".")
-
-        if dist.get_rank() == 0:
-            get_layer_state_dict(self.module, prefix="")
 
         return shared_params_by_full_name
 
@@ -6438,20 +6434,14 @@ class DeepSpeedEngine(Module):
         # we need to consolidate the gather mechanisms of both.
         state_dict = OrderedDict() if dist.get_rank() == 0 else None
 
-        def get_layer_state_dict(module, prefix=""):
+        for prefix, module in self._named_checkpoint_modules():
             with GatherReplacedLayerParams(list(module.parameters(recurse=False)), module, enabled=True):
-                for name, param in module.named_parameters(recurse=False):
+                for name, param in module._parameters.items():
                     if param is None:
                         continue
                     key = prefix + name
                     if (dist.get_rank() == 0):
                         state_dict[key] = param.detach().cpu()
-
-            for name, child in module.named_children():
-                if child is not None:
-                    get_layer_state_dict(child, prefix + name + ".")
-
-        get_layer_state_dict(self.module, prefix="")
 
         # ensure that all GPU communication tasks are completed before the process exits
         get_accelerator().synchronize()
@@ -6506,7 +6496,12 @@ class DeepSpeedEngine(Module):
         # TP shards must be gathered as well to materialize the full weight on rank 0.
         autotp_enabled = self.autotp_size() > 1
 
-        def get_layer_state_dict(module, prefix=""):
+        # Prepare for checkpoint save by ensuring all parameters are partitioned
+        if self._optimizer_has_ckpt_event_prologue():
+            self.optimizer.checkpoint_event_prologue()
+
+        see_memory_usage("before get_layer_state_dict", force=False)
+        for prefix, module in self._named_checkpoint_modules():
             # gather one layer at a time to be memory-efficient
             # must use modifier_rank=0 to release GPU memory after each layer gathered
             module_params = list(module.parameters(recurse=False))
@@ -6514,7 +6509,7 @@ class DeepSpeedEngine(Module):
                 with GatherReplacedLayerParams(module_params, module, enabled=autotp_enabled):
                     if dist.get_rank() == 0:
                         # handle params
-                        for name, param in module.named_parameters(recurse=False):
+                        for name, param in module._parameters.items():
                             if param is None or (exclude_frozen_parameters and not param.requires_grad):
                                 continue
                             key = prefix + name
@@ -6528,21 +6523,10 @@ class DeepSpeedEngine(Module):
                                 state_dict[key] = param.detach().cpu()
                                 shared_params[param.ds_id] = key
 
-                        # now buffers - not sure if need to take care of potentially shared weights here
-                        for name, buf in module.named_buffers(recurse=False):
+                        for name, buf in module._buffers.items():
                             if (buf is not None and name not in module._non_persistent_buffers_set):
                                 state_dict[prefix + name] = buf.detach().cpu()
 
-            for name, child in module.named_children():
-                if child is not None:
-                    get_layer_state_dict(child, prefix + name + ".")
-
-        # Prepare for checkpoint save by ensuring all parameters are partitioned
-        if self._optimizer_has_ckpt_event_prologue():
-            self.optimizer.checkpoint_event_prologue()
-
-        see_memory_usage("before get_layer_state_dict", force=False)
-        get_layer_state_dict(self.module, prefix="")
         see_memory_usage("after get_layer_state_dict", force=False)
 
         if self._optimizer_has_ckpt_event_epilogue():

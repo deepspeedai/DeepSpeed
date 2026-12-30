@@ -252,6 +252,62 @@ class TestCheckpointConvert(DistributedTest):
         assert bf16_size < fp32_size * 0.6
 
 
+class ModelWithAliases(nn.Module):
+
+    def __init__(self):
+        super().__init__()
+        self.w1 = nn.Parameter(torch.arange(3.))
+        self.w2 = self.w1
+        self.alias_a = nn.Sequential(nn.Linear(3, 2))
+        self.alias_a.register_buffer("scale", torch.tensor(2.))
+        self.add_module("optional", None)
+        self.alias_b = self.alias_a
+
+
+class TestCheckpointAliases(DistributedTest):
+    world_size = 1
+
+    @pytest.mark.parametrize("zero_stage", [1, 2, 3])
+    def test_alias_round_trip(self, tmp_path, zero_stage):
+        config = {
+            "train_micro_batch_size_per_gpu": 1,
+            "zero_allow_untested_optimizer": True,
+            "zero_optimization": {
+                "stage": zero_stage,
+                "stage3_gather_16bit_weights_on_model_save": True
+            },
+        }
+        model = ModelWithAliases()
+        expected = {name: value.clone() for name, value in model.state_dict().items()}
+        engine, _, _, _ = deepspeed.initialize(model=model,
+                                               optimizer=torch.optim.SGD(model.parameters(), lr=0.01),
+                                               config=config)
+        engine.save_checkpoint(tmp_path, tag="checkpoint")
+        state_dict = zero_to_fp32.get_fp32_state_dict_from_zero_checkpoint(tmp_path)
+        restored = ModelWithAliases()
+        restored.load_state_dict(state_dict, strict=True)
+        torch.testing.assert_close(state_dict, expected, rtol=0, atol=0)
+        torch.testing.assert_close(restored.state_dict(), expected, rtol=0, atol=0)
+        assert state_dict["w2"] is state_dict["w1"]
+        assert state_dict["alias_b.0.weight"] is state_dict["alias_a.0.weight"]
+
+        if zero_stage == 3:
+            engine.save_16bit_model(tmp_path, "model.pt")
+            torch.testing.assert_close(torch.load(tmp_path / "model.pt"), expected, rtol=0, atol=0)
+        engine.destroy()
+
+    def test_alias_cycle(self):
+        model = ModelWithAliases()
+        engine, _, _, _ = deepspeed.initialize(model=model, config={"train_micro_batch_size_per_gpu": 1})
+        # PyTorch state_dict itself cannot handle cycles, so exercise just the metadata walk.
+        model.alias_a.parent = model
+        try:
+            assert engine._get_shared_params()["alias_b.0.weight"] == "alias_a.0.weight"
+        finally:
+            del model.alias_a.parent
+            engine.destroy()
+
+
 class ModelWithBuffers(nn.Module):
 
     def __init__(self):
