@@ -121,6 +121,7 @@ class PartitionedParameterCoordinator:
         # sequence of submodules/parameters in forward pass + backward pass
         self.__submodule_order: Iterable[Module] = []
         self.__param_order: Iterable[__class__.__ParamInTrace] = []
+        self.__external_param_ids: Dict[int, FrozenSet[int]] = {}
         self.__most_recent_step_id_param_fetched_for = collections.defaultdict(lambda: int(-1e10))
         self.__step_id_module_fetched_for = collections.defaultdict(lambda: collections.deque())
         # number of available params, and max number of available params
@@ -202,6 +203,7 @@ class PartitionedParameterCoordinator:
     def _clear_trace_structures(self) -> None:
         self.__submodule_order = []
         self.__param_order = []
+        self.__external_param_ids.clear()
         self.__most_recent_step_id_param_fetched_for = collections.defaultdict(lambda: int(-1e10))
         # clear the fetch-step deque too; a stale entry here causes record_parameters() to
         # pop an empty deque (IndexError) after trace invalidation.
@@ -251,6 +253,17 @@ class PartitionedParameterCoordinator:
                     f"expected module {expected_module_id}, but got module {sub_module.ds_id}",
                     force=self.__log_trace_cache_warnings)
                 self._invalidate_trace()
+                return
+
+            # A new external weight changes the fetch queue even when the module order stays the same.
+            external_params = sub_module._external_params
+            recorded = self.__external_param_ids.get(sub_module.ds_id)
+            if (external_params or recorded) and external_params.keys() != recorded:
+                print_rank_0(
+                    f"Invalidate trace cache @ step {self.__step_id}: "
+                    f"external parameters changed for module {sub_module.ds_id}",
+                    force=self.__log_trace_cache_warnings)
+                self._invalidate_trace()
 
     @compiler.enable(min_version="2.7.0")
     def record_module(self, sub_module: Module) -> None:
@@ -279,6 +292,8 @@ class PartitionedParameterCoordinator:
         """use module trace to construct parameter trace"""
         self.__param_order = []
         for sub_module in self.__submodule_order:
+            if sub_module._external_params and sub_module.ds_id not in self.__external_param_ids:
+                self.__external_param_ids[sub_module.ds_id] = frozenset(sub_module._external_params)
             self.record_parameters(sub_module)
 
     @compiler.lazy_disable
