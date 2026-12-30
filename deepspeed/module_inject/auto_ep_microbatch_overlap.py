@@ -355,7 +355,8 @@ class MicroBatchOverlap:
         with carve():
             self._attention(f_layer, forward_mb, f)
         if self.dispatch_from_event:
-            f.ready = f_layer.mlp._deepep_exchange.capture_event()
+            f.selected_experts, f.top_scores, f.ready = f_layer.mlp._deepep_exchange.capture_event(
+                f.selected_experts, f.top_scores)
         else:
             self._dispatch(f_layer, f, previous_event=None)
         with carve():

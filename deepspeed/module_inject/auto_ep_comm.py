@@ -279,11 +279,11 @@ class DeepEPExchange:
                            **stream_options):
         """The forward dispatch behind :meth:`dispatch` and :meth:`dispatch_async`; ``stream_options`` are DeepEP's
         asynchronous-call arguments."""
+        topk_idx, topk_weights = self._dispatch_routing(topk_idx, topk_weights)
         recv_x, _, recv_weights, handle, event = self.buffer.dispatch(
             tokens,
-            topk_idx=topk_idx.to(self.deep_ep.topk_idx_t),
-            # DeepEP reduces in float32, and the router's scores may be bf16.
-            topk_weights=topk_weights.float(),
+            topk_idx=topk_idx,
+            topk_weights=topk_weights,
             num_experts=self.num_experts,
             # Group arrivals by expert rather than by source rank. The
             # grouped GEMM walks contiguous per-expert ranges, so the default
@@ -300,6 +300,11 @@ class DeepEPExchange:
         # async_with_compute_stream; a synchronous result is already usable.
         self.last_handle = handle
         return recv_x, recv_weights, handle, event
+
+    def _dispatch_routing(self, topk_idx: torch.Tensor, topk_weights: torch.Tensor):
+        """The routing in the dtypes DeepEP's dispatch reads; each tensor already in its dtype is returned as is."""
+        # DeepEP reduces in float32, and the router's scores may be bf16.
+        return topk_idx.to(self.deep_ep.topk_idx_t), topk_weights.float()
 
     def dispatch_with_handle(self, tokens: torch.Tensor, handle) -> torch.Tensor:
         """Replay a dispatch against a cached handle.
@@ -355,9 +360,15 @@ class DeepEPExchange:
         )
         return recv_x, recv_weights, event
 
-    def capture_event(self):
-        """An event on the current stream, for :meth:`dispatch_async` to start after instead of after everything."""
-        return self.buffer.capture()
+    def capture_event(self, topk_idx: torch.Tensor, topk_weights: torch.Tensor):
+        """An event on the current stream, for :meth:`dispatch_async` to start after instead of after everything.
+
+        Returns the routing in the dtypes the dispatch reads, and the event. The transfer waits only for the work
+        before the event, so a cast queued after it, as the dispatch would otherwise make, could still be unwritten
+        when DeepEP's stream reads it.
+        """
+        topk_idx, topk_weights = self._dispatch_routing(topk_idx, topk_weights)
+        return topk_idx, topk_weights, self.buffer.capture()
 
     def dispatch_async(self,
                        tokens: torch.Tensor,
@@ -368,8 +379,9 @@ class DeepEPExchange:
 
         The current stream does not wait for it, so work queued next runs while the transfer is in flight. The
         host still waits for the received row counts, as a fresh dispatch must. With ``previous_event`` (from
-        :meth:`capture_event`) the transfer waits only for the work before that event, so computation queued
-        after it, before this call, keeps the GPU busy while the host waits.
+        :meth:`capture_event`, which also returns the ``topk_idx`` and ``topk_weights`` to pass here) the transfer
+        waits only for the work before that event, so computation queued after it, before this call, keeps the GPU
+        busy while the host waits.
         """
         return self._expanded_dispatch(
             tokens,

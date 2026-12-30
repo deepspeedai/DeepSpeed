@@ -1065,6 +1065,59 @@ def _run_tiny_qwen3_moe_accumulation(ep_size, seed, *, micro_batch_overlap, skew
     }
 
 
+def _one_layer_qwen3_moe_engine(ep_size, **expert_parallel_options):
+    """A one-layer Qwen3-MoE on DeepEP with ``expert_parallel_options`` added to its expert_parallel config."""
+    transformers = pytest.importorskip("transformers")
+    model_config = transformers.Qwen3MoeConfig(vocab_size=128,
+                                               hidden_size=HIDDEN_SIZE,
+                                               intermediate_size=INTERMEDIATE_SIZE,
+                                               moe_intermediate_size=INTERMEDIATE_SIZE,
+                                               num_hidden_layers=1,
+                                               num_attention_heads=4,
+                                               num_key_value_heads=2,
+                                               head_dim=64,
+                                               num_experts=2 * ep_size,
+                                               num_experts_per_tok=2,
+                                               tie_word_embeddings=False,
+                                               use_cache=False)
+    model = transformers.AutoModelForCausalLM.from_config(model_config)
+    config = {
+        "train_micro_batch_size_per_gpu": 1,
+        "bf16": {
+            "enabled": True
+        },
+        "optimizer": {
+            "type": "Adam",
+            "params": {
+                "lr": 1e-3
+            }
+        },
+        "zero_optimization": {
+            "stage": 2
+        },
+        "expert_parallel": {
+            "enabled": True,
+            "autoep_size": ep_size,
+            "preset_model": "qwen3_moe",
+            "comm_backend": "deepep",
+            "comm_max_tokens_per_rank": 64,
+            "gate_up_impl": "fused",
+            "use_grouped_mm": True,
+            "disable_triton_grouped_mm": True,
+            **expert_parallel_options,
+        },
+    }
+    engine, _, _, _ = deepspeed.initialize(model=model, model_parameters=model.parameters(), config=config)
+    return engine
+
+
+def _received_pairs(rows, weights, num_rows):
+    """The received (row, weight) pairs as sorted unique pairs and their counts: DeepEP need not order the rows of
+    one expert the same way in two dispatches."""
+    pairs = torch.cat([rows[:num_rows].float(), weights[:num_rows].float().reshape(num_rows, 1)], dim=1)
+    return torch.unique(pairs, dim=0, return_counts=True)
+
+
 class TestMicroBatchOverlap(DistributedTest):
     """MicroBatchOverlap (each micro-batch's forward beside the previous one's backward) computes the same step."""
     world_size = 4
@@ -1106,49 +1159,9 @@ class TestMicroBatchOverlap(DistributedTest):
         not call, and deferred_dw_flush_period and row_weighting_impl="activation" change how that forward runs the
         experts; accepting them would silently drop what they promise."""
         skip_unless_h100_tests_enabled("needs H100s and a DeepEP build")
-        transformers = pytest.importorskip("transformers")
         from deepspeed.module_inject.auto_ep_microbatch_overlap import MicroBatchOverlap
 
-        model_config = transformers.Qwen3MoeConfig(vocab_size=128,
-                                                   hidden_size=HIDDEN_SIZE,
-                                                   intermediate_size=INTERMEDIATE_SIZE,
-                                                   moe_intermediate_size=INTERMEDIATE_SIZE,
-                                                   num_hidden_layers=1,
-                                                   num_attention_heads=4,
-                                                   num_key_value_heads=2,
-                                                   head_dim=64,
-                                                   num_experts=2 * self.world_size,
-                                                   num_experts_per_tok=2,
-                                                   tie_word_embeddings=False,
-                                                   use_cache=False)
-        model = transformers.AutoModelForCausalLM.from_config(model_config)
-        config = {
-            "train_micro_batch_size_per_gpu": 1,
-            "bf16": {
-                "enabled": True
-            },
-            "optimizer": {
-                "type": "Adam",
-                "params": {
-                    "lr": 1e-3
-                }
-            },
-            "zero_optimization": {
-                "stage": 2
-            },
-            "expert_parallel": {
-                "enabled": True,
-                "autoep_size": self.world_size,
-                "preset_model": "qwen3_moe",
-                "comm_backend": "deepep",
-                "comm_max_tokens_per_rank": 64,
-                "gate_up_impl": "fused",
-                "use_grouped_mm": True,
-                "disable_triton_grouped_mm": True,
-                option: value,
-            },
-        }
-        engine, _, _, _ = deepspeed.initialize(model=model, model_parameters=model.parameters(), config=config)
+        engine = _one_layer_qwen3_moe_engine(self.world_size, **{option: value})
         # try/except rather than pytest.raises: a failing pytest.raises inside a DistributedTest worker hangs the run.
         error = None
         try:
@@ -1158,3 +1171,40 @@ class TestMicroBatchOverlap(DistributedTest):
         finally:
             destroy_exchanges(engine.module)
         assert error is not None and option in error, error
+
+    def test_dispatch_from_an_event_reads_routing_cast_before_the_event(self):
+        """Catches a dispatch started from an event that reads a routing cast queued after the event: DeepEP's stream
+        waits only for the event, so with bf16 router scores (the qwen3_5_moe preset keeps them in the gate's dtype)
+        it read the float32 copy before the compute stream had written it."""
+        skip_unless_h100_tests_enabled("needs H100s and a DeepEP build")
+        engine = _one_layer_qwen3_moe_engine(self.world_size)
+        moe = engine.module.model.layers[0].mlp
+        seed_everything(1000 + dist.get_rank())
+        tokens = torch.randn(64, HIDDEN_SIZE, dtype=torch.bfloat16, device=engine.device)
+        with torch.no_grad():
+            scores, selected, _ = moe.router(tokens, moe.expert_bias)
+        scores = scores.to(torch.bfloat16)
+        moe._ensure_deepep_exchange(tokens)
+        exchange = moe._deepep_exchange
+        try:
+            # Kept alive, so that a float32 copy of the scores made later cannot reuse this memory and find the
+            # expected values in it.
+            reference_scores = scores.float()
+            expected_rows, expected_weights, expected_handle = exchange.dispatch(tokens, selected, reference_scores)
+            expected = _received_pairs(expected_rows, expected_weights, expected_handle.num_expanded_tokens)
+
+            # A freed block of NaNs where a float32 copy queued after the event would be allocated.
+            torch.full(scores.shape, float("nan"), dtype=torch.float32, device=scores.device)
+            ready_selected, ready_scores, ready = exchange.capture_event(selected, scores)
+            # Stands in for the expert backward that the schedule queues between the event and the dispatch.
+            torch.cuda._sleep(200_000_000)  #ignore-cuda
+            rows, weights, handle, dispatched = exchange.dispatch_async(tokens,
+                                                                        ready_selected,
+                                                                        ready_scores,
+                                                                        previous_event=ready)
+            dispatched.current_stream_wait()
+            received = _received_pairs(rows, weights, handle.num_expanded_tokens)
+        finally:
+            destroy_exchanges(engine.module)
+        for actual, wanted in zip(received, expected):
+            torch.testing.assert_close(actual, wanted, rtol=0, atol=0)
