@@ -5289,9 +5289,15 @@ class DeepSpeedEngine(Module):
 
         self.checkpoint_engine.post_commit(commit_info)
         if self.global_rank == 0 and commit_info.save_latest:
-            self._write_latest_tag(commit_info.save_dir, commit_info.tag)
+            try:
+                self._write_latest_tag(commit_info.save_dir, commit_info.tag)
+            except Exception as exc:
+                error = exc
+                failed_rank.fill_(0)
 
-        dist.barrier()
+        dist.broadcast(failed_rank, src=0)
+        if failed_rank.item() == 0:
+            raise RuntimeError(f"Checkpoint {commit_info.tag} failed to publish latest on rank 0") from error
 
     @staticmethod
     def _write_latest_tag(save_dir, tag):
