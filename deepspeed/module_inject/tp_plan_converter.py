@@ -87,7 +87,8 @@ class TPPlanConverter:
         for pattern, partition in list(hf_tp_plan.items()):
             if partition.lower() != "colwise":
                 continue
-            activation = f"{pattern.rsplit('.', 1)[0]}.act_fn"
+            projection = pattern[:-len(".weight")] if pattern.endswith(".weight") else pattern
+            activation = f"{projection.rsplit('.', 1)[0]}.act_fn"
             activation_regex = re.compile(TPPlanConverter._wildcard_to_regex(activation) + "$")
             for name, _ in model.named_parameters():
                 module, _, param = name.rpartition(".")
