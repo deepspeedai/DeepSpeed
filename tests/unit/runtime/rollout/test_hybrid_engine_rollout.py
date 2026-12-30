@@ -2059,6 +2059,44 @@ def test_continuous_prefill_applies_repetition_penalty():
     assert tokens.tolist() == [[1]]
 
 
+@pytest.mark.parametrize("supports_cache_class", [True, None])
+def test_continuous_prefill_log_prob_is_penalized_once(supports_cache_class):
+
+    class Model(torch.nn.Module):
+        _supports_cache_class = supports_cache_class
+        config = PretrainedConfig(num_hidden_layers=1, num_attention_heads=1, hidden_size=1, head_dim=1)
+        generation_config = SimpleNamespace(repetition_penalty=1.5)
+
+        def forward(self, input_ids, **kwargs):
+            # Token 0 is in the prompt and wins before the penalty; token 1 is not in the prompt.
+            return SimpleNamespace(logits=torch.tensor([[[6.0, 5.0]]]).repeat(input_ids.shape[0], 1, 1))
+
+        def generate(self, input_ids, **kwargs):
+            # As in Transformers 4.38 and 4.39, the penalty changes the logits it is given, which are also the ones
+            # output_logits returns.
+            logits = self(input_ids).logits[:, -1, :]
+            logits[:, 0] /= 1.5
+            tokens = logits.argmax(dim=-1, keepdim=True)
+            return SimpleNamespace(sequences=torch.cat([input_ids, tokens], dim=1),
+                                   past_key_values=None,
+                                   logits=(logits, ) if kwargs.get("output_logits") else None)
+
+    rollout = HybridEngineRollout(SimpleNamespace(module=Model()),
+                                  SimpleNamespace(pad_token_id=0, eos_token_id=-1),
+                                  cfg=HybridEngineRolloutConfig(return_log_probs=True))
+    prompt_ids = torch.tensor([[0, 0]])
+
+    sampling = SamplingConfig(max_new_tokens=1, temperature=0)
+    selector = _TokenSelector(sampling, rollout._repetition_penalty(rollout.engine.module), return_log_probs=True)
+    tokens, log_probs, _ = rollout._continuous_prefill_cache(rollout.engine.module, lambda *args, **kwargs: None,
+                                                             prompt_ids, torch.ones_like(prompt_ids), torch.float32,
+                                                             torch.device("cpu"), sampling, selector, None)
+
+    assert tokens.tolist() == [[1]]
+    expected = torch.log_softmax(torch.tensor([6.0 / 1.5, 5.0]), dim=-1)[1]
+    assert torch.allclose(log_probs, expected.view(1, 1))
+
+
 def _reference_probs(logits, temperature, top_k, top_p):
     """The distribution ``SamplingConfig`` describes, derived from ``logits`` independently of the rollout."""
     scores = logits / temperature
