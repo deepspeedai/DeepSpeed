@@ -508,6 +508,7 @@ def test_dw_expert_offset_exceeds_int32():
     num_experts = 129
     rows_per_expert = 16
     dtype = torch.bfloat16
+    _skip_unsupported_dtype(dtype)
 
     stride_oe = K * NO
     assert (num_experts - 1) * stride_oe > 2**31 - 1, "sizes no longer exercise the overflow"
