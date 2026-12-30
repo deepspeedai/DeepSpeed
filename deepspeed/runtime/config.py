@@ -382,9 +382,6 @@ def get_hybrid_engine_config(param_dict):
 class AffineTransferConfig(DeepSpeedConfigModel):
     """Settings of the live transfers planned on affine maps, such as ``weight_sync``."""
 
-    enabled: bool = False
-    """ Use the settings below. A transfer the caller starts itself runs without them too, with the defaults. """
-
     staging_bytes_per_peer: int = Field(8 << 20, gt=0)
     """ Bytes a process may stage per peer, in each direction, at one time. """
 

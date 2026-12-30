@@ -585,7 +585,8 @@ sync, the inference shards::
     from deepspeed.runtime.rollout.affine_weight_sync import WeightArena
     from deepspeed.runtime.rollout.weight_sync import weight_sync
 
-    sync = weight_sync(engine, layouts, replicas)  # engine is None off the trainer
+    # engine is None off the trainer
+    sync = weight_sync(engine=engine, target_layouts=layouts, replicas=replicas)
     arena = WeightArena({name: layouts[name].shard_shapes[tp_rank] for name in layouts},
                         torch.bfloat16, device)
     sync(dict(arena.items()))  # after each optimizer step; {} off the replicas
@@ -609,7 +610,7 @@ Make one sync for each set: while the engine is on other ranks than a sync was
 made for, every rank refuses that sync. Call its ``release()`` before the move
 too, so that the old partitions are freed.
 
-The engine's ``affine_transfer`` config, when enabled, sets how much each rank
+The engine's ``affine_transfer`` config sets how much each rank
 may stage per peer (``staging_bytes_per_peer``) and whether each sync is checked
 (``verify``). The ranks without an engine receive these settings with the storage
 maps. With ``verify``, every call ends by digesting each copied region where it was

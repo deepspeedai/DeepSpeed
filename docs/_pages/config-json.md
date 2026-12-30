@@ -1097,22 +1097,15 @@ The first generation after enabling captures one graph per decode position and i
 
 ### Affine Transfers
 
-Settings of the live transfers that DeepSpeed plans on affine maps, such as `weight_sync`, which copies a ZeRO engine's weights into a tensor-parallel inference copy.
+Settings of the live transfers that DeepSpeed plans on affine maps, such as `weight_sync`, which copies a ZeRO engine's weights into a tensor-parallel inference copy. Each key set here replaces its default, and the block can be left out.
 
 ```json
   "affine_transfer": {
-    "enabled": true,
     "staging_bytes_per_peer": 8388608,
     "verify": false,
     "calibration_file": null
   }
 ```
-
-***enabled***: [boolean]
-
-| Description                                                                                                     | Default |
-| --------------------------------------------------------------------------------------------------------------- | ------- |
-| Use the settings below. A transfer the caller starts itself, such as `weight_sync`, runs without them too, with the defaults. | `false` |
 
 ***staging_bytes_per_peer***: [integer]
 

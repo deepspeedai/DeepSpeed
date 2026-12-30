@@ -28,7 +28,6 @@ from deepspeed.checkpoint.affine_transfer_cost import TransferCostModel, node_ro
 from deepspeed.checkpoint.affine_transfer_executor import (AffineTransferExecutionError, PreparedTransfer,
                                                            StagingBudget, TransferRequest, TransferStats)
 from deepspeed.checkpoint.zero_affine import zero_param_storage_shard
-from deepspeed.runtime.config import AffineTransferConfig
 from deepspeed.runtime.rollout.affine_weight_sync import (AffineWeightSync, replicated_layout_map,
                                                           zero_param_shaped_storage_map)
 from deepspeed.runtime.rollout.zero3_repartition import Zero3Repartition
@@ -36,7 +35,8 @@ from deepspeed.runtime.rollout.zero3_repartition import Zero3Repartition
 __all__ = ['weight_sync', 'WeightSync']
 
 
-def weight_sync(engine,
+def weight_sync(*,
+                engine,
                 target_layouts: Mapping[str, ParamAffineMap],
                 replicas: Sequence[Sequence[int]],
                 group=None,
@@ -45,8 +45,8 @@ def weight_sync(engine,
 
     Collective over ``group``: every rank of it calls this with the same ``target_layouts`` and ``replicas``.
 
-    The engine's ``affine_transfer`` config, when enabled, sets the staging budget, whether each sync is verified and
-    the link calibration that decides which holder a replicated block is read from, on the ranks without an engine too.
+    The engine's ``affine_transfer`` config sets the staging budget, whether each sync is verified and the link
+    calibration that decides which holder a replicated block is read from, on the ranks without an engine too.
 
     Args:
         engine: the DeepSpeed engine on the ranks that hold it, ``None`` on the other ranks of ``group``. ZeRO
@@ -73,8 +73,6 @@ def weight_sync(engine,
     if engine is not None:
         params = dict(engine.module.named_parameters())
         config = engine._config.affine_transfer_config
-        if not config.enabled:
-            config = AffineTransferConfig()
         capacity, unusable = None, None
         if config.calibration_file is not None:
             try:
