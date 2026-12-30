@@ -3,11 +3,16 @@
 
 # DeepSpeed Team
 
+from unittest import mock
+
 import pytest
 import torch
 
+import deepspeed
 from deepspeed.accelerator import get_accelerator
 from deepspeed.utils.timer import SynchronizedWallClockTimer
+from unit.common import DistributedTest
+from unit.simple_model import SimpleModel, random_dataset
 
 # Allowed difference in ms between the timer and the reference events recorded right inside it.
 TOLERANCE_MS = 0.05
@@ -68,3 +73,51 @@ def test_reset_starts_a_new_total(run_matmuls):
     assert timer.elapsed(reset=False) == pytest.approx(expected[0], abs=TOLERANCE_MS)
     assert timer.elapsed_total(reset=False) == pytest.approx(expected[0], abs=TOLERANCE_MS)
     assert timer.mean() == pytest.approx(expected[0], abs=TOLERANCE_MS)
+
+
+@pytest.mark.parametrize("steps_per_print, synchronized", [(None, True), (2, True), (2, False)])
+class TestEngineThroughputTimer(DistributedTest):
+    world_size = 1
+
+    def test_reports_without_device_synchronization(self, steps_per_print, synchronized):
+        hidden_dim = 10
+        config = {
+            "train_micro_batch_size_per_gpu": 2,
+            "gradient_accumulation_steps": 2,
+            "optimizer": {
+                "type": "Adam",
+                "params": {
+                    "lr": 1e-3,
+                    "torch_adam": True
+                }
+            },
+            "timers": {
+                "throughput": {
+                    "synchronized": synchronized
+                }
+            },
+        }
+        if steps_per_print is not None:
+            config["steps_per_print"] = steps_per_print
+        model = SimpleModel(hidden_dim)
+        dataset = random_dataset(24, hidden_dim, "cpu", dtype=torch.float)
+        # The engine's own dataloader and forward pass must not start the timer per micro-batch.
+        engine, _, loader, _ = deepspeed.initialize(config=config,
+                                                    model=model,
+                                                    model_parameters=model.parameters(),
+                                                    training_data=dataset)
+        loader.num_local_io_workers = 0  # We can't do nested mp.pool
+        messages = []
+        engine.tput_timer.logging = messages.append
+        with mock.patch.object(get_accelerator(), "synchronize", wraps=get_accelerator().synchronize) as synchronize:
+            for batch in loader:
+                engine.backward(engine(batch[0].to(engine.device), batch[1].to(engine.device)))
+                engine.step()
+
+        # Six optimizer steps: the first window starts after step 2, and reports follow steps 4 and 6.
+        assert synchronize.call_count == 0
+        assert len(messages) == (0 if steps_per_print is None else 2)
+        if steps_per_print is None:
+            assert engine.tput_timer.avg_samples_per_sec() == float("-inf")
+        else:
+            assert engine.tput_timer.avg_samples_per_sec() > 0

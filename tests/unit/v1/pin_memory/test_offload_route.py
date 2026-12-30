@@ -18,13 +18,21 @@ from unit.common import DistributedTest
 from unit.simple_model import SimpleModel
 
 
+def _active_pin_manager(accelerator=None):
+    accelerator = accelerator or get_accelerator()
+    get_manager = getattr(accelerator, "get_active_pin_manager", None)
+    if get_manager is not None:
+        return get_manager()
+    return get_active_native_pinned_memory()
+
+
 def _require_native(monkeypatch):
     monkeypatch.setenv("DS_PIN_MEMORY_BACKEND", "native")
     try:
-        if get_active_native_pinned_memory() is None:
+        if _active_pin_manager() is None:
             pytest.skip("native backend not selected")
     except Exception:
-        pytest.skip("pin_memory op could not be built; native pinning unavailable")
+        pytest.skip("native pinning unavailable")
 
 
 def _require_gpu_native(monkeypatch):
@@ -109,8 +117,8 @@ class TestReloadStatesHoldsPinBuffers(DistributedTest):
                 os.environ["DS_PIN_MEMORY_BACKEND"] = previous_backend
 
     def _check_reload_holds_pin_buffers(self):
-        manager = get_active_native_pinned_memory()
         accel = get_accelerator()
+        manager = _active_pin_manager(accel)
         if manager is None or accel.device_name() == "cpu":
             pytest.skip("requires the native pin backend on a non-CPU accelerator")
 

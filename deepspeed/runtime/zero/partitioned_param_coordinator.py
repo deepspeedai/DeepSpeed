@@ -15,6 +15,7 @@ from deepspeed.utils.logging import logger
 from deepspeed.runtime.zero.offload_config import OffloadDeviceEnum
 from deepspeed.runtime.zero.partition_parameters import *
 from deepspeed.runtime.zero.partitioned_param_profiler import PartitionedParameterProfiler
+from deepspeed.runtime.zero.utils import agreement_ids
 from deepspeed.runtime.swap_tensor.partitioned_param_swapper import PartitionedParamStatus
 from deepspeed.utils.debug import debug_param2name_id_shape
 from deepspeed.accelerator import get_accelerator
@@ -99,7 +100,16 @@ class PartitionedParameterCoordinator:
         zero_quantized_nontrainable_weights=False,
         fast_sharding_for_leaf_module=False,
         log_trace_cache_warnings=False,
+        process_group=None,
+        module_positions: Dict[int, int] = None,
+        param_positions: Dict[int, int] = None,
     ) -> None:
+        # the ranks whose traces must agree (the parameters' partition group; None: the world)
+        self.__process_group = process_group
+        # The engine's own numbering of its modules and parameters, which the trace checks compare across ranks
+        # instead of ds_ids (see agreement_ids).
+        self.__module_positions = module_positions
+        self.__param_positions = param_positions
         # mapping of param -> handle for each param that is currently in flight
         self.__inflight_param_registry = inflight_param_registry
         # keeps track of the number of submodules invoked so far.
@@ -221,6 +231,16 @@ class PartitionedParameterCoordinator:
         self._clear_trace_structures()
         self._clean_inflight_param_registry()
 
+    def restart_trace(self) -> None:
+        """Drop the recorded trace, if there is one, so that the coming steps record a new one.
+
+        It issues no collective. reset_step() compares the ranks' traces only on ranks whose trace is incomplete,
+        so when the ranks of a group can be in different trace states (a rank that has just joined the group has
+        none), call this on every rank of the group: they then compare and record the next trace together.
+        """
+        if not self.is_invalid_trace():
+            self._invalidate_trace()
+
     def trace_prologue(self, sub_module: Module) -> None:
         if self.is_complete_trace():
             # sub_module must match expectation else invalidate trace cache
@@ -279,14 +299,21 @@ class PartitionedParameterCoordinator:
 
         if not self.is_complete_trace():  # not self.trace_complete:
             # Make sure that recorded submodule orders are identical across ranks
-            assert_ints_same_as_other_ranks([m.ds_id for m in self.__submodule_order])
+            assert_ints_same_as_other_ranks(agreement_ids(self.__submodule_order, self.__module_positions),
+                                            self.__process_group)
 
             if self.is_record_trace():
                 # Successfully recorded a trace
                 self.construct_parameter_trace_from_module_trace()
-                # Make sure that recorded parameter orders are identical across ranks
-                assert_ints_same_as_other_ranks([p.param.ds_id for p in self.__param_order])
-                assert_ints_same_as_other_ranks([p.step_id_last_used_at for p in self.__param_order])
+                # Make sure that recorded parameter orders are identical across ranks. A fetch that gathers several
+                # modules' parameters at once sorts them by ds_id, so ranks compare that order too.
+                params = [p.param for p in self.__param_order]
+                by_ds_id = sorted(set(params), key=lambda p: p.ds_id)
+                assert_ints_same_as_other_ranks(
+                    agreement_ids(params, self.__param_positions) + agreement_ids(by_ds_id, self.__param_positions),
+                    self.__process_group)
+                assert_ints_same_as_other_ranks([p.step_id_last_used_at for p in self.__param_order],
+                                                self.__process_group)
 
                 self.__submodule_order = tuple(self.__submodule_order)  # freeze
                 self.__param_order = tuple(self.__param_order)  # freeze

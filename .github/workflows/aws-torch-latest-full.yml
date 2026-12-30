@@ -28,6 +28,7 @@ on:
           - '2.8.0-cu126'
           - '2.9.1-cu126'
           - '2.10.0-cu126'
+          - '2.10.0-cu130'
           - '2.11.0-cu126'
       # Used only when a manual workflow_dispatch explicitly selects
       # transformers_source=pypi. Scheduled nightlies and default manual runs
@@ -99,7 +100,8 @@ jobs:
     timeout-minutes: 360
 
     container:
-      image: nvidia/cuda:12.6.3-devel-ubuntu22.04
+      # The toolkit that builds the DeepSpeed ops must match the CUDA of the torch preset.
+      image: ${{ endsWith(github.event.inputs.torch_preset || '', '-cu130') && 'nvidia/cuda:13.0.3-devel-ubuntu22.04' || 'nvidia/cuda:12.6.3-devel-ubuntu22.04' }}
       # Mount /mnt/aio for async I/O tests (O_DIRECT requires native filesystem, not overlayfs)
       options: --gpus all --shm-size "32G" -v /mnt/aio:/mnt/aio
 
@@ -199,6 +201,14 @@ jobs:
               torch_test_version='2.10'
               cuda_test_version='12.6'
               pytorch_index_url='https://download.pytorch.org/whl/cu126'
+              ;;
+            '2.10.0-cu130')
+              torch_install_version='2.10.0'
+              torchvision_install_version='0.25.0'
+              torchaudio_install_version='2.10.0'
+              torch_test_version='2.10'
+              cuda_test_version='13.0'
+              pytorch_index_url='https://download.pytorch.org/whl/cu130'
               ;;
             '2.11.0-cu126')
               torch_install_version='2.11.0'

@@ -283,8 +283,8 @@ class AsyncColumnParallel(torch.autograd.Function):
     def backward(ctx: Any, grad_output: torch.Tensor) -> Tuple[None, torch.Tensor]:
 
         input, weight = ctx.saved_tensors
-        grad_input = grad_output.matmul(weight)
-        handle = dist.all_reduce(grad_input.contiguous(), group=ctx.group, async_op=True)
+        grad_input = grad_output.matmul(weight).contiguous()
+        handle = dist.all_reduce(grad_input, group=ctx.group, async_op=True)
         grad_weight = grad_output.view(-1, grad_output.shape[-1]).t().matmul(input.view(-1, input.shape[-1]))
         grad_bias = grad_output.sum(0) if ctx.use_bias else None
         handle.wait()
@@ -317,7 +317,8 @@ class ColumnParallel(torch.autograd.Function):
         if not pg_utils.is_parallel(ctx.group):
             return None, grad_output
 
-        dist.all_reduce(grad_output.contiguous(), group=ctx.group)
+        grad_output = grad_output.contiguous()
+        dist.all_reduce(grad_output, group=ctx.group)
         return None, grad_output
 
 
@@ -1675,7 +1676,15 @@ class fused_LinearLayer(SubParamColumnParallel):
         # The tensor hook handles the common path before accumulation; the post-accumulate
         # fallback covers torch_npu, which skipped it under ZeRO 1/2 in our tests.
         for param in (self.weight, self.bias):
-            if param is not None and param.requires_grad:
+            if param is None:
+                continue
+            param_shape = getattr(param, "ds_shape", param.shape)
+            param_numel = getattr(param, "ds_numel", param.numel())
+            if len(param_shape) >= 1 and 0 <= kv_start < param_shape[0]:
+                # Row-major 1D flat range so ZeRO/BF16 flattened slices stay exact.
+                row_stride = param_numel // param_shape[0]
+                param.ds_tp_replicated_flat_range = (kv_start * row_stride, param_numel)
+            if param.requires_grad:
                 reducer = _ReplicatedKvGradReducer(param, kv_start, group)
                 param.register_hook(reducer.tensor_hook)
                 register_grad_hook(param, reducer.post_accumulate_hook)

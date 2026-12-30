@@ -132,50 +132,6 @@ class SUPAInference:
     # ── bias ops ─────────────────────────────────────────────────────────────
 
     @staticmethod
-    def bias_add_fp16(input, bias):
-        return SUPAInference._op('bias_add_fp16')(input, bias)
-
-    @staticmethod
-    def bias_add_bf16(input, bias):
-        return SUPAInference._op('bias_add_bf16')(input, bias)
-
-    @staticmethod
-    def bias_add_fp32(input, bias):
-        return SUPAInference._op('bias_add_fp32')(input, bias)
-
-    @staticmethod
-    def bias_gelu_fp16(input, bias):
-        return SUPAInference._op('bias_gelu_fp16')(input, bias)
-
-    @staticmethod
-    def bias_gelu_bf16(input, bias):
-        return SUPAInference._op('bias_gelu_bf16')(input, bias)
-
-    @staticmethod
-    def bias_gelu_fp32(input, bias):
-        return SUPAInference._op('bias_gelu_fp32')(input, bias)
-
-    @staticmethod
-    def bias_relu_fp16(input, bias):
-        return SUPAInference._op('bias_relu_fp16')(input, bias)
-
-    @staticmethod
-    def bias_relu_bf16(input, bias):
-        return SUPAInference._op('bias_relu_bf16')(input, bias)
-
-    @staticmethod
-    def bias_relu_fp32(input, bias):
-        return SUPAInference._op('bias_relu_fp32')(input, bias)
-
-    @staticmethod
-    def bias_residual_fp16(input, residual, bias):
-        return SUPAInference._op('bias_residual_fp16')(input, residual, bias)
-
-    @staticmethod
-    def bias_residual_fp32(input, residual, bias):
-        return SUPAInference._op('bias_residual_fp32')(input, residual, bias)
-
-    @staticmethod
     def residual_add_bias_fp16(hidden_state, residual, attention_output, attention_bias, final_bias, mp_size,
                                mlp_after_attn, add_bias, pre_layer_norm):
         return SUPAInference._op('residual_add_bias_fp16')(hidden_state, residual, attention_output, attention_bias,
@@ -299,20 +255,6 @@ class SUPAInference:
     def apply_rotary_pos_emb(mixed_query, key_layer, rotary_dim, offset, num_heads, rotate_half, rope_theta):
         return SUPAInference._op('apply_rotary_pos_emb')(mixed_query, key_layer, rotary_dim, offset, num_heads,
                                                          rotate_half, rope_theta)
-
-    # ── einsum / MoE ─────────────────────────────────────────────────────────
-
-    @staticmethod
-    def einsum_sec_sm_ecm_fp16(Q, W):
-        return SUPAInference._op('einsum_sec_sm_ecm_fp16')(Q, W)
-
-    @staticmethod
-    def einsum_sec_sm_ecm_fp32(Q, W):
-        return SUPAInference._op('einsum_sec_sm_ecm_fp32')(Q, W)
-
-    @staticmethod
-    def moe_res_matmul(moe_res, coef, output):
-        return SUPAInference._op('moe_res_matmul')(moe_res, coef, output)
 
     # ── activation ops ───────────────────────────────────────────────────────
 
