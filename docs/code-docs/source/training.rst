@@ -21,6 +21,27 @@ Starting from v0.18.3, DeepSpeed also supports direct calls to ``tensor.backward
 ``loss.backward()`` or ``tensor.backward(out_grad)`` when your PyTorch version supports the necessary APIs.
 If your PyTorch version does not support these APIs, a direct call to ``tensor.backward()`` will raise an error.
 
+Vocabulary-Parallel Streamed Scoring
+-----------------------------------
+Compute per-token scores from hidden states and resident, vocabulary-sharded
+linear-head parameters without materializing the full logits shard:
+
+.. autofunction:: deepspeed.sequence.linear_logprobs.vocab_parallel_linear_logprobs
+
+Inspecting a Training Engine's Parallel Layout
+----------------------------------------------
+
+.. automethod:: deepspeed.DeepSpeedEngine.get_parallel_layout
+
+For each dimension, ``ranks[rank]`` is the caller's global rank and
+``world_size`` is the number of members. A dimension of size one contains
+only the caller. Group order matters for sharding, so the global ranks may
+appear in any order.
+
+The query reads local metadata without creating groups or running collectives.
+A custom MPU must provide local group and size getters. Query the engine again
+after a layout change. An existing snapshot keeps its original values.
+
 Forward Propagation
 -------------------
 .. autofunction:: deepspeed.DeepSpeedEngine.forward

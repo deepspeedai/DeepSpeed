@@ -106,10 +106,21 @@ def _global_ranks(group):
     return [dist.get_global_rank(group, rank) for rank in range(dist.get_world_size(group))]
 
 
+# ZenFlow flattens 2-D parameters transposed under ZeRO-1/2 and partitions them transposed under ZeRO-3, and its
+# overlap_step updates the fp32 master copy in a process of its own, which alone holds the optimizer states.
+_ZENFLOW_REFUSAL = 'A ZenFlow engine keeps 2-D parameters transposed, so its storage has no affine storage map.'
+
+
+def _uses_zenflow(optimizer):
+    return getattr(optimizer, 'zenflow', False)
+
+
 def _check_zero3_param_storage(param):
     from deepspeed.runtime.zero.offload_config import OffloadDeviceEnum
     from deepspeed.runtime.zero.utils import is_quantized_partition
 
+    if _uses_zenflow(getattr(param, '_z3_optimizer', None)):
+        raise NotImplementedError(_ZENFLOW_REFUSAL)
     if is_quantized_partition(param.ds_tensor):
         raise NotImplementedError('Quantized ZeRO-3 parameter storage has no affine storage map.')
     # NVMe offload swaps a partition out of memory and leaves a placeholder in its place.
@@ -127,7 +138,7 @@ def zero_param_storage_affine_map(param, replica_group=None):
     tensor parallelism the map describes this rank's tensor-parallel shard, which its
     data-parallel peers hold too.
 
-    Quantized and NVMe-offloaded ZeRO-3 parameter storage is not supported.
+    Quantized, NVMe-offloaded and ZenFlow's ZeRO-3 parameter storage is not supported.
     """
     if hasattr(param, 'ds_id'):
         _check_zero3_param_storage(param)
@@ -156,6 +167,52 @@ def zero_param_storage_shard(param):
             raise RuntimeError(f'ZeRO-3 parameter {param.ds_id} is gathered, so its shard is not its only copy; '
                                'call engine.empty_partition_cache() first.')
         return param.ds_tensor.data.view(-1).narrow(0, 0, _zero3_local_numel(param))
+    if not param.is_contiguous():
+        raise NotImplementedError('A parameter that is not contiguous has no flat shard; ZenFlow keeps the 2-D '
+                                  'weights of a ZeRO-1/2 model that way.')
+    # Share the version counter so writes through the shard are visible to parameter consumers.
+    return param.detach().view(-1)
+
+
+def _check_zero3_gathered_copy(param):
+    from deepspeed.runtime.zero.partition_parameters import ZeroParamStatus
+
+    if not hasattr(param, 'ds_id'):
+        raise ValueError('The parameter is not a ZeRO-3 parameter; outside ZeRO-3 every rank of its replica group '
+                         'already holds it whole, as zero_param_storage_affine_map describes.')
+    _check_zero3_param_storage(param)
+    # ZeRO-3 gathers its persistent parameters again after every step, so only their gathered copy is current
+    # after a step; another gathered parameter may still hold the values from before it.
+    if not getattr(param, 'ds_persist', False):
+        raise ValueError(f'ZeRO-3 parameter {param.ds_id} is not persistent, so its gathered copy is not kept '
+                         'current; read its partitions instead.')
+    if param.ds_status != ZeroParamStatus.AVAILABLE:
+        raise RuntimeError(f'ZeRO-3 parameter {param.ds_id} is not gathered, for example after '
+                           'engine.empty_partition_cache(), so it has no gathered copy to read.')
+
+
+def zero3_gathered_copy_affine_map(param):
+    """Describe the gathered copy that ZeRO-3 keeps of a persistent ``param`` on every rank of its partition group.
+
+    The copy holds the same values as the partitions, and ZeRO-3 gathers it again after every step, so a transfer
+    can read it instead: a target on any rank of the group then copies from its own process. Read it only, with
+    ``zero3_gathered_copy_shard``: the forward reads this copy, while the partitions remain the parameter, so a
+    write to the copy would be lost at the next gather. Like ``zero_param_storage_affine_map``, the map describes
+    the flattened parameter, with each holder's global rank as its location.
+    """
+    _check_zero3_gathered_copy(param)
+    return zero_storage_affine_map(param.ds_numel, _global_ranks(param.ds_process_group))
+
+
+def zero3_gathered_copy_shard(param):
+    """This rank's gathered copy of a persistent ZeRO-3 ``param``, as ``zero3_gathered_copy_affine_map`` lays it out:
+    a flat view of the whole parameter, to read from.
+
+    ZeRO-3 gathers the copy into new memory at every step, so take a fresh shard after each step. A prepared
+    transfer run with the fresh shards refuses the moved copy; one run with a shard taken before the step would
+    read the values from before it.
+    """
+    _check_zero3_gathered_copy(param)
     return param.data.view(-1)
 
 
@@ -170,7 +227,7 @@ def zero_optimizer_storage_affine_maps(params):
     partitions follow the parameter's own, and no communication is needed.
 
     CPU-offloaded optimizer states are supported: their shards are host CPU tensors, described by
-    the same maps. NVMe-offloaded optimizer states are not supported.
+    the same maps. NVMe-offloaded optimizer states are not supported, nor are those of a ZenFlow engine.
     """
     params = list(params)
     maps = [None] * len(params)
@@ -192,18 +249,22 @@ def zero_optimizer_storage_affine_maps(params):
     for group, positions in by_group.items():
         # Each rank reports (start, length) for every parameter; a rank without a range of a parameter
         # reports an empty one. ZeRO-1/2 offload keeps the optimizer state on the host, which the map
-        # describes the same way, so the fragments alone decide it.
+        # describes the same way, so the fragments alone decide it. Only a rank with a range of a parameter
+        # knows that ZenFlow keeps it, and reports a start of -1, so that every rank refuses.
         local = torch.zeros(len(positions), 2, dtype=torch.int64, device=device)
         for row, position in enumerate(positions):
             mapping = params[position]._hp_mapping
             if mapping is not None:
                 address = mapping.lp_fragment_address
-                local[row] = torch.tensor([address.start, address.numel])
+                zenflow = _uses_zenflow(getattr(params[position], '_zero_optimizer', None))
+                local[row] = torch.tensor([-1 if zenflow else address.start, address.numel])
         world_size = dist.get_world_size(group=group)
         # Gloo wants the output stacked along the input's first axis, not along a new one.
         gathered = torch.empty(world_size * len(positions), 2, dtype=torch.int64, device=device)
         dist.all_gather_into_tensor(gathered, local, group=group)
         gathered = gathered.view(world_size, len(positions), 2).cpu()
+        if (gathered[:, :, 0] < 0).any():
+            raise NotImplementedError(_ZENFLOW_REFUSAL)
         ranks = _global_ranks(group)
         for row, position in enumerate(positions):
             fragments = [(rank, int(gathered[index, row, 0]), int(gathered[index, row, 1]))
@@ -226,6 +287,8 @@ def zero_optimizer_storage_shard(param, optim_state_key=None):
         z3_optimizer = param._z3_optimizer
         if getattr(z3_optimizer, 'swap_optimizer', False):
             raise NotImplementedError('NVMe-swapped ZeRO-3 optimizer states have no affine storage map.')
+        if _uses_zenflow(z3_optimizer):
+            raise NotImplementedError(_ZENFLOW_REFUSAL)
         if optim_state_key is not None:
             # SuperOffload keeps the moments with its worker-process optimizer, not in the state
             # dict the readiness check and the read below go through, so refuse it the way NVMe
@@ -255,6 +318,8 @@ def zero_optimizer_storage_shard(param, optim_state_key=None):
     if optim_state_key is None and mapping.hp_remainder_fragment is not None:
         raise NotImplementedError('With bf16.store_param_remainders the fp32 master weights are stored as bf16 '
                                   'weights plus remainders; they have no fp32 storage to view.')
+    if _uses_zenflow(getattr(param, '_zero_optimizer', None)):
+        raise NotImplementedError(_ZENFLOW_REFUSAL)
     if optim_state_key is not None and mapping.optim_fragment is None:
         raise RuntimeError('ZeRO links optimizer states to parameters at the first optimizer step; '
                            f'call this after it to read {optim_state_key!r}.')
@@ -275,7 +340,7 @@ def _autotp_layout_map(name, param, tp_world_size):
     return ParamAffineMap.from_dict(meta['affine_map'])
 
 
-def autotp_storage_affine_maps(model, optimizer_states=False, tp_group=None):
+def autotp_storage_affine_maps(model, optimizer_states=False, tp_group=None, dp_group=None):
     """Describe what every process stores of each parameter of an AutoTP ``model`` under ZeRO.
 
     Returns ``{name: map}`` over ``model.named_parameters()``. Each map nests the parameter's
@@ -286,17 +351,36 @@ def autotp_storage_affine_maps(model, optimizer_states=False, tp_group=None):
     parameter without them maps to ``None``. A parameter AutoTP did not partition is replicated
     over the tensor-parallel group, unless it kept the partition over the whole world that
     ``zero.Init`` gave it, which describes it on its own. The experts of an AutoEP layer are
-    described by its ``expert_storage_affine_maps``; their optimizer states are not supported.
+    described by its ``expert_storage_affine_maps``, or ``expert_optimizer_storage_affine_maps``.
+    Without ``optimizer_states``, a given ``dp_group`` is the group the non-expert parameters outside ZeRO-3
+    are replicated over. The model records the most recently initialized engine's groups. When engines share
+    a model, pass ``dp_group=engine.data_parallel_group`` to select a particular engine's replicas.
 
     Collective: the tensor-parallel ranks exchange their shards' storage maps in one all-gather
     over ``tp_group`` (the AutoTP group by default), and every rank must call this with the same
     model. A rank's storage of a layout piece that is dense in its shard is at most
     ``2 * ndim - 1`` boxes; any other layout piece keeps one piece per row.
     """
+    from deepspeed.utils import groups
+    tp_world_size = None
     if tp_group is None:
-        from deepspeed.utils import groups
+        # What the engine recorded on the model it wrapped, which may be a submodule of ``model``.
+        for module in model.modules():
+            tp_group = groups.get_module_handle(module, '_ds_autotp_group')
+            if tp_group is not None:
+                break
+            if module.__dict__.get('_ds_autotp_tp_world_size') == 1:
+                tp_world_size = 1
+                break
+    if tp_group is None and tp_world_size is None:
+        # The group the layers were sharded over, which an engine with groups of its own does not publish.
+        from deepspeed.module_inject.layers import TensorParallel_Layer
+        tp_group = next((module.mp_group for module in model.modules()
+                         if isinstance(module, TensorParallel_Layer) and module.mp_group is not None), None)
+    if tp_group is None and tp_world_size is None:
         tp_group = groups.get_tensor_model_parallel_group()
-    tp_world_size = dist.get_world_size(group=tp_group)
+    if tp_world_size is None:
+        tp_world_size = dist.get_world_size(group=tp_group)
 
     # Some AutoTP layers publish their metadata only when asked.
     for module in model.modules():
@@ -309,20 +393,24 @@ def autotp_storage_affine_maps(model, optimizer_states=False, tp_group=None):
     # whole parameter. The AutoEP layer knows its placement and describes their storage instead.
     from deepspeed.module_inject.auto_ep_layer import AutoEPMoELayer
     autoep_layers = [module for module in model.modules() if isinstance(module, AutoEPMoELayer)]
-    if optimizer_states and autoep_layers:
-        raise NotImplementedError('AutoEP expert optimizer states have no affine storage map.')
-
     # Each EP rank holds different experts, so one rank may refuse its expert storage (for example
     # a quantized partition) while its tensor-parallel peers accept theirs. The refusal travels with
     # the all-gather so that every peer raises instead of waiting in it.
     local_error = None
     expert_maps = {}
-    try:
-        for module in autoep_layers:
-            for weight_name, storage_map in module.expert_storage_affine_maps().items():
-                expert_maps[id(getattr(module.experts, weight_name))] = storage_map
-    except (NotImplementedError, ValueError, RuntimeError) as error:
-        local_error = error
+    for module in autoep_layers:
+        try:
+            if optimizer_states:
+                layer_maps = module.expert_optimizer_storage_affine_maps()
+            else:
+                layer_maps = module.expert_storage_affine_maps()
+        except (NotImplementedError, ValueError, RuntimeError) as error:
+            # The optimizer maps are collective over groups that peers of this rank share with others, so every
+            # rank goes through every layer.
+            local_error = local_error or error
+            continue
+        for weight_name, storage_map in layer_maps.items():
+            expert_maps[id(getattr(module.experts, weight_name))] = storage_map
 
     named_params = []
     for name, param in model.named_parameters():
@@ -335,10 +423,31 @@ def autotp_storage_affine_maps(model, optimizer_states=False, tp_group=None):
         if optimizer_states:
             storage_maps = zero_optimizer_storage_affine_maps(params)
         else:
-            storage_maps = [zero_param_storage_affine_map(param) for param in params]
+            default_dp_group = dp_group
+            if default_dp_group is None:
+                # The attribute may live on a submodule when the model is wrapped (e.g.,
+                # Sequential(inner_module)); search before falling back to globals.
+                for module in model.modules():
+                    default_dp_group = groups.get_module_handle(module, '_ds_autotp_dp_group')
+                    if default_dp_group is not None:
+                        break
+            if default_dp_group is None and tp_group is None and tp_world_size == 1:
+                # The model of a plain data parallel engine, which replicates it over every rank.
+                default_dp_group = dist.get_world_group()
+            from deepspeed.moe.utils import is_moe_param
+            storage_maps = []
+            for param in params:
+                replica_group = getattr(param, '_dp_group', None)
+                if replica_group is None or (default_dp_group is not None and not is_moe_param(param)):
+                    # A previous optimizer may have recorded a different group on this parameter.
+                    replica_group = default_dp_group
+                storage_maps.append(zero_param_storage_affine_map(param, replica_group=replica_group))
         local = [None if storage_map is None else storage_map.to_dict() for storage_map in storage_maps]
-    gathered = [None] * tp_world_size
-    dist.all_gather_object(gathered, local, group=tp_group)
+    if tp_group is None:
+        gathered = [local]
+    else:
+        gathered = [None] * tp_world_size
+        dist.all_gather_object(gathered, local, group=tp_group)
     if local_error is not None:
         raise local_error
     for tp_rank, rank_maps in enumerate(gathered):

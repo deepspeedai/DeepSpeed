@@ -11,13 +11,35 @@ import deepspeed.comm as dist
 from deepspeed.accelerator import get_accelerator
 from deepspeed.checkpoint.affine import (contiguous_split_map, nest_affine_maps, replicated_map, segmented_map,
                                          sub_param_map)
-from deepspeed.checkpoint.affine_transfer import PlanBudget, plan_transfer
-from deepspeed.checkpoint.zero_affine import (autotp_storage_affine_maps, zero_optimizer_storage_shard,
-                                              zero_param_storage_affine_map, zero_param_storage_shard,
-                                              zero_storage_affine_map)
+from deepspeed.checkpoint.affine_replica_policy import local_first_least_loaded
+from deepspeed.checkpoint.affine_transfer import PlanBudget, plan_transfer, plan_transfers
+from deepspeed.checkpoint.affine_transfer_executor import (AffineTransferExecutionError, TransferEndpoints,
+                                                           TransferRequest, execute_transfers, prepare_transfers)
+from deepspeed.checkpoint.zero_affine import (autotp_storage_affine_maps, zero3_gathered_copy_affine_map,
+                                              zero3_gathered_copy_shard, zero_optimizer_storage_affine_maps,
+                                              zero_optimizer_storage_shard, zero_param_storage_affine_map,
+                                              zero_param_storage_shard, zero_storage_affine_map)
 from deepspeed.runtime.zero.offload_config import OffloadDeviceEnum
 from unit.common import DistributedTest
 from unit.simple_model import random_dataloader
+
+
+def test_param_shard_write_invalidates_saved_weight():
+    param = torch.nn.Parameter(torch.ones(2, 3))
+    loss = param.square().sum()
+    shard = zero_param_storage_shard(param)
+    shard.zero_()
+    assert torch.equal(param, torch.zeros_like(param))
+    # Backward must detect the write rather than silently use the overwritten weight.
+    with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+        loss.backward()
+
+
+def test_a_transposed_parameter_has_no_flat_shard():
+    # ZenFlow leaves the 2-D weights of a ZeRO-1/2 model as such views of its flat buffer (#9450).
+    param = torch.nn.Parameter(torch.arange(6.).view(2, 3).t())
+    with pytest.raises(NotImplementedError, match='contiguous'):
+        zero_param_storage_shard(param)
 
 
 def test_replicas_list_every_holder():
@@ -366,4 +388,160 @@ class TestAutoTPStorageMaps(DistributedTest):
             master = zero_optimizer_storage_shard(params[name]).to(torch.bfloat16).cpu()
             assert torch.equal(master, affine_map.extract(full_param, rank))
 
+        engine.destroy()
+
+
+class TestZenFlowStorageRefused(DistributedTest):
+    """ZenFlow keeps 2-D parameters transposed: in ZeRO-1/2's flat buffer, and in ZeRO-3's partitions."""
+    world_size = 2
+
+    @pytest.mark.parametrize('stage', [1, 2, 3])
+    def test_every_rank_refuses(self, stage):
+        model = torch.nn.Sequential(torch.nn.Linear(16, 16, bias=False), torch.nn.Linear(16, 2, bias=False))
+        config = {
+            'train_micro_batch_size_per_gpu': 1,
+            # For the optimizer that ZenFlow adds; the engine uses the one it is given.
+            'optimizer': {
+                'type': 'Adam',
+                'params': {
+                    'lr': 1e-3
+                }
+            },
+            'zero_allow_untested_optimizer': True,
+            'zero_force_ds_cpu_optimizer': False,
+            'zero_optimization': {
+                'stage': stage,
+                'offload_optimizer': {
+                    'device': 'cpu'
+                },
+                'zenflow': {
+                    'topk_ratio': 0.5,
+                    'select_strategy': 'step',
+                    'select_interval': 2,
+                    'update_interval': 2,
+                    'full_warm_up_rounds': 0,
+                    'overlap_step': False
+                }
+            },
+        }
+        engine = deepspeed.initialize(model=model, optimizer=torch.optim.Adam(model.parameters()), config=config)[0]
+        large, small = engine.module.parameters()
+
+        def refused(read):
+            try:
+                read()
+            except NotImplementedError as error:
+                return 'ZenFlow' in str(error)
+            return False
+
+        # Under ZeRO-1/2 only rank 1 holds a part of the small parameter, and rank 0 must refuse its map too.
+        maps = [refused(lambda: zero_optimizer_storage_affine_maps([param])) for param in (large, small)]
+        shards = [refused(lambda: zero_optimizer_storage_shard(param)) for param in (large, small)]
+        weights = [refused(lambda: read(large)) for read in (zero_param_storage_affine_map, zero_param_storage_shard)]
+        everyone = [None] * 2
+        dist.all_gather_object(everyone, (maps, shards, weights))
+        assert all(maps == [True, True] for maps, _, _ in everyone), everyone
+        if stage == 3:
+            assert all(shards == weights == [True, True] for _, shards, weights in everyone), everyone
+        else:
+            # A rank without a part of a parameter has no shard of it to misread.
+            assert [shards for _, shards, _ in everyone] == [[True, False], [True, True]], everyone
+
+
+class TestZero3GatheredCopy(DistributedTest):
+    """ZeRO-3 keeps a persistent parameter gathered on every rank of its partition group, and gathers it again
+    after every step, so a transfer can read that copy instead of the partitions."""
+    world_size = 2
+    reuse_dist_env = False
+
+    def _trained_engine(self):
+        hidden_dim = 12
+        config = {
+            'train_micro_batch_size_per_gpu': 1,
+            'optimizer': {
+                'type': 'Adam',
+                'params': {
+                    'lr': 1e-2,
+                    'torch_adam': True
+                }
+            },
+            # The biases (12 elements) are persistent; the weights (144) are not.
+            'zero_optimization': {
+                'stage': 3,
+                'stage3_param_persistence_threshold': hidden_dim
+            },
+        }
+        model = ThreeLinears(hidden_dim)
+        engine, _, _, _ = deepspeed.initialize(model=model, model_parameters=model.parameters(), config=config)
+        for x, y in random_dataloader(engine, 1, hidden_dim, engine.device, torch.float32):
+            engine.backward(engine(x, y))
+            engine.step()
+        return engine
+
+    def test_a_persistent_parameter_is_read_from_the_copy_on_each_process(self):
+        engine = self._trained_engine()
+        bias = engine.module.linears[0].bias
+        # The partitions are the authoritative values; gathered and concatenated in rank order, they hold the
+        # parameter followed by padding.
+        partitions = [None] * dist.get_world_size()
+        dist.all_gather_object(partitions, bias.ds_tensor.data.detach().cpu().clone())
+        reference = torch.cat(partitions)[:bias.ds_numel]
+
+        rank = dist.get_rank()
+        processes = {r: r for r in range(dist.get_world_size())}
+        targets = {200 + r: r for r in processes}
+        target = zero_storage_affine_map(bias.ds_numel, list(targets))
+        plans = plan_transfers({'bias': (target, zero3_gathered_copy_affine_map(bias))},
+                               source_processes=processes,
+                               target_processes=targets,
+                               replica_policy=local_first_least_loaded)
+        written = torch.full((bias.ds_numel, ), float('nan'), dtype=bias.dtype, device=bias.device)
+        request = TransferRequest('bias', plans['bias'], {rank: zero3_gathered_copy_shard(bias)},
+                                  {200 + rank: written})
+        stats = execute_transfers([request], TransferEndpoints(processes, targets), bias.dtype)
+        assert torch.equal(written.cpu(), reference)
+        # Every process holds the whole parameter, so each target copies its own process's copy.
+        assert stats.sent_bytes == 0 and stats.received_bytes == 0
+        engine.destroy()
+
+    def test_a_prepared_transfer_refuses_the_copy_once_it_is_gathered_again(self):
+        # ZeRO-3 gathers the copy into new memory at every step. The view a prepared transfer holds keeps the old
+        # memory alive, so run with the shards taken after the step it must refuse rather than read last step's
+        # values.
+        engine = self._trained_engine()
+        bias = engine.module.linears[0].bias
+        rank = dist.get_rank()
+        processes = {r: r for r in range(dist.get_world_size())}
+        targets = {200 + r: r for r in processes}
+        target = zero_storage_affine_map(bias.ds_numel, list(targets))
+        plan = plan_transfers({'bias': (target, zero3_gathered_copy_affine_map(bias))},
+                              source_processes=processes,
+                              target_processes=targets,
+                              replica_policy=local_first_least_loaded)['bias']
+        written = torch.empty((bias.ds_numel, ), dtype=bias.dtype, device=bias.device)
+
+        def request():
+            return TransferRequest('bias', plan, {rank: zero3_gathered_copy_shard(bias)}, {200 + rank: written})
+
+        prepared = prepare_transfers([request()], TransferEndpoints(processes, targets), bias.dtype)
+        prepared.run([request()])
+        for x, y in random_dataloader(engine, 1, 12, engine.device, torch.float32):
+            engine.backward(engine(x, y))
+            engine.step()
+        with pytest.raises(AffineTransferExecutionError, match='moved or changed'):
+            prepared.run([request()])
+        engine.destroy()
+
+    def test_only_a_gathered_persistent_zero3_parameter_has_a_gathered_copy(self):
+        engine = self._trained_engine()
+        weight, bias = engine.module.linears[0].weight, engine.module.linears[0].bias
+        for accessor in (zero3_gathered_copy_affine_map, zero3_gathered_copy_shard):
+            with pytest.raises(ValueError, match='not persistent'):
+                accessor(weight)
+            with pytest.raises(ValueError, match='not a ZeRO-3 parameter'):
+                accessor(torch.nn.Parameter(torch.zeros(3)))
+        engine.empty_partition_cache()
+        for accessor in (zero3_gathered_copy_affine_map, zero3_gathered_copy_shard):
+            with pytest.raises(RuntimeError, match='not gathered'):
+                accessor(bias)
         engine.destroy()

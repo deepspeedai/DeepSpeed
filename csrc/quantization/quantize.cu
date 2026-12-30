@@ -30,9 +30,10 @@ __global__ void cached_quantization(int8_t* __restrict__ output_data,
     cg::thread_block_tile<hw_warp_size> warp = cg::tiled_partition<hw_warp_size>(tb);
 
     // Indexing offsets
-    const int block_offset =
-        (tb.group_index().x * (max_threads / threads_per_group) * elems_per_group) +
-        (tb.thread_index().y * elems_per_group);
+    const int group_offset =
+        (tb.group_index().x * (max_threads / threads_per_group)) + tb.thread_index().y;
+    const bool valid_group = group_offset < groups;
+    const int block_offset = group_offset * elems_per_group;
     const int elem_offset = tb.thread_index().x * quantize::h_per_load;
     const int base_offset = block_offset + elem_offset;
     const int stride = tb.size() * quantize::h_per_load;
@@ -51,7 +52,7 @@ __global__ void cached_quantization(int8_t* __restrict__ output_data,
             mem_access::load_global<quantize::granularity>(
                 iteration_buffer + j * quantize::h2_per_load,
                 input_base + iteration * stride,
-                elem_offset + iteration * stride < elems_per_group);
+                valid_group && elem_offset + iteration * stride < elems_per_group);
         }
     }
 
