@@ -50,8 +50,7 @@ def _check_broken_transformers_moe(model):
 def _resolve_tp_group_name(model, tp_group=None) -> str:
     layer_group_names = {
         get_tp_group_name(module.mp_group)
-        for module in model.modules()
-        if isinstance(module, TensorParallel_Layer) and module.mp_group is not None
+        for module in model.modules() if isinstance(module, TensorParallel_Layer) and module.mp_group is not None
     }
     if tp_group is not None:
         group_name = get_tp_group_name(tp_group)
@@ -67,9 +66,8 @@ def _resolve_tp_group_name(model, tp_group=None) -> str:
     if not layer_group_names:
         return ""
     if len(layer_group_names) > 1:
-        raise RuntimeError(
-            f"AutoTP compile pass found ambiguous tensor-parallel group names across deferred layers: "
-            f"{sorted(layer_group_names)}.")
+        raise RuntimeError(f"AutoTP compile pass found ambiguous tensor-parallel group names across deferred layers: "
+                           f"{sorted(layer_group_names)}.")
     return next(iter(layer_group_names))
 
 
