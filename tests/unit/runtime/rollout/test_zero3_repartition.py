@@ -31,7 +31,7 @@ import torch
 import deepspeed
 import deepspeed.comm as dist
 from deepspeed.accelerator import get_accelerator
-from deepspeed.checkpoint.affine_transfer_executor import StagingBudget
+from deepspeed.checkpoint.affine_transfer_executor import StagingBudget, prepare_transfers
 from deepspeed.checkpoint.zero_affine import zero_optimizer_storage_shard
 from deepspeed.ops.op_builder import FusedAdamBuilder
 from deepspeed.runtime.rollout import zero3_repartition
@@ -884,6 +884,39 @@ class TestZero3Repartition(DistributedTest):
         everyone = [None] * dist.get_world_size()
         dist.all_gather_object(everyone, problems)
         assert not any(everyone), everyone
+
+    @pytest.mark.parametrize("batches", [1, 3])
+    def test_a_move_that_fails_halfway_says_that_the_state_is_lost(self, batches):
+        # The old master is freed when rank 1 finds no memory, for the moments or, after all three batches, for the
+        # partitions that are not moved. No rank may take the engine for usable after that.
+        rank = dist.get_rank()
+        model = IntegerGradients()
+        four, two = TrainerMPU([0, 1, 2, 3]), TrainerMPU([0, 1])
+        engine = deepspeed.initialize(model=model, model_parameters=model.parameters(), config=CONFIG, mpu=four)[0]
+        x = IntegerGradients.micro_batches(0)[rank]
+        engine.backward(engine(x))
+        engine.step()
+        prepared = []
+
+        def zeros(*args, **kwargs):
+            if rank == 1 and len(prepared) == batches and str(kwargs["device"]) != "meta":
+                raise RuntimeError("out of memory")
+            return torch.zeros(*args, **kwargs)
+
+        def prepare(*args, **kwargs):
+            handle = prepare_transfers(*args, **kwargs)
+            prepared.append(handle)
+            return handle
+
+        with in_the_module(zeros=zeros), mock.patch.object(zero3_repartition, "prepare_transfers", prepare):
+            errors = raised(Zero3Repartition(engine, two).execute)
+        assert len(prepared) == batches
+        assert all("state is lost" in e for e in errors), errors
+        assert "out of memory" in errors[1], errors
+
+        assert not Zero3Repartition.holds_state(engine)
+        errors = raised(Zero3Repartition(engine, two).execute)
+        assert all("no rank holds" in e for e in errors), errors
 
     def test_ranks_without_an_engine(self):
         # The engine is built on ranks 0 and 1 only; ranks 2 and 3 pass None and take part in every move. An engine that

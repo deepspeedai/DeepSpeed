@@ -249,7 +249,8 @@ class Zero3Repartition:
     freed before the next one's new buffers are allocated. During the move its partitions take the memory of the new
     layout, or of the old one and a new master partition, whichever is more, and the staging. That much is reserved
     before the engine changes. If something else on the device takes it before the move does, the move fails halfway
-    and the state is lost. Views of the old partitions held outside the engine have no memory behind them afterwards.
+    and the state is lost: every rank raises a RuntimeError that says so, and the engine has to be built again and to
+    load a checkpoint. Views of the old partitions held outside the engine have no memory behind them afterwards.
 
     Args:
         engine: the ZeRO-3 engine, or None on a rank that never holds its state.
@@ -556,7 +557,7 @@ class Zero3Repartition:
     def execute(self) -> TransferStats:
         """Move the training state to the new layout. Collective over the world; returns this rank's transfer
         statistics, summed over the batches. Raises on every rank, with the training state unchanged, when the move
-        cannot run."""
+        cannot run. If the error says that the state is lost, the move failed halfway; see the class."""
         acc = get_accelerator()
         rank = dist.get_rank()
         engine = self.engine
@@ -608,19 +609,42 @@ class Zero3Repartition:
         except Exception as e:
             error = e
         batches = []
-        for kind in kinds:
-            prepared = self._prepare(engine, info, kind, endpoints, sources, new, error)
-            if kind == 'fp32' and old_member:
-                # Every rank has agreed to the move. These are not moved, so they need not wait for a batch.
-                _free(_unmoved_partitions(engine.optimizer))
-            batches.append(prepared.run())
-            del prepared  # its staging buffers, before the next batch's
-            if old_member:
-                _free(_master_or_state(engine.optimizer, kind))
-        if new_member:
-            self._allocate_rest(engine, new, acc.current_device_name())
-            self._install(engine, new, info['batch_sizes'])
-            self._finish(engine, info)
+        started = False
+        try:
+            for kind in kinds:
+                prepared = self._prepare(engine, info, kind, endpoints, sources, new, error)
+                started = True  # every rank has agreed to the move
+                if kind == 'fp32' and old_member:
+                    # These are not moved, so they need not wait for a batch.
+                    _free(_unmoved_partitions(engine.optimizer))
+                batches.append(prepared.run())
+                del prepared  # its staging buffers, before the next batch's
+                if old_member:
+                    _free(_master_or_state(engine.optimizer, kind))
+            try:
+                if new_member:
+                    self._allocate_rest(engine, new, acc.current_device_name())
+                    self._install(engine, new, info['batch_sizes'])
+                    self._finish(engine, info)
+            except Exception as e:
+                error = e
+            # No transfer follows that would tell the other ranks.
+            failed = [None] * dist.get_world_size()
+            dist.all_gather_object(failed, None if error is None else f'rank {rank}: {type(error).__name__}: {error}')
+            failed = [e for e in failed if e]
+            if failed:
+                raise RuntimeError('; '.join(failed)) from error
+        except Exception as e:
+            if not started:
+                raise
+            if engine is not None:
+                _release_training_state(engine)
+                engine.optimizer._repartition_member = False
+            # The transfer's own error says that no data moved, which is true of its batch only.
+            raise RuntimeError(
+                'Zero3Repartition: the move failed after it had freed a part of the old layout, so the '
+                'training state is lost on every rank. Build the engine again and load a checkpoint.') from (
+                    e.__cause__ or e)
         acc.synchronize()
 
         # Release what is left of the old layout: on a rank that leaves, its reduce buckets.
