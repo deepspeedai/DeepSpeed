@@ -35,6 +35,13 @@ def test_param_shard_write_invalidates_saved_weight():
         loss.backward()
 
 
+def test_a_transposed_parameter_has_no_flat_shard():
+    # ZenFlow leaves the 2-D weights of a ZeRO-1/2 model as such views of its flat buffer (#9450).
+    param = torch.nn.Parameter(torch.arange(6.).view(2, 3).t())
+    with pytest.raises(NotImplementedError, match='contiguous'):
+        zero_param_storage_shard(param)
+
+
 def test_replicas_list_every_holder():
     full = torch.arange(6.)
     affine_map = zero_storage_affine_map(6, [4, 1, 6])

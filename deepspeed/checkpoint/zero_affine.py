@@ -138,7 +138,7 @@ def zero_param_storage_affine_map(param, replica_group=None):
     tensor parallelism the map describes this rank's tensor-parallel shard, which its
     data-parallel peers hold too.
 
-    Quantized and NVMe-offloaded ZeRO-3 parameter storage is not supported, nor is that of a ZenFlow engine.
+    Quantized, NVMe-offloaded and ZenFlow's ZeRO-3 parameter storage is not supported.
     """
     if hasattr(param, 'ds_id'):
         _check_zero3_param_storage(param)
@@ -167,6 +167,9 @@ def zero_param_storage_shard(param):
             raise RuntimeError(f'ZeRO-3 parameter {param.ds_id} is gathered, so its shard is not its only copy; '
                                'call engine.empty_partition_cache() first.')
         return param.ds_tensor.data.view(-1).narrow(0, 0, _zero3_local_numel(param))
+    if not param.is_contiguous():
+        raise NotImplementedError('A parameter that is not contiguous has no flat shard; ZenFlow keeps the 2-D '
+                                  'weights of a ZeRO-1/2 model that way.')
     # Share the version counter so writes through the shard are visible to parameter consumers.
     return param.detach().view(-1)
 
