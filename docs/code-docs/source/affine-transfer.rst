@@ -642,6 +642,38 @@ engine's storage maps are keyed by each trainer rank's rank in it. There the
 trainer's world holds only the trainer, so its engine needs no ``mpu``.
 Maintenance contact: ``@Achyuthan-S``.
 
+Syncing into a rollout engine
+-----------------------------
+
+A ``HybridEngineRollout`` over the trainer's own engine reads its weights
+directly. To generate in another layout, such as with AutoTP while the trainer
+uses ZeRO alone, give the rollout an engine of its own over a copy of the model,
+and the trainer as ``train_engine``::
+
+    generation_engine = deepspeed.initialize(model=model_copy, config=generation_config)[0]
+    rollout = build_rollout(rollout_config, generation_engine=generation_engine,
+                            tokenizer=tokenizer, train_engine=trainer)
+
+    rollout.sync_weights(step)  # after each optimizer step, on every rank
+
+``sync_weights`` then copies the trainer's weights into the rollout's shards and
+refreshes what the rollout derived from the old ones. Both layouts are read from
+the engines. Where a rank holds only one of them, make the sync once on every rank,
+with ``None`` for the engine or the rollout a rank does not have, and call it after
+each step::
+
+    sync = weight_sync(engine=trainer, rollout=rollout)
+    sync()
+
+The two models must have the same parameter names and dtype. Module buffers are
+not copied. The copies are planned at the first call and prepared as for
+``weight_sync``, and the trainer's ``affine_transfer`` config applies.
+``Zero3Repartition``, described below, may move the trainer to other ranks between
+two syncs: the next one plans for them, and coming back to earlier ranks reuses
+their plan. Call ``rollout.weight_sync.release()`` on every rank before such a move
+and before ``offload_states()``, so that the trainer's old shards are freed.
+Maintenance contact: ``@Achyuthan-S``.
+
 Changing a ZeRO-3 engine's data-parallel ranks
 ----------------------------------------------
 
