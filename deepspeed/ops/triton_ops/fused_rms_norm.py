@@ -29,10 +29,12 @@ SUPPORTED_RMS_NORM_CLASSES = (
 _MAX_FORWARD_BLOCK = 32768
 _DWEIGHT_BLOCK_M = 16
 _DWEIGHT_BLOCK_N = 256
-# Norms at most this wide, such as the 128-wide query and key norms, give each program several rows: one row per
-# program leaves most of a program idle, and the backward reads each row once for both gradients.
-_NARROW_MAX_COLS = 128
+# Norms at most this wide (such as 128/256-wide QK/head norms and 384/512-wide latent/small-hidden norms) give each
+# program several rows: one row per program leaves most of a program idle, and the backward reads each row once for
+# both gradients instead of launching separate dx and dweight kernels.
+_NARROW_MAX_COLS = 512
 _NARROW_BLOCK_ELEMENTS = 4096
+_SM_COUNT_CACHE: dict[int, int] = {}
 _FUSED_INSTANCE_ATTRIBUTE = "_deepspeed_use_fused_rms_norm"
 # Class descriptors bind to the current receiver after copying or replication and are not stored in model pickles.
 _FUSED_CLASS_FORWARDS = {}
@@ -240,12 +242,30 @@ def _num_warps(n_cols: int) -> int:
     return 8
 
 
-def _narrow_block_m(n_rows: int, n_cols: int):
-    """Rows per narrow program, capped to the input, or None when unused."""
+def _get_sm_count(device: torch.device) -> int:
+    if device.type != "cuda":
+        return 0
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    sm = _SM_COUNT_CACHE.get(idx)
+    if sm is None:
+        sm = torch.cuda.get_device_properties(device).multi_processor_count
+        _SM_COUNT_CACHE[idx] = sm
+    return sm
+
+
+def _narrow_block_m(n_rows: int, n_cols: int, device: torch.device | None = None):
+    """Rows per narrow program, capped to the input (and SM saturation when device is given), or None when unused."""
     if n_rows == 0 or n_cols > _NARROW_MAX_COLS:
         return None
     max_rows = _NARROW_BLOCK_ELEMENTS // _block_n(n_cols)
-    return min(max_rows, triton.next_power_of_2(n_rows))
+    block_m = min(max_rows, triton.next_power_of_2(n_rows))
+    if device is not None:
+        sm_count = _get_sm_count(device)
+        if sm_count > 0:
+            target_rows = max(1, n_rows // sm_count)
+            sm_cap = 1 << (target_rows.bit_length() - 1)
+            block_m = min(block_m, sm_cap)
+    return block_m
 
 
 class _FusedRMSNorm(torch.autograd.Function):
@@ -260,7 +280,7 @@ class _FusedRMSNorm(torch.autograd.Function):
         ctx.save_for_backward(hidden, weight, rstd)
         ctx.n_cols = n_cols
 
-        block_m = _narrow_block_m(n_rows, n_cols)
+        block_m = _narrow_block_m(n_rows, n_cols, hidden.device)
         if n_rows > 0 and block_m is not None:
             _rms_norm_narrow_forward_kernel[(triton.cdiv(n_rows, block_m), )](
                 hidden,
