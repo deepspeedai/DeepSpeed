@@ -6,7 +6,21 @@
 from deepspeed.checkpoint.constants import (BASE_OPTIMIZER_STATE, BASE_OPTIMIZER_STATE_STEP, GROUP_PADDINGS,
                                             PARAM_ALIGNMENT_PADDINGS, PARAM_GROUPS, PARAM_SLICE_MAPPINGS,
                                             PARTITION_COUNT, SINGLE_PARTITION_OF_FP32_GROUPS)
-from deepspeed.checkpoint.universal_checkpoint import SCHEDULER_PER_GROUP_KEYS
+from deepspeed.checkpoint.universal_checkpoint import reorder_universal_scheduler_state
+
+# PyTorch keeps these schedule targets on the optimizer, not in scheduler.state_dict().
+_GROUP_LR_TARGETS = ('min_lr', 'max_lr', 'swa_lr')
+
+
+def scheduled_group_settings(group):
+    """Elastic shards omit the optimizer options updated by learning-rate schedulers."""
+    keys = ('lr', 'betas', 'momentum', 'initial_lr', 'base_momentum', 'max_momentum') + _GROUP_LR_TARGETS
+    return {key: group[key] for key in keys if key in group}
+
+
+def _cycles_momentum(state):
+    return isinstance(state, dict) and (state.get('cycle_momentum', False)
+                                        or any(_cycles_momentum(child) for child in state.get('_schedulers', ())))
 
 
 class PipelineCheckpointGroups:
@@ -46,21 +60,6 @@ class PipelineCheckpointGroups:
         state.update({ids[key]: value for key, value in saved['state'].items() if key in ids})
         return dict(saved, state=state, param_groups=groups)
 
-    def _scheduler_state(self, saved, current):
-        # A list can also contain milestones or child schedulers. Only known
-        # per-group fields follow the optimizer's permutation.
-        result = saved.copy()
-        for key in SCHEDULER_PER_GROUP_KEYS:
-            values = saved.get(key)
-            if isinstance(values, (list, tuple)):
-                result[key] = type(values)(self._remap(values, current[key]))
-        if '_schedulers' in saved:
-            children = current['_schedulers']
-            if len(saved['_schedulers']) != len(children):
-                raise ValueError("Pipeline checkpoint scheduler count mismatch")
-            result['_schedulers'] = [self._scheduler_state(s, c) for s, c in zip(saved['_schedulers'], children)]
-        return result
-
     def restore(self, checkpoint, engine, load_optimizer, load_scheduler):
         shapes = checkpoint.get('param_shapes')
         saved = checkpoint.get('optimizer') or {}
@@ -91,8 +90,13 @@ class PipelineCheckpointGroups:
         if PARAM_GROUPS in saved:
             checkpoint['optimizer'] = self._optimizer_state(saved, engine.basic_optimizer, load_optimizer)
         if load_scheduler and not self.identity:
-            checkpoint['lr_scheduler'] = self._scheduler_state(checkpoint['lr_scheduler'],
-                                                               engine.lr_scheduler.state_dict())
+            order = [None] * self.size
+            for src, dst in self.pairs:
+                order[dst] = src
+            checkpoint['lr_scheduler'] = reorder_universal_scheduler_state(checkpoint['lr_scheduler'],
+                                                                           order,
+                                                                           self.saved_size,
+                                                                           defaults=engine.lr_scheduler.state_dict())
 
     def _restore_partition(self, saved, optimizer, load_optimizer, param_shapes):
         masters = saved[SINGLE_PARTITION_OF_FP32_GROUPS]
@@ -122,21 +126,48 @@ class PipelineCheckpointGroups:
 
     def restore_partitions(self, partitions, optimizer, load_optimizer, scheduler, param_shapes):
         elastic = False
+        settings = None
         for saved in partitions:
             if saved is None:
                 continue
             self._restore_partition(saved, optimizer, load_optimizer, param_shapes)
             if load_optimizer and isinstance(saved[BASE_OPTIMIZER_STATE], list):
+                if scheduler is not None:
+                    shard_settings = saved.get(PARAM_GROUPS)
+                    if elastic and settings != shard_settings:
+                        raise ValueError("Elastic checkpoint shards disagree on optimizer group settings")
+                    settings = shard_settings
                 elastic = True
                 # Older writers omitted the group step for optimizers such as SGD
                 # and torch Adam. Per-parameter steps are kept in the state itself.
                 saved.setdefault(BASE_OPTIMIZER_STATE_STEP, 0)
 
-        # Elastic checkpoints lack group hyperparameters. PyTorch schedulers
-        # restore the last rates but leave the optimizer at its initial rates.
         if not elastic or scheduler is None:
             return
-        last_lr = scheduler.state_dict().get('_last_lr')
+
+        # Restoring scheduler state alone does not apply its current settings to
+        # the optimizer. Use the values at save time, without advancing the schedule.
+        if settings is not None:
+            if len(settings) != self.saved_size:
+                raise ValueError("Elastic checkpoint optimizer group count mismatch")
+            for src, dst in self.pairs:
+                if settings[src].keys() != scheduled_group_settings(optimizer.param_groups[dst]).keys():
+                    raise ValueError("Elastic checkpoint has incompatible optimizer group settings")
+            for src, dst in self.pairs:
+                optimizer.param_groups[dst].update(settings[src])
+            return
+
+        # Legacy elastic shards contained only the per-parameter optimizer state.
+        state = scheduler.state_dict()
+        if _cycles_momentum(state):
+            raise ValueError("This elastic checkpoint lacks scheduled momentum. "
+                             "Use a checkpoint with optimizer group settings or load_lr_scheduler_states=False.")
+        # The current rate is not enough to reconstruct a moved group's future schedule.
+        if any(src != dst and any(key in optimizer.param_groups[dst] for key in _GROUP_LR_TARGETS)
+               for src, dst in self.pairs):
+            raise ValueError("This elastic checkpoint lacks learning rate targets for moved parameter groups. "
+                             "Use the original group layout or load_lr_scheduler_states=False.")
+        last_lr = state.get('_last_lr')
         if last_lr is not None:
             if len(last_lr) != self.size:
                 raise ValueError("Pipeline scheduler and optimizer group counts differ")

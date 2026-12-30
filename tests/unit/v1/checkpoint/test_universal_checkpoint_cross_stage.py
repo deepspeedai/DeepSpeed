@@ -1565,6 +1565,52 @@ class TestUniversalCheckpointPipelineCombinedSchedulers(DistributedTest):
     """Combined schedulers (SequentialLR, ChainedScheduler) across pipeline stages restore every group's LR."""
     world_size = 2
 
+    def test_resume_compact_pipeline_groups(self, tmpdir):
+
+        def build(load=False):
+            torch.manual_seed(123)
+            model = PipelineModule(layers=[torch.nn.Linear(2, 2), torch.nn.Linear(2, 2)],
+                                   num_stages=2,
+                                   partition_method="uniform",
+                                   loss_fn=torch.nn.MSELoss())
+            params = [{"params": list(model.parameters()), "lr": 0.01 * (dist.get_rank() + 1)}]
+            if load:
+                params = [{"params": [], "lr": 0.3}, *params, {"params": [], "lr": 0.4}]
+            config = {
+                "train_micro_batch_size_per_gpu": 1,
+                "gradient_clipping": 0.0,
+                "zero_optimization": {
+                    "stage": 1
+                },
+                "checkpoint": {
+                    "load_universal": load
+                },
+            }
+            return deepspeed.initialize(model=model,
+                                        config=config,
+                                        optimizer=torch.optim.Adam(params),
+                                        lr_scheduler=lambda opt: torch.optim.lr_scheduler.StepLR(opt, 1, gamma=0.5))[0]
+
+        x = torch.ones(1, 2)
+        source = build()
+        source.train_batch(iter([(x, x)]))
+        tag = _save_as_universal(source, tmpdir)
+        groups.mpu = None
+
+        reference = build()
+        reference.train_batch(iter([(x, x)]))
+        restored = build(load=True)
+        restored.load_checkpoint(tmpdir, tag=tag)
+        # The other stage's active group is not a spare group for either empty slot.
+        assert restored.lr_scheduler.get_last_lr()[::2] == [0.3, 0.4]
+        assert [g["lr"] for g in restored.basic_optimizer.param_groups[::2]] == [0.3, 0.4]
+        for batch in (-x, x):
+            assert restored.lr_scheduler.get_last_lr()[1] == reference.lr_scheduler.get_last_lr()[0]
+            for engine in (reference, restored):
+                engine.train_batch(iter([(batch, x)]))
+            for actual, expected in zip(restored.module.parameters(), reference.module.parameters()):
+                torch.testing.assert_close(actual, expected)
+
     @pytest.mark.parametrize("scheduler_kind", ["sequential", "chained"])
     @pytest.mark.parametrize("reverse_groups", [False, True])
     @pytest.mark.parametrize("empty_group", [False, True])

@@ -380,7 +380,12 @@ def _same_group_settings(group, other):
     return True
 
 
-def match_universal_param_groups(target_group_param_names, saved_param_groups, optim_sd, checkpoint_dir):
+def match_universal_param_groups(target_group_param_names,
+                                 saved_param_groups,
+                                 optim_sd,
+                                 checkpoint_dir,
+                                 *,
+                                 pipeline=False):
     """Pair each target optimizer parameter group with its saved settings from ``optim_sd``.
 
     Returns the matched saved groups and, for each target group, the index of the saved group it took its
@@ -391,7 +396,8 @@ def match_universal_param_groups(target_group_param_names, saved_param_groups, o
     rather than position so reordered groups keep their own hyperparameters (lr, weight_decay, ...) alongside their
     step counters. A ZeRO-1/2 pipeline source saves the groups of every stage, so a target group may take its
     parameters from several saved groups, which must then agree on their settings. Checkpoints without such a
-    record fall back to positional pairing.
+    record fall back to positional pairing. A pipeline stage may have empty slots the source omitted.
+    For these slots return no settings and a None index, keeping the target optimizer and scheduler defaults.
     """
     saved_group_names = optim_sd.get(PARAM_GROUP_PARAM_NAMES)
     sub_group_params = optim_sd.get(ZERO3_SUB_GROUP_PARAMS)
@@ -404,6 +410,10 @@ def match_universal_param_groups(target_group_param_names, saved_param_groups, o
             saved_group_names.append(names)
     if saved_group_names is None:
         if len(saved_param_groups) != len(target_group_param_names):
+            if pipeline and len(saved_param_groups) == sum(bool(names) for names in target_group_param_names):
+                active = iter(range(len(saved_param_groups)))
+                order = [next(active) if names else None for names in target_group_param_names]
+                return [saved_param_groups[i] if i is not None else {} for i in order], order
             raise ValueError(f"The universal checkpoint in {checkpoint_dir} has {len(saved_param_groups)} optimizer "
                              f"parameter groups, but this optimizer has {len(target_group_param_names)}.")
         return list(saved_param_groups), list(range(len(saved_param_groups)))
@@ -432,6 +442,11 @@ def match_universal_param_groups(target_group_param_names, saved_param_groups, o
         matched[target_idx] = saved_param_groups[candidates[0]]
         matched_indices[target_idx] = candidates[0]
         used_saved.update(candidates)
+
+    if pipeline:
+        # Older writers omitted empty groups. Unused saved groups can belong to
+        # other stages, so keep the local defaults for slots without parameters.
+        return [group if group is not None else {} for group in matched], matched_indices
 
     remaining = iter(saved_idx for saved_idx in range(len(saved_param_groups)) if saved_idx not in used_saved)
     for target_idx, group in enumerate(matched):
@@ -527,26 +542,36 @@ def _validate_scheduler_group_counts(state, saved_group_count):
             _check_scheduler_group_entry(key, value, saved_group_count)
 
 
-def reorder_universal_scheduler_state(state, group_order, saved_group_count):
+def reorder_universal_scheduler_state(state, group_order, saved_group_count, *, defaults=None):
     """The source's learning-rate scheduler ``state`` with its per-group entries in this optimizer's groups.
 
     A universal load matches optimizer parameter groups by parameter name, so this optimizer may list them in
     another order than the source did, or take several saved groups into one; ``group_order[i]`` is the saved
-    group of target group ``i``, out of ``saved_group_count``.
+    group of target group ``i``, out of ``saved_group_count``. A None index keeps the corresponding
+    entry from the target scheduler's ``defaults`` for an empty pipeline group.
     """
     if not isinstance(state, dict):
         return state
     reordered = dict(state)
+    if None in group_order and not isinstance(defaults, dict):
+        raise ValueError("Missing scheduler defaults for empty optimizer groups")
     # SequentialLR and ChainedScheduler keep each scheduler they combine, with its own per-group entries.
     if isinstance(state.get("_schedulers"), (list, tuple)):
+        children = defaults.get("_schedulers", ()) if defaults is not None else [None] * len(state["_schedulers"])
+        if len(state["_schedulers"]) != len(children):
+            raise ValueError("Pipeline checkpoint scheduler count mismatch")
         reordered["_schedulers"] = type(state["_schedulers"])(
-            reorder_universal_scheduler_state(child, group_order, saved_group_count) for child in state["_schedulers"])
+            reorder_universal_scheduler_state(child, group_order, saved_group_count, defaults=current)
+            for child, current in zip(state["_schedulers"], children))
     for key in SCHEDULER_PER_GROUP_KEYS:
         value = state.get(key)
         if not isinstance(value, (list, tuple)):
             continue
         _check_scheduler_group_entry(key, value, saved_group_count)
-        reordered[key] = type(value)(value[saved_idx] for saved_idx in group_order)
+        if defaults is not None:
+            _check_scheduler_group_entry(key, defaults.get(key, ()), len(group_order))
+        reordered[key] = type(value)(defaults[key][i] if src is None else value[src]
+                                     for i, src in enumerate(group_order))
     return reordered
 
 
@@ -577,7 +602,9 @@ def restore_universal_scheduler_order(scheduler, group_order, saved_group_count,
                          f"the state of {type(scheduler).__name__} cannot follow; load the checkpoint with "
                          "load_lr_scheduler_states=False, or keep the source's group order.")
     state = scheduler.state_dict() if saved_state is None else saved_state
-    scheduler.load_state_dict(reorder_universal_scheduler_state(state, group_order, saved_group_count))
+    defaults = scheduler.state_dict() if None in group_order else None
+    scheduler.load_state_dict(
+        reorder_universal_scheduler_state(state, group_order, saved_group_count, defaults=defaults))
 
 
 def load_hp_checkpoint_state(self, folder, tp_rank, tp_world_size, ep_rank=0, ep_size=1, load_optimizer_states=True):

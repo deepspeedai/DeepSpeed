@@ -645,7 +645,15 @@ class TestFrozenPipelineStage(DistributedTest):
 class TestPipelineCheckpointGroups(DistributedTest):
     world_size = 2
 
-    def _build(self, *, layout="spaced", zero=0, bf16=False, elastic=False, mismatch=False, lr_scheduler=None):
+    def _build(self,
+               *,
+               layout="spaced",
+               zero=0,
+               bf16=False,
+               elastic=False,
+               mismatch=False,
+               lr_scheduler=None,
+               use_sgd=False):
         layers = [nn.Linear(2, 2), nn.Linear(2, 2)]
         model = PipelineModule(layers,
                                num_stages=self.world_size,
@@ -676,7 +684,7 @@ class TestPipelineCheckpointGroups(DistributedTest):
                     "lr": 0.01,
                     "torch_adam": True
                 }
-            } if elastic else {
+            } if elastic and not use_sgd else {
                 "type": "SGD",
                 "params": {
                     "lr": 0.01,
@@ -750,6 +758,46 @@ class TestPipelineCheckpointGroups(DistributedTest):
             restored.train_batch(iter([(batch, x)]))
             for actual, expected in zip(restored.module.parameters(), reference.module.parameters()):
                 torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    @pytest.mark.parametrize("kind", ["one_cycle", "cyclic", "swa", "warmup"])
+    def test_elastic_resume_group_settings(self, tmpdir, kind):
+
+        def schedule(optimizer):
+            if kind == "warmup":
+                return deepspeed.runtime.lr_schedules.WarmupDecayLR(optimizer, total_num_steps=10, warmup_num_steps=4)
+
+            # Moving an active group must move the bounds used by later steps, too.
+            peaks = [0.02, 0.04, 0.06, 0.08]
+            if kind == "swa":
+                return torch.optim.swa_utils.SWALR(optimizer, swa_lr=peaks, anneal_epochs=8)
+            if kind == "one_cycle":
+                return torch.optim.lr_scheduler.OneCycleLR(optimizer,
+                                                           max_lr=peaks,
+                                                           base_momentum=[0.8, 0.81, 0.82, 0.83],
+                                                           total_steps=10)
+            return torch.optim.lr_scheduler.CyclicLR(optimizer, base_lr=0.01, max_lr=peaks, step_size_up=2)
+
+        torch.manual_seed(42)
+        options = dict(zero=1, elastic=True, use_sgd=kind == "cyclic", lr_scheduler=schedule)
+        x = torch.ones(1, 2)
+        reference = self._build(**options)
+        for batch in (x, -x):
+            reference.train_batch(iter([(batch, x)]))
+        reference.save_checkpoint(str(tmpdir), tag="cycle")
+        restored = self._build(layout="shifted", **options)
+        restored.load_checkpoint(str(tmpdir), tag="cycle")
+
+        for batch in (x * 2, -x):
+            assert restored.lr_scheduler.get_last_lr()[::2] == reference.lr_scheduler.get_last_lr()[1::2]
+            for expected, actual in zip(reference.basic_optimizer.param_groups[1::2],
+                                        restored.basic_optimizer.param_groups[::2]):
+                assert actual["lr"] == expected["lr"]
+                key = "momentum" if kind == "cyclic" else "betas"
+                assert actual[key] == expected[key]
+            reference.train_batch(iter([(batch, x)]))
+            restored.train_batch(iter([(batch, x)]))
+            for actual, expected in zip(restored.module.parameters(), reference.module.parameters()):
+                torch.testing.assert_close(actual, expected)
 
     def test_elastic_resume_before_first_step(self, tmpdir):
         x = torch.ones(1, 2)
