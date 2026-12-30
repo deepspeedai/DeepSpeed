@@ -379,6 +379,15 @@ ranks and ``R = 2``, ranks 0 and 2 share one shard. Ranks 1 and 3 share the othe
 With ranks numbered node by node, the copies of a shard sit on different nodes
 only when ``D / R`` is at least the number of ranks per node.
 
+For a model with ``P`` trainable parameters, the additional GPU memory per rank
+compared to ordinary ZeRO-3 is approximately ``12 × (R − 1) × P / D`` bytes.
+Each additional copy requires 4 bytes per element for the FP32 master weights
+and 8 bytes for the two Adam moments. This estimate excludes padding and
+temporary communication buffers.
+
+Each rank also updates ``R`` times as many parameter elements in Adam and
+exchanges reduced FP32 gradients with its replica peers at each optimizer step.
+
 DeepSpeed warns at initialization if all ranks in a replica group report the
 same hostname. Spread each group's ranks across nodes so a single node failure
 does not remove every copy of a shard. The check is best effort because
