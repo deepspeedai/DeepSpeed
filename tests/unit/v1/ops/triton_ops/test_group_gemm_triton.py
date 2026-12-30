@@ -16,7 +16,7 @@ import torch
 from deepspeed.accelerator import get_accelerator
 from deepspeed.ops.triton_ops import is_triton_available
 from deepspeed.ops.triton_ops.group_gemm_triton import group_gemm_triton
-from deepspeed.ops.triton_ops.group_gemm_triton import _group_meta, _GROUP_META_BLOCK
+from deepspeed.ops.triton_ops.group_gemm_triton import _group_meta, _GROUP_META_BLOCK, _grouped_dw
 
 if not is_triton_available():
     pytest.skip("Triton is not available", allow_module_level=True)
@@ -492,3 +492,38 @@ def test_expert_offset_exceeds_int32():
     # Check the last expert specifically -- it carries the largest offset.
     last = a[-rows_per_expert:] @ b[-1]
     torch.testing.assert_close(out[-rows_per_expert:].float(), last.float(), **_tol(dtype))
+
+
+def test_dw_expert_offset_exceeds_int32():
+    """Expert base offsets past 2**31 elements must be computed in int64 (dw).
+
+    ``out_base = out_ptr + pid_e * stride_oe`` walks ``E * K * NO`` elements of
+    the weight-gradient output. #8261 widened the forward kernel's expert
+    offsets to int64 but missed this backward (dw) kernel, so with a large
+    enough expert gradient that product overflows int32 and wraps to a
+    negative offset, so the kernel writes out of bounds and faults. Sizes here
+    put the last expert at ~2.1e9 elements, just past the int32 limit.
+    """
+    K = NO = 4096
+    num_experts = 129
+    rows_per_expert = 16
+    dtype = torch.bfloat16
+
+    stride_oe = K * NO
+    assert (num_experts - 1) * stride_oe > 2**31 - 1, "sizes no longer exercise the overflow"
+
+    needed = num_experts * stride_oe * torch.finfo(dtype).bits // 8
+    if get_accelerator().available_memory() < needed * 3 // 2:
+        pytest.skip(f"needs ~{needed * 3 // 2 / 2**30:.1f} GiB of free device memory")
+
+    dev = get_accelerator().current_device_name()
+    m = num_experts * rows_per_expert
+    a = torch.randn(m, K, dtype=dtype, device=dev)
+    g = torch.randn(m, NO, dtype=dtype, device=dev)
+    offs = _make_offs([rows_per_expert] * num_experts, dev)
+
+    out = _grouped_dw(a, g, offs, num_experts)
+
+    # Check the last expert specifically -- it carries the largest offset.
+    last = a[-rows_per_expert:].T @ g[-rows_per_expert:]
+    torch.testing.assert_close(out[-1].float(), last.float(), **_tol(dtype))

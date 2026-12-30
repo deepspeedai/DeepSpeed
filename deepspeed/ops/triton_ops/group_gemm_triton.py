@@ -213,8 +213,8 @@ if _TRITON_AVAILABLE:
         m_start = tl.load(group_m_start_ptr + pid_e)
         m_size = tl.load(group_m_size_ptr + pid_e)
 
-        offs_k = pid_k * BLOCK_K + tl.arange(0, BLOCK_K)
-        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        offs_k = (pid_k * BLOCK_K + tl.arange(0, BLOCK_K)).to(tl.int64)
+        offs_n = (pid_n * BLOCK_N + tl.arange(0, BLOCK_N)).to(tl.int64)
         mask_k = offs_k < K
         mask_n = offs_n < NO
 
@@ -223,7 +223,7 @@ if _TRITON_AVAILABLE:
         for step in range(0, num_steps):
             row = step * BLOCK_M + tl.arange(0, BLOCK_M)
             mask_m = row < m_size
-            offs_m = m_start + row
+            offs_m = (m_start + row).to(tl.int64)
             a_tile = tl.load(
                 a_ptr + offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak,
                 mask=mask_m[:, None] & mask_k[None, :],
@@ -241,7 +241,7 @@ if _TRITON_AVAILABLE:
                 acc += tl.dot(tl.trans(a_tile), g_tile)
 
         out = acc.to(out_ptr.dtype.element_ty)
-        out_base = out_ptr + pid_e * stride_oe
+        out_base = out_ptr + pid_e.to(tl.int64) * stride_oe
         tl.store(
             out_base + offs_k[:, None] * stride_ok + offs_n[None, :] * stride_on,
             out,
