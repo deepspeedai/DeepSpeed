@@ -60,6 +60,51 @@ See [Deterministic Mode](/tutorials/deterministic-mode/) for details.
 | type   | The optimizer name. DeepSpeed natively supports **Adam**, **AdamW**, **Lamb**, and **Muon** optimizers (See [here](https://deepspeed.readthedocs.io/en/latest/optimizers.html) for details) and will import other optimizers from [torch](https://pytorch.org/docs/stable/optim.html). | `"Adam"`                     |
 | params | Dictionary of parameters to instantiate optimizer. The parameter names must match the optimizer constructor signature (e.g., for [Adam](https://pytorch.org/docs/stable/optim.html#torch.optim.Adam)).                                                                                                       | `{"lr": 0.001, "eps": 1e-8}` |
 
+#### Low-precision AdamW
+
+`"type": "AdamWLowPrecision"` selects a native low-precision recipe. The initial recipe is `optimizer.params.flavor="zipsr_a2o"`: NF4 first moments, Dyn4 second moments, and FP32 scales per 128-element block. It uses the current FP32 moments for the current update and rounds stored second moments in reciprocal-denominator space. There is no runtime dependency on the upstream ZipSR package.
+
+```json
+{
+  "train_micro_batch_size_per_gpu": 4,
+  "bf16": {"enabled": true},
+  "data_types": {"grad_accum_dtype": "fp32"},
+  "zero_optimization": {"stage": 2},
+  "optimizer": {
+    "type": "AdamWLowPrecision",
+    "master_weights": false,
+    "params": {
+      "flavor": "zipsr_a2o",
+      "lr": 0.001,
+      "betas": [0.9, 0.999],
+      "eps": 1e-8,
+      "weight_decay": 0.01,
+      "seed": 123
+    }
+  }
+}
+```
+
+`optimizer.master_weights` is a wrapper option, not an optimizer constructor argument. Its default, `true`, retains FP32 optimizer weights; `false` uses BF16 optimizer weights with stochastic writeback and requires `bf16.enabled=true`. Both BF16 modes require `data_types.grad_accum_dtype="fp32"`; removing masters does not reduce gradient-accumulation precision. Existing Adam/AdamW behavior is unchanged, and specifying `master_weights` for those optimizers is rejected.
+
+| `params` key | Description | Default |
+| --- | --- | --- |
+| `flavor` | Numerical recipe: `"zipsr_a2o"` or `"zero_exclusive_v4"`. The latter uses nearest positive Dyn4 variance codes and unfloored block-max scales; zero blocks retain zero scale. | Required |
+| `lr`, `betas`, `eps`, `weight_decay` | AdamW learning rate, moment coefficients, epsilon, and decoupled decay. | `0.001`, `[0.9, 0.999]`, `1e-8`, `0.01` |
+| `seed` | Nonnegative integer below `2**63`; checkpointed stochastic-stream seed. | `0` |
+| `backend` | `"auto"` selects Triton on CUDA, or native C++/OpenMP with CPU optimizer offload. `"reference"` selects tensor operations; `"triton"` and `"cpu_native"` force the corresponding execution backend. | `"auto"` |
+| `rounding` | BF16 stochastic writeback policy; only `"bf16_sr_noeco"` is supported. FP32 weights remain FP32. | `"bf16_sr_noeco"` |
+| `m_stochastic` | Stochastic rather than nearest first-moment quantization. | `false` |
+| `use_cautious` | Optional blockwise cautious updates for eligible matrix blocks; vectors are exempt. | `false` |
+
+Compression eligibility uses original parameter shapes, including after ZeRO flattening. Matrices with at least 4096 elements use packed state for wholly owned logical blocks. Vectors, partial blocks at partition boundaries, small tensors, and parameter groups tagged `fp32_state=true` retain FP32 moments. Flat-buffer padding is not updated. Cautious normalization applies only to complete owned blocks of matrices whose logical size is divisible by 128; boundary fragments are not cautiously normalized.
+
+Integration supports dense data-parallel stages 0/1/2 without offload and stages 1/2 with `offload_optimizer.device="cpu"`, FP32 or BF16 model weights, and same-layout/same-topology optimizer checkpoints. CPU offload selects `CPUZipSRA2OAdamW` or `CPUZeroExclusiveAdamW` according to `flavor` and supports either master-weight mode with FP32 gradients. ZeRO-3, NVMe offload, model/expert/pipeline parallelism, legacy low-precision master/state flags, Reflow, ZenFlow, DeepCompile, SuperOffload and hybrid execution are unsupported. Checkpoints preserve packed-state dtypes and reject incompatible recipe, backend, layout, topology, or master-weight settings; ordinary AdamW optimizer state cannot be loaded into this recipe.
+
+See the [low-precision AdamW tutorial](/tutorials/adamw-low-precision/) for direct usage, CPU offload and checkpoint requirements.
+
+#### Muon
+
 Muon optimizer is supported with ZeRO Stage 1, 2, and 3. To use Muon, set the optimizer name to `Muon`. The parameters applied for Muon are automatically determined by the matrix shape and name. For ZeRO Stage 3 with NVMe offloading, set `save_muon_momentum_buffer_in_memory` to `true` under `zero_optimization` to keep the Muon momentum buffer in GPU/CPU memory instead of swapping to NVMe.
 
 Keeping Muon momentum in memory does not keep gradients resident: swappable ZeRO-3 subgroups still load their gradients from NVMe before computing Muon updates.

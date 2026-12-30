@@ -7,6 +7,7 @@
 from .comm import CCLCommBuilder, ShareMemCommBuilder
 from .fused_adam import FusedAdamBuilder
 from .cpu_adam import CPUAdamBuilder
+from .adamw_low_precision import CPUAdamWLowPrecisionBuilder
 from .cpu_adagrad import CPUAdagradBuilder
 from .cpu_lion import CPULionBuilder
 from .reflow_cpu_adam import ReflowCPUAdamBuilder

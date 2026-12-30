@@ -427,6 +427,7 @@ class CUDA_Accelerator(DeepSpeedAccelerator):
             cpu_op_builder_module = importlib.import_module("{}.cpu".format(op_builder_dir))
             for member_name in [
                     "CPUAdamBuilder",
+                    "CPUAdamWLowPrecisionBuilder",
                     "CPUAdagradBuilder",
                     "CPULionBuilder",
                     "ReflowCPUAdamBuilder",
