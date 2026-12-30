@@ -182,6 +182,106 @@ def test_grouped_matmul_matches_fp64(device, fmt, hadamard_size, block_size):
     assert torch.all(w.grad[1] == 0)
 
 
+def test_row_scaled_ops_accept_non_contiguous_inputs():
+    """Each strided operand / group_ends must match its contiguous copy for both ops."""
+    _require_fp8_kernels()
+    from deepspeed.ops.triton_ops import subchannel_quant as scq
+
+    device = get_accelerator().device_name()
+    torch.manual_seed(0)
+
+    def nc2(t):
+        return t.t().contiguous().t()
+
+    def nc3(t):
+        return t.transpose(1, 2).contiguous().transpose(1, 2)
+
+    def nc1(t):
+        return torch.stack([t, t], dim=-1)[:, 0]
+
+    group_ends = torch.tensor([128, 256], device=device, dtype=torch.int32)
+    strided_ends = torch.stack([group_ends, torch.tensor([64, 192], device=device, dtype=torch.int32)], dim=-1)[:, 0]
+    assert not strided_ends.is_contiguous()
+
+    x = torch.randn(1, 32, 256, device=device, dtype=torch.bfloat16)
+    q, amax = scq.quantize_rows(x, fmt="e5m2", group_ends=group_ends)
+    q_strided, amax_strided = scq.quantize_rows(x, fmt="e5m2", group_ends=strided_ends)
+    assert torch.equal(q, q_strided)
+    assert torch.equal(amax, amax_strided)
+
+    a = torch.randn(1, 256, 128, device=device, dtype=torch.bfloat16)
+    b = torch.randn(2, 128, 128, device=device, dtype=torch.bfloat16)
+    a_q, a_amax = scq.quantize_rows(a, fmt="e5m2")
+    b_q, b_amax = scq.quantize_rows(b, fmt="e5m2")
+    a_row, a_row_amax, b_row_amax = a_q[0], a_amax[0, :, 0], b_amax[:, :, 0]
+
+    strided_a = nc2(a_row)
+    strided_a_amax = nc1(a_row_amax)
+    strided_b_q = nc3(b_q)
+    strided_b_amax = nc2(b_row_amax)
+    for t, ref in (
+        (strided_ends, group_ends),
+        (strided_a, a_row),
+        (strided_a_amax, a_row_amax),
+        (strided_b_q, b_q),
+        (strided_b_amax, b_row_amax),
+    ):
+        assert not t.is_contiguous()
+        assert torch.equal(t, ref)
+
+    out = scq.row_scaled_grouped_mm(a_row, a_row_amax, b_q, b_row_amax, group_ends, torch.bfloat16, fmt="e5m2")
+    # Vary one argument at a time so dropping any single .contiguous() fails.
+    for args in (
+        (strided_a, a_row_amax, b_q, b_row_amax, group_ends),
+        (a_row, strided_a_amax, b_q, b_row_amax, group_ends),
+        (a_row, a_row_amax, strided_b_q, b_row_amax, group_ends),
+        (a_row, a_row_amax, b_q, strided_b_amax, group_ends),
+        (a_row, a_row_amax, b_q, b_row_amax, strided_ends),
+    ):
+        assert torch.equal(
+            out,
+            scq.row_scaled_grouped_mm(*args, torch.bfloat16, fmt="e5m2"),
+        )
+
+    wa = torch.randn(1, 128, 256, device=device, dtype=torch.bfloat16)
+    wb = torch.randn(1, 128, 256, device=device, dtype=torch.bfloat16)
+    wa_q, wa_amax = scq.quantize_rows(wa, fmt="e5m2", group_ends=group_ends)
+    wb_q, wb_amax = scq.quantize_rows(wb, fmt="e5m2", group_ends=group_ends)
+    wa_row, wa_row_amax, wb_row, wb_row_amax = wa_q[0], wa_amax[0], wb_q[0], wb_amax[0]
+
+    strided_wa = nc2(wa_row)
+    strided_wa_amax = nc2(wa_row_amax)
+    strided_wb = nc2(wb_row)
+    strided_wb_amax = nc2(wb_row_amax)
+    for t, ref in (
+        (strided_wa, wa_row),
+        (strided_wa_amax, wa_row_amax),
+        (strided_wb, wb_row),
+        (strided_wb_amax, wb_row_amax),
+    ):
+        assert not t.is_contiguous()
+        assert torch.equal(t, ref)
+
+    wgrad = scq.row_scaled_grouped_wgrad(wa_row,
+                                         wa_row_amax,
+                                         wb_row,
+                                         wb_row_amax,
+                                         group_ends,
+                                         torch.bfloat16,
+                                         fmt="e5m2")
+    for args in (
+        (strided_wa, wa_row_amax, wb_row, wb_row_amax, group_ends),
+        (wa_row, strided_wa_amax, wb_row, wb_row_amax, group_ends),
+        (wa_row, wa_row_amax, strided_wb, wb_row_amax, group_ends),
+        (wa_row, wa_row_amax, wb_row, strided_wb_amax, group_ends),
+        (wa_row, wa_row_amax, wb_row, wb_row_amax, strided_ends),
+    ):
+        assert torch.equal(
+            wgrad,
+            scq.row_scaled_grouped_wgrad(*args, torch.bfloat16, fmt="e5m2"),
+        )
+
+
 @pytest.mark.parametrize("block_size", [128, 0])
 def test_linear_matches_fp64(device, block_size):
     """A 3D input whose feature sizes are not multiples of the block size, with a bias."""
