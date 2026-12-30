@@ -98,14 +98,17 @@ class FusedAdam(torch.optim.Optimizer):
         if exp_avg_dtype not in (None, torch.float32, torch.bfloat16, torch.float16):
             raise ValueError(f"FusedAdam exp_avg_dtype must be None, torch.float32, torch.bfloat16 or torch.float16, "
                              f"got {exp_avg_dtype}")
+        fused_adam_builder = FusedAdamBuilder()
         # Only the CUDA/ROCm multi_tensor_adam kernel reads moments whose dtype differs from the parameters'; the
-        # other accelerators' FusedAdam builders assume one dtype for all four tensor lists.
-        if exp_avg_dtype is not None and get_accelerator().device_name() != "cuda":
-            raise ValueError(f"FusedAdam exp_avg_dtype is supported on CUDA and ROCm only, not on "
-                             f"{get_accelerator().device_name()}")
+        # other accelerators' FusedAdam builders assume one dtype for all four tensor lists. Ask the builder this
+        # accelerator loads, not the device name: an accelerator can present itself as CUDA, reporting "cuda" (KLXPU),
+        # while loading its own FusedAdam.
+        if exp_avg_dtype is not None and not getattr(fused_adam_builder, "SUPPORTS_EXP_AVG_DTYPE", False):
+            raise ValueError(f"FusedAdam exp_avg_dtype needs the CUDA/ROCm FusedAdam kernel; this accelerator loads "
+                             f"{type(fused_adam_builder).__module__}.{type(fused_adam_builder).__name__}")
         self.exp_avg_dtype = exp_avg_dtype
 
-        fused_adam_cuda = FusedAdamBuilder().load()
+        fused_adam_cuda = fused_adam_builder.load()
         # Skip buffer
         self._dummy_overflow_buf = get_accelerator().IntTensor([0])
         self.multi_tensor_adam = fused_adam_cuda.multi_tensor_adam

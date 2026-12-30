@@ -138,8 +138,8 @@ def test_fused_adam_low_precision_moments_with_fp32_params(moment_dtype):
     # fp32 master weights with low-precision moments: the moments must be stored in moment_dtype, and each update must
     # be the fp32 update computed from the stored, rounded moments. A kernel that read the moments with the parameters'
     # type would read garbage; one that kept fp32 moments would save no memory.
-    if get_accelerator().device_name() != "cuda":
-        pytest.skip("FusedAdam exp_avg_dtype is supported on CUDA and ROCm only")
+    if not getattr(FusedAdamBuilder(), "SUPPORTS_EXP_AVG_DTYPE", False):
+        pytest.skip("FusedAdam exp_avg_dtype needs the CUDA/ROCm FusedAdam kernel")
     if moment_dtype not in get_accelerator().supported_dtypes():
         pytest.skip(f"{moment_dtype} not supported on {get_accelerator().device_name()}")
     if not deepspeed.ops.__compatible_ops__[FusedAdamBuilder.NAME]:
@@ -172,3 +172,35 @@ def test_fused_adam_low_precision_moments_with_fp32_params(moment_dtype):
         for moment, ref_moment in ((state['exp_avg'], exp_avg), (state['exp_avg_sq'], exp_avg_sq)):
             spacing = torch.finfo(moment_dtype).eps * ref_moment.float().abs().max().item()
             torch.testing.assert_close(moment.float(), ref_moment.float(), rtol=0, atol=spacing)
+
+
+def test_fused_adam_exp_avg_dtype_follows_the_loaded_builder(monkeypatch):
+    # An accelerator can present itself as CUDA, reporting "cuda" (KLXPU), and still load its own FusedAdam, whose
+    # kernel assumes one dtype for all four tensor lists. exp_avg_dtype must be refused by what the loaded builder
+    # supports, before anything is built.
+    from types import SimpleNamespace
+    import deepspeed.ops.adam.fused_adam as fused_adam_module
+    from deepspeed.ops.op_builder.fused_adam import FusedAdamBuilder as CUDAFusedAdamBuilder
+    from deepspeed.ops.op_builder.klxpu.fused_adam import FusedAdamBuilder as KLXPUFusedAdamBuilder
+
+    assert CUDAFusedAdamBuilder.SUPPORTS_EXP_AVG_DTYPE
+    assert not getattr(KLXPUFusedAdamBuilder, "SUPPORTS_EXP_AVG_DTYPE", False)
+
+    class OwnFusedAdamBuilder:  # an accelerator's own builder, like KLXPU's
+
+        def load(self):
+            raise AssertionError("exp_avg_dtype must be refused before FusedAdam is built")
+
+    class KernelFusedAdamBuilder(OwnFusedAdamBuilder):
+        SUPPORTS_EXP_AVG_DTYPE = True
+
+        def load(self):
+            return SimpleNamespace(multi_tensor_adam=None)
+
+    monkeypatch.setattr(get_accelerator(), "device_name", lambda device_index=None: "cuda")
+    params = [torch.nn.Parameter(torch.zeros(4))]
+    monkeypatch.setattr(fused_adam_module, "FusedAdamBuilder", OwnFusedAdamBuilder)
+    with pytest.raises(ValueError, match="needs the CUDA/ROCm FusedAdam kernel"):
+        FusedAdam(params, exp_avg_dtype=torch.bfloat16)
+    monkeypatch.setattr(fused_adam_module, "FusedAdamBuilder", KernelFusedAdamBuilder)
+    assert FusedAdam(params, exp_avg_dtype=torch.bfloat16).exp_avg_dtype == torch.bfloat16
