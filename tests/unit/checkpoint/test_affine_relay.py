@@ -15,10 +15,10 @@ from deepspeed.accelerator import get_accelerator
 from deepspeed.checkpoint.affine import (AffinePiece, ParamAffineMap, contiguous_split_map, nest_affine_maps,
                                          replicated_map, sub_param_map)
 from deepspeed.checkpoint.affine_relay import plan_relay_transfers, relay_map
-from deepspeed.checkpoint.affine_transfer import AffineTransferError, UnsupportedLayoutError, plan_transfers
+from deepspeed.checkpoint.affine_transfer import UnsupportedLayoutError, plan_transfers
 from deepspeed.checkpoint.affine_transfer_cost import TransferCostModel, TransferStage, cheapest, node_route
 from deepspeed.checkpoint.affine_transfer_executor import (AffineTransferExecutionError, StagingBudget,
-                                                           TransferEndpoints, execute_transfers)
+                                                           TransferEndpoints, schedule_transfers)
 from deepspeed.checkpoint.zero_affine import zero_storage_affine_map
 from unit.common import DistributedTest
 
@@ -214,10 +214,9 @@ def test_random_layouts(seed):
         assert sum(crossing(plans.first, plans.first_endpoints, nodes).values()) == once
 
 
-def test_the_callers_policy_and_order_are_kept():
+def test_the_callers_policy_is_kept():
     # Two trainers hold every parameter whole, and the policy always reads the second one, which the default does not.
-    names = ['b', 'a', 'c']
-    pairs = {name: (replicas(replicated_map((8, ), 1), 1, 2), replicated_map((8, ), 2)) for name in names}
+    pairs = {name: (replicas(replicated_map((8, ), 1), 1, 2), replicated_map((8, ), 2)) for name in 'abc'}
     plans = plan_relay_transfers(pairs,
                                  dict(enumerate([0, 0, 1, 1])),
                                  source_processes={
@@ -231,38 +230,34 @@ def test_the_callers_policy_and_order_are_kept():
                                  replica_policy=lambda requests: [1] * len(requests))
     assert {segment.source_rank for plan in plans.first.values() for segment in plan.segments} == {1}
 
-    first, second = plans.stages(4, order=names)
-    assert list(first.plans) == [plans.first[name] for name in names]
-    assert list(second.plans) == [plans.second[name] for name in names]
-    for requests, _ in plans.requests({}, {}, order=names):
-        assert [request.key for request in requests] == names
+
+def test_replicas_cut_at_different_boundaries_are_planned_directly():
+    # Three engines of one node hold the parameter whole, and the third describes it as two halves. A relay shard for
+    # the whole and one for each half would overlap.
+    shape, ranks = (8, 4), [0, 1, 2]
+    whole = AffinePiece(shape, 0, (4, 1), 0, (4, 1), ranks)
+    halves = [AffinePiece((4, 4), offset, (4, 1), offset, (4, 1), ranks) for offset in (0, 16)]
+    target_map = ParamAffineMap(shape, dict.fromkeys(ranks, shape), {0: [whole], 1: [whole], 2: halves})
+    nodes = dict.fromkeys(ranks, 0)
+    with pytest.raises(UnsupportedLayoutError):
+        relay_map(target_map, nodes)
+    plans, _ = relayed(target_map, zero3(shape, 4), nodes)
+    assert not plans.relays
 
 
-def test_each_node_can_make_its_own_part_of_the_second_call():
-    # Four engines on two nodes: processes 4 and 6 are one node, 5 and 7 the other.
-    shape = (8, 4)
-    nodes = dict(enumerate([0, 0, 0, 0, 1, 2, 1, 2]))
-    plans = plan_relay_transfers({'p': (replicas(replicated_map(shape, 1), 1, 4), zero3(shape, 4))},
-                                 nodes,
-                                 source_processes={rank: rank
-                                                   for rank in range(4)},
-                                 target_processes={rank: 4 + rank
-                                                   for rank in range(4)},
-                                 min_split_elements=1)
-    made = []
-    for processes in ([4, 6], [5, 7]):
-        _, (requests, endpoints) = plans.requests({}, {}, node_processes=processes)
-        for segment in requests[0].plan.segments:
-            source, target = endpoints.source[segment.source_rank], endpoints.target[segment.target_rank]
-            assert processes[source] == plans.second_endpoints.source[segment.source_rank]
-            assert processes[target] == plans.second_endpoints.target[segment.target_rank]
-            made.append(segment)
-        assert requests[0].plan.moved_elements == sum(product(segment.shape) for segment in requests[0].plan.segments)
-    assert sorted(made, key=repr) == sorted(plans.second['p'].segments, key=repr)
-    # The trainers' node has no second call to make.
-    assert len(plans.requests({}, {}, node_processes=[0, 1, 2, 3])) == 1
-    with pytest.raises(AffineTransferError, match='process 4 .* not one of node_processes'):
-        plans.requests({}, {}, node_processes=[6])
+@pytest.mark.parametrize('kind', ['whole', 'rows', 'columns', 'fused'])
+def test_the_second_call_has_no_copy_that_stays_on_its_process(kind):
+    # A rank's relay shard is already in its place there. The executor skips such a copy, so a stage that still had it
+    # would be priced for work that is not done.
+    shape = (12, 8)
+    target_map, node_of_target = targets_of(kind, shape)
+    plans, _ = relayed(target_map, zero3(shape, 4), node_of_target)
+    stage = plans.stages(4)[1]
+    schedules = schedule_transfers(stage.plans, stage.endpoints, stage.budget, stage.element_size)
+    assert any(schedule.sends for schedule in schedules.values())
+    assert not any(schedule.local_copy_elements for schedule in schedules.values())
+    for plan in stage.plans:
+        assert plan.moved_elements == sum(product(segment.shape) for segment in plan.segments)
 
 
 def test_the_cost_model_relays_over_a_slow_network_and_not_over_a_fast_one():
@@ -285,8 +280,8 @@ def test_the_cost_model_relays_over_a_slow_network_and_not_over_a_fast_one():
 class TestRelayTransfers(DistributedTest):
     world_size = 4
 
-    @pytest.mark.parametrize('budget', [64, 8 << 20])
-    def test_two_calls_fill_every_target(self, budget):
+    @pytest.mark.parametrize('budget, node_groups', [(64, False), (8 << 20, True)])
+    def test_both_calls_fill_every_target_at_every_run(self, budget, node_groups):
         # Ranks 0 and 1 train, and ranks 2 and 3 are two engines of another node that hold the parameters whole.
         rank = dist.get_rank()
         shapes = {'weight': (16, 6), 'bias': (6, ), 'scale': ()}
@@ -298,35 +293,33 @@ class TestRelayTransfers(DistributedTest):
                                      source_processes=source_processes,
                                      target_processes=target_processes,
                                      min_split_elements=8)
-        generator = torch.Generator().manual_seed(0)
-        full = {name: torch.randn(shape, generator=generator) for name, shape in shapes.items()}
         device = get_accelerator().current_device_name()
-        sources = {
-            name: {
-                rank: pairs[name][1].extract(full[name], rank).contiguous().to(device)
-            }
-            for name in shapes
-        } if rank < 2 else {}
-        targets = {
-            name: {
-                rank - 2: torch.full(shape, float('nan'), device=device)
-            }
-            for name, shape in shapes.items()
-        } if rank >= 2 else {}
-        received = []
-        for requests, endpoints in plans.requests(sources, targets):
-            stats = execute_transfers(requests, endpoints, torch.float32, StagingBudget(budget))
-            received.append(stats.received_bytes)
-        wrong = [name for name, held in targets.items() if not torch.equal(held[rank - 2].cpu(), full[name])]
-        everyone = [None] * 4
-        dist.all_gather_object(everyone, (wrong, received))
-        assert not any(wrong for wrong, _ in everyone), everyone
-        # Between the two of them, the engines receive every element from the trainers once.
-        assert everyone[2][1][0] + everyone[3][1][0] == 4 * sum(product(shape) for shape in shapes.values())
+        generator = torch.Generator().manual_seed(0)
+        steps = [{name: torch.randn(shape, generator=generator) for name, shape in shapes.items()} for _ in range(2)]
+        sources, targets = {}, {}
+        for name, shape in shapes.items():
+            if rank < 2:
+                sources[name] = {rank: torch.empty(pairs[name][1].shard_shapes[rank], device=device)}
+            else:
+                targets[name] = {rank - 2: torch.full(shape, float('nan'), device=device)}
+        # The trainers' node has no part in the second call.
+        groups = [dist.new_group([0, 1]), dist.new_group([2, 3])]
+        node_group = groups[nodes[rank]] if node_groups else None
+        relay = plans.prepare(sources, targets, torch.float32, StagingBudget(budget), node_group=node_group)
+        for full in steps:
+            for name, held in sources.items():
+                held[rank].copy_(pairs[name][1].extract(full[name], rank))
+            received = relay.run()[0].received_bytes
+            wrong = [name for name, held in targets.items() if not torch.equal(held[rank - 2].cpu(), full[name])]
+            everyone = [None] * 4
+            dist.all_gather_object(everyone, (wrong, received))
+            assert not any(wrong for wrong, _ in everyone), everyone
+            # Between the two of them, the engines receive every element from the trainers once.
+            assert everyone[2][1] + everyone[3][1] == 4 * sum(product(shape) for shape in shapes.values())
 
-    def test_the_second_call_can_run_over_a_group_of_each_node(self):
-        # Every rank trains and holds an engine that has the parameters whole. Ranks 0 and 2 are one node, and ranks
-        # 1 and 3 the other.
+    def _colocated(self):
+        """Every rank trains and holds an engine that has the parameters whole; ranks 0 and 2 are one node, and ranks 1
+        and 3 the other. Returns the plans, a group per node, the shards of this rank and the parameters."""
         rank = dist.get_rank()
         shapes = {'weight': (16, 6), 'bias': (6, ), 'scale': ()}
         processes = {process: process for process in range(4)}
@@ -341,43 +334,100 @@ class TestRelayTransfers(DistributedTest):
         full = {name: torch.randn(shape, generator=generator) for name, shape in shapes.items()}
         device = get_accelerator().current_device_name()
         sources = {name: {rank: pairs[name][1].extract(full[name], rank).contiguous().to(device)} for name in shapes}
-        targets = {name: {rank: torch.full(shape, float('nan'), device=device)} for name, shape in shapes.items()}
-        first, second = plans.requests(sources, targets, node_processes=[rank % 2, rank % 2 + 2])
-        execute_transfers(*first, torch.float32)
-        execute_transfers(*second, torch.float32, group=groups[rank % 2])
+        targets = {name: {rank: torch.full(shape, -1.0, device=device)} for name, shape in shapes.items()}
+        return plans, groups, sources, targets, full
+
+    def _refused_everywhere(self, call, targets):
+        """Whether every rank refuses ``call`` and keeps its ``targets`` as they are."""
+        before = [shard.clone() for held in targets.values() for shard in held.values()]
+        refused = False
+        try:
+            call()
+        except AffineTransferExecutionError:
+            refused = True
+        after = [shard for held in targets.values() for shard in held.values()]
+        kept = all(torch.equal(old, new) for old, new in zip(before, after))
+        everyone = [None] * 4
+        dist.all_gather_object(everyone, (refused, kept))
+        return everyone == [(True, True)] * 4, everyone
+
+    def test_the_second_call_can_run_over_a_group_of_each_node(self):
+        rank = dist.get_rank()
+        plans, groups, sources, targets, full = self._colocated()
+        plans.prepare(sources, targets, torch.float32, node_group=groups[rank % 2]).run()
         wrong = [name for name, held in targets.items() if not torch.equal(held[rank].cpu(), full[name])]
         everyone = [None] * 4
         dist.all_gather_object(everyone, wrong)
         assert not any(everyone), everyone
 
+    @pytest.mark.parametrize('problem', [
+        'a target is missing', 'a target is too short', 'a target is not contiguous', 'a source is missing',
+        'one process has no node group', 'one node has no node group'
+    ])
+    def test_a_problem_on_one_node_is_refused_on_every_rank(self, problem):
+        rank = dist.get_rank()
+        plans, groups, sources, targets, _ = self._colocated()
+        # The rank of node 0 that holds no relay shard of 'scale', so that only the second call uses its target.
+        (holder, ) = [shard.rank for shard in plans.relays['scale'].shards.values() if shard.rank % 2 == 0]
+        node_group = groups[rank % 2]
+        if rank == 2 - holder:
+            if problem == 'a target is missing':
+                del targets['scale'][rank]
+            elif problem == 'a target is too short':
+                targets['weight'][rank] = targets['weight'][rank][:1]
+            elif problem == 'a target is not contiguous':
+                targets['weight'][rank] = torch.full((6, 16), -1.0, device=targets['weight'][rank].device).t()
+            elif problem == 'a source is missing':
+                del sources['weight'][rank]
+            elif problem == 'one process has no node group':
+                node_group = None
+        if problem == 'one node has no node group' and rank % 2 == 0:
+            node_group = None
+        refused, everyone = self._refused_everywhere(
+            lambda: plans.prepare(sources, targets, torch.float32, node_group=node_group), targets)
+        assert refused, everyone
+
+    def test_a_node_group_of_other_processes_is_refused(self):
+        rank = dist.get_rank()
+        plans, _, sources, targets, _ = self._colocated()
+        # Each group has two processes and each node has one of either rank, but no group is a node.
+        groups = [dist.new_group([0, 3]), dist.new_group([1, 2])]
+        node_group = groups[0] if rank in (0, 3) else groups[1]
+        refused, everyone = self._refused_everywhere(
+            lambda: plans.prepare(sources, targets, torch.float32, node_group=node_group), targets)
+        assert refused, everyone
+
+    @pytest.mark.parametrize('rebuilt', [False, True])
+    @pytest.mark.parametrize('name', ['weight', 'scale'])
+    def test_a_run_after_a_target_moved_is_refused_before_either_call(self, name, rebuilt):
+        rank = dist.get_rank()
+        plans, groups, sources, targets, _ = self._colocated()
+        (holder, ) = [shard.rank for shard in plans.relays['scale'].shards.values() if shard.rank % 2 == 0]
+        relay = plans.prepare(sources, targets, torch.float32, node_group=groups[rank % 2])
+        # Rank 0 or 2 holds no relay shard of 'scale', so the first call does not use that target there.
+        if rank == 2 - holder:
+            target = targets[name][rank]
+            if rebuilt:
+                targets = {**targets, name: {rank: target.clone()}}
+            else:
+                target.data = target.clone()
+        refused, everyone = self._refused_everywhere(lambda: relay.run(sources, targets)
+                                                     if rebuilt else relay.run(), targets)
+        assert refused, everyone
+
     @pytest.mark.parametrize('node_groups', [False, True])
     def test_a_target_over_a_trainers_shard_is_refused_before_anything_moves(self, node_groups):
-        # Every rank trains and holds a whole copy. The shard lies in the part of the target that only the second call
-        # writes, and that call does not read any trainer's shard, so it cannot see the overlap.
+        # The shard of one parameter lies in the part of another's target that only the second call writes, and that
+        # call does not read any trainer's shard, so it cannot see the overlap.
         rank = dist.get_rank()
-        shapes = {'a': (16, 4), 'b': (16, 4)}
-        processes = {process: process for process in range(4)}
-        pairs = {name: (replicas(replicated_map(shape, 1), 1, 4), zero3(shape, 4)) for name, shape in shapes.items()}
-        plans = plan_relay_transfers(pairs,
-                                     dict(enumerate([0, 0, 1, 1])),
-                                     source_processes=processes,
-                                     target_processes=processes,
-                                     min_split_elements=8)
-        device = get_accelerator().current_device_name()
-        sources = {name: {rank: torch.full((16, ), float(rank), device=device)} for name in shapes}
-        targets = {name: {rank: torch.full(shape, -1.0, device=device)} for name, shape in shapes.items()}
-        ((_, relayed), ) = [(location, shard) for location, shard in plans.relays['a'].shards.items()
+        plans, groups, sources, targets, _ = self._colocated()
+        ((_, relayed), ) = [(location, shard) for location, shard in plans.relays['weight'].shards.items()
                             if shard.rank == rank]
-        shard = targets['a'][rank].view(-1).narrow(0, 32 - relayed.offset, 16)
-        sources['b'][rank] = shard.fill_(float(rank))
-        before = {name: held[rank].clone() for name, held in targets.items()}
-
-        node = [0, 1] if rank < 2 else [2, 3]
-        first = plans.requests(sources, targets, node_processes=node if node_groups else None)[0]
-        with pytest.raises(AffineTransferExecutionError):
-            execute_transfers(*first, torch.float32)
-
-        kept = [torch.equal(targets[name][rank], before[name]) for name in shapes]
-        everyone = [None] * 4
-        dist.all_gather_object(everyone, kept)
-        assert all(kept == [True, True] for kept in everyone), everyone
+        whole = targets['weight'][rank].view(-1)
+        shard = sources['bias'][rank]
+        other_half = whole.numel() // 2 - relayed.offset
+        sources['bias'][rank] = whole.narrow(0, other_half, shard.numel()).copy_(shard)
+        refused, everyone = self._refused_everywhere(
+            lambda: plans.prepare(
+                sources, targets, torch.float32, node_group=groups[rank % 2] if node_groups else None), targets)
+        assert refused, everyone

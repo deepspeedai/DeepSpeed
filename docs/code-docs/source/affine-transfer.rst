@@ -560,27 +560,28 @@ to every node that needs it once, and the second spreads it inside the nodes::
 
     relay = plan_relay_transfers(pairs, node_of_process, source_processes=source_processes,
                                  target_processes=target_processes)
-    calls = relay.requests(sources, targets, node_processes=node_processes)
-    handles = [prepare_transfers(requests, endpoints, dtype, group=group)
-               for (requests, endpoints), group in zip(calls, [None, node_group])]
-    for handle in handles:
-        handle.run()
+    prepared = relay.prepare(sources, targets, dtype, node_group=node_group)
+    prepared.run()  # after each optimizer step
 
 ``pairs`` and the process mappings are those of ``plan_transfers``, and
 ``node_of_process`` maps every process to its node. The first call puts a part of
 each block in its final place in every target that needs it, and the second one
 copies the parts between them, so a relay needs no buffers of its own beside the
-staging. A parameter that no node needs twice goes directly, in the first call.
-Prepare both calls before running the first, as above: if the second were refused
-after the first has run, the targets would hold the new values only in part. The
+staging. A parameter that no node needs twice goes directly, in the first call. The
 targets must not share memory with each other or with a source.
 
-``node_processes`` lists the processes of this process's node, and ``node_group``
-is a group of just those (``dist.new_group``). A node without targets has no
-second call. Without ``node_processes``, the second call runs over the same group
-as the first. With NCCL that can be slower, because a group in which some peers
-are behind the network can give each pair of GPUs fewer channels, also inside a
-node.
+``prepare`` agrees on both calls over the whole group: if one process cannot make
+its part of either, every process refuses. ``run`` makes one check for both, so
+if a buffer has moved, every process refuses before any data moves. Prepare again
+then. Views such as ``zero_param_storage_shard`` returns are rebuilt from the live
+state and passed as ``run(sources, targets)``, as for ``PreparedTransfer.run``.
+
+``node_group`` is a group of just the processes of this process's node
+(``dist.new_group``), and the second call runs over it. Every process passes one,
+also on a node without targets. Without it, the second call runs over the same
+group as the first. With NCCL that can be slower, because a group in which some
+peers are behind the network can give each pair of GPUs fewer channels, also
+inside a node.
 
 A relay pays when the network is the slower link. ``relay.stages(element_size)``
 gives its two calls in the form ``cheapest`` compares with a direct plan. The

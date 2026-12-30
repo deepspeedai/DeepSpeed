@@ -22,14 +22,18 @@ from typing import Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 import torch
 
+import deepspeed.comm as dist
+
 from .affine import AffinePiece, ParamAffineMap, _dest_interval
 from .affine_geometry import row_major_strides
 from .affine_transfer import (AffineTransferError, PlanBudget, ReplicaAnswer, ReplicaPolicy, ReplicaRequest,
-                              TransferPlan, UnsupportedLayoutError, plan_transfers)
+                              TransferPlan, TransferSegment, UnsupportedLayoutError, plan_transfers)
 from .affine_transfer_cost import TransferStage
-from .affine_transfer_executor import StagingBudget, TransferEndpoints, TransferRequest, _buffers_alias
+from .affine_transfer_executor import (AffineTransferExecutionError, Copier, PreparedTransfer, StagingBudget,
+                                       TransferEndpoints, TransferRequest, TransferStats, _buffer_layout,
+                                       _buffers_alias, prepare_transfers)
 
-__all__ = ['RelayMap', 'RelayPlans', 'RelayShard', 'plan_relay_transfers', 'relay_map']
+__all__ = ['PreparedRelay', 'RelayMap', 'RelayPlans', 'RelayShard', 'plan_relay_transfers', 'relay_map']
 
 
 class RelayShard(NamedTuple):
@@ -71,7 +75,7 @@ def relay_map(target_map: ParamAffineMap,
     A block is cut alike on every node, as the holders of a block must agree on its boundaries.
 
     Raises ``UnsupportedLayoutError`` when a rank does not store a block it shares as one contiguous run, since a relay
-    shard is one.
+    shard is one, or when two ranks cut the same elements into different pieces, since a relay shard is a part of one.
     """
     for rank in target_map.pieces_by_rank:
         if rank not in nodes:
@@ -83,6 +87,13 @@ def relay_map(target_map: ParamAffineMap,
             if piece.numel:
                 block = (piece.source_offset, piece.shape, piece.source_strides)
                 blocks.setdefault(block, {}).setdefault(nodes[rank], []).append((rank, piece))
+
+    for holders_by_node in blocks.values():
+        holders = [holder for on_node in holders_by_node.values() for holder in on_node]
+        ranks = {rank for rank, _ in holders}
+        for rank, piece in holders:
+            if piece.locations != ranks:
+                raise UnsupportedLayoutError(f'the ranks that hold {piece!r} of rank {rank} cut it differently')
 
     stride = max(nodes) + 1
     held = dict.fromkeys(target_map.pieces_by_rank, 0)  # relay shards per rank so far
@@ -120,99 +131,175 @@ def relay_map(target_map: ParamAffineMap,
 @dataclass(frozen=True)
 class RelayPlans:
     """A batch's two plans per parameter, by name. A parameter that no node needs twice, or that has no relay map, is
-    in ``first`` alone, as its direct plan."""
+    in ``first`` alone, as its direct plan. ``nodes`` is the node of every process."""
     first: Mapping[str, TransferPlan]
     second: Mapping[str, TransferPlan]
     relays: Mapping[str, RelayMap]
     first_endpoints: TransferEndpoints
     second_endpoints: TransferEndpoints
+    nodes: Mapping[int, int]
 
-    def stages(self,
-               element_size: int,
-               budget: StagingBudget = StagingBudget(),
-               order: Optional[Sequence[str]] = None,
-               **options) -> List[TransferStage]:
+    def stages(self, element_size: int, budget: StagingBudget = StagingBudget(), **options) -> List[TransferStage]:
         """The two calls as the cost model takes them; ``options`` are ``TransferStage``'s, such as ``prepared``.
 
         A model has one speed for the links inside a node. When the second call runs over a group of its node, as with
-        ``node_processes`` in :meth:`requests`, give it the speed measured in such a group.
+        ``node_group`` in :meth:`prepare`, give it the speed measured in such a group.
         """
-        names = sorted(self.first) if order is None else order
         return [
-            TransferStage([plans[name] for name in names if name in plans], endpoints, element_size, budget, **options)
+            TransferStage([plans[name] for name in sorted(plans)], endpoints, element_size, budget, **options)
             for plans, endpoints in ((self.first, self.first_endpoints), (self.second, self.second_endpoints)) if plans
         ]
 
-    def requests(
-            self,
-            source_buffers: Mapping[str, Mapping[int, torch.Tensor]],
-            target_buffers: Mapping[str, Mapping[int, torch.Tensor]],
-            order: Optional[Sequence[str]] = None,
-            node_processes: Optional[Sequence[int]] = None) -> List[Tuple[List[TransferRequest], TransferEndpoints]]:
-        """What to give ``execute_transfers`` or ``prepare_transfers``, one call after the other: each call's requests
-        and its endpoints. The buffers are this process's shards, by parameter and location.
+    def prepare(self,
+                source_buffers: Mapping[str, Mapping[int, torch.Tensor]],
+                target_buffers: Mapping[str, Mapping[int, torch.Tensor]],
+                dtype: torch.dtype,
+                budget: StagingBudget = StagingBudget(),
+                group: Optional[object] = None,
+                node_group: Optional[object] = None,
+                copier: Optional[Copier] = None) -> 'PreparedRelay':
+        """Prepare both calls with ``prepare_transfers``. The buffers are this process's shards, by parameter and
+        location. A target must not share memory with a source or with another target.
 
-        ``node_processes`` are the processes of this process's node, in the order of their ranks in a group of their
-        own. The second call is then this node's part of it, to run over that group, and is left out on a node that
-        has none. That is faster where NCCL connects the GPUs of a group through as many channels as its slowest pair
-        needs, so that a group with a peer behind the network uses only a part of NVLink. Pass it on every process or
-        on none.
+        Collective over ``group``. If any process cannot make its part of either call, every process refuses.
 
-        Prepare both calls before running the first one: if the second is refused after the first has run, the targets
-        hold the new values in part. A process whose targets share memory with its sources, or with each other, has the
-        first call refused on every process.
+        ``node_group`` is a group of exactly the processes that ``nodes`` puts on this process's node, for the second
+        call to run over. That is faster where NCCL connects the GPUs of a group through as many channels as its
+        slowest pair needs, so that a group with a peer behind the network uses only a part of NVLink. Pass it on every
+        process or on none.
         """
-        names = sorted(self.first) if order is None else order
-        # The second call does not read the sources, so it could write over one without noticing.
-        held = [
-            TransferRequest(name, None, source_buffers.get(name, {}), target_buffers.get(name, {})) for name in names
-        ]
-        error = None
-        if _buffers_alias(held):
-            error = 'a relay cannot take targets that share memory with a source or a target'
-        second, second_endpoints = self.second, self.second_endpoints
-        if node_processes is not None:
-            second, second_endpoints = self._second_call_of(node_processes)
-        calls = []
-        firsts, seconds = [], []
-        for name in names:
-            sources, targets = source_buffers.get(name, {}), target_buffers.get(name, {})
-            if name not in self.relays:
-                firsts.append(TransferRequest(name, self.first[name], sources, targets))
-                continue
-            relay = self.relays[name].buffers(targets)
-            firsts.append(TransferRequest(name, self.first[name], sources, relay, preflight_error=error))
-            if name in second:
-                seconds.append(TransferRequest(name, second[name], relay, targets))
-        calls.append((firsts, self.first_endpoints))
-        if seconds:
-            calls.append((seconds, second_endpoints))
-        return calls
+        names = sorted(self.first)
+        firsts, seconds, place, error = [], [], None, None
+        try:
+            # The second call does not read the sources, so it could write over one without noticing.
+            if _buffers_alias(_whole_shards(names, source_buffers, target_buffers)):
+                raise AffineTransferError('a target shares memory with a source or with another target')
+            for name in names:
+                sources, targets = source_buffers.get(name, {}), target_buffers.get(name, {})
+                if name in self.relays:
+                    relay = self.relays[name].buffers(targets)
+                    firsts.append(TransferRequest(name, self.first[name], sources, relay))
+                    seconds.append(TransferRequest(name, self.second[name], relay, targets))
+                else:
+                    firsts.append(TransferRequest(name, self.first[name], sources, targets))
+            if node_group is not None:
+                place = (node_group.rank(), node_group.size())
+        except Exception as caught:
+            error = f'{type(caught).__name__}: {caught}'
+        _refuse_together(error, group)
 
-    def _second_call_of(self, node_processes: Sequence[int]) -> Tuple[Dict[str, TransferPlan], TransferEndpoints]:
-        """The copies of the second plans between ``node_processes``, with endpoints that are positions in it."""
-        ranks = {process: rank for rank, process in enumerate(node_processes)}
-        sources, targets = self.second_endpoints.source, self.second_endpoints.target
-        plans = {}
-        for name, plan in self.second.items():
-            segments = []
-            for segment in plan.segments:
-                source, target = sources[segment.source_rank], targets[segment.target_rank]
-                if (source in ranks) != (target in ranks):
-                    outside, inside = (source, target) if target in ranks else (target, source)
-                    raise AffineTransferError(
-                        f'process {outside} exchanges {name!r} with process {inside}, but is not '
-                        'one of node_processes')
-                if target in ranks:
-                    segments.append(segment)
-            if segments:
-                moved = sum(segment.numel for segment in segments)
-                plans[name] = replace(plan, segments=tuple(segments), moved_elements=moved)
-        endpoints = TransferEndpoints(*({
+        second_group, second_endpoints = group, self.second_endpoints
+        if self._runs_by_node(place, group):
+            # The endpoints are positions in node_group. A member from another node needs no check of its own: the
+            # executor refuses a copy that has an end outside the group.
+            process = dist.get_rank() if group is None else group.rank()
+            members = [None] * node_group.size()
+            dist.all_gather_object(members, process, group=node_group)
+            second_group = node_group
+            seconds, second_endpoints = self._second_call_among(members, seconds)
+
+        first = prepare_transfers(firsts, self.first_endpoints, dtype, budget, group, copier)
+        second, layout = None, ()
+        try:
+            if seconds:
+                second = prepare_transfers(seconds, second_endpoints, dtype, budget, second_group, copier)
+            layout = _buffer_layout(_whole_shards(names, source_buffers, target_buffers))
+        except Exception as caught:
+            error = f'{caught.__cause__ or caught}'
+        # The processes of other nodes were not part of a refusal in this node's group.
+        _refuse_together(error, group)
+        return PreparedRelay(first, second, names, source_buffers, target_buffers, layout)
+
+    def _runs_by_node(self, place: Optional[Tuple[int, int]], group) -> bool:
+        """Whether every process passed a group of its node, of which ``place`` is its rank in it and its size.
+
+        Every process checks the places of all of them, so all of them raise when one is wrong.
+        """
+        places = [None] * dist.get_world_size(group=group)
+        dist.all_gather_object(places, place, group=group)
+        if not any(places):
+            return False
+        places_by_node: Dict[Optional[int], List[Optional[Tuple[int, int]]]] = {}
+        for process, held in enumerate(places):
+            places_by_node.setdefault(self.nodes.get(process), []).append(held)
+        for node, held in places_by_node.items():
+            if set(held) != {(rank, len(held)) for rank in range(len(held))}:
+                raise AffineTransferExecutionError(f'node {node} has {len(held)} processes, but their ranks in '
+                                                   f'node_group and its sizes are {held}')
+        return True
+
+    def _second_call_among(self, members: Sequence[int],
+                           requests: Sequence[TransferRequest]) -> Tuple[List[TransferRequest], TransferEndpoints]:
+        """The part of the second call that one node makes, with endpoints that are positions in ``members``."""
+        ranks = {process: rank for rank, process in enumerate(members)}
+        sources, targets = ({
             location: ranks[process]
             for location, process in side.items() if process in ranks
-        } for side in (sources, targets)))
-        return plans, endpoints
+        } for side in (self.second_endpoints.source, self.second_endpoints.target))
+        kept = []
+        for request in requests:
+            # Both ends of a copy are on one node.
+            segments = [segment for segment in request.plan.segments if segment.target_rank in targets]
+            if segments:
+                kept.append(replace(request, plan=_with_segments(request.plan, segments)))
+        return kept, TransferEndpoints(sources, targets)
+
+
+@dataclass(eq=False)
+class PreparedRelay:
+    """Both calls of a relay, made by :meth:`RelayPlans.prepare`; :meth:`run` only moves data.
+
+    It keeps every buffer it was prepared with allocated, so drop it before that memory should be freed, and prepare
+    again after a buffer has moved.
+    """
+    _first: PreparedTransfer
+    _second: Optional[PreparedTransfer]  # None where this process's node has no part in the second call
+    _names: Sequence[str]
+    _source_buffers: Mapping[str, Mapping[int, torch.Tensor]]
+    _target_buffers: Mapping[str, Mapping[int, torch.Tensor]]
+    _layout: Tuple
+
+    def run(self,
+            source_buffers: Optional[Mapping[str, Mapping[int, torch.Tensor]]] = None,
+            target_buffers: Optional[Mapping[str, Mapping[int, torch.Tensor]]] = None) -> List[TransferStats]:
+        """Move the batch again from the buffers' current contents, and return the stats of the calls made here.
+
+        Collective; synchronous on return. If a buffer has moved on any process since ``prepare``, every process
+        refuses before either call moves data, since the first call alone would leave the targets with only a part of
+        the new values. The buffers compared are the given ones, rebuilt from the live state, or else those of
+        ``prepare``, as in ``PreparedTransfer.run``.
+        """
+        sources = self._source_buffers if source_buffers is None else source_buffers
+        targets = self._target_buffers if target_buffers is None else target_buffers
+        try:
+            moved = int(_buffer_layout(_whole_shards(self._names, sources, targets)) != self._layout)
+        except (AttributeError, TypeError, RuntimeError):
+            moved = 1
+        self._first._check(moved)
+        # Every process has now agreed to both calls, so neither needs a check of its own.
+        stats = [self._first.run(check=False)]
+        if self._second is not None:
+            stats.append(self._second.run(check=False))
+        return stats
+
+
+def _whole_shards(names: Sequence[str], source_buffers: Mapping[str, Mapping[int, torch.Tensor]],
+                  target_buffers: Mapping[str, Mapping[int, torch.Tensor]]) -> List[TransferRequest]:
+    """Every buffer of both calls, for the checks that look at the buffers alone."""
+    return [TransferRequest(name, None, source_buffers.get(name, {}), target_buffers.get(name, {})) for name in names]
+
+
+def _refuse_together(error: Optional[str], group) -> None:
+    """Raise on every process of ``group`` if one has an ``error``: one that raised alone would leave them waiting."""
+    errors = [None] * dist.get_world_size(group=group)
+    dist.all_gather_object(errors, error, group=group)
+    for process, reason in enumerate(errors):
+        if reason is not None:
+            raise AffineTransferExecutionError(f'process {process} refused the relay before any data moved: {reason}')
+
+
+def _with_segments(plan: TransferPlan, segments: Sequence[TransferSegment]) -> TransferPlan:
+    return replace(plan, segments=tuple(segments), moved_elements=sum(segment.numel for segment in segments))
 
 
 def plan_relay_transfers(pairs: Mapping[str, Tuple[ParamAffineMap, ParamAffineMap]],
@@ -271,5 +358,10 @@ def plan_relay_transfers(pairs: Mapping[str, Tuple[ParamAffineMap, ParamAffineMa
                             target_processes=target_processes,
                             element_size=element_size,
                             replica_policy=on_the_same_node)
+    # A rank's relay shard is already in its place in that rank's target, so only the copies to other ranks move data.
+    for name, plan in second.items():
+        shards = relays[name].shards
+        second[name] = _with_segments(
+            plan, [segment for segment in plan.segments if shards[segment.source_rank].rank != segment.target_rank])
     return RelayPlans(first, second, relays, TransferEndpoints(source_processes, relay_processes),
-                      TransferEndpoints(relay_processes, target_processes))
+                      TransferEndpoints(relay_processes, target_processes), dict(nodes))
