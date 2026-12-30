@@ -15,7 +15,7 @@ import torch
 import deepspeed
 import deepspeed.comm as dist
 from deepspeed.accelerator import get_accelerator
-from deepspeed.checkpoint import affine_streams
+from deepspeed.checkpoint import affine_delta, affine_digest, affine_streams
 from deepspeed.checkpoint.affine import contiguous_split_map, replicated_map
 from deepspeed.checkpoint.affine_transfer_calibration import CALIBRATION_SCHEMA, calibrate_links, node_path_of
 from deepspeed.checkpoint.affine_transfer_executor import (AffineTransferExecutionError, PreparedTransfer,
@@ -625,6 +625,70 @@ class TestWeightSyncDelta(DistributedTest):
         assert stats.full is not None and stats.reason == 'digests differ'
         self._check_replicas()
         assert self.sync(self.targets).full is None
+
+    def test_an_error_that_cancels_in_the_digest_does_not_stay(self):
+        # The first two weights of a stream are 1 and the base, so these changes of its first two words cancel in the
+        # digest as it is defined. Each trainer holds whole parameters, and the first one starts a stream.
+        self._start(1, [0, 1], [[2], [3]])
+        if self.arena is not None:
+            words = self.arena['linears.0.bias'].view(torch.int8)[:8].view(torch.int32)
+            sign = -1 if words[0] > 0 else 1  # so that nothing overflows
+            words += torch.tensor([sign * affine_digest._WEIGHT_BASE, -sign], dtype=torch.int32, device=words.device)
+
+        reasons = [self.sync(self.targets).reason for _ in range(2)]
+
+        assert 'digests differ' in reasons
+        self._check_replicas()
+
+    def test_a_target_over_the_trainers_own_weights_is_refused(self):
+        # A buffer given after the first sync, which only that one checks against all the others.
+        self._start(1)
+        overlapping = self.engine.module.linears[0].bias.data
+        weights = _full_params(self.engine)
+
+        with pytest.raises(AffineTransferExecutionError):
+            self.sync({**self.targets, 'linears.1.bias': overlapping})
+
+        for name, value in _full_params(self.engine).items():
+            assert torch.equal(value, weights[name]), name
+        assert self.sync(self.targets).reason == NO_LAST_SYNC
+        self._check_replicas()
+
+    def test_targets_that_are_the_trainers_own_shards_are_synced_in_place(self):
+        # Every rank holds the model whole on both sides. A full sync accepts such targets, and then deltas use them.
+        self._start(1, replicas=[[0], [1], [2], [3]])
+        self.targets = {name: param.data for name, param in self.engine.module.named_parameters()}
+
+        assert self.sync(self.targets).full is not None
+        _change_one_element_each(self.engine)
+        weights = _full_params(self.engine)
+
+        assert self.sync(self.targets).full is None
+        for name, value in _full_params(self.engine).items():
+            assert torch.equal(value, weights[name]), name
+
+    def test_ranks_that_disagree_about_delta_are_refused_when_planning(self):
+        trainer = _engine(2, [0, 1], _dtype())
+        with pytest.raises(ValueError, match='delta'):
+            weight_sync(trainer, _layouts(2), [[2, 3]], delta=trainer is not None)
+
+    def test_a_sync_that_fails_its_check_is_nothing_to_compare_with(self, monkeypatch):
+        self._start(affine_transfer={'enabled': True, 'verify': True})
+        run = affine_delta.DeltaTransfer.run
+
+        def run_and_corrupt(transfer, bind):
+            result = run(transfer, bind)
+            if dist.get_rank() == 3:
+                self.arena['linears.1.weight'][0, 0] += 1
+            return result
+
+        with monkeypatch.context() as patched:
+            patched.setattr(affine_delta.DeltaTransfer, 'run', run_and_corrupt)
+            with pytest.raises(AffineTransferExecutionError, match='different from the trainer'):
+                self.sync(self.targets)
+
+        assert self.sync(self.targets).reason == NO_LAST_SYNC
+        self._check_replicas()
 
     def test_other_target_buffers_are_filled(self):
         self._start(2, [0, 1], [[2, 3]])

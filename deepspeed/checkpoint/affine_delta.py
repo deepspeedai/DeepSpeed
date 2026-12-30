@@ -10,7 +10,8 @@ that copy, and sends the positions and the values of the elements that differ. T
 window, which is the same stream of elements in another layout.
 
 An element that is not sent must already be right on the receiver, so after writing, every window of the target is
-digested and compared with the sender's digest. See #9026, section 4.
+digested and compared with the sender's digest. Each run takes the digest's next turn, so that an error whose digest
+happens to be right does not stay. See #9026, section 4.
 """
 
 import dataclasses
@@ -62,6 +63,7 @@ class DeltaTransfer:
 
     def __init__(self, streams: PeerStreams, device, group=None):
         self._streams, self._device, self._group = streams, device, group
+        self._turn = 0  # the same on every process, since run() is collective
         self.forget()
 
     @property
@@ -102,6 +104,7 @@ class DeltaTransfer:
         ``bind`` gives the streams over this sync's shards. If it raises an :class:`AffineTransferExecutionError` on
         any process, or the changes of any process take more than half the bytes of all it sends, nothing is sent.
         """
+        self._turn += 1
         try:
             bound = bind()
             changes = self._find(bound)
@@ -130,7 +133,7 @@ class DeltaTransfer:
         differs = torch.zeros(1, dtype=torch.int64, device=self._device)
         for peer, windows in bound.incoming.items():
             digests = headers[peer][len(windows):]
-            differs |= _write(windows, counts[peer], positions[peer], values[peer], digests)
+            differs |= _write(windows, counts[peer], positions[peer], values[peer], digests, self._turn)
         failure = self._agree(differs * _DIFFERS)
         if not failure:
             self.remember(bound)
@@ -152,7 +155,7 @@ class DeltaTransfer:
                 now = window.pack()
                 changed = (_bits(now) != _bits(previous.pack())).nonzero().view(-1)
                 counts.append(changed.numel())
-                digests.append(stream_digest(now))
+                digests.append(stream_digest(now, self._turn))
                 positions.append(changed.to(_POSITION))
                 values.append(now[changed])
                 room -= _bytes(positions[-1]) + _bytes(values[-1])
@@ -168,8 +171,8 @@ class DeltaTransfer:
         return int(failure.item())
 
 
-def _write(windows, counts: List[int], positions: torch.Tensor, values: torch.Tensor,
-           digests: torch.Tensor) -> torch.Tensor:
+def _write(windows, counts: List[int], positions: torch.Tensor, values: torch.Tensor, digests: torch.Tensor,
+           turn: int) -> torch.Tensor:
     """Write one peer's changes into the target regions, and tell whether any window now differs from its digest."""
     differs = torch.zeros(1, dtype=torch.bool, device=digests.device)
     first = first_digest = 0
@@ -182,7 +185,7 @@ def _write(windows, counts: List[int], positions: torch.Tensor, values: torch.Te
             packed = window.pack()
             first += count
         expected = digests[first_digest:first_digest + _digest_length(window)]
-        differs |= (stream_digest(packed) != expected).any()
+        differs |= (stream_digest(packed, turn) != expected).any()
         first_digest += expected.numel()
     return differs
 

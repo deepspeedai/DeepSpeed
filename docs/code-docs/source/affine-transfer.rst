@@ -646,11 +646,13 @@ later one sends only the elements that changed since the last, as positions and
 values. The targets are then exact if and only if every element that was not sent
 already matched. To check that, every rank digests everything it holds from other
 ranks and compares it with the sender's digest. One wrong fp16, bf16 or fp32
-element in a 4 MiB block always changes the digest; several could in principle
-cancel out. All ranks run a full sync instead if a digest differs, if the changes
-would take more than half the bytes, as after a large step or in fp32, or if a
-rank cannot use a shard it was given. The call returns ``DeltaStats``, whose
-``full`` and ``reason`` say whether and why that happened.
+element in a 4 MiB block always changes the digest. Several could in principle
+cancel out, but every sync digests with other weights, so such an error should
+show at the next one. All ranks run a full sync instead if a digest differs, if
+the changes would take more than half the bytes, as after a large step or in
+fp32, or if a rank cannot use a shard it was given, or was given new ones that
+share memory. The call returns ``DeltaStats``, whose ``full`` and ``reason`` say
+whether and why that happened. Every rank must pass the same ``delta``.
 
 A delta still reads all the weights, to compare and to digest them, so it pays
 where the link is slower than that. On A100s, with 1.0 to 1.5% of the elements

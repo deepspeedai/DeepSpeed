@@ -28,7 +28,8 @@ from deepspeed.checkpoint.affine_streams import BoundStreams, PeerStreams, excha
 from deepspeed.checkpoint.affine_transfer_calibration import INTER_NODE, INTRA_NODE, fit_links
 from deepspeed.checkpoint.affine_transfer_cost import TransferCostModel, node_route
 from deepspeed.checkpoint.affine_transfer_executor import (AffineTransferExecutionError, PreparedTransfer,
-                                                           StagingBudget, TransferRequest, TransferStats)
+                                                           StagingBudget, TransferRequest, TransferStats,
+                                                           _buffers_alias)
 from deepspeed.checkpoint.zero_affine import zero_param_storage_shard
 from deepspeed.runtime.config import AffineTransferConfig
 from deepspeed.runtime.rollout.affine_weight_sync import (AffineWeightSync, replicated_layout_map,
@@ -65,7 +66,8 @@ def weight_sync(engine,
             weight-update group between a trainer and a rollout that each run in their own world. Both worlds number
             their ranks from 0, so ``replicas`` are then ranks of ``group``, and the engine's storage maps are keyed
             by each trainer rank's rank in ``group`` instead of its rank in the trainer's world.
-        delta: send only the elements that changed since the last sync; see :class:`WeightSync`.
+        delta: send only the elements that changed since the last sync; see :class:`WeightSync`. Every rank must pass
+            the same.
     """
     if ranks not in ('global', 'group'):
         raise ValueError(f"ranks must be 'global' or 'group', not {ranks!r}.")
@@ -98,7 +100,11 @@ def weight_sync(engine,
         described = (dtypes, unsupported, dist.get_rank(), settings)
     # Each description also carries its rank's global rank, for ranks='group'.
     gathered = [None] * dist.get_world_size(group=group)
-    dist.all_gather_object(gathered, described, group=group)
+    dist.all_gather_object(gathered, (delta, described), group=group)
+    if len({entry[0] for entry in gathered}) != 1:
+        # The first sync would work, and the second would leave the ranks waiting in different collectives.
+        raise ValueError('Some ranks passed delta=True and others did not.')
+    gathered = [entry[1] for entry in gathered]
     engine_ranks = [group_rank for group_rank, entry in enumerate(gathered) if entry is not None]
     if not engine_ranks:
         raise ValueError('No rank of the group passed an engine.')
@@ -254,6 +260,9 @@ class WeightSync:
             requests = [TransferRequest('weight_sync', None, {}, {}, preflight_error=reason)]
         stats = self._copy(requests) if self._delta is None else self._copy_changes(requests)
         if self._verify and self._differs(requests):
+            if self._delta is not None:
+                # The targets don't hold what the next delta would compare with.
+                self._delta.forget()
             names = self._differing_names(sources, target_buffers)
             raise AffineTransferExecutionError(f'the sync left {names} different from the trainer on some rank')
         return stats
@@ -272,7 +281,7 @@ class WeightSync:
 
     def _copy_changes(self, requests) -> DeltaStats:
         if self._delta.ready:
-            result = self._delta.run(lambda: self._bind(requests))
+            result = self._delta.run(lambda: self._bind_for_delta(requests))
             if result.reason is None:
                 return DeltaStats(*result[:3])
         else:
@@ -285,6 +294,13 @@ class WeightSync:
         self._prepared = None
         self._delta.remember(self._bind(requests))
         return DeltaStats(*result[:3], full, result.reason)
+
+    def _bind_for_delta(self, requests) -> BoundStreams:
+        if not (self._bound is not None and self._bound.holds(requests)) and _buffers_alias(requests):
+            # A delta would write before anything has checked whether that overwrites a shard it still reads. The full
+            # sync that runs instead does, region by region, and the deltas after it use what it accepted.
+            raise AffineTransferExecutionError('some of the new shards share memory')
+        return self._bind(requests)
 
     def _bind(self, requests) -> BoundStreams:
         """The streams over the shards of ``requests``, made again only when a shard moved."""
