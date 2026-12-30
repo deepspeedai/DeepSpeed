@@ -1402,7 +1402,7 @@ class DeepSpeedEngine(Module):
             from deepspeed.module_inject.tp_plan_converter import TPPlanConverter
             from deepspeed.module_inject.autotp_config import AutoTPConfig
 
-            layer_specs = TPPlanConverter.convert(hf_tp_plan)
+            layer_specs = TPPlanConverter.convert(hf_tp_plan, model)
             if layer_specs is not None:
                 hf_requests_vocab_parallel_embedding = any(style.lower() == "embedding_rowwise"
                                                            for style in hf_tp_plan.values())
@@ -1522,25 +1522,23 @@ class DeepSpeedEngine(Module):
         if vocab_head_autotp is not None:
             vocab_head_autotp._replace_vocab_parallel_lm_head()
             replacement_sources.update(vocab_head_autotp.replacement_sources)
-        # vocab_parallel_embedding needs this model's tensor-parallel metadata and the ZeRO-3 gather of an AutoTP.
-        embedding_autotp = None
-        if tp_config.vocab_parallel_embedding:
-            embedding_autotp = AutoTP(module=model,
-                                      all_reduce_linears=(),
-                                      prefix="",
-                                      state_dict=None,
-                                      linear_layer_setting=(torch.nn.Linear, torch.nn.Embedding),
-                                      orig_layer_impl=None,
-                                      keep_module_on_host=tp_config.keep_module_on_host,
-                                      model_config=model_config,
-                                      tp_grain_size=tp_config.tensor_parallel.tp_grain_size,
-                                      training_mode=True)
-            embedding_autotp.set_tensor_parallel_config(tp_size, tp_config.tensor_parallel.tp_group)
-        finalize_autotp(embedding_autotp,
+        # vocab_parallel_embedding needs this model's tensor-parallel metadata and the ZeRO-3 gather of an AutoTP,
+        # and the replicated-gradient hooks of per-head q/k norms (Persimmon) need its TP group.
+        autotp = AutoTP(module=model,
+                        all_reduce_linears=(),
+                        prefix="",
+                        state_dict=None,
+                        linear_layer_setting=(torch.nn.Linear, torch.nn.Embedding),
+                        orig_layer_impl=None,
+                        keep_module_on_host=tp_config.keep_module_on_host,
+                        model_config=model_config,
+                        tp_grain_size=tp_config.tensor_parallel.tp_grain_size,
+                        training_mode=True)
+        autotp.set_tensor_parallel_config(tp_size, tp_config.tensor_parallel.tp_group)
+        finalize_autotp(autotp,
                         attach_uc_metadata=True,
                         require_vocab_parallel_lm_head=tp_config.vocab_parallel_lm_head is True)
-        if embedding_autotp is not None:
-            replacement_sources.update(embedding_autotp.replacement_sources)
+        replacement_sources.update(autotp.replacement_sources)
         return replacement_sources
 
     def __del__(self):

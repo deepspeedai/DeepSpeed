@@ -4,6 +4,7 @@
 # DeepSpeed Team
 
 import pytest
+import torch
 
 from deepspeed.module_inject.tp_plan_converter import TPPlanConverter
 from deepspeed.module_inject.autotp_config import AutoTPConfig, PartitionType
@@ -69,6 +70,34 @@ class TestTPPlanConverter:
 
         assert len(specs) == 1
         assert specs[0].patterns[0].endswith(r"\.weight$")
+
+    def test_activation_params_under_colwise_projection_get_grad_allreduce(self):
+        """A parameter of the activation that acts on a column-parallel output (Apertus's xIELU)
+        is whole on every rank but sees only the rank's slice, and a plan key may name it."""
+
+        class Activation(torch.nn.Module):
+
+            def __init__(self):
+                super().__init__()
+                self.alpha_p = torch.nn.Parameter(torch.ones(1))
+
+        class MLP(torch.nn.Module):
+
+            def __init__(self):
+                super().__init__()
+                self.up_proj = torch.nn.Linear(4, 8)
+                self.down_proj = torch.nn.Linear(8, 4)
+                self.act_fn = Activation()
+
+        model = torch.nn.Module()
+        model.layers = torch.nn.ModuleList([torch.nn.Module()])
+        model.layers[0].mlp = MLP()
+        hf_plan = {"layers.*.mlp.up_proj": "colwise", "layers.*.mlp.down_proj": "rowwise"}
+        specs = TPPlanConverter.convert(hf_plan, model)
+
+        matching = [spec for spec in specs if spec.matches("layers.0.mlp.act_fn.alpha_p")]
+        assert len(matching) == 1
+        assert matching[0].partition_type == PartitionType.SKIP and matching[0].grad_allreduce
 
     def test_empty_plan(self):
         """An empty plan has nothing to convert, so the caller should fall back rather than

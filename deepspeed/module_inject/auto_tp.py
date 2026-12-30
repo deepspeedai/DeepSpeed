@@ -40,6 +40,9 @@ assert set(_SHARDED_KV_HEAD_ATTRS) <= set(_MP_PARAM_ATTRS), \
 assert set(_SHARDED_KV_HEAD_ATTRS) <= set(_MODULE_KV_HEAD_ATTRS), \
     "_SHARDED_KV_HEAD_ATTRS must be a subset of _MODULE_KV_HEAD_ATTRS"
 
+# Per-head query/key norms: whole on every rank, applied to the rank's own heads (Persimmon's q_layernorm).
+_PER_HEAD_QK_NORM = re.compile(r"\.(self_attn|attention|attn)\.(q|k)_(layer)?norm\.(weight|bias)$")
+
 
 def move(tensor, device, copy=True):
     if tensor.is_meta:
@@ -1071,14 +1074,16 @@ class AutoTP():
         A parameter left replicated but applied to sharded activations (Qwen3's q_norm/k_norm
         normalize the local attention heads) receives a different partial gradient on every
         tensor-parallel rank. Without this reduction the ranks silently drift apart after the
-        first optimizer step. The hook runs when the gradient is computed, before accumulation,
+        first optimizer step. Without a partition_config the heuristic path splits attention by
+        heads, so the same holds for per-head q/k norms such as Persimmon's q_layernorm. The hook
+        runs when the gradient is computed, before accumulation,
         so it holds under gradient accumulation and under the DeepCompile pass, whose compiled
         backward still accumulates leaf gradients through the autograd engine.
 
         Returns the ``(name, param)`` pairs skipped because they were frozen, so the engine can
         reject them if they are unfrozen later and would train without the reduction.
         """
-        if self.partition_config is None or self.mp_group is None or self.mp_size <= 1:
+        if self.mp_group is None or self.mp_size <= 1:
             return []
 
         def make_grad_allreduce_hook(group):
@@ -1094,9 +1099,14 @@ class AutoTP():
         registered = []
         frozen = []
         for param_name, param in model.named_parameters():
-            spec = self.partition_config.find_matching_spec(param_name, model_type)
-            if spec is None or not spec.grad_allreduce:
-                continue
+            if self.partition_config is None:
+                # The heuristic path splits attention by heads, so a per-head q/k norm sees only this rank's heads.
+                if not _PER_HEAD_QK_NORM.search(param_name):
+                    continue
+            else:
+                spec = self.partition_config.find_matching_spec(param_name, model_type)
+                if spec is None or not spec.grad_allreduce:
+                    continue
             # vocab_parallel_embedding and vocab_parallel_lm_head shard their weight even when a skip spec names it.
             # The ranks then hold different rows, so summing their gradients would mix those rows.
             if getattr(param, DS_TENSOR_MODEL_PARALLEL, False):
