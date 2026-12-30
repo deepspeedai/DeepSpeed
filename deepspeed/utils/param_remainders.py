@@ -14,8 +14,9 @@ does Transformer Engine's FusedAdam with ``store_param_remainders``, which Megat
 
 import torch
 
-# Elements processed at once, which bounds the temporaries of a conversion (a few int32 tensors of this size).
-_CHUNK_NUMEL = 1 << 26
+# Elements processed at once, which bounds the temporaries of a conversion: a few int32 tensors of this size, 64 MiB
+# each. A checkpoint save or load runs it next to the training state, so it must fit the memory training leaves free.
+_CHUNK_NUMEL = 1 << 24
 _QUIET_NAN_BF16_BITS = 0x7FC0
 
 
