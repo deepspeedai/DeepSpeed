@@ -137,6 +137,9 @@ class AffineStateCheck:
             optimizer_maps = dict(zip(self._params, zero_optimizer_storage_affine_maps(self._params.values())))
         # None for a parameter that ZeRO keeps no master copy of: a frozen one, or any without ZeRO.
         self._zero_maps = {name: affine_map for name, affine_map in optimizer_maps.items() if affine_map}
+        # ZeRO-1/2 keeps the states of a parameter group in one flat partition; ZeRO-3 knows a parameter's itself.
+        groups = getattr(engine.optimizer, 'bit16_groups', ())
+        self._zero_group = {param: index for index, group in enumerate(groups) for param in group}
         self._digesters: Dict[Tuple[Tuple[str, str], ...], StateDigester] = {}
         self._digest_weights: Dict = {}  # shared by the digesters
         # The digests that changes() compares with, and the parameters they were made of.
@@ -207,27 +210,31 @@ class AffineStateCheck:
     def _stored_states(self, chosen: Set[str]) -> List[Tuple[str, str]]:
         """Every ``(parameter, state)`` of these parameters that the engine stores with one value per element."""
         stored = [(name, WEIGHT) for name in self._params if name in chosen]
-        optimizer_states = self._optimizer_states()
-        # ZeRO keeps the states of many parameters in one flat tensor, so they all have the same ones.
-        zero_keys = []
-        for owner, state in optimizer_states.items():
-            if not any(owner is param for param in self._params.values()):
-                zero_keys.extend(key for key in _elementwise_keys(state) if key not in zero_keys)
-        for name, param in self._params.items():
-            if name not in chosen:
-                continue
-            if name in self._zero_maps:
-                stored.extend((name, state) for state in [MASTER, *zero_keys])
-            elif param in optimizer_states:
-                stored.extend((name, state) for state in _elementwise_keys(optimizer_states[param]))
+        for name in self._params:
+            if name in chosen:
+                if name in self._zero_maps:
+                    stored.append((name, MASTER))
+                stored.extend((name, state) for state in _elementwise_keys(self._optimizer_states(name)))
         return stored
 
-    def _optimizer_states(self):
-        optimizer = self._engine.optimizer
+    def _optimizer_states(self, name):
+        """The optimizer's states of a parameter by key.
+
+        Under ZeRO they are those of the flat partition it lies in, which every rank has, also one that holds no part
+        of this parameter. So every rank finds the same keys.
+        """
+        param, optimizer = self._params[name], self._engine.optimizer
         if optimizer is None:
             return {}
-        # DeepSpeed's optimizers wrap the one that keeps the states; without ZeRO in fp32 there is no wrapper.
-        return getattr(optimizer, 'optimizer', optimizer).state
+        if name not in self._zero_maps:
+            # DeepSpeed's optimizers wrap the one that keeps the states; without ZeRO in fp32 there is no wrapper.
+            return getattr(optimizer, 'optimizer', optimizer).state.get(param, {})
+        if hasattr(param, 'ds_id'):
+            group = optimizer.grad_position[optimizer.get_param_id(param)][0]
+            # With a part of the optimizer offloaded, another one steps the groups that stay on the device.
+            owner = optimizer._sub_group_optimizer(group)
+            return owner.state.get(optimizer.fp32_partitioned_groups_flat[group], {})
+        return optimizer.optimizer.state.get(optimizer.single_partition_of_fp32_groups[self._zero_group[param]], {})
 
     def _map(self, name, state) -> ParamAffineMap:
         if state == WEIGHT or name not in self._zero_maps:
@@ -239,10 +246,16 @@ class AffineStateCheck:
         if state == WEIGHT:
             return _held_partition(param, self._weight_maps[name], self._rank)
         if name not in self._zero_maps:
-            return self._optimizer_states()[param][state].view(-1)
-        if state == ROUNDED_MASTER and param.dtype.itemsize != 2:
-            return zero_optimizer_storage_shard(param).to(param.dtype)
-        return zero_optimizer_storage_shard(param, None if state in (MASTER, ROUNDED_MASTER) else state)
+            return self._optimizer_states(name)[state].view(-1)
+        if state in (MASTER, ROUNDED_MASTER):
+            master = zero_optimizer_storage_shard(param)
+            return master.to(param.dtype) if state == ROUNDED_MASTER and param.dtype.itemsize != 2 else master
+        if hasattr(param, 'ds_id') or param._hp_mapping is None:
+            return zero_optimizer_storage_shard(param, state)
+        # ZeRO-1/2 links only the states of its first parameter group to the parameters (#8911), so take this rank's
+        # range from where the optimizer keeps them.
+        address = param._hp_mapping.get_hp_fragment_address()
+        return self._optimizer_states(name)[state].narrow(0, address.start, address.numel)
 
     def _digest(self, states: List[Tuple[str, str]]) -> Tuple[Dict[Tuple[str, str], Digest], List[Disagreement]]:
         key = tuple(states)

@@ -9,6 +9,8 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
+from torch.utils._pytree import tree_leaves
 
 import deepspeed
 import deepspeed.comm as dist
@@ -22,6 +24,7 @@ from deepspeed.checkpoint.zero_affine import (zero_optimizer_storage_affine_maps
                                               zero_storage_affine_map)
 from deepspeed.module_inject.auto_ep_layer import AutoEPMoELayer
 from deepspeed.moe.layer import MoE
+from deepspeed.ops.op_builder import CPUAdamBuilder
 from deepspeed.runtime.rollout.zero3_repartition import TrainerMPU, Zero3Repartition
 from deepspeed.runtime.zero.offload_states import offload_adam_states, reload_adam_states
 from deepspeed.utils import safe_get_full_fp32_param, safe_get_full_optimizer_state
@@ -180,6 +183,43 @@ def test_a_shard_digested_as_rounded_has_the_digest_of_the_rounded_copy(layout, 
 
     digests = StateDigester(maps, 0).combine(*reduced(parts)).digests
     assert digests == {'p': defined_digest(full.to(dtype))}
+
+
+class LargestNewTensor(TorchDispatchMode):
+    """Records the size in bytes of the largest tensor that an operation allocates."""
+
+    def __init__(self):
+        super().__init__()
+        self.size = 0
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        result = func(*args, **(kwargs or {}))
+        given = {arg.untyped_storage().data_ptr() for arg in tree_leaves((args, kwargs)) if torch.is_tensor(arg)}
+        for made in tree_leaves(result):
+            if torch.is_tensor(made) and made.untyped_storage().data_ptr() not in given:
+                self.size = max(self.size, made.untyped_storage().nbytes())
+        return result
+
+
+@pytest.mark.parametrize('order', ['packed', 'transposed'])
+def test_scratch_memory_does_not_grow_with_the_shard(order, arithmetic, monkeypatch):
+    # A row of the parameter is one block.
+    monkeypatch.setattr(affine_state_digest, '_BLOCK_WORDS', 1 << 10)
+    monkeypatch.setattr(affine_state_digest, '_CHUNK_WORDS', 1 << 12)
+    shape = (640, 512)
+    dest_strides, stored_shape = ((512, 1), shape) if order == 'packed' else ((1, 640), (512, 640))
+    layout = ParamAffineMap(shape, {0: stored_shape}, {0: [AffinePiece(shape, 0, (512, 1), 0, dest_strides, [0])]})
+    full = random_bits(shape, torch.float32)
+    shard = shards_of(layout, full)[0]
+    digester = StateDigester({'p': layout}, 0)
+    digester.local({'p': shard})  # prepares the weights
+
+    with LargestNewTensor() as largest:
+        part = digester.local({'p': shard})
+
+    assert digester.combine(part.sums, part.copies).digests == {'p': defined_digest(full)}
+    # A chunk is widened to eight bytes a word.
+    assert largest.size <= 8 * (1 << 12)
 
 
 def test_a_flipped_bit_is_noticed_and_located():
@@ -379,9 +419,10 @@ TWO_TENSOR_PARALLEL_RANKS = {
 }
 
 
-def engine_of(stage, dtype=torch.bfloat16, mpu=None, **config):
+def engine_of(stage, dtype=torch.bfloat16, mpu=None, param_groups=None, **config):
     torch.manual_seed(0)
     model = TwoLayers()
+    params = list(model.parameters()) if param_groups is None else param_groups(model)
     config = {
         'train_micro_batch_size_per_gpu': 1,
         'optimizer': {
@@ -399,7 +440,7 @@ def engine_of(stage, dtype=torch.bfloat16, mpu=None, **config):
         },
         **config
     }
-    engine, *_ = deepspeed.initialize(model=model, model_parameters=list(model.parameters()), config=config, mpu=mpu)
+    engine, *_ = deepspeed.initialize(model=model, model_parameters=params, config=config, mpu=mpu)
     return engine
 
 
@@ -446,6 +487,61 @@ class TestAffineStateCheck(DistributedTest):
         assert len(digests) == 4 * len(list(engine.module.parameters()))
         train_step(engine, 2)
         assert len(check.changes()) == len(digests)
+
+    @pytest.mark.parametrize('stage', [0, 1, 3])
+    def test_a_parameter_has_the_states_of_its_own_group(self, stage):
+
+        def param_groups(model):
+            # Adam keeps a third state per element only for the groups that ask for it.
+            return [{
+                'params': list(model.first.parameters()),
+                'amsgrad': True
+            }, {
+                'params': list(model.last.parameters())
+            }]
+
+        engine = engine_of(stage, dtype=torch.float32, param_groups=param_groups)
+        train_step(engine, 0)
+        check = AffineStateCheck(engine)
+
+        assert check.verify(seal=True) == []
+
+        states = {}
+        for name, state in check.digests():
+            states.setdefault(name.split('.')[0], set()).add(state)
+        master = {'fp32'} if stage else set()
+        assert states['last'] == {'weight', 'exp_avg', 'exp_avg_sq'} | master
+        assert states['first'] == states['last'] | {'max_exp_avg_sq'}
+
+    @pytest.mark.skipif(get_accelerator().device_name() == 'cpu', reason='needs an accelerator beside the host')
+    def test_states_of_a_partly_offloaded_optimizer_are_all_checked(self):
+        if not deepspeed.ops.__compatible_ops__[CPUAdamBuilder.NAME]:
+            pytest.skip('cpu-adam is not compatible')
+
+        def param_groups(model):
+            return [{'params': list(model.first.parameters())}, {'params': list(model.last.parameters())}]
+
+        # Each group is a sub-group of its own: one is stepped on the device and one on the host, by two optimizers.
+        zero_config = {'stage': 3, 'sub_group_size': 100, 'offload_optimizer': {'device': 'cpu', 'ratio': 0.5}}
+        engine = engine_of(3,
+                           param_groups=param_groups,
+                           zero_optimization=zero_config,
+                           optimizer={
+                               'type': 'Adam',
+                               'params': {
+                                   'lr': 1e-2
+                               }
+                           })
+        train_step(engine, 0)
+        check = AffineStateCheck(engine)
+
+        assert check.verify(seal=True) == []
+
+        names = [name for name, _ in engine.module.named_parameters()]
+        assert set(check.digests()) == {(name, state)
+                                        for name in names
+                                        for state in ('weight', 'fp32', 'exp_avg', 'exp_avg_sq')}
+        assert {check._shard(name, 'exp_avg').device.type for name in names} == {'cpu', engine.device.type}
 
     @pytest.mark.parametrize('stage', [1, 3])
     @pytest.mark.parametrize('state', ['fp32', 'exp_avg', 'exp_avg_sq'])

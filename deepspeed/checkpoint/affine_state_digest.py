@@ -226,15 +226,15 @@ def _axis_weights(start, axes, device):
     return weights
 
 
-def _chunks(words):
-    """``words`` in order, as views of at most ``_CHUNK_WORDS`` words where its last axis allows."""
-    if words.numel() <= _CHUNK_WORDS or words.dim() == 1:
+def _chunks(words, outer_axes):
+    """``words`` in order, as views of at most ``_CHUNK_WORDS`` words, cut along its first ``outer_axes`` axes only."""
+    if words.numel() <= _CHUNK_WORDS or outer_axes == 0:
         yield words
         return
     slice_words = words.numel() // words.shape[0]
     if slice_words > _CHUNK_WORDS:
         for part in words:
-            yield from _chunks(part)
+            yield from _chunks(part, outer_axes - 1)
         return
     yield from words.split(_CHUNK_WORDS // slice_words)
 
@@ -331,8 +331,8 @@ class _Program:
             block_words = math.prod(axis.size for axis in rows.inner)
             box = torch.as_strided(words[name], [axis.size for axis in axes], [axis.stored_stride for axis in axes],
                                    words[name].storage_offset() + rows.stored_start)
-            box = box.flatten(len(rows.outer)) if rows.inner else box.unsqueeze(-1)
-            for chunk in _chunks(box):
+            for chunk in _chunks(box, len(rows.outer)):
+                # A copy when the block is not contiguous in the shard, as in a transposed one.
                 chunk = chunk.reshape(-1, block_words)
                 if name in rounded_to:
                     chunk = chunk.to(rounded_to[name]).view(torch.int16)
