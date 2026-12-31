@@ -550,6 +550,64 @@ class TestZero3RepeatForwardLoop(DistributedTest):
         model.destroy()
 
 
+class TestZero3InferenceModeTraining(DistributedTest):
+    world_size = 2
+
+    def test_training_after_inference_matches_no_grad(self):
+        self._compare_with_no_grad_evaluation(offload_param=False)
+
+    # On a single rank, fetching allocates a parameter buffer only when it copies an offloaded partition.
+    @pytest.mark.world_size(1)
+    @pytest.mark.skipif(get_accelerator().device_name() == "cpu", reason="Needs a CPU-to-accelerator parameter copy")
+    def test_training_after_inference_matches_no_grad_offload_param(self):
+        self._compare_with_no_grad_evaluation(offload_param=True)
+
+    def _compare_with_no_grad_evaluation(self, offload_param):
+        config = {
+            "train_micro_batch_size_per_gpu": 2,
+            "zero_allow_untested_optimizer": True,
+            "zero_optimization": {
+                "stage": 3,
+                # Persistent parameters are gathered after each step, so the evaluation would not fetch them.
+                "stage3_param_persistence_threshold": 0,
+            },
+        }
+        if offload_param:
+            config["zero_optimization"]["offload_param"] = {"device": "cpu"}
+
+        def train_with_evaluation(evaluation_context):
+            torch.manual_seed(0)
+            model = torch.nn.Sequential(Linear(64, 64), torch.nn.ReLU(), Linear(64, 64), torch.nn.ReLU(),
+                                        Linear(64, 1))
+            optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
+            engine, _, _, _ = deepspeed.initialize(model=model, optimizer=optimizer, config=config)
+            torch.manual_seed(1 + dist.get_rank())
+            inputs = torch.randn(2, 64, device=engine.device)
+            losses = []
+            try:
+                for step in range(2):
+                    loss = engine(inputs).float().pow(2).mean()
+                    engine.backward(loss)
+                    engine.step()
+                    losses.append(loss.detach().cpu())
+                    if step == 0:
+                        # A completed training trace allows fetched parameters to stay cached after evaluation.
+                        engine.eval()
+                        with evaluation_context():
+                            engine(inputs)
+                        engine.train()
+                with deepspeed.zero.GatheredParameters(engine.module.parameters()):
+                    parameters = [param.detach().cpu().clone() for param in engine.module.parameters()]
+                return losses, parameters
+            finally:
+                engine.destroy()
+
+        expected_losses, expected_parameters = train_with_evaluation(torch.no_grad)
+        losses, parameters = train_with_evaluation(torch.inference_mode)
+        torch.testing.assert_close(losses, expected_losses)
+        torch.testing.assert_close(parameters, expected_parameters)
+
+
 class _GroupMPU:
     """Hands the engine the given data-parallel and model-parallel groups."""
 

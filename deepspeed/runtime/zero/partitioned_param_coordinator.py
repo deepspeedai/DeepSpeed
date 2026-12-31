@@ -355,6 +355,7 @@ class PartitionedParameterCoordinator:
 
     @compiler.lazy_disable
     @instrument_w_nvtx
+    @torch.inference_mode(False)
     @torch.no_grad()
     def fetch_sub_module(self, current_submodule: Module, forward: bool) -> None:
         """This method does the following (in order):
