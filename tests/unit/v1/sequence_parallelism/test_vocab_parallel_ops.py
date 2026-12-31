@@ -654,6 +654,38 @@ def test_triton_kernels_match_eager_path_on_non_contiguous_logits(op, layout):
 class TestVocabParallelOpsTP(DistributedTest):
     world_size = 2
 
+    @pytest.mark.parametrize("top_k", [False, True])
+    def test_logprobs_shares_sum_reduction(self, top_k, monkeypatch):
+        device = get_accelerator().current_device_name()
+        start = dist.get_rank() * 4
+        full = torch.arange(16, device=device, dtype=torch.float32).reshape(2, 8).requires_grad_()
+        local = leaf(full[:, start:start + 4])
+        index = torch.tensor([[1, 5, 1], [6, -100, 2]], device=device)
+        if not top_k:
+            index = index[:, 0]
+
+        # Count real collectives with trusted shard bounds to exclude metadata validation.
+        reductions = []
+        all_reduce = dist.all_reduce
+
+        def track_reduce(tensor, op, **kwargs):
+            reductions.append(op)
+            return all_reduce(tensor, op=op, **kwargs)
+
+        monkeypatch.setattr(dist, "all_reduce", track_reduce)
+        actual = vocab_parallel_logprobs(local,
+                                         index,
+                                         tp_group=dist.get_world_group(),
+                                         vocab_start_index=start,
+                                         vocab_end_index=start + 4,
+                                         global_vocab_size=8)
+        assert reductions == [dist.ReduceOp.MAX, dist.ReduceOp.SUM]
+        expected = reference_logprobs(full, index) if top_k else reference_logprobs(full, index[:, None]).squeeze(-1)
+        torch.testing.assert_close(actual, expected)
+        actual.sum().backward()
+        expected.sum().backward()
+        torch.testing.assert_close(local.grad, full.grad[:, start:start + 4])
+
     def test_uneven_shards_match_full_vocabulary(self):
         device = torch.device(get_accelerator().current_device_name())
         rank = dist.get_rank()
