@@ -611,6 +611,28 @@ def test_check_universal_checkpoint_version(tmpdir, optim_state, rejected):
         check_universal_checkpoint_version(str(tmpdir))
 
 
+def test_check_universal_checkpoint_version_uses_mmap(tmp_path, monkeypatch):
+    zero_dir = tmp_path / "zero"
+    zero_dir.mkdir()
+    torch.save({
+        UNIVERSAL_CHECKPOINT_VERSION_KEY: UNIVERSAL_CHECKPOINT_VERSION_VALUE,
+        "tensor": torch.zeros(4),
+    }, zero_dir / "optimizer_state.pt")
+    calls = []
+    real_load = torch.load
+
+    def spy_load(*args, **kwargs):
+        calls.append((args, kwargs))
+        return real_load(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "load", spy_load)
+    check_universal_checkpoint_version(str(tmp_path))
+    assert len(calls) == 1
+    assert calls[0][1].get("mmap") is True
+    assert calls[0][1].get("map_location") == torch.device("cpu")
+    assert calls[0][1].get("weights_only") is False
+
+
 def test_stage3_conversion_records_ucp_version_and_preserves_source_metadata(tmp_path):
     # A ZeRO-3 checkpoint may carry a stale stage-2 round-robin ds_config from forwarded client_state and an
     # older source UNIVERSAL_CHECKPOINT_INFO schema version. Conversion must record the new UCP version in

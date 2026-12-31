@@ -260,7 +260,7 @@ def check_universal_checkpoint_version(universal_dir):
             f"Universal checkpoint {universal_dir} is missing {optim_state_path} and cannot be verified as "
             f"universal checkpoint version >= {MIN_UNIVERSAL_CHECKPOINT_VERSION}. "
             "Reconvert the source checkpoint with the fixed version of DeepSpeed.")
-    optim_sd = torch.load(optim_state_path, map_location=torch.device('cpu'), weights_only=False)
+    optim_sd = torch_load_mmap(optim_state_path, map_location=torch.device('cpu'), weights_only=False)
     uc_version = optim_sd.get(UNIVERSAL_CHECKPOINT_VERSION_KEY) if isinstance(optim_sd, dict) else None
     valid_version = not isinstance(uc_version, bool) and isinstance(uc_version, (int, float))
     if not valid_version or not (uc_version >= MIN_UNIVERSAL_CHECKPOINT_VERSION):
