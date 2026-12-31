@@ -1095,6 +1095,36 @@ The Hybrid Engine (`DeepSpeedHybridEngine`) switches a model between training mo
 
 The first generation after enabling captures one graph per decode position and is therefore slower; subsequent generations replay them.
 
+### Affine Transfers
+
+Settings of the live transfers that DeepSpeed plans on affine maps, such as `weight_sync`, which copies a ZeRO engine's weights into a tensor-parallel inference copy. Each key set here replaces its default, and the block can be left out.
+
+```json
+  "affine_transfer": {
+    "staging_bytes_per_peer": 8388608,
+    "verify": false,
+    "calibration_file": null
+  }
+```
+
+***staging_bytes_per_peer***: [integer]
+
+| Description                                                                                                                                                                      | Default   |
+| -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------- |
+| Bytes a process may stage per peer, in each direction, at one time. A smaller cap uses less device memory and more rounds. A prepared sync keeps this memory between calls until it is released. | `8388608` |
+
+***verify***: [boolean]
+
+| Description                                                                                                                                                                                | Default |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------- |
+| After each transfer, compare a digest of every region a rank received with one of the region it was read from, and raise on every rank if any differs. It reads all the copied data once more. | `false` |
+
+***calibration_file***: [string]
+
+| Description | Default |
+| ----------- | ------- |
+| Path of a link calibration: the result of `calibrate_links`, measured with `path_of=node_path_of(...)` and saved as JSON. Data that several ranks hold, such as a ZeRO-2 parameter, is then read over the links that these speeds say finish soonest. Without it, every link counts as equally fast. | `null` |
+
 ### Expert Parallel (AutoEP)
 Configure AutoEP expert parallelism for MoE models. AutoEP automatically detects MoE layers in HuggingFace models and replaces them with EP-enabled versions using TorchTitan's grouped GEMM kernels. Requires zero model code changes. Supports ZeRO stages 0, 1, 2, and constrained ZeRO Stage 3.
 ```json
