@@ -1565,9 +1565,16 @@ class TestUniversalCheckpointPipelineCombinedSchedulers(DistributedTest):
     """Combined schedulers (SequentialLR, ChainedScheduler) across pipeline stages restore every group's LR."""
     world_size = 2
 
-    def test_resume_compact_pipeline_groups(self, tmpdir):
+    @pytest.mark.parametrize("scheduler_kind", ["step", "swa"])
+    def test_resume_compact_pipeline_groups(self, tmpdir, scheduler_kind):
 
         def build(load=False):
+
+            def make_scheduler(opt):
+                if scheduler_kind == "swa":
+                    return torch.optim.swa_utils.SWALR(opt, swa_lr=0.05 if load else 0.001, anneal_epochs=3)
+                return torch.optim.lr_scheduler.StepLR(opt, 1, gamma=0.5)
+
             torch.manual_seed(123)
             model = PipelineModule(layers=[torch.nn.Linear(2, 2), torch.nn.Linear(2, 2)],
                                    num_stages=2,
@@ -1589,7 +1596,7 @@ class TestUniversalCheckpointPipelineCombinedSchedulers(DistributedTest):
             return deepspeed.initialize(model=model,
                                         config=config,
                                         optimizer=torch.optim.Adam(params),
-                                        lr_scheduler=lambda opt: torch.optim.lr_scheduler.StepLR(opt, 1, gamma=0.5))[0]
+                                        lr_scheduler=make_scheduler)[0]
 
         x = torch.ones(1, 2)
         source = build()

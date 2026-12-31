@@ -577,6 +577,8 @@ def reorder_universal_scheduler_state(state, group_order, saved_group_count, *, 
 
 def _known_scheduler(scheduler):
     """Whether ``scheduler`` and any it combines are PyTorch's or DeepSpeed's, whose per-group state is known."""
+    if type(scheduler) is torch.optim.swa_utils.SWALR:
+        return True
     module = type(scheduler).__module__
     if not (module.startswith("torch.optim.lr_scheduler") or module == "deepspeed.runtime.lr_schedules"):
         return False
