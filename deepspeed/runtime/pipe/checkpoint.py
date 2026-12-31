@@ -3,10 +3,13 @@
 
 # DeepSpeed Team
 
+import torch
+
 from deepspeed.checkpoint.constants import (BASE_OPTIMIZER_STATE, BASE_OPTIMIZER_STATE_STEP, GROUP_PADDINGS,
                                             PARAM_ALIGNMENT_PADDINGS, PARAM_GROUPS, PARAM_SLICE_MAPPINGS,
                                             PARTITION_COUNT, SINGLE_PARTITION_OF_FP32_GROUPS)
-from deepspeed.checkpoint.universal_checkpoint import reorder_universal_scheduler_state
+from deepspeed.checkpoint.universal_checkpoint import _known_scheduler, reorder_universal_scheduler_state
+from ..zero.utils import ZERO_SUPPORTED_OPTIMIZERS
 
 # PyTorch keeps these schedule targets on the optimizer, not in scheduler.state_dict().
 _GROUP_LR_TARGETS = ('min_lr', 'max_lr', 'swa_lr')
@@ -87,9 +90,19 @@ class PipelineCheckpointGroups:
             raise ValueError("Pipeline checkpoint nonempty parameter groups differ in size, names, shapes or order")
         self.pairs = list(zip(src, dst))
         self.identity = self.saved_size == self.size and src == dst
+        # Older pipeline checkpoints may contain explicit empty slots. A custom
+        # optimizer can depend on their indices even when its state contains no lists.
+        if not self.identity and load_optimizer and self.pairs:
+            cls = type(engine.basic_optimizer)
+            if cls not in ZERO_SUPPORTED_OPTIMIZERS and getattr(torch.optim, cls.__name__, None) is not cls:
+                raise ValueError("Cannot remap a custom optimizer across pipeline group layouts. "
+                                 "Use the original layout or load_optimizer_states=False.")
         if PARAM_GROUPS in saved:
             checkpoint['optimizer'] = self._optimizer_state(saved, engine.basic_optimizer, load_optimizer)
         if load_scheduler and not self.identity:
+            if not _known_scheduler(engine.lr_scheduler):
+                raise ValueError("Cannot remap a custom scheduler across pipeline optimizer group layouts. "
+                                 "Use the original group layout or load_lr_scheduler_states=False.")
             order = [None] * self.size
             for src, dst in self.pairs:
                 order[dst] = src

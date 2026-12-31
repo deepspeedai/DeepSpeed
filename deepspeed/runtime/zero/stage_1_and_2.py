@@ -169,6 +169,8 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
 
     """
 
+    pipeline_group_counts_differ = False
+
     def __init__(self,
                  init_optimizer,
                  param_names,
@@ -2028,7 +2030,7 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
         self._record_offload_copy()
         self.clear_grad_attribute(param)  #offload only
 
-    def complete_grad_norm_calculation_for_cpu_offload(self, params):
+    def complete_grad_norm_calculation_for_cpu_offload(self, params, *, local_squared=False):
         total_norm = 0.0
         norm_type = 2.0
         for p in params:
@@ -2059,6 +2061,8 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
 
         # Sum across all model parallel GPUs.
         total_dev_norm = get_accelerator().FloatTensor([float(total_norm)])
+        if local_squared:
+            return total_dev_norm[0]
         dist.all_reduce(total_dev_norm, op=dist.ReduceOp.SUM, group=self.dp_process_group)
 
         self._model_parallel_all_reduce(tensor=total_dev_norm, op=dist.ReduceOp.SUM)
@@ -2789,7 +2793,9 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
                              norm_type=2,
                              process_group=None,
                              expert_parallel_group=None,
-                             group_idx=None):
+                             group_idx=None,
+                             *,
+                             local_squared=False):
         """Clips gradient norm of an iterable of parameters.
 
         This is adapted from torch.nn.utils.clip_grad.clip_grad_norm_ and
@@ -2801,6 +2807,9 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
                 single Tensor that will have gradients normalized
             norm_type (float or int): type of the used p-norm. Can be ``'inf'`` for
                 infinity norm.
+
+            local_squared: return the local L2 sum of squares before any
+                collective, for a pipeline with uneven groups.
 
         Returns:
             Total norm of the parameters (viewed as a single vector).
@@ -2863,6 +2872,8 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
                 total_norm = torch.stack(all_norms).pow(norm_type).sum().float()
             else:
                 total_norm = torch.tensor(0.0, dtype=torch.float32).to(self.device)
+            if local_squared:
+                return total_norm
             # Sum across all model parallel Device.
             dist.all_reduce(total_norm, op=dist.ReduceOp.SUM, group=process_group)
 
@@ -3133,8 +3144,29 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
                     getattr(param, "ds_zero_placement_family", None) == "autoep_expert"
                     for param in self.bit16_groups[group_index]))
 
+    def _pipeline_grad_norm(self):
+        # Stages can have different numbers of optimizer groups. Reduce a single
+        # sum of squares, including zero from stages with no trainable parameters.
+        squares = []
+        for i, params in enumerate(self.params_in_partition):
+            if self.cpu_offload:
+                value = self.complete_grad_norm_calculation_for_cpu_offload(params, local_squared=True)
+            else:
+                value = self.get_grad_norm_direct(self.averaged_gradients[i], params, group_idx=i, local_squared=True)
+                if self._muon_update_lacks_loss_scale(i):
+                    value = value * self.loss_scale**2
+            squares.append(value)
+        # Reduce before taking the square root or replacing nonfinite values
+        # with a negative sentinel that would be lost when squared.
+        total = torch.stack(squares).sum()
+        dist.all_reduce(total, group=self.dp_process_group)
+        self._model_parallel_all_reduce(tensor=total, op=dist.ReduceOp.SUM)
+        return total.sqrt().to(self.device)
+
     def scaled_global_norm(self, norm_type=2):
         assert norm_type == 2, "only L2 norm supported"
+        if self.pipeline_group_counts_differ:
+            return self._pipeline_grad_norm()
         norm_groups = []
         for i, group in enumerate(self.bit16_groups):
             if self.cpu_offload:

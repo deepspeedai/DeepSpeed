@@ -427,6 +427,7 @@ class TestFrozenPipelineStage(DistributedTest):
         ((1, 2), False, 0.25, 0),
         ((), True, 0.0, 0),
         ((1, ), True, 0.25, 1),
+        ((), True, 0.25, 1),
     ])
     def test_train_and_resume(self, frozen_stages, filter_params, clip, zero_stage, tmpdir):
         torch.manual_seed(42)
@@ -460,6 +461,9 @@ class TestFrozenPipelineStage(DistributedTest):
                                    partition_method="uniform",
                                    loss_fn=nn.MSELoss())
             params = (p for p in model.parameters() if p.requires_grad) if filter_params else model.parameters()
+            # Different stages need not have the same number of active optimizer groups.
+            if zero_stage == 1 and model.stage_id == 0:
+                params = [{"params": [p]} for p in params]
             return deepspeed.initialize(model=model, model_parameters=params, config=config, lr_scheduler=scheduler)[0]
 
         engine = build_engine()
@@ -608,38 +612,11 @@ class TestFrozenPipelineStage(DistributedTest):
         engine = build_engine()
         assert engine.load_checkpoint(str(tmpdir), tag="elastic")[0] is not None
         engine.train_batch(iter([(-x, x)]))
-        assert len(engine.optimizer.param_groups) == (1 if empty_slot is None else 2)
         if engine.is_first_stage():
             assert expected.item() < 1.0
         else:
             assert expected.item() == 1.0
         torch.testing.assert_close(next(engine.module.parameters()), expected)
-
-    @pytest.mark.parametrize("frozen", [True, False])
-    def test_inconsistent_zero_norm_groups(self, frozen):
-        layers = [nn.Linear(2, 2) for _ in range(self.world_size)]
-        if frozen:
-            layers[1].requires_grad_(False)
-        model = PipelineModule(layers, num_stages=self.world_size, partition_method="uniform", loss_fn=nn.MSELoss())
-        params = [p for p in model.parameters() if p.requires_grad]
-        groups = [{"params": [p]} for p in params]
-        if not frozen and model.stage_id == 1:
-            groups.append({"params": []})
-        config = {
-            "train_micro_batch_size_per_gpu": 1,
-            "zero_optimization": {
-                "stage": 1
-            },
-            "optimizer": {
-                "type": "Adam",
-                "params": {
-                    "lr": 0.01,
-                    "torch_adam": True
-                }
-            },
-        }
-        with pytest.raises(ValueError, match="same number of optimizer groups"):
-            deepspeed.initialize(model=model, model_parameters=groups, config=config)
 
 
 class TestPipelineCheckpointGroups(DistributedTest):
@@ -653,6 +630,7 @@ class TestPipelineCheckpointGroups(DistributedTest):
                elastic=False,
                mismatch=False,
                lr_scheduler=None,
+               optimizer=None,
                use_sgd=False):
         layers = [nn.Linear(2, 2), nn.Linear(2, 2)]
         model = PipelineModule(layers,
@@ -699,6 +677,7 @@ class TestPipelineCheckpointGroups(DistributedTest):
         return deepspeed.initialize(model=model,
                                     model_parameters=groups,
                                     config=config,
+                                    optimizer=optimizer,
                                     lr_scheduler=lr_scheduler or scheduler)[0]
 
     @pytest.mark.parametrize("zero,bf16,elastic", [(0, False, False), (0, True, False), (1, False, False),
@@ -723,8 +702,7 @@ class TestPipelineCheckpointGroups(DistributedTest):
 
         for batch in (-x, x):
             rates = restored.lr_scheduler.get_last_lr()
-            assert len(rates) == 4
-            assert rates[1::2] == engine.lr_scheduler.get_last_lr()
+            assert rates == engine.lr_scheduler.get_last_lr()
             engine.train_batch(iter([(batch, x)]))
             restored.train_batch(iter([(batch, x)]))
             for actual, expected in zip(restored.module.parameters(), engine.module.parameters()):
@@ -740,7 +718,7 @@ class TestPipelineCheckpointGroups(DistributedTest):
 
         def schedule(optimizer):
             # LambdaLR uses the saved base rates for the *next* update.
-            return torch.optim.lr_scheduler.LambdaLR(optimizer, lambda step: 0.5**step)
+            return torch.optim.lr_scheduler.LambdaLR(optimizer, [lambda step: 0.5**step, lambda step: 0.9**step])
 
         options = dict(zero=zero, bf16=bf16, lr_scheduler=schedule)
         reference = self._build(**options)
@@ -753,7 +731,7 @@ class TestPipelineCheckpointGroups(DistributedTest):
         restored = self._build(**options, layout="shifted")
         assert restored.load_checkpoint(str(tmpdir), tag="slots", load_optimizer_states=load_optimizer)[0]
         for batch in (-x, x, -x):
-            assert restored.lr_scheduler.get_last_lr()[::2] == reference.lr_scheduler.get_last_lr()[1::2]
+            assert restored.lr_scheduler.get_last_lr() == reference.lr_scheduler.get_last_lr()
             reference.train_batch(iter([(batch, x)]))
             restored.train_batch(iter([(batch, x)]))
             for actual, expected in zip(restored.module.parameters(), reference.module.parameters()):
@@ -766,14 +744,14 @@ class TestPipelineCheckpointGroups(DistributedTest):
             if kind == "warmup":
                 return deepspeed.runtime.lr_schedules.WarmupDecayLR(optimizer, total_num_steps=10, warmup_num_steps=4)
 
-            # Moving an active group must move the bounds used by later steps, too.
-            peaks = [0.02, 0.04, 0.06, 0.08]
+            # These bounds describe the two active groups, independent of empty slots.
+            peaks = [0.02, 0.04]
             if kind == "swa":
                 return torch.optim.swa_utils.SWALR(optimizer, swa_lr=peaks, anneal_epochs=8)
             if kind == "one_cycle":
                 return torch.optim.lr_scheduler.OneCycleLR(optimizer,
                                                            max_lr=peaks,
-                                                           base_momentum=[0.8, 0.81, 0.82, 0.83],
+                                                           base_momentum=[0.8, 0.81],
                                                            total_steps=10)
             return torch.optim.lr_scheduler.CyclicLR(optimizer, base_lr=0.01, max_lr=peaks, step_size_up=2)
 
@@ -788,9 +766,8 @@ class TestPipelineCheckpointGroups(DistributedTest):
         restored.load_checkpoint(str(tmpdir), tag="cycle")
 
         for batch in (x * 2, -x):
-            assert restored.lr_scheduler.get_last_lr()[::2] == reference.lr_scheduler.get_last_lr()[1::2]
-            for expected, actual in zip(reference.basic_optimizer.param_groups[1::2],
-                                        restored.basic_optimizer.param_groups[::2]):
+            assert restored.lr_scheduler.get_last_lr() == reference.lr_scheduler.get_last_lr()
+            for expected, actual in zip(reference.basic_optimizer.param_groups, restored.basic_optimizer.param_groups):
                 assert actual["lr"] == expected["lr"]
                 key = "momentum" if kind == "cyclic" else "betas"
                 assert actual[key] == expected[key]
@@ -812,6 +789,53 @@ class TestPipelineCheckpointGroups(DistributedTest):
             restored.train_batch(iter([(batch, x)]))
             for actual, expected in zip(restored.module.parameters(), source.module.parameters()):
                 torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    @pytest.mark.parametrize("custom_optimizer", [False, True])
+    def test_custom_group_order(self, tmpdir, custom_optimizer):
+        from deepspeed.runtime.pipe.module import PipelineError
+
+        class IndexedSGD(torch.optim.SGD):
+
+            def step(self, closure=None):
+                for i, group in enumerate(self.param_groups):
+                    group["weight_decay"] = 0.1 * i
+                return super().step(closure)
+
+        class IndexedLR(torch.optim.lr_scheduler.StepLR):
+
+            def get_lr(self):
+                return [rate / (i + 1) for i, rate in enumerate(self.base_lrs)]
+
+        def build(layout, explicit=False):
+
+            def schedule(opt):
+                # Reproduce an older checkpoint with an empty slot on only one stage.
+                if explicit and dist.get_rank() == 1:
+                    opt.add_param_group({"params": []})
+                    opt.param_groups.insert(0, opt.param_groups.pop())
+                return torch.optim.lr_scheduler.StepLR(opt, 1) if custom_optimizer else IndexedLR(opt, 1)
+
+            return self._build(layout=layout,
+                               optimizer=IndexedSGD if custom_optimizer else torch.optim.SGD,
+                               lr_scheduler=schedule)
+
+        x = torch.ones(1, 2)
+        source = build("compact")
+        source.train_batch(iter([(x, x)]))
+        source.save_checkpoint(str(tmpdir), tag="original")
+        resumed = build("spaced")
+        assert resumed.load_checkpoint(str(tmpdir), tag="original")[0]
+        # The first scheduler step selects the rate used by the second update.
+        for batch in (-x, x):
+            for engine in (source, resumed):
+                engine.train_batch(iter([(batch, x)]))
+            for actual, expected in zip(resumed.module.parameters(), source.module.parameters()):
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+        # Neither stage may continue if only one needs an unsafe remap.
+        build("compact", explicit=True).save_checkpoint(str(tmpdir), tag="explicit")
+        with pytest.raises((ValueError, PipelineError)):
+            resumed.load_checkpoint(str(tmpdir), tag="explicit")
 
     def test_one_stage_cannot_restore(self, tmpdir):
         from deepspeed.runtime.pipe.module import PipelineError

@@ -1608,11 +1608,9 @@ class TestUniversalCheckpointPipelineCombinedSchedulers(DistributedTest):
         reference.train_batch(iter([(x, x)]))
         restored = build(load=True)
         restored.load_checkpoint(tmpdir, tag=tag)
-        # The other stage's active group is not a spare group for either empty slot.
-        assert restored.lr_scheduler.get_last_lr()[::2] == [0.3, 0.4]
-        assert [g["lr"] for g in restored.basic_optimizer.param_groups[::2]] == [0.3, 0.4]
+        # Each stage should recover its own group's schedule, independent of empty slots.
         for batch in (-x, x):
-            assert restored.lr_scheduler.get_last_lr()[1] == reference.lr_scheduler.get_last_lr()[0]
+            assert restored.lr_scheduler.get_last_lr() == reference.lr_scheduler.get_last_lr()
             for engine in (reference, restored):
                 engine.train_batch(iter([(batch, x)]))
             for actual, expected in zip(restored.module.parameters(), reference.module.parameters()):

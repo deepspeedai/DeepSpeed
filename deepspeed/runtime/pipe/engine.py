@@ -143,13 +143,14 @@ class PipelineEngine(DeepSpeedEngine):
                     tied_params += sum(p.numel() for p in d['module'].parameters())
             unique_params -= tied_params
         counts = [num_params, unique_params]
-        # ZeRO-1 reduces norms once per optimizer group. A frozen stage must enter the
-        # same collectives as its peers. Check the group counts using the existing reduction.
+        # Keep the usual per-group reduction and its rounding when stages agree.
+        # Detect uneven layouts in the existing parameter-count collective.
         check_norm_groups = (self.num_stages > 1 and self.zero_optimization_stage() == ZeroStageEnum.optimizer_states
                              and self.optimizer is not None and self.zero_compute_grad_norm()
                              and not self.fp16_enabled() and not self.using_bf16_optimizer)
         if check_norm_groups:
-            group_count = len(self.optimizer.param_groups)
+            # Empty slots on a frozen stage must not change the reduction order on resume.
+            group_count = len(self.optimizer.param_groups) if num_params else 0
             counts.extend([group_count, group_count * group_count])
         params_tensor = torch.tensor(counts, dtype=torch.long, device=self.device)
         dist.all_reduce(params_tensor, group=self.grid.get_model_parallel_group())
@@ -161,10 +162,8 @@ class PipelineEngine(DeepSpeedEngine):
         if check_norm_groups:
             group_sum, group_square_sum = counts[2:]
             # The variance is zero exactly when every rank has the same group count.
-            if self.grid.get_model_parallel_world_size() * group_square_sum != group_sum**2:
-                raise ValueError(
-                    "ZeRO-1 pipeline stages must have the same number of optimizer groups for gradient "
-                    "norm reduction. Supply matching empty parameter groups on stages without those parameters.")
+            self.optimizer.pipeline_group_counts_differ = (self.grid.get_model_parallel_world_size() * group_square_sum
+                                                           != group_sum**2)
         if self.grid.data_parallel_id == 0:
             logger.info(f'RANK={self.global_rank} '
                         f'STAGE={self.stage_id} '
@@ -1307,7 +1306,7 @@ class PipelineEngine(DeepSpeedEngine):
 
     @wraps(DeepSpeedEngine.load_checkpoint)
     def load_checkpoint(self, *args, **kwargs):
-        if self.num_stages == 1 or self.load_universal_checkpoint():
+        if self.num_stages == 1:
             return super().load_checkpoint(*args, **kwargs)
 
         # A local optimizer or scheduler failure must not let peers enter the next

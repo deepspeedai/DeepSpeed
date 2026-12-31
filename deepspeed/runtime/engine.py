@@ -2520,11 +2520,10 @@ class DeepSpeedEngine(Module):
     def _configure_optimizer(self, client_optimizer, model_parameters):
         # A frozen stage still runs backward on its input and participates in clipping.
         # Plain torch optimizers accept an empty parameter group, but reject an empty iterable.
-        preserve_pipeline_groups = (self.pipeline_parallelism and self.module.num_stages > 1
-                                    and self.zero_optimization_stage() <= ZeroStageEnum.optimizer_states
-                                    and not self.fp16_enabled() and self.torch_autocast_z0_gradscaler is None)
-        if preserve_pipeline_groups and not model_parameters and not any(p.requires_grad
-                                                                         for p in self.module.parameters()):
+        allow_empty_stage = (self.pipeline_parallelism and self.module.num_stages > 1
+                             and self.zero_optimization_stage() <= ZeroStageEnum.optimizer_states
+                             and not self.fp16_enabled() and self.torch_autocast_z0_gradscaler is None)
+        if allow_empty_stage and not model_parameters and not any(p.requires_grad for p in self.module.parameters()):
             model_parameters = [{"params": []}]
         if client_optimizer is None:
             if self.has_moe_layers:
@@ -2546,11 +2545,12 @@ class DeepSpeedEngine(Module):
                     raise ZeRORuntimeException(msg)
 
         reflow_engine.reject_optimizer_without_reflow(self, basic_optimizer)
-        # A slot that is empty on this stage can have gradients on a peer in the same norm reduction.
-        self._preserve_pipeline_groups = preserve_pipeline_groups
-        if not preserve_pipeline_groups:
-            basic_optimizer.param_groups[:] = [group for group in basic_optimizer.param_groups if group["params"]]
-            log_dist("Removing param_group that has no 'params' in the basic Optimizer", ranks=[0])
+        # Keep the same group indices as non-pipeline training. Only a fully frozen
+        # stage needs empty groups to construct the optimizer and participate in clipping.
+        self._pipeline_checkpoint_groups = allow_empty_stage
+        active_groups = [group for group in basic_optimizer.param_groups if group["params"]]
+        if active_groups or not allow_empty_stage:
+            basic_optimizer.param_groups[:] = active_groups
         # A client optimizer has to become the matching Reflow CPU optimizer; the config-built one already is one.
         if reflow_engine.reflow_enabled(self):
             basic_optimizer = reflow_engine.maybe_remap_client_optimizer(self, basic_optimizer)
@@ -4866,7 +4866,7 @@ class DeepSpeedEngine(Module):
         # The model file and the optimizer shards must use the same mapping for this load.
         pipeline_groups = None
         # Engines without a configured optimizer have no group layout to match.
-        if not universal and not load_module_only and getattr(self, "_preserve_pipeline_groups", False):
+        if not universal and not load_module_only and getattr(self, "_pipeline_checkpoint_groups", False):
             from .pipe.checkpoint import PipelineCheckpointGroups
             pipeline_groups = PipelineCheckpointGroups()
         load_path, client_states = self._load_checkpoint(load_dir,
@@ -6132,7 +6132,7 @@ class DeepSpeedEngine(Module):
         zero_checkpoint_name = self._get_zero_ckpt_name(save_path, tag)
         zero_sd = dict(optimizer_state_dict=self.optimizer.state_dict(), ds_config=self.config, ds_version=version)
         # Native DeepSpeed schedulers reapply their saved iteration on load.
-        if (getattr(self, "_preserve_pipeline_groups", False) and self.zero_elastic_checkpoint()
+        if (getattr(self, "_pipeline_checkpoint_groups", False) and self.zero_elastic_checkpoint()
                 and isinstance(self.lr_scheduler, torch.optim.lr_scheduler.LRScheduler)):
             from .pipe.checkpoint import scheduled_group_settings
             zero_sd[OPTIMIZER_STATE_DICT][PARAM_GROUPS] = [
