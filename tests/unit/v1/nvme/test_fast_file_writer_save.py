@@ -359,15 +359,21 @@ class _FailingWrites:
     """A DeepNVMe handle whose writes fail. As with the real handle, ``wait`` raises once every write in flight has
     finished; a ``wait`` with none in flight, on which the real handle aborts the process, is counted."""
 
-    def __init__(self, aio):
-        self._aio = aio
+    def __init__(self, alignment, status=0):
+        self._alignment = alignment
+        self._status = status
         self.in_flight = 0
         self.idle_waits = 0
+        self.writes = 0
 
     def get_alignment(self):
-        return self._aio.get_alignment()
+        return self._alignment
 
     def async_pwrite(self, buffer, fd, offset):
+        self.fd = fd
+        self.writes += 1
+        if self._status:
+            return self._status
         self.in_flight += 1
         return 0
 
@@ -384,13 +390,44 @@ class _FailingWrites:
 def test_save_raises_when_a_write_fails(tmp_path):
     aio = _handle()
     pinned = aio.new_cpu_locked_tensor(8 * aio.get_alignment(), torch.empty(0, dtype=torch.uint8))
-    failing = _FailingWrites(aio)
+    failing = _FailingWrites(aio.get_alignment())
     writer = FastFileWriter(file_path=str(tmp_path / "ckpt.pt"),
                             config=FastFileWriterConfig(dnvme_handle=failing, pinned_tensor=pinned))
     with pytest.raises(RuntimeError, match="No space left on device"):
         writer.save({"t": torch.arange(100000, dtype=torch.float32)})
     assert failing.idle_waits == 0
     writer.close()
+
+
+@pytest.mark.parametrize(
+    "double_buffer, size, status",
+    [
+        (False, 2048, 0),
+        (True, 2048, 0),  # Failure during write.
+        (False, 513, 0),
+        (True, 513, 0),  # Close must discard the unaligned tail.
+        (True, 1024, 0),  # Close only needs to wait for the first window.
+        (False, 2048, -1),
+        (True, 2048, -1),  # Rejected submission: nothing to wait for.
+    ])
+def test_failed_stream_write_is_not_retried(tmp_path, monkeypatch, double_buffer, size, status):
+    # The handle simulates completion errors without issuing any direct I/O.
+    monkeypatch.setattr(os, "O_DIRECT", 0, raising=False)
+    failing = _FailingWrites(512, status)
+    pinned = torch.empty(2048, dtype=torch.uint8)
+    config = FastFileWriterConfig(dnvme_handle=failing, pinned_tensor=pinned, double_buffer=double_buffer)
+    writer = FastFileWriter(str(tmp_path / "ckpt.pt"), config)
+
+    with pytest.raises(RuntimeError, match="could not submit" if status else "No space left on device"):
+        writer.write(bytes(size))
+        writer.close()
+    writer.close()
+    writer.close()
+    assert failing.writes == 1
+    assert failing.idle_waits == 0
+    assert (tmp_path / "ckpt.pt").stat().st_size == 0
+    with pytest.raises(OSError):
+        os.fstat(failing.fd)
 
 
 @pytest.mark.sequential

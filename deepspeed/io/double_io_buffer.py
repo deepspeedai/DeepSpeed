@@ -77,8 +77,9 @@ class Double_IO_Buffer(Base_IO_Buffer):
 
     def _wait_for_drain(self):
         self._validate_buffer_index(self._drain_index)
-        assert 1 == self._dnvme_handle.wait()
+        # DeepNVMe consumes the pending write even when wait raises. Waiting again aborts the process.
         self._drain_index = INVALID_BUFFER_INDEX
+        self._wait_for_write()
 
     def _is_ongoing_drain(self):
         return self._drain_index != INVALID_BUFFER_INDEX

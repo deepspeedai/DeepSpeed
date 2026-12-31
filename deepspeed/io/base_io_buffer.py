@@ -48,9 +48,14 @@ class Base_IO_Buffer(object):
         assert num_bytes % self._dnvme_handle.get_alignment() == 0
         buffer = self.get_buffer()
         r = self._dnvme_handle.async_pwrite(torch.narrow(buffer, 0, 0, num_bytes), fd, file_offset)
-        assert 0 == r
+        if r != 0:
+            raise RuntimeError(f"DeepNVMe could not submit a write: status {r}")
         if blocking:
-            assert 1 == self._dnvme_handle.wait()
+            self._wait_for_write()
+
+    def _wait_for_write(self):
+        if self._dnvme_handle.wait() != 1:
+            raise RuntimeError("DeepNVMe write did not complete")
 
     @staticmethod
     def fill_buffer(src_tensor, src_offset, buffer_tensor, buffer_offset):
