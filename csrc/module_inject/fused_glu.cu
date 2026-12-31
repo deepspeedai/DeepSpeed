@@ -269,7 +269,8 @@ void dual_gemv_silu_mul(at::Tensor hidden, at::Tensor gate_w, at::Tensor up_w, a
 // concat, no weight copies, gradient-safe for train/generate co-location.
 // Same warp-per-row scheme as the dual-weight GEMV: the global row index
 // selects which weight matrix the row lives in; output is one contiguous
-// [rows0+rows1+rows2+rows3] buffer that the caller slices.
+// [rows0+rows1+rows2+rows3] buffer that grouped_linear exposes as zero-copy
+// per-weight narrow() views.
 
 __global__ void quad_gemv_kernel(const __nv_bfloat16* __restrict__ hidden,
                                  const __nv_bfloat16* __restrict__ w0,
@@ -876,10 +877,11 @@ __global__ void triple_gemv_kernel(const __nv_bfloat16* __restrict__ hidden,
                                    __nv_bfloat16* __restrict__ k_out,
                                    __nv_bfloat16* __restrict__ v_out,
                                    int q_out_f,
-                                   int kv_out_f,
+                                   int k_out_f,
+                                   int v_out_f,
                                    int in_f)
 {
-    int total_rows = q_out_f + 2 * kv_out_f;
+    int total_rows = q_out_f + k_out_f + v_out_f;
     for (int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 5; warp_id < total_rows;
          warp_id += (gridDim.x * blockDim.x) >> 5) {
         int lane = threadIdx.x & 31;
@@ -890,14 +892,14 @@ __global__ void triple_gemv_kernel(const __nv_bfloat16* __restrict__ hidden,
             w_ptr = q_w;
             out_ptr = q_out;
             row = warp_id;
-        } else if (warp_id < q_out_f + kv_out_f) {
+        } else if (warp_id < q_out_f + k_out_f) {
             w_ptr = k_w;
             out_ptr = k_out;
             row = warp_id - q_out_f;
         } else {
             w_ptr = v_w;
             out_ptr = v_out;
-            row = warp_id - q_out_f - kv_out_f;
+            row = warp_id - q_out_f - k_out_f;
         }
 
         float acc = dot_partial_v8(hidden, w_ptr + (long)row * in_f, in_f, lane);
@@ -922,13 +924,13 @@ std::vector<at::Tensor> triple_gemv(at::Tensor hidden,
     TORCH_CHECK((reinterpret_cast<uintptr_t>(hidden.data_ptr()) & 15) == 0,
                 "hidden must be 16B aligned");
     int q_out_f = (int)q_w.size(0);
-    int kv_out_f = (int)k_w.size(0);
-    TORCH_CHECK(v_w.size(0) == kv_out_f, "v/k weight shapes must match");
+    int k_out_f = (int)k_w.size(0);
+    int v_out_f = (int)v_w.size(0);
     int in_f = (int)q_w.size(1);
     auto q_out = at::empty({q_out_f}, hidden.options());
-    auto k_out = at::empty({kv_out_f}, hidden.options());
-    auto v_out = at::empty({kv_out_f}, hidden.options());
-    int total_rows = q_out_f + 2 * kv_out_f;
+    auto k_out = at::empty({k_out_f}, hidden.options());
+    auto v_out = at::empty({v_out_f}, hidden.options());
+    int total_rows = q_out_f + k_out_f + v_out_f;
     int warps_per_block = 8;
     int blocks = (total_rows + warps_per_block - 1) / warps_per_block;
     auto stream = at::cuda::getCurrentCUDAStream();
@@ -941,7 +943,8 @@ std::vector<at::Tensor> triple_gemv(at::Tensor hidden,
         reinterpret_cast<__nv_bfloat16*>(k_out.data_ptr<at::BFloat16>()),
         reinterpret_cast<__nv_bfloat16*>(v_out.data_ptr<at::BFloat16>()),
         q_out_f,
-        kv_out_f,
+        k_out_f,
+        v_out_f,
         in_f);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return {q_out, k_out, v_out};
@@ -1459,10 +1462,12 @@ std::vector<at::Tensor> triple_gemm(at::Tensor x, at::Tensor qw, at::Tensor kw, 
     return grouped_gemm_impl(x, qw, kw, vw, qw, 3, true);
 }
 
-at::Tensor quad_gemm(at::Tensor x, at::Tensor w_qkv, at::Tensor w_z, at::Tensor w_b, at::Tensor w_a)
-{
-    return grouped_gemm_impl(x, w_qkv, w_z, w_b, w_a, 4, false)[0];
-}
+std::vector<at::Tensor> quad_gemm(at::Tensor x,
+                                  at::Tensor w_qkv,
+                                  at::Tensor w_z,
+                                  at::Tensor w_b,
+                                  at::Tensor w_a)
+{ return grouped_gemm_impl(x, w_qkv, w_z, w_b, w_a, 4, true); }
 
 at::Tensor dual_gemm_silu_mul(at::Tensor x, at::Tensor gate_w, at::Tensor up_w)
 {
@@ -1689,31 +1694,48 @@ std::vector<at::Tensor> grouped_linear(at::Tensor x,
 {
     const size_t n = weights.size();
     TORCH_CHECK(n >= 1 && n <= 6, "grouped_linear takes 1..6 weight matrices");
+    TORCH_CHECK(!glu_epilogue || n == 2,
+                "grouped_linear with glu_epilogue requires exactly 2 weight matrices");
     if (n == 6) {
-        // TP block-sliced GDN in_proj [q, k, v, z, b, a]: route through this
-        // interface so TP=1 (fused 4-mat) and TP=2 (block-sliced 6-mat)
-        // share one dispatch path in the forward
+        // TP block-sliced GDN in_proj [q, k, v, z, b, a]: return per-weight list
         auto qkv = grouped_linear(x, {weights[0], weights[1], weights[2]}, false);
         auto zba = grouped_linear(x, {weights[3], weights[4], weights[5]}, false);
-        at::Tensor fused = at::cat({qkv[0], qkv[1], qkv[2], zba[0], zba[1], zba[2]}, -1);
-        return {fused};
+        return {qkv[0], qkv[1], qkv[2], zba[0], zba[1], zba[2]};
     }
     const int64_t K = weights[0].size(1);
+    auto restore_leading = [&](std::vector<at::Tensor> outs) {
+        if (x.dim() > 1) {
+            std::vector<int64_t> lead(x.sizes().begin(), x.sizes().end() - 1);
+            for (auto& t : outs) {
+                std::vector<int64_t> shape = lead;
+                shape.push_back(t.size(-1));
+                t = t.view(shape);
+            }
+        }
+        return outs;
+    };
     // M == 1 rides the flat GEMV kernels (1-D input or a single row)
     if (x.numel() == K) {
         at::Tensor flat = x.reshape({-1});
         if (glu_epilogue && n == 2) {
             auto out = at::empty({weights[0].size(0)}, x.options());
             dual_gemv_silu_mul(flat, weights[0], weights[1], out);
-            return {out};
+            return restore_leading({out});
         }
-        if (!glu_epilogue && n == 3) return triple_gemv(flat, weights[0], weights[1], weights[2]);
+        if (!glu_epilogue && n == 3)
+            return restore_leading(triple_gemv(flat, weights[0], weights[1], weights[2]));
         if (!glu_epilogue && n == 4) {
-            auto out = at::empty(
-                {weights[0].size(0) + weights[1].size(0) + weights[2].size(0) + weights[3].size(0)},
-                x.options());
+            const int64_t r0 = weights[0].size(0);
+            const int64_t r1 = weights[1].size(0);
+            const int64_t r2 = weights[2].size(0);
+            const int64_t r3 = weights[3].size(0);
+            auto out = at::empty({r0 + r1 + r2 + r3}, x.options());
             quad_gemv(flat, weights[0], weights[1], weights[2], weights[3], out);
-            return {out};
+            // Zero-copy per-weight views over the single contiguous GEMV buffer.
+            return restore_leading({out.narrow(0, 0, r0),
+                                    out.narrow(0, r0, r1),
+                                    out.narrow(0, r0 + r1, r2),
+                                    out.narrow(0, r0 + r1 + r2, r3)});
         }
         // n == 1 or n == 2 without epilogue: aten composite
         std::vector<at::Tensor> outs;
@@ -1722,8 +1744,7 @@ std::vector<at::Tensor> grouped_linear(at::Tensor x,
             at::Tensor g = at::silu(outs[0].to(at::kFloat)).to(outs[0].scalar_type());
             outs = {g * outs[1]};
         }
-        if (!glu_epilogue && n == 4) outs = {at::cat(outs, -1)};  // quad contract: concatenated
-        return outs;
+        return restore_leading(outs);
     }
     at::Tensor x2 = x.reshape({-1, K});
     const int64_t M = x2.size(0);
@@ -1736,7 +1757,8 @@ std::vector<at::Tensor> grouped_linear(at::Tensor x,
     //   there); M in (GRP_MT, 2*GRP_MT] rides two row-chunked calls.
     if (glu_epilogue && n == 2) {
         if (grouped_wmma_threshold() > 1) {
-            if (M <= GRP_MT) return {dual_gemm_silu_mul(x2, weights[0], weights[1])};
+            if (M <= GRP_MT)
+                return restore_leading({dual_gemm_silu_mul(x2, weights[0], weights[1])});
             if (M <= 2 * GRP_MT) {
                 const int64_t half = GRP_MT;
                 at::Tensor out = at::empty({M, weights[0].size(0)}, x2.options());
@@ -1744,12 +1766,12 @@ std::vector<at::Tensor> grouped_linear(at::Tensor x,
                 auto o2 = dual_gemm_silu_mul(x2.narrow(0, half, M - half), weights[0], weights[1]);
                 out.narrow(0, 0, half).copy_(o1);
                 out.narrow(0, half, M - half).copy_(o2);
-                return {out};
+                return restore_leading({out});
             }
         } else {
             // In-place arena/reshard updates still require refresh_weights().
             auto gu = at::matmul(x2, glu_weights(weights[0], weights[1]).t());
-            return {silu_mul(gu, weights[0].size(0))};
+            return restore_leading({silu_mul(gu, weights[0].size(0))});
         }
     }
     if (M > grouped_wmma_threshold()) {
@@ -1760,23 +1782,20 @@ std::vector<at::Tensor> grouped_linear(at::Tensor x,
             at::Tensor g = at::silu(outs[0].to(at::kFloat)).to(outs[0].scalar_type());
             outs = {g * outs[1]};
         }
-        if (!glu_epilogue && n == 4) outs = {at::cat(outs, -1)};  // quad contract: concatenated
-        return outs;
+        return restore_leading(outs);
     }
     TORCH_CHECK(x2.is_contiguous(), "grouped_linear needs a contiguous [M,K] view");
-    if (glu_epilogue && n == 2) return {dual_gemm_silu_mul(x2, weights[0], weights[1])};
-    if (!glu_epilogue && n == 3) return triple_gemm(x2, weights[0], weights[1], weights[2]);
+    if (glu_epilogue && n == 2)
+        return restore_leading({dual_gemm_silu_mul(x2, weights[0], weights[1])});
+    if (!glu_epilogue && n == 3)
+        return restore_leading(triple_gemm(x2, weights[0], weights[1], weights[2]));
     if (!glu_epilogue && n == 4)
-        return {quad_gemm(x2, weights[0], weights[1], weights[2], weights[3])};
-    if (!glu_epilogue && n == 1) return {single_gemm(x2, weights[0])};
-    // glu with n != 2 or multi-output without epilogue at n == 2: composite
+        return restore_leading(quad_gemm(x2, weights[0], weights[1], weights[2], weights[3]));
+    if (!glu_epilogue && n == 1) return restore_leading({single_gemm(x2, weights[0])});
+    // multi-output without epilogue at n == 2: composite
     std::vector<at::Tensor> outs;
     for (auto& w : weights) outs.push_back(at::matmul(x2, w.t()));
-    if (glu_epilogue && n == 2) {
-        at::Tensor g = at::silu(outs[0].to(at::kFloat)).to(outs[0].scalar_type());
-        outs = {g * outs[1]};
-    }
-    return outs;
+    return restore_leading(outs);
 }
 
 namespace {
@@ -1880,9 +1899,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
         py::arg("max_len"));
     m.def("grouped_linear",
           &grouped_linear,
-          "portable segKI projection: 1..4 original weight matrices, one "
-          "launch per group, GLU epilogue optional; routes internally by "
-          "batch to gemv / grouped WMMA / aten composite",
+          "portable segKI projection: 1..6 original weight matrices, one launch per group, "
+          "GLU epilogue optional; returns per-weight list when glu_epilogue=False or a "
+          "1-element fused list when glu_epilogue=True; routes internally by batch to gemv / "
+          "grouped WMMA / aten composite",
           py::arg("x"),
           py::arg("weights"),
           py::arg("glu_epilogue") = false);
