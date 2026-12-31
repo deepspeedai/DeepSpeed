@@ -271,6 +271,7 @@ class TorchBackend(Backend):
         # The idea is to fake that dist backend is initialized even when
         # it is not so we can run on a single GPU without doing any init_process_group
         self.single_gpu_mode = True
+        self.timeout = timeout
         self.init_process_group(backend, timeout, init_method, rank, world_size)
         if self.shm_comm_op is not None:
             self.shm_vector_kernel_level = init_shm_vector_kernel_level(self.shm_comm_op, self.get_world_group(),
@@ -628,7 +629,8 @@ class TorchBackend(Backend):
 
     def new_group(self, ranks):
         _ensure_gloo_subgroup_split()
-        return torch.distributed.new_group(ranks)
+        # Without a timeout, torch gives the group its backend default (10 minutes for NCCL), not the default group's.
+        return torch.distributed.new_group(ranks, timeout=self.timeout)
 
     def get_global_rank(self, group, group_rank):
         if hasattr(torch.distributed.distributed_c10d, "get_global_rank"):

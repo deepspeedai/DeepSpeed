@@ -5,6 +5,7 @@
 
 import importlib
 import os
+import time
 import torch
 import deepspeed.comm as dist
 import deepspeed
@@ -611,6 +612,36 @@ class TestDistInitWithModel(DistributedTest):
                                                   config=config_dict,
                                                   model_parameters=model.parameters(),
                                                   dist_init_required=dist_init_required)
+
+
+class TestNewGroupTimeout(DistributedTest):
+    world_size = 2
+    init_distributed = False
+
+    def test(self):
+        # Only DeepSpeed gets the short timeout; the default group keeps a long one so the final barrier can wait
+        # for the late rank. Gloo raises when a collective times out, where NCCL would abort the process.
+        torch.distributed.init_process_group(backend='gloo', timeout=timedelta(minutes=5))
+        timeout = timedelta(seconds=3)
+        deepspeed.init_distributed(dist_backend='gloo', timeout=timeout)
+        group = dist.new_group(ranks=[0, 1])
+        timed_out = False
+        if dist.get_rank() == 0:
+            try:
+                dist.all_reduce(torch.ones(1), group=group)
+            except RuntimeError:
+                timed_out = True
+        else:
+            # Join after rank 0 should have given up. If the group ignored the timeout, this completes
+            # rank 0's all-reduce instead.
+            time.sleep(2 * timeout.total_seconds())
+            try:
+                dist.all_reduce(torch.ones(1), group=group)
+            except RuntimeError:
+                pass
+        dist.barrier()
+        if dist.get_rank() == 0:
+            assert timed_out
 
 
 # `deepspeed.comm.torch` is shadowed by the real torch module in the `deepspeed.comm` namespace.
