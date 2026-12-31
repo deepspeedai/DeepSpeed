@@ -3,11 +3,12 @@
 
 import os
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
 
-from deepspeed.checkpoint import aio_io
+from deepspeed.checkpoint import aio_io, autoep_universal
 from deepspeed.checkpoint.autoep_affine import make_autoep_placement_descriptor
 from deepspeed.checkpoint.autoep_universal import (consolidate_autoep_expert_files,
                                                    consolidate_autoep_zero12_expert_states, _zero12_fragment_path,
@@ -255,6 +256,40 @@ def test_expert_file_fallback_never_replaces_fp32_masters_with_lower_precision_w
         with pytest.raises(RuntimeError, match="cannot replace fp32 masters"):
             consolidate()
         assert not (tmp_path / "fallback" / "layer.experts.w1" / "fp32.pt").exists()
+
+
+def test_expert_file_fallback_preserves_order_with_mixed_serialization(tmp_path, monkeypatch):
+    checkpoint_dir = tmp_path / "checkpoint"
+    checkpoint_dir.mkdir()
+    paths = []
+    for expert_id, zipped in enumerate((True, False)):
+        path = checkpoint_dir / f"layer_0_expert_{expert_id}_mp_rank_00_model_states.pt"
+        state = {
+            f"layer.experts.{name}.{expert_id}": torch.full((2, 3), 10 * expert_id + weight_id, dtype=torch.float32)
+            for weight_id, name in enumerate(("w1", "w2", "w3"))
+        }
+        torch.save(state, path, _use_new_zipfile_serialization=zipped)
+        paths.append(str(path))
+
+    mmap_load = Mock(wraps=autoep_universal.torch_load_mmap)
+    monkeypatch.setattr(autoep_universal, "torch_load_mmap", mmap_load)
+
+    fallback_dir = tmp_path / "fallback"
+    consolidate_autoep_expert_files(str(checkpoint_dir),
+                                    str(tmp_path / "output"), [{
+                                        "moe_layer_id": 0,
+                                        "num_experts": 2,
+                                        "expert_key_prefix": "layer.experts"
+                                    }],
+                                    fp32_fallback_param_names={"layer.experts.w2"},
+                                    fp32_fallback_dir=str(fallback_dir))
+
+    assert [call.args[0] for call in mmap_load.call_args_list] == paths
+
+    expected = torch.stack([torch.full((2, 3), value, dtype=torch.float32) for value in (1, 11)])
+    state = torch.load(fallback_dir / "layer.experts.w2" / "fp32.pt", map_location="cpu", weights_only=False)
+    torch.testing.assert_close(state[PARAM], expected, rtol=0, atol=0)
+    assert sorted(p.name for p in fallback_dir.iterdir()) == ["layer.experts.w2"]
 
 
 def test_expert_file_consolidation_without_fallback_ignores_the_precision_of_expert_files(tmp_path):

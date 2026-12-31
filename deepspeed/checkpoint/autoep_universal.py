@@ -953,7 +953,9 @@ def consolidate_autoep_expert_files(checkpoint_dir,
         paths = [_indexed_expert_ckpt_path(index, checkpoint_dir, moe_layer_id, eid) for eid in range(num_experts)]
         # One load serves all three weights. When none is stacked the file is only checked for its keys.
         if expert_tensors:
-            loads = (torch.load(p, map_location='cpu', weights_only=False) for p in paths)
+            # An explicit fallback only needs selected weights, not every tensor in the file.
+            load = torch_load_mmap if len(expert_tensors) < len(wnames) else torch.load
+            loads = (load(p, map_location='cpu', weights_only=False) for p in paths)
         else:
             loads = map(_load_keys, paths)
         for global_eid, (ckpt_path, sd) in enumerate(zip(paths, loads)):
