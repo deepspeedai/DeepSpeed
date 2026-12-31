@@ -81,11 +81,22 @@ def _tensor(dtype, shape, seed=0):
     return torch.randint(0, 256, (nbytes, ), dtype=torch.uint8, generator=g).view(dtype).view(shape)
 
 
+def _stored(dtype):
+    """Whether the installed safetensors stores ``dtype``, which older releases do not for some float8 types."""
+    try:
+        from safetensors.torch import _SIZE
+    except ImportError:
+        return True
+    return dtype in _SIZE
+
+
 def _tensors():
     """Every dtype that safetensors stores and torch has, in several shapes; one tensor large enough to be read
     directly with the default ``direct_min_bytes``."""
     out = {}
     for i, (name, dtype) in enumerate(safetensors_format.TORCH_DTYPES.items()):
+        if not _stored(dtype):
+            continue
         out[name.lower()] = _tensor(dtype, (3, 5 + 2 * i), seed=i)
         out[f"{name.lower()}.empty"] = _tensor(dtype, (3, 0, 5))
         if name != "F4":

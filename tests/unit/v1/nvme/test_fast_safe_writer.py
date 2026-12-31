@@ -71,10 +71,21 @@ def _tensor(dtype, shape, seed=0):
 NAMES = ["é", "日本語", "emoji 🙂", 'quote"', "back\\slash", "tab\tnl\nret\r", "ctl\x01\x1f\b\f", "del\x7f", "a/b.c"]
 
 
+def _stored(dtype):
+    """Whether the installed safetensors stores ``dtype``, which older releases do not for some float8 types."""
+    try:
+        from safetensors.torch import _SIZE
+    except ImportError:
+        return True
+    return dtype in _SIZE
+
+
 def _tensors(big=True):
     """Every dtype that safetensors stores and torch has, in several shapes, with unicode and escaped names."""
     out = {}
     for i, (name, dtype) in enumerate(safetensors_format.TORCH_DTYPES.items()):
+        if not _stored(dtype):
+            continue
         out[name.lower()] = _tensor(dtype, (3, 5 + 2 * i), seed=i)
         out[f"{name.lower()}.empty"] = _tensor(dtype, (3, 0, 5))
         if name != "F4":
@@ -123,8 +134,8 @@ def test_every_dtype_of_safetensors_that_torch_has():
     assert storable <= set(safetensors_format.DTYPE_NAMES)
     missing = set(safetensors_format.DTYPE_BITS) - set(safetensors_format.TORCH_DTYPES)
     assert missing <= {"F6_E2M3", "F6_E3M2", "F4", "F8_E8M0"}
-    if hasattr(torch, "float4_e2m1fn_x2") and hasattr(torch, "float8_e8m0fnu"):
-        assert len(safetensors_format.TORCH_DTYPES) == 18
+    if all(hasattr(torch, name) for name in safetensors_format._TORCH_NAMES.values()):
+        assert set(safetensors_format.DTYPE_BITS) - set(safetensors_format.TORCH_DTYPES) == {"F6_E2M3", "F6_E3M2"}
 
 
 @pytest.mark.parametrize("metadata", [None, {}, {
