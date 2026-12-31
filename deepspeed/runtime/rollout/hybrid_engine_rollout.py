@@ -18,6 +18,7 @@ Two generation paths:
      a live one still rides the wider replay.
 """
 
+import hashlib
 import itertools
 import math
 import time
@@ -352,6 +353,16 @@ class HybridEngineRolloutConfig(RolloutConfig):
     use_segki: bool = False
     graph_capture_batch_sizes: Optional[Tuple[int, ...]] = None
     return_log_probs: bool = False
+    # Paged KV cache: block-table attention over a shared block pool instead of
+    # one dense row per sequence. ``enable_paged_prefill`` writes prompts straight
+    # into pages, and ``enable_prefix_reuse`` claims complete prompt-prefix blocks
+    # instead of recomputing them. The FlashInfer switches swap the attention kernels.
+    use_paged_cache: bool = False
+    paged_block_size: Optional[int] = None
+    enable_paged_prefill: bool = False
+    enable_prefix_reuse: bool = False
+    use_flashinfer_prefill: bool = False
+    use_flashinfer_decode: bool = False
 
 
 @dataclass
@@ -411,6 +422,10 @@ class _StaticGraphState:
     # keep their captured addresses.
     prefill_cache: object
     write_position: torch.Tensor
+    # Padded output position for the token buffer. Paged rows write KV at a
+    # compact front, which can differ from the padded prompt width; the token
+    # buffer and its mask stay in padded response coordinates.
+    output_position: torch.Tensor
     static_input: torch.Tensor
     static_attention: torch.Tensor
     token_buffer: torch.Tensor
@@ -466,6 +481,19 @@ class HybridEngineRollout(RolloutEngine):
         self._generation_defaults = None
 
         self.graph_capture_batch_sizes = getattr(cfg, 'graph_capture_batch_sizes', None) if cfg else None
+        self.use_paged_cache = getattr(cfg, 'use_paged_cache', False) if cfg else False
+        self.paged_block_size = getattr(cfg, 'paged_block_size', None) if cfg else None
+        self.enable_paged_prefill = getattr(cfg, 'enable_paged_prefill', False) if cfg else False
+        self.enable_prefix_reuse = getattr(cfg, 'enable_prefix_reuse', False) if cfg else False
+        self.use_flashinfer_prefill = getattr(cfg, 'use_flashinfer_prefill', False) if cfg else False
+        self.use_flashinfer_decode = getattr(cfg, 'use_flashinfer_decode', False) if cfg else False
+        if self.use_paged_cache:
+            autotp_size = self._configured_autotp_size()
+            if autotp_size is not None and autotp_size > 1:
+                raise ValueError("paged cache does not support tensor-parallel shards yet; "
+                                 "run the rollout without AutoTP or use the dense cache")
+            from deepspeed.runtime.rollout.paged_cache import install_paged_attention
+            install_paged_attention(self.engine.module)
         self.use_segki = cfg is not None and getattr(cfg, 'use_segki', False)
         if self.use_segki:
             self._segki_report = self._apply_segki()
@@ -531,12 +559,21 @@ class HybridEngineRollout(RolloutEngine):
                 Once the update succeeds, retry the full request with fresh KV state.
         """
         self._check_log_prob_sampling(sampling)
+        if self.use_paged_cache and self.return_log_probs:
+            raise ValueError("paged cache does not support return_log_probs yet")
         sampling, row_budgets = self._get_row_budgets(request, sampling)
         # Once per call is enough: the ranks then run the same forwards and draw the same samples.
         self._sync_rng_across_tp()
         with _full_vocabulary_logits(self.engine.module):
             if sampling.continuous_batch_size is not None:
                 return self._generate_continuous(request, sampling, sampling.continuous_batch_size, row_budgets)
+            if self.use_paged_cache and not self.use_graph_capture:
+                # The paged cache is driven by an engine-owned decode loop: continuous
+                # batching, or the captured graph path. HuggingFace generate() owns its
+                # loop and never advances the paged write positions.
+                raise ValueError(
+                    "paged cache requires continuous batching or graph capture (set "
+                    "SamplingConfig.continuous_batch_size or HybridEngineRolloutConfig(use_graph_capture=True))")
             return self._generate_batched(request, sampling, row_budgets=row_budgets)
 
     def _get_row_budgets(self, request, sampling):
@@ -770,6 +807,10 @@ class HybridEngineRollout(RolloutEngine):
                 output_ids, log_probs = self._generate_graph(prompt_ids, prompt_attn, max_new_tokens, module, device,
                                                              sampling)
             else:
+                if self.use_paged_cache:
+                    raise ValueError("paged cache requires the captured graph path, but this call falls back to "
+                                     "module.generate() (no graph support on this accelerator, or a padded prompt "
+                                     "with use_segki)")
                 generate_kwargs = self._generation_kwargs(sampling,
                                                           prompt_attn,
                                                           pad_token_id,
@@ -1073,8 +1114,11 @@ class HybridEngineRollout(RolloutEngine):
         self._profile_end(profile, "scheduler_overhead_ms", scheduler_start)
 
         cache_start = self._profile_start(profile)
-        # Layers are sized by the first prefill because AutoTP shards KV heads per rank.
-        cache = DeepSpeedStaticCache(module.config, max_cache_len=max_cache_len)
+        if self.use_paged_cache:
+            cache = self._create_paged_cache(module, max_batch_size, max_cache_len, device, model_dtype)
+        else:
+            # Layers are sized by the first prefill because AutoTP shards KV heads per rank.
+            cache = DeepSpeedStaticCache(module.config, max_cache_len=max_cache_len)
         write_positions = torch.full((max_batch_size, ), -1, dtype=torch.long, device=device)
         cache.set_write_position(write_positions)
         attention_mask = torch.zeros((max_batch_size, max_cache_len), dtype=torch.long, device=device)
@@ -1138,10 +1182,17 @@ class HybridEngineRollout(RolloutEngine):
                     if profile_accelerator is not None:
                         profile_accelerator.synchronize()
                         trim_start = time.perf_counter()
-                    moved_bytes = sum((layer.keys[:, :, dead_prefix:, :].numel() * layer.keys.element_size() +
-                                       layer.values[:, :, dead_prefix:, :].numel() * layer.values.element_size())
-                                      for layer in cache.layers)
-                    moved_bytes += attention_mask[:, dead_prefix:].numel() * attention_mask.element_size()
+                    if self.use_paged_cache:
+                        # Trimming only releases block-table entries; no KV is copied.
+                        if dead_prefix % cache.block_size:
+                            raise RuntimeError("paged cache trimming must be block aligned; increase "
+                                               "continuous_cache_capacity or disable trimming")
+                        moved_bytes = 0
+                    else:
+                        moved_bytes = sum((layer.keys[:, :, dead_prefix:, :].numel() * layer.keys.element_size() +
+                                           layer.values[:, :, dead_prefix:, :].numel() * layer.values.element_size())
+                                          for layer in cache.layers)
+                        moved_bytes += attention_mask[:, dead_prefix:].numel() * attention_mask.element_size()
                     cache.trim_left(dead_prefix)
                     remaining_columns = max_cache_len - dead_prefix
                     if remaining_columns:
@@ -1193,24 +1244,41 @@ class HybridEngineRollout(RolloutEngine):
             if survivor_count:
                 survivor_ids = update.active_ids[:survivor_count]
                 decode_input = torch.cat([next_tokens[request_id] for request_id in survivor_ids], dim=0)
-                if cache_position >= max_cache_len:
-                    raise self._continuous_cache_exhaustion_error(max_cache_len)
-                write_positions[:survivor_count].fill_(cache_position)
-                if align_decode_fronts:
-                    position_ids = torch.tensor([logical_positions[request_id] for request_id in survivor_ids],
-                                                dtype=torch.long,
-                                                device=device).unsqueeze(1)
+                if self.use_paged_cache:
+                    # Paged rows store their prompt compactly from column zero, so every row
+                    # decodes at its own write position instead of behind a shared front.
+                    active_rows = torch.arange(survivor_count, dtype=torch.long, device=device)
+                    row_positions = write_positions[:survivor_count]
+                    latest_position = int(row_positions.max())
+                    if latest_position >= max_cache_len:
+                        raise self._continuous_cache_exhaustion_error(max_cache_len)
+                    cache_position = max(cache_position, latest_position + 1)
+                    cache.set_active_rows(active_rows)
+                    attention_mask[active_rows, row_positions] = 1
+                    model_attention_mask = {"full_attention": None, "sliding_attention": None}
+                    model_cache_position = row_positions
+                    position_ids = row_positions.unsqueeze(1)
                 else:
-                    position_ids = attention_mask[:survivor_count, :cache_position].sum(dim=1, keepdim=True)
-                attention_mask[:survivor_count, cache_position] = 1
+                    if cache_position >= max_cache_len:
+                        raise self._continuous_cache_exhaustion_error(max_cache_len)
+                    write_positions[:survivor_count].fill_(cache_position)
+                    if align_decode_fronts:
+                        position_ids = torch.tensor([logical_positions[request_id] for request_id in survivor_ids],
+                                                    dtype=torch.long,
+                                                    device=device).unsqueeze(1)
+                    else:
+                        position_ids = attention_mask[:survivor_count, :cache_position].sum(dim=1, keepdim=True)
+                    attention_mask[:survivor_count, cache_position] = 1
+                    model_attention_mask = attention_mask[:survivor_count]
+                    model_cache_position = torch.tensor([cache_position], dtype=torch.long, device=device)
                 decode_start = self._profile_start(profile)
                 output = self._call_model(
                     module,
                     decode_input,
-                    attention_mask=attention_mask[:survivor_count],
+                    attention_mask=model_attention_mask,
                     past_key_values=cache,
                     use_cache=True,
-                    cache_position=torch.tensor([cache_position], dtype=torch.long, device=device),
+                    cache_position=model_cache_position,
                     position_ids=position_ids,
                 )
                 self._profile_end(profile, "decode_forward_ms", decode_start, count="num_decode_forwards")
@@ -1234,7 +1302,10 @@ class HybridEngineRollout(RolloutEngine):
                     finished_ids.append(request_id)
 
             if survivor_count:
-                cache_position += 1
+                if self.use_paged_cache:
+                    write_positions[:survivor_count] += 1
+                else:
+                    cache_position += 1
             stats["peak_cache_length"] = max(stats["peak_cache_length"], cache_position)
             scheduler_start = self._profile_start(profile)
             update = scheduler.advance(finished_ids)
@@ -1256,6 +1327,8 @@ class HybridEngineRollout(RolloutEngine):
             stats["tokens_per_second"] = None
         stats.setdefault("trim_bytes_moved", 0)
         stats["trim_frequency"] = (stats["trim_count"] / stats["decode_steps"] if stats["decode_steps"] else 0.0)
+        if self.use_paged_cache:
+            stats.update(self._paged_cache_stats(cache))
         self._last_continuous_stats = stats
         if profile is not None:
             self._finish_continuous_profile(profile, original_request, responses, max_batch_size, prompt_len,
@@ -1381,16 +1454,24 @@ class HybridEngineRollout(RolloutEngine):
                     selector=selector,
                 )
                 next_tokens.update(admitted_tokens)
+                if self.use_paged_cache:
+                    # Paged prefill stores the prompt compactly, so a row's decode front is
+                    # its real length rather than the padded prompt width. Read it before the
+                    # capture below repurposes the write positions.
+                    for request_id, slot in zip(admitted_ids, admitted_slots):
+                        write_positions[request_id] = int(static_write_positions[slot])
                 next_log_probs.update(admitted_log_probs)
                 self._check_continuous_state(state)
                 # The eager prefill can re-allocate a parameter or buffer that the captured
                 # buckets still read, so a changed signature drops their graphs on every rank.
-                post_prefill_signature = self._graph_signature(module,
-                                                               max_batch_size,
-                                                               max_cache_len,
-                                                               device,
-                                                               model_dtype,
-                                                               extra=(state.ladder, ))
+                post_prefill_signature = self._graph_signature(
+                    module,
+                    max_batch_size,
+                    max_cache_len,
+                    device,
+                    model_dtype,
+                    extra=(state.ladder, self.use_paged_cache, self.paged_block_size, self.use_flashinfer_prefill,
+                           self.use_flashinfer_decode))
                 if self._group_needs_capture(state.signature != post_prefill_signature, module, device):
                     if any(bucket.graph is not None for bucket in state.decode.values()):
                         # A replay of the old graphs may still be in flight.
@@ -1409,19 +1490,33 @@ class HybridEngineRollout(RolloutEngine):
             # Captured replay always executes every physical row. Keep non-decoding
             # rows away from their prefetched prompt KV until they become active.
             static_write_positions.fill_(max_cache_len - 1)
+            fi_positions = {}
             for request_id in decode_ids:
                 slot = slot_by_request[request_id]
                 position = write_positions[request_id]
                 static_input[slot:slot + 1].copy_(next_tokens[request_id])
-                static_position_ids[slot, 0] = static_attention[slot, :position].sum()
+                if self.use_paged_cache:
+                    # Paged rows are compact, so the row position is the write position.
+                    static_position_ids[slot, 0] = position
+                else:
+                    static_position_ids[slot, 0] = static_attention[slot, :position].sum()
                 static_attention[slot, position] = 1
                 static_write_positions[slot] = position
+                if self.use_flashinfer_decode:
+                    fi_positions[slot] = position
 
             decoded_tokens = {}
             if decode_ids:
-                self._update_static_causal_attention(static_attention, static_causal_attention)
                 highest_row = max(slot_by_request[request_id] for request_id in decode_ids) + 1
                 bucket = self._decode_bucket(state, highest_row)
+                if self.use_paged_cache:
+                    # The paged decode passes a dict mask, so the dense causal mask is never
+                    # read; only the dense path pays for it. The bucket captures one width,
+                    # so the paged graph views follow that width.
+                    cache.set_graph_mode(bucket.width)
+                    self._paged_decode_step(cache, fi_positions)
+                else:
+                    self._update_static_causal_attention(static_attention, static_causal_attention)
                 self._capture_bucket_if_needed(module, state, bucket, profile=profile)
                 decode_start = self._profile_start(profile)
                 decode_logits_all = self._run_bucket(module, cache, bucket, state.static_cache_position,
@@ -1483,6 +1578,8 @@ class HybridEngineRollout(RolloutEngine):
             stats["end_to_end_ms"] = None
             stats["tokens_per_second"] = None
         stats["trim_frequency"] = 0.0
+        if self.use_paged_cache:
+            stats.update(self._paged_cache_stats(cache))
         stats["graph_captures"] = state.captures - captures_before
         # The cache layers are allocated lazily from the first forward, so the footprint is
         # measured after the loop, as on the eager path.
@@ -1544,7 +1641,9 @@ class HybridEngineRollout(RolloutEngine):
 
     def _get_continuous_graph_state(self, module, max_batch_size, max_cache_len, device, model_dtype, cache_type):
         ladder = self._graph_capture_ladder(max_batch_size, self.graph_capture_batch_sizes)
-        signature = self._graph_signature(module, max_batch_size, max_cache_len, device, model_dtype, extra=(ladder, ))
+        extra = (ladder, self.use_paged_cache, self.paged_block_size, self.use_flashinfer_prefill,
+                 self.use_flashinfer_decode)
+        signature = self._graph_signature(module, max_batch_size, max_cache_len, device, model_dtype, extra=extra)
         state = self._continuous_graph_state
         stale = state is None or state.signature != signature or not state.graphs_valid()
         if self._group_needs_capture(stale, module, device):
@@ -1554,8 +1653,12 @@ class HybridEngineRollout(RolloutEngine):
             # re-captured would replay a different number of collective forwards.
             self._continuous_graph_state = None
             state = None
-            # Capture sizes the layers from the model's local KV tensors.
-            cache = cache_type(module.config, max_cache_len=max_cache_len)
+            if self.use_paged_cache:
+                cache = self._create_paged_cache(module, max_batch_size, max_cache_len, device, model_dtype)
+                cache.enable_graph_safe()
+            else:
+                # Capture sizes the layers from the model's local KV tensors.
+                cache = cache_type(module.config, max_cache_len=max_cache_len)
             static_input = torch.zeros((max_batch_size, 1), dtype=torch.long, device=device)
             static_attention = torch.zeros((max_batch_size, max_cache_len), dtype=torch.long, device=device)
             static_causal_attention = torch.zeros((max_batch_size, 1, 1, max_cache_len),
@@ -1649,12 +1752,18 @@ class HybridEngineRollout(RolloutEngine):
         cache = state.cache
         write_position = bucket.write_positions
         cache_position = state.static_cache_position
+        attention_mask = self._graph_attention_mask(bucket.causal_attention) if self.use_paged_cache \
+            else bucket.causal_attention
         try:
             cache.set_write_position(write_position)
+            if self.use_paged_cache:
+                # The bucket capture reset the write-position view; re-issue the
+                # paged plan/atom refresh against that view before the warmups.
+                cache.prepare_decode_replay(state)
             bucket.graph, bucket.logits = self._capture_on_all_ranks(
                 module,
-                lambda: self._capture_continuous_graph(module, cache, bucket.input_ids, bucket.causal_attention,
-                                                       write_position, cache_position, bucket.position_ids,
+                lambda: self._capture_continuous_graph(module, cache, bucket.input_ids, attention_mask, write_position,
+                                                       cache_position, bucket.position_ids,
                                                        self._last_logits_kwargs(module)),
                 bucket.input_ids.device,
             )
@@ -1684,12 +1793,17 @@ class HybridEngineRollout(RolloutEngine):
             segki_replay(bucket.graph, get_accelerator())
             return bucket.logits
         # The eager fallback reads the same static buffers, so it stays token-identical
-        # to a replay; only the launch overhead differs.
+        # to a replay; only the launch overhead differs. A paged cache must leave graph
+        # mode so its eager attention path builds atoms instead of replaying the
+        # captured table.
+        if self.use_paged_cache:
+            cache.set_eager_mode()
         cache.set_write_position(write_position)
         output = self._call_model(
             module,
             bucket.input_ids,
-            attention_mask=bucket.causal_attention,
+            attention_mask=self._graph_attention_mask(bucket.causal_attention) if self.use_paged_cache \
+                else bucket.causal_attention,
             past_key_values=cache,
             use_cache=True,
             cache_position=cache_position,
@@ -1899,6 +2013,11 @@ class HybridEngineRollout(RolloutEngine):
             raise ValueError("max_batch_size must be positive")
         if self.use_shared_prefill:
             raise ValueError("continuous batching does not support shared prompt prefill")
+        if self.use_paged_cache:
+            if self.align_decode_fronts or self.adaptive_prefill:
+                raise ValueError("paged cache does not support aligned decode fronts yet")
+            if self.enable_cache_trimming:
+                raise ValueError("paged cache only supports block-aligned trimming")
         # Hybrid models: GDN layers keep per-row conv/recurrent state that
         # the continuous-batching cache does not yet scatter or compact, so
         # a run would crash on an unbound pass-through slot mid-decode. Fail
@@ -1960,6 +2079,18 @@ class HybridEngineRollout(RolloutEngine):
             raise ValueError("continuous prefill needs one target slot per admitted request")
         if not align_decode_fronts:
             admitted_ids = tuple(request.request_id for request in update.admitted)
+            if self.use_paged_cache and self.enable_paged_prefill:
+                return self._paged_prefill(module,
+                                           cache,
+                                           request_by_id,
+                                           admitted_ids,
+                                           target_slots,
+                                           attention_mask,
+                                           write_positions,
+                                           device,
+                                           profile=profile,
+                                           sampling=sampling,
+                                           selector=selector)
             prompt_ids = torch.cat([request_by_id[request_id].prompt_ids for request_id in admitted_ids], dim=0)
             prompt_attention = torch.cat(
                 [request_by_id[request_id].prompt_attention_mask for request_id in admitted_ids], dim=0)
@@ -1978,19 +2109,40 @@ class HybridEngineRollout(RolloutEngine):
             )
             self._profile_end(profile, "prefill_forward_ms", prefill_start, count="num_prefill_forwards")
             cache_copy_start = self._profile_start(profile)
-            cache_start = cache_position - prompt_len
-            if cache_start < 0:
-                raise ValueError("continuous batching prompt does not fit behind the decode front")
-            for layer_idx in range(self._cache_layer_count(prefill_cache)):
-                prefill_keys, prefill_values = self._cache_layer_tensors(prefill_cache, layer_idx)
-                target_layer = self._continuous_cache_layer(cache, layer_idx, prefill_keys, prefill_values,
-                                                            attention_mask.shape[0])
+            if self.use_paged_cache:
+                # The paged row starts at column zero: padding is dropped and the K/V is
+                # written straight into the row's blocks, so no dense columns are reserved.
+                # Size each row once, then copy every layer through that same table.
                 for source_row, target_row in enumerate(target_slots):
-                    target_layer.keys[target_row, :, cache_start:cache_position].copy_(prefill_keys[source_row])
-                    target_layer.values[target_row, :, cache_start:cache_position].copy_(prefill_values[source_row])
-            for source_row, target_row in enumerate(target_slots):
-                attention_mask[target_row, cache_start:cache_position].copy_(prompt_attention[source_row])
-                write_positions[target_row] = cache_position
+                    valid = prompt_attention[source_row].bool()
+                    valid_len = int(valid.sum())
+                    cache.prepare_row(target_row, valid_len)
+                    for layer_idx in range(self._cache_layer_count(prefill_cache)):
+                        prefill_keys, prefill_values = self._cache_layer_tensors(prefill_cache, layer_idx)
+                        cache.copy_from_dense(layer_idx,
+                                              prefill_keys[source_row],
+                                              prefill_values[source_row],
+                                              target_row,
+                                              valid,
+                                              prepared=True)
+                    attention_mask[target_row].zero_()
+                    attention_mask[target_row, :valid_len] = 1
+                    write_positions[target_row] = valid_len
+            else:
+                cache_start = cache_position - prompt_len
+                if cache_start < 0:
+                    raise ValueError("continuous batching prompt does not fit behind the decode front")
+                for layer_idx in range(self._cache_layer_count(prefill_cache)):
+                    prefill_keys, prefill_values = self._cache_layer_tensors(prefill_cache, layer_idx)
+                    target_layer = self._continuous_cache_layer(cache, layer_idx, prefill_keys, prefill_values,
+                                                                attention_mask.shape[0])
+                    for source_row, target_row in enumerate(target_slots):
+                        target_layer.keys[target_row, :, cache_start:cache_position].copy_(prefill_keys[source_row])
+                        target_layer.values[target_row, :,
+                                            cache_start:cache_position].copy_(prefill_values[source_row])
+                for source_row, target_row in enumerate(target_slots):
+                    attention_mask[target_row, cache_start:cache_position].copy_(prompt_attention[source_row])
+                    write_positions[target_row] = cache_position
             self._profile_end(profile, "cache_management_overhead_ms", cache_copy_start)
             admitted_log_probs = ({} if prefill_log_probs is None else dict(
                 zip(admitted_ids, prefill_log_probs.split(1, dim=0))))
@@ -2061,6 +2213,154 @@ class HybridEngineRollout(RolloutEngine):
         # Eager and graph decoding report the same quantity: the KV cache plus the per-row metadata that
         # tracks it. Graph-only staging buffers are not counted.
         return cache.memory_bytes() + attention_mask.nbytes + write_positions.nbytes
+
+    def _create_paged_cache(self, module, max_batch_size, max_cache_len, device, model_dtype):
+        """Build the block-table cache both continuous paths share."""
+        from deepspeed.runtime.rollout.paged_cache import PagedAttentionCache
+        return PagedAttentionCache(
+            module.config,
+            batch_size=max_batch_size,
+            max_cache_len=max_cache_len,
+            device=device,
+            dtype=model_dtype,
+            block_size=self.paged_block_size,
+            use_flashinfer_prefill=self.use_flashinfer_prefill,
+            use_flashinfer_decode=self.use_flashinfer_decode,
+        )
+
+    @staticmethod
+    def _paged_cache_stats(cache):
+        return {
+            "paged_block_size": cache.block_size,
+            "blocks_in_use": cache.blocks_in_use,
+            "block_utilization": cache.blocks_in_use / cache.block_ids.numel(),
+            "prefix_reuse_blocks": cache.prefix_reuse_blocks,
+            "prefix_reuse_tokens": cache.prefix_reuse_tokens,
+        }
+
+    @staticmethod
+    def _prefix_block_hashes(prompt_ids, block_size):
+        """Hash complete prompt blocks, chained so a match implies the same prefix."""
+        ids = prompt_ids[0].tolist()
+        hashes = []
+        parent = b""
+        for start in range(0, len(ids) - block_size + 1, block_size):
+            tokens = b"".join(
+                int(token).to_bytes(4, "little", signed=False) for token in ids[start:start + block_size])
+            parent = hashlib.blake2b(parent + tokens, digest_size=16).digest()
+            hashes.append(parent)
+        return hashes
+
+    def _paged_prefill(self,
+                       module,
+                       cache,
+                       request_by_id,
+                       admitted_ids,
+                       target_slots,
+                       attention_mask,
+                       write_positions,
+                       device,
+                       profile=None,
+                       sampling=None,
+                       selector=None):
+        """Prefill prompts directly into the paged KV cache, one request at a time.
+
+        A request's prompt is stripped of its left padding and fed to the model in one
+        forward. The paged cache stores the K/V at compact columns 0..prompt_len and the
+        blocked attention kernel applies the causal mask, so there is no dense prefill
+        cache and no prefill-to-paged copy.
+        """
+        from deepspeed.runtime.rollout.paged_cache import PagedAttentionCache
+        if not isinstance(cache, PagedAttentionCache):
+            raise TypeError("paged prefill requires a PagedAttentionCache")
+        cache.set_eager_mode()
+        paged_attention = {"full_attention": None, "sliding_attention": None}
+        tokens = {}
+        for request_id, target_slot in zip(admitted_ids, target_slots):
+            request = request_by_id[request_id]
+            valid = request.prompt_attention_mask[0].bool()
+            prompt_ids = request.prompt_ids[:, valid]
+            prompt_len = prompt_ids.shape[1]
+            prefix_enabled = self.enable_prefix_reuse and not cache.graph_safe
+            start = 0
+            prompt_hashes = []
+            if prefix_enabled:
+                prompt_hashes = self._prefix_block_hashes(prompt_ids, cache.block_size)
+                # Keep at least one query token so the suffix forward produces the logits
+                # for the first response token.
+                reusable = min(len(prompt_hashes), max(prompt_len - 1, 0) // cache.block_size)
+                reused = cache.prepare_prefix(prompt_hashes[:reusable], target_slot)
+                start = reused * cache.block_size
+                cache.prefix_reuse_blocks += reused
+                cache.prefix_reuse_tokens += start
+            elif not cache.graph_safe:
+                cache.clear_row(target_slot)
+            write_positions[target_slot] = start
+            cache.set_write_position(write_positions)
+            cache.set_active_rows([target_slot])
+            position_ids = torch.arange(start, prompt_len, device=device).unsqueeze(0)
+            forward_start = self._profile_start(profile)
+            output = self._call_model(
+                module,
+                prompt_ids[:, start:],
+                attention_mask=paged_attention,
+                past_key_values=cache,
+                use_cache=True,
+                cache_position=position_ids[0],
+                position_ids=position_ids,
+                **self._last_logits_kwargs(module),
+            )
+            self._profile_end(profile, "prefill_forward_ms", forward_start, count="num_prefill_forwards")
+            if prefix_enabled:
+                cache.register_prefix(prompt_hashes, target_slot, len(prompt_hashes))
+            if selector is None:
+                selector = _TokenSelector(sampling, self._repetition_penalty(module), cache.max_batch_size,
+                                          self.return_log_probs)
+            first_token, _ = selector.first(output.logits[:, -1, :],
+                                            prompt_ids,
+                                            rows=torch.tensor([target_slot], dtype=torch.long, device=device))
+            attention_mask[target_slot].zero_()
+            attention_mask[target_slot, :prompt_len] = 1
+            write_positions[target_slot] = prompt_len
+            tokens[request_id] = first_token
+        return tokens, {}
+
+    def _paged_decode_step(self, cache, fi_positions):
+        """Refresh the paged decode metadata just before a capture or replay.
+
+        FlashInfer decode re-plans from host write positions (one small block-table read,
+        then pinned host-to-device copies before the replay); the atom path recomputes the
+        device-side atom length fields.
+        """
+        if self.use_flashinfer_decode and fi_positions is not None:
+            cache.plan_flashinfer_decode(fi_positions)
+        else:
+            cache.update_graph_atoms()
+
+    def _graph_attention_mask(self, static_causal_attention):
+        """Paged decode passes a dict mask so Qwen skips the dense causal-mask build."""
+        if self.use_paged_cache:
+            return {"full_attention": None, "sliding_attention": None}
+        return static_causal_attention
+
+    @staticmethod
+    def _reset_graph_write_pos(write_pos, row_fronts, prompt_len):
+        """Point the captured decode at the column each row writes next.
+
+        The dense layout shares one column per step; paged rows are compact, so every
+        row keeps its own front.
+        """
+        if row_fronts is None:
+            write_pos.fill_(prompt_len)
+        else:
+            write_pos.copy_(row_fronts)
+
+    @staticmethod
+    def _flashinfer_positions(fi_fronts, step):
+        """Rows that decode this step, mapped to the column of the token just written."""
+        if fi_fronts is None:
+            return {}
+        return {row: front + step for row, front in enumerate(fi_fronts)}
 
     @staticmethod
     def _continuous_cache_layer(cache, layer_idx, prefill_keys, prefill_values, max_batch_size):
@@ -2562,15 +2862,26 @@ class HybridEngineRollout(RolloutEngine):
                                                    None) or [])
         # The b=1 step kernel picks the greedy token without a repetition penalty and leaves
         # no logits to record log-probs from; every other decode setup picks it with
-        # PyTorch ops inside the graph.
+        # PyTorch ops inside the graph. Paged rows also keep the PyTorch step: their
+        # compact front and host-side FlashInfer plan do not match the step kernel's
+        # padded token-buffer indexing.
         use_step_kernel = (batch_size == 1 and sampling.temperature <= 0.0 and repetition_penalty == 1.0
-                           and not self.return_log_probs)
+                           and not self.return_log_probs and not self.use_paged_cache)
         state = self._get_static_graph_state(module, batch_size, max_len, device, model_dtype, is_hybrid,
                                              use_step_kernel, sampling, repetition_penalty, eos_ids)
         use_step_kernel = self._normalize_use_step_kernel(use_step_kernel, state.cache)
 
         def run_prefill(cache):
             prefill_mask = {"full_attention": None, "linear_attention": None} if is_hybrid else prompt_attn
+            # Paged rows are stored compactly, with the left padding dropped, so their
+            # prefill must use mask-derived positions as well: the model's default
+            # arange(prompt_len) rotates the real tokens as if the padding were still in
+            # front of them, and the compact decode front would then sit one padding-length
+            # short of the last prompt position. The dense layout keeps the padding in its
+            # columns, so it keeps the padded positions.
+            prefill_kwargs = {} if not self.use_paged_cache else {
+                "position_ids": self._prefill_position_ids(prompt_attn)
+            }
             return module(
                 prompt_ids,
                 attention_mask=prefill_mask,
@@ -2580,6 +2891,7 @@ class HybridEngineRollout(RolloutEngine):
                 # otherwise, which D2H-syncs and aborts stream capture on some
                 # model/cache combinations (reproduced with LLaMA + StaticCache)
                 cache_position=torch.arange(prompt_len, device=device),
+                **prefill_kwargs,
                 **self._last_logits_kwargs(module),
             )
 
@@ -2618,28 +2930,55 @@ class HybridEngineRollout(RolloutEngine):
         if max_new_tokens == 1:
             return torch.cat([prompt_ids, next_token], dim=1), first_log_probs
 
-        # --- Copy prefill KV into the decode cache ---
-        # Linear-attention (GDN) slots are bound to the retained prefill cache's
-        # HF slot objects, whose state management is already cudagraph-safe by
-        # construction, so the prefill above already wrote their state.
-        ds_cache = state.cache
-        for layer_idx in range(self._cache_layer_count(ds_cache)):
-            ds_layer = ds_cache.layers[layer_idx]
-            if isinstance(ds_layer, DSStaticGDNSlot):
-                continue
-            hf_keys, hf_values = self._cache_layer_tensors(prefill_cache, layer_idx)
-            if not ds_layer.is_initialized:
-                # Size each layer from the model's local (e.g. AutoTP-sharded) KV tensors.
-                ds_layer.lazy_initialization(hf_keys, hf_values)
-            ds_layer.keys[:, :, :prompt_len, :].copy_(hf_keys[:, :, :prompt_len, :])
-            ds_layer.values[:, :, :prompt_len, :].copy_(hf_values[:, :, :prompt_len, :])
-
         # Prompt tokens the repetition penalty counts, as _TokenSelector.start does.
         penalized_prompt = prompt_attn.bool() if self._repetition_penalty_ignores_padding() else True
 
+        # Copy prefill KV into the decode cache.
+        ds_cache = state.cache
+        row_fronts = None
+        if self.use_paged_cache:
+            # Paged rows are compact: the prompt is written at column zero with its
+            # padding dropped, so a row's decode front is its real prompt length.
+            for row in range(batch_size):
+                valid = prompt_attn[row].bool()
+                ds_cache.prepare_row(row, int(valid.sum()))
+                for layer_idx in range(self._cache_layer_count(prefill_cache)):
+                    hf_keys, hf_values = self._cache_layer_tensors(prefill_cache, layer_idx)
+                    # The prefill cache is sized to the whole decode span; only the
+                    # prompt columns hold real KV.
+                    ds_cache.copy_from_dense(layer_idx,
+                                             hf_keys[row][:, :prompt_len],
+                                             hf_values[row][:, :prompt_len],
+                                             row,
+                                             valid,
+                                             prepared=True)
+            row_fronts = state.write_position.clone()
+        else:
+            # Linear-attention (GDN) slots are bound to the retained prefill cache's
+            # HF slot objects, whose state management is already cudagraph-safe by
+            # construction, so the prefill above already wrote their state.
+            for layer_idx in range(self._cache_layer_count(ds_cache)):
+                ds_layer = ds_cache.layers[layer_idx]
+                if isinstance(ds_layer, DSStaticGDNSlot):
+                    continue
+                hf_keys, hf_values = self._cache_layer_tensors(prefill_cache, layer_idx)
+                if not ds_layer.is_initialized:
+                    # Size each layer from the model's local (e.g. AutoTP-sharded) KV tensors.
+                    ds_layer.lazy_initialization(hf_keys, hf_values)
+                ds_layer.keys[:, :, :prompt_len, :].copy_(hf_keys[:, :, :prompt_len, :])
+                ds_layer.values[:, :, :prompt_len, :].copy_(hf_values[:, :, :prompt_len, :])
+
         def load_decode_inputs():
-            state.write_position.fill_(prompt_len)
+            # Paged rows decode at their own compact front; the dense layout shares one
+            # column per step.
+            if self.use_paged_cache:
+                self._reset_graph_write_pos(state.write_position, row_fronts, prompt_len)
+            else:
+                state.write_position.fill_(prompt_len)
             state.static_input.copy_(next_token)
+            # The token buffer is in padded response coordinates, independent of
+            # the paged cache's compact write position.
+            state.output_position.fill_(prompt_len)
             static_attn = state.static_attention
             static_attn.zero_()
             static_attn[:, :, :, :prompt_len] = prompt_attn.unsqueeze(1).unsqueeze(1).bool()
@@ -2750,8 +3089,15 @@ class HybridEngineRollout(RolloutEngine):
             # Free the stale cache and graph pool before allocating replacements.
             self._static_graph_state = None
             state = None
-            # The KV layers are sized from the prefill's local KV tensors on first use.
-            cache = DeepSpeedStaticCache(module.config, max_cache_len=max_len)
+            if self.use_paged_cache:
+                # The paged pool is allocated with the cache, so the captured decode
+                # addresses every row through its block table.
+                cache = self._create_paged_cache(module, batch_size, max_len, device, model_dtype)
+                cache.enable_graph_safe()
+                cache.set_graph_mode()
+            else:
+                # The KV layers are sized from the prefill's local KV tensors on first use.
+                cache = DeepSpeedStaticCache(module.config, max_cache_len=max_len)
             prefill_cache = None
             if is_hybrid:
                 prefill_cache = self._create_static_cache(StaticCache, module.config, batch_size, max_len, device,
@@ -2779,6 +3125,7 @@ class HybridEngineRollout(RolloutEngine):
                 cache,
                 prefill_cache,
                 write_pos,
+                output_position=torch.zeros(batch_size, dtype=torch.long, device=device),
                 static_input=torch.zeros(batch_size, 1, dtype=torch.long, device=device),
                 # Full-width causal mask for the full-attention layers; each step
                 # reveals the position of its output token in place (graph-replay safe).
@@ -2795,6 +3142,10 @@ class HybridEngineRollout(RolloutEngine):
 
         # Resetting the GDN slots also resets the prefill cache they are bound to.
         state.cache.reset()
+        if self.use_paged_cache:
+            # reset() returns the cache to eager mode; this decode path always replays
+            # a full-batch graph, so restore the graph views after the reset.
+            state.cache.set_graph_mode()
         if state.prefill_cache is not None:
             state.prefill_cache.reset()
         return state
@@ -2831,6 +3182,7 @@ class HybridEngineRollout(RolloutEngine):
         batch_size = state.static_input.shape[0]
         ds_cache = state.cache
         write_pos = state.write_position
+        output_position = getattr(state, "output_position", write_pos)
         static_token = state.static_input
         static_attn = state.static_attention
         token_buffer = state.token_buffer
@@ -2861,14 +3213,19 @@ class HybridEngineRollout(RolloutEngine):
                 if update_graph_metadata is not None:
                     update_graph_metadata(write_pos)
 
-            causal_mask = static_attn
-            if additive_mask:
-                causal_mask = torch.zeros(static_attn.shape, dtype=model_dtype,
-                                          device=device).masked_fill_(~static_attn,
-                                                                      torch.finfo(model_dtype).min)
-            # Decode-step mask argument: the per-type dict for hybrid models,
-            # the plain 4-D tensor for standard full-attention ones.
-            decode_mask = {"full_attention": causal_mask, "linear_attention": None} if is_hybrid else causal_mask
+            if self.use_paged_cache:
+                # The paged decode passes a dict mask, so the model skips the dense
+                # causal-mask build entirely.
+                decode_mask = self._graph_attention_mask(static_attn)
+            else:
+                causal_mask = static_attn
+                if additive_mask:
+                    causal_mask = torch.zeros(static_attn.shape, dtype=model_dtype,
+                                              device=device).masked_fill_(~static_attn,
+                                                                          torch.finfo(model_dtype).min)
+                # Decode-step mask argument: the per-type dict for hybrid models,
+                # the plain 4-D tensor for standard full-attention ones.
+                decode_mask = {"full_attention": causal_mask, "linear_attention": None} if is_hybrid else causal_mask
             logits = module(
                 static_token,
                 attention_mask=decode_mask,
@@ -2889,8 +3246,11 @@ class HybridEngineRollout(RolloutEngine):
                 next_token, token_log_probs = select_next_tokens(logits)
                 static_token.copy_(next_token)
                 write_pos.add_(1)
-                # The output token is the next step's input, at the advanced position.
-                next_pos = write_pos.unsqueeze(1)
+                # The output token is the next step's input. Its buffer position
+                # is the padded response column, which differs from the compact
+                # paged cache position when the prompt was left-padded.
+                output_position.add_(1)
+                next_pos = output_position.unsqueeze(1)
                 token_buffer.scatter_(1, next_pos, next_token)
                 if state.log_probs is not None:
                     state.log_probs.scatter_(1, next_pos, token_log_probs.float())
@@ -2984,24 +3344,32 @@ class HybridEngineRollout(RolloutEngine):
         # rollout draws the same ones as without capture.
         rng_state = get_accelerator().get_rng_state()
         start_pos = write_pos.clone()
+        output_position = getattr(state, "output_position", write_pos)
+        start_output_pos = output_position.clone()
 
         try:
             with _disable_autocast_weight_cache():
+
                 # Warmup on side stream. Each step advances the position, so every
                 # warmup starts from the prompt to stay inside the cache.
+
                 s = get_accelerator().Stream()
                 s.wait_stream(get_accelerator().current_stream())
                 with get_accelerator().stream(s):
                     for _ in range(3):
                         write_pos.copy_(start_pos)
+                        output_position.copy_(start_output_pos)
                         decode_step()
                 get_accelerator().current_stream().wait_stream(s)
                 write_pos.copy_(start_pos)
+                output_position.copy_(start_output_pos)
                 restore_gdn_states()
 
                 try:
+
                     with segki_capture(module, get_accelerator()) as graph:
                         decode_step()
+
                 except Exception as e:
                     raise _GraphCaptureFailed() from e
 
