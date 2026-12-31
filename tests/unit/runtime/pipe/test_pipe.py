@@ -776,6 +776,58 @@ class TestPipelineCheckpointGroups(DistributedTest):
             for actual, expected in zip(restored.module.parameters(), reference.module.parameters()):
                 torch.testing.assert_close(actual, expected)
 
+    @pytest.mark.parametrize("legacy,save_rates", [(False, False), (True, True), (True, False)])
+    def test_elastic_client_scheduler(self, tmpdir, legacy, save_rates):
+        from deepspeed.checkpoint.constants import OPTIMIZER_STATE_DICT, PARAM_GROUPS
+        from deepspeed.runtime.pipe.module import PipelineError
+
+        class ClientSchedule:
+
+            def __init__(self, optimizer):
+                self.optimizer = optimizer
+                self.steps = 0
+
+            def step(self):
+                self.steps += 1
+                for group in self.optimizer.param_groups:
+                    group["lr"] *= 0.5
+
+            def state_dict(self):
+                state = {"steps": self.steps}
+                if save_rates:
+                    state["_last_lr"] = [g["lr"] for g in self.optimizer.param_groups]
+                return state
+
+            def load_state_dict(self, state):
+                self.steps = state["steps"]
+
+        options = dict(zero=1, elastic=True, lr_scheduler=ClientSchedule)
+        x = torch.ones(1, 2)
+        reference = self._build(**options)
+        reference.train_batch(iter([(x, x)]))
+        reference.save_checkpoint(str(tmpdir), tag="client")
+        if legacy:
+            # Old elastic writers saved only per-parameter state in the optimizer shards.
+            if dist.get_rank() == 0:
+                for path in tmpdir.join("client").listdir("*optim_states.pt"):
+                    shard = torch.load(str(path), map_location="cpu", weights_only=False)
+                    shard[OPTIMIZER_STATE_DICT].pop(PARAM_GROUPS, None)
+                    torch.save(shard, str(path))
+            dist.barrier()
+
+        restored = self._build(**options)
+        if legacy and not save_rates:
+            with pytest.raises((ValueError, PipelineError)):
+                restored.load_checkpoint(str(tmpdir), tag="client")
+            return
+
+        assert restored.load_checkpoint(str(tmpdir), tag="client")[0]
+        assert restored.get_lr() == reference.get_lr()
+        for engine in (reference, restored):
+            engine.train_batch(iter([(-x, x)]))
+        for actual, expected in zip(restored.module.parameters(), reference.module.parameters()):
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
     def test_elastic_resume_before_first_step(self, tmpdir):
         x = torch.ones(1, 2)
         source = self._build(zero=1, elastic=True)

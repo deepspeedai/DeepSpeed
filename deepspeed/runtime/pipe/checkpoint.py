@@ -9,10 +9,20 @@ from deepspeed.checkpoint.constants import (BASE_OPTIMIZER_STATE, BASE_OPTIMIZER
                                             PARAM_ALIGNMENT_PADDINGS, PARAM_GROUPS, PARAM_SLICE_MAPPINGS,
                                             PARTITION_COUNT, SINGLE_PARTITION_OF_FP32_GROUPS)
 from deepspeed.checkpoint.universal_checkpoint import _known_scheduler, reorder_universal_scheduler_state
+from .. import lr_schedules
 from ..zero.utils import ZERO_SUPPORTED_OPTIMIZERS
 
 # PyTorch keeps these schedule targets on the optimizer, not in scheduler.state_dict().
 _GROUP_LR_TARGETS = ('min_lr', 'max_lr', 'swa_lr')
+
+
+def uses_native_scheduler_step(scheduler):
+    # Replay a saved iteration only with the built-in step methods, never a client override.
+    for name in lr_schedules.VALID_LR_SCHEDULES:
+        cls = getattr(lr_schedules, name)
+        if isinstance(scheduler, cls) and type(scheduler).step is cls.step:
+            return True
+    return False
 
 
 def scheduled_group_settings(group):
@@ -111,6 +121,12 @@ class PipelineCheckpointGroups:
                                                                            self.saved_size,
                                                                            defaults=engine.lr_scheduler.state_dict())
 
+        if load_scheduler and load_optimizer and engine.zero_optimization():
+            # load_state_dict may consume entries, and state_dict may report the
+            # optimizer's initial rates until the ZeRO shards have been loaded.
+            state = checkpoint['lr_scheduler']
+            self.scheduler_state = dict(state) if isinstance(state, dict) else {}
+
     def _restore_partition(self, saved, optimizer, load_optimizer, param_shapes):
         masters = saved[SINGLE_PARTITION_OF_FP32_GROUPS]
         if len(masters) != self.saved_size:
@@ -171,8 +187,7 @@ class PipelineCheckpointGroups:
             return
 
         # Legacy elastic shards contained only the per-parameter optimizer state.
-        state = scheduler.state_dict()
-        if _cycles_momentum(state):
+        if _cycles_momentum(self.scheduler_state):
             raise ValueError("This elastic checkpoint lacks scheduled momentum. "
                              "Use a checkpoint with optimizer group settings or load_lr_scheduler_states=False.")
         # The current rate is not enough to reconstruct a moved group's future schedule.
@@ -180,16 +195,15 @@ class PipelineCheckpointGroups:
                for src, dst in self.pairs):
             raise ValueError("This elastic checkpoint lacks learning rate targets for moved parameter groups. "
                              "Use the original group layout or load_lr_scheduler_states=False.")
-        last_lr = state.get('_last_lr')
+        last_lr = self.scheduler_state.get('_last_lr')
         if last_lr is not None:
             if len(last_lr) != self.size:
                 raise ValueError("Pipeline scheduler and optimizer group counts differ")
             for group, lr in zip(optimizer.param_groups, last_lr):
                 group['lr'] = lr
-        else:
-            # DeepSpeed's own schedulers store only the iteration. Reapply it
-            # without advancing the schedule or stepping arbitrary custom schedulers.
-            from .. import lr_schedules
-            if isinstance(scheduler, tuple(getattr(lr_schedules, name) for name in lr_schedules.VALID_LR_SCHEDULES)):
-                if scheduler.last_batch_iteration >= 0:
-                    scheduler.step(scheduler.last_batch_iteration)
+        elif uses_native_scheduler_step(scheduler):
+            if scheduler.last_batch_iteration >= 0:
+                scheduler.step(scheduler.last_batch_iteration)
+        elif self.pairs:
+            raise ValueError("This elastic checkpoint lacks the current learning rates. Use a checkpoint with "
+                             "optimizer group settings or load_lr_scheduler_states=False and restore them explicitly.")

@@ -6131,13 +6131,14 @@ class DeepSpeedEngine(Module):
     def _save_zero_checkpoint(self, save_path, tag):
         zero_checkpoint_name = self._get_zero_ckpt_name(save_path, tag)
         zero_sd = dict(optimizer_state_dict=self.optimizer.state_dict(), ds_config=self.config, ds_version=version)
-        # Native DeepSpeed schedulers reapply their saved iteration on load.
         if (getattr(self, "_pipeline_checkpoint_groups", False) and self.zero_elastic_checkpoint()
-                and isinstance(self.lr_scheduler, torch.optim.lr_scheduler.LRScheduler)):
-            from .pipe.checkpoint import scheduled_group_settings
-            zero_sd[OPTIMIZER_STATE_DICT][PARAM_GROUPS] = [
-                scheduled_group_settings(group) for group in self.basic_optimizer.param_groups
-            ]
+                and self.lr_scheduler is not None):
+            from .pipe.checkpoint import uses_native_scheduler_step, scheduled_group_settings
+            # Native schedulers reapply their saved iteration on load.
+            if not uses_native_scheduler_step(self.lr_scheduler):
+                zero_sd[OPTIMIZER_STATE_DICT][PARAM_GROUPS] = [
+                    scheduled_group_settings(group) for group in self.basic_optimizer.param_groups
+                ]
         folding_spec = getattr(self, "_autoep_folding_spec", None)
         if folding_spec is not None and folding_spec.tp_size > 1:
             ep_group_name = f"ep_size_{folding_spec.ep_size}"
