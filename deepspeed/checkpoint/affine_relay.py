@@ -310,13 +310,18 @@ def plan_relay_transfers(pairs: Mapping[str, Tuple[ParamAffineMap, ParamAffineMa
                          target_processes: Mapping[int, int],
                          element_size: Optional[Mapping[str, int]] = None,
                          min_split_elements: int = 1 << 16,
+                         min_split_bytes: Optional[int] = None,
                          replica_policy: Optional[ReplicaPolicy] = None) -> RelayPlans:
     """Plan every parameter of one sync through relay shards.
 
     ``pairs``, ``limits``, the process mappings and ``element_size`` are those of ``plan_transfers``, and ``nodes`` is
     the node of every process, as in ``affine_transfer_cost.node_route``. ``replica_policy`` picks the sources of the
-    first plan. The second one always reads the relay shard on the target's own node.
+    first plan, where ``min_split_bytes`` bounds the parts it may split a region into, as in ``plan_transfers``. The
+    second one always reads the relay shard on the target's own node.
     """
+    for process in (*source_processes.values(), *target_processes.values()):
+        if process not in nodes:
+            raise AffineTransferError(f'process {process} has no node')
     target_nodes = {rank: nodes[process] for rank, process in target_processes.items()}
     relays: Dict[str, RelayMap] = {}
     for turn, name in enumerate(sorted(pairs)):
@@ -348,6 +353,7 @@ def plan_relay_transfers(pairs: Mapping[str, Tuple[ParamAffineMap, ParamAffineMa
         source_processes=source_processes,
         target_processes=relay_processes,
         element_size=element_size,
+        min_split_bytes=min_split_bytes,
         replica_policy=replica_policy)
     second = plan_transfers({
         name: (pairs[name][0], relay.map)

@@ -489,6 +489,18 @@ a message's resources can replace it. ``choice.name`` is the cheapest candidate
 and ``choice.seconds`` holds every estimate. A tie goes to the name that sorts
 first.
 
+Where the GPUs of a node share a network card, pass ``network_cards``, the card
+of each process. For one card per node::
+
+    route = node_route(node_of_process, intra_node=('device_pair', ),
+                       network_cards={process: 0 for process in node_of_process})
+
+A message between nodes then also occupies the ``card_send`` and the
+``card_receive`` of the two cards, so the model needs their capacities too. They
+are what a card carries while all of its GPUs send, or receive, at once. One pair
+of GPUs may not reach that, so ``network_send`` and ``network_receive`` stay the
+capacities of a single GPU.
+
 A stage can also say how it runs. With ``prepared=True`` it is priced as
 ``PreparedTransfer.run``, which pays ``seconds_per_run`` instead of
 ``seconds_per_call`` and ``seconds_per_run_region`` instead of
@@ -546,7 +558,9 @@ copy launches that
 ``least_time`` does not see. ``element_size`` is one value because one call
 moves one dtype. ``order`` names the parameters in the order they are handed to
 ``execute_transfers``, since that order packs their chunks into rounds; it
-defaults to sorted names. Maintenance contact: ``@Achyuthan-S``.
+defaults to sorted names. ``prepared`` and ``fused`` price the calls as a stage
+with those fields. With ``nodes``, every policy is a candidate twice, directly
+and as a relay (see below). Maintenance contact: ``@Achyuthan-S``.
 
 Relaying inside a node
 ----------------------
@@ -583,16 +597,20 @@ group as the first. With NCCL that can be slower, because a group in which some
 peers are behind the network can give each pair of GPUs fewer channels, also
 inside a node.
 
-A relay pays when the network is the slower link. ``relay.stages(element_size)``
-gives its two calls in the form ``cheapest`` compares with a direct plan. The
-GPUs of a node often share one network card, while ``node_route`` gives each its
-own; a route that names the node instead prices that::
+A relay pays when the network is the slower link. ``cheapest_plans`` decides that
+when it is given the node of every process::
 
-    def route(sender, receiver):
-        source, target = node_of_process[sender], node_of_process[receiver]
-        if source != target:
-            return (('network_send', source), ('network_receive', target))
-        return (('device_pair', sender, receiver), )
+    plans, choice = cheapest_plans(pairs, model, {'default': local_first_least_loaded},
+                                   source_processes=source_processes,
+                                   target_processes=target_processes,
+                                   element_size=2, nodes=node_of_process, prepared=True)
+
+The candidates are then ``default`` and ``default+relay``. If the relay is the
+cheapest, ``plans`` is what ``plan_relay_transfers`` returns, and otherwise a
+dictionary of plans, as without ``nodes``. For other comparisons,
+``relay.stages(element_size)`` gives the two calls in the form ``cheapest`` takes.
+The GPUs of a node often share one network card, which a direct plan loads more
+than a relay does, so give ``node_route`` the ``network_cards`` then.
 
 The model has one speed for the links inside a node. Measure it in the group the
 second call runs over, with ``calibrate_links(group=node_group)`` when that is a

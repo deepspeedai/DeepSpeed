@@ -15,7 +15,9 @@ import pytest
 
 from deepspeed.checkpoint.affine import contiguous_split_map, replicated_map
 from deepspeed.checkpoint.affine_replica_policy import first_holder, least_time, local_first_least_loaded
-from deepspeed.checkpoint.affine_transfer import AffineTransferError, plan_transfer, plan_transfers
+from deepspeed.checkpoint.affine_relay import RelayPlans, plan_relay_transfers
+from deepspeed.checkpoint.affine_transfer import (AffineTransferError, InvalidReplicaPolicyError, PlanBudget,
+                                                  ReplicaPart, plan_transfer, plan_transfers)
 from deepspeed.checkpoint.affine_transfer_cost import (TransferCostModel, TransferStage, cheapest, cheapest_plans,
                                                        estimate_seconds, node_route)
 from deepspeed.checkpoint.affine_transfer_executor import StagingBudget, TransferEndpoints
@@ -50,6 +52,47 @@ def test_resources_bind_on_their_own():
     route = node_route({0: 0, 2: 1, 3: 1}, intra_node=('device_pair', ))
     capacity = {'network_send': 1e9, 'network_receive': 16.0, 'device_pair': 32.0}
     assert estimate_seconds([stage], TransferCostModel(route, capacity)) == pytest.approx(max(32 / 16, 32 / 32))
+
+
+def _rows_to_another_node(senders):
+    # Process i sends its own row of 8 float32 (32 bytes) to process senders + i.
+    rows = contiguous_split_map((senders, 8), [1] * senders, 0)
+    endpoints = TransferEndpoints({i: i for i in range(senders)}, {i: senders + i for i in range(senders)})
+    return TransferStage([plan_transfer(rows, rows)], endpoints, 4)
+
+
+@pytest.mark.parametrize(
+    'senders, card_of, card_send, card_receive, seconds',
+    [
+        (4, lambda process: 0, 40.0, 1e9, 4 * 32 / 40),  # all four rows leave through one card
+        (4, lambda process: 0, 1e9, 20.0, 4 * 32 / 20),  # and arrive through one
+        (4, lambda process: process % 2, 40.0, 1e9, 2 * 32 / 40),  # two cards on each node
+        (1, lambda process: 0, 40.0, 1e9, 32 / 32),  # one GPU does not fill the card
+    ])
+def test_gpus_that_share_a_network_card_share_its_capacity(senders, card_of, card_send, card_receive, seconds):
+    stage = _rows_to_another_node(senders)
+    nodes = {process: process // senders for process in range(2 * senders)}
+    capacity = {'network_send': 32.0, 'network_receive': 1e9, 'card_send': card_send, 'card_receive': card_receive}
+    cards = {process: card_of(process) for process in nodes}
+    shared = TransferCostModel(node_route(nodes, network_cards=cards), capacity)
+    assert estimate_seconds([stage], shared) == pytest.approx(seconds)
+    # Without cards, each GPU has the network to itself.
+    assert estimate_seconds([stage], TransferCostModel(node_route(nodes), capacity)) == pytest.approx(32 / 32)
+
+
+@pytest.mark.parametrize('nodes, cards', [([0, 1, 2, 2], [0, 0, 0, 1]), ([0, 0, 1, 2], [0, 1, 0, 0])])
+def test_cards_with_the_same_number_on_two_nodes_are_two_cards(nodes, cards):
+    # Processes 0 and 1 send to 2 and 3. One of the two sides has a node for each process, whose cards are both number
+    # 0, and the other side has a single node with two cards.
+    stage = _rows_to_another_node(2)
+    route = node_route(dict(enumerate(nodes)), network_cards=dict(enumerate(cards)))
+    capacity = {'network_send': 1e9, 'network_receive': 1e9, 'card_send': 40.0, 'card_receive': 40.0}
+    assert estimate_seconds([stage], TransferCostModel(route, capacity)) == pytest.approx(32 / 40)
+
+
+def test_a_message_inside_a_node_uses_no_network_card():
+    nodes = {0: 0, 1: 0}
+    assert node_route(nodes, network_cards=nodes)(0, 1) == node_route(nodes)(0, 1)
 
 
 def test_a_message_leaves_once_its_regions_are_packed():
@@ -263,6 +306,11 @@ def test_inputs_it_cannot_price_are_refused():
         estimate_seconds([stage], TransferCostModel(node_route({0: 0, 1: 1, 2: 1}), {'network_send': 1.0}))
     with pytest.raises(AffineTransferError, match='has no node'):
         estimate_seconds([stage], TransferCostModel(node_route({0: 0, 1: 1}), both))
+    nodes = {0: 0, 1: 1, 2: 1}
+    with pytest.raises(AffineTransferError, match='process 2 has no network card'):
+        estimate_seconds([stage], TransferCostModel(node_route(nodes, network_cards={0: 0, 1: 0}), both))
+    with pytest.raises(AffineTransferError, match="no capacity for 'card_send'"):
+        estimate_seconds([stage], TransferCostModel(node_route(nodes, network_cards=nodes), both))
     with pytest.raises(AffineTransferError, match='positive finite'):
         TransferCostModel(node_route({}), {'network_send': 0.0})
     with pytest.raises(AffineTransferError, match='unknown intra-node resource'):
@@ -365,6 +413,155 @@ def test_cheapest_plans_needs_a_policy():
     pairs, model = _rows_on_three_holders()
     with pytest.raises(AffineTransferError):
         cheapest_plans(pairs, model, {}, source_processes={0: 0, 1: 1, 2: 2}, target_processes={0: 3}, element_size=4)
+
+
+# A float32 parameter that is just large enough for a relay to cut it into bands: 4 rows of 64 KiB.
+SHAPE, WEIGHT = (4, 1 << 14), 4 << 16
+ENGINES = dict(source_processes={0: 0}, target_processes={0: 1, 1: 2}, element_size=4)
+
+
+def _two_engines(network):
+    # Process 0 trains on node 0, and processes 1 and 2 of node 1 both need the whole parameter.
+    pairs = {'w': (replicated_map(SHAPE, 2), replicated_map(SHAPE, 1))}
+    nodes = {0: 0, 1: 1, 2: 1}
+    capacity = {'network_send': network, 'network_receive': 1e15, 'device_pair': 100e9}
+    return pairs, nodes, TransferCostModel(node_route(nodes, ('device_pair', )), capacity)
+
+
+def test_cheapest_plans_relays_when_the_network_is_slow():
+    pairs, nodes, model = _two_engines(network=10e9)
+    plans, choice = cheapest_plans(pairs, model, {'first': first_holder}, nodes=nodes, **ENGINES)
+    # Directly, process 0 sends the parameter twice. With a relay it sends it once, half to each engine, and the
+    # engines then exchange their halves, each over its own link.
+    assert choice.seconds == {
+        'first': pytest.approx(2 * WEIGHT / 10e9),
+        'first+relay': pytest.approx(WEIGHT / 10e9 + WEIGHT / 2 / 100e9)
+    }
+    assert choice.name == 'first+relay'
+    sizes = dict(ENGINES, element_size={'w': 4})
+    relay = plan_relay_transfers(pairs, nodes, replica_policy=first_holder, **sizes)
+    assert isinstance(plans, RelayPlans)
+    assert (plans.first, plans.second) == (relay.first, relay.second)
+
+
+def test_cheapest_plans_stays_direct_when_the_network_is_fast():
+    pairs, nodes, model = _two_engines(network=1e15)
+    plans, choice = cheapest_plans(pairs, model, {'first': first_holder}, nodes=nodes, **ENGINES)
+    assert choice.name == 'first'
+    assert set(choice.seconds) == {'first', 'first+relay'}
+    sizes = dict(ENGINES, element_size={'w': 4})
+    assert plans == plan_transfers(pairs, replica_policy=first_holder, **sizes)
+
+
+def test_cheapest_plans_has_no_relay_where_no_node_needs_a_block_twice():
+    pairs, _, _ = _two_engines(network=10e9)
+    nodes = {0: 0, 1: 1, 2: 2}
+    model = TransferCostModel(node_route(nodes), {'network_send': 10e9, 'network_receive': 10e9})
+    _, choice = cheapest_plans(pairs, model, {'first': first_holder}, nodes=nodes, **ENGINES)
+    assert set(choice.seconds) == {'first'}
+
+
+def test_a_relay_reads_the_holders_its_policy_picks():
+    # Trainers 0 and 1 both hold the parameter, and trainer 1 sends ten times as fast.
+    pairs = {'w': (replicated_map(SHAPE, 2), replicated_map(SHAPE, 2))}
+    nodes = {0: 0, 1: 0, 2: 1, 3: 1}
+
+    def route(sender, receiver):
+        return ((('slow', 'fast', 'device', 'device')[sender], sender), )
+
+    def last_holder(requests):
+        return [request.candidates[-1].source_rank for request in requests]
+
+    model = TransferCostModel(route, {'slow': 1e9, 'fast': 10e9, 'device': 100e9})
+    plans, choice = cheapest_plans(pairs,
+                                   model, {
+                                       'first': first_holder,
+                                       'last': last_holder
+                                   },
+                                   nodes=nodes,
+                                   source_processes={
+                                       0: 0,
+                                       1: 1
+                                   },
+                                   target_processes={
+                                       0: 2,
+                                       1: 3
+                                   },
+                                   element_size=4)
+    second = WEIGHT / 2 / 100e9
+    assert choice.seconds == {
+        'first': pytest.approx(2 * WEIGHT / 1e9),
+        'first+relay': pytest.approx(WEIGHT / 1e9 + second),
+        'last': pytest.approx(2 * WEIGHT / 10e9),
+        'last+relay': pytest.approx(WEIGHT / 10e9 + second)
+    }
+    assert choice.name == 'last+relay'
+    assert {segment.source_rank for segment in plans.first['w'].segments} == {1}
+
+
+def test_cheapest_plans_prices_how_the_calls_will_run():
+    # Two trainers hold the left and the right half of every row, so an engine spreads two strided regions in either
+    # plan. The second call of a relay moves whole rows, which arrive in place.
+    pairs = {'w': (replicated_map(SHAPE, 2), contiguous_split_map(SHAPE, [SHAPE[1] // 2] * 2, 1))}
+    nodes = {0: 0, 1: 0, 2: 1, 3: 1}
+    fast = {'network_send': 1e18, 'network_receive': 1e18, 'device_send': 1e18, 'device_receive': 1e18}
+    model = TransferCostModel(node_route(nodes),
+                              fast,
+                              seconds_per_call=100.0,
+                              seconds_per_region=50.0,
+                              seconds_per_run=0.25,
+                              seconds_per_run_region=10.0,
+                              seconds_per_launch=1.0)
+    kwargs = dict(source_processes={0: 0, 1: 1}, target_processes={0: 2, 1: 3}, element_size=4, nodes=nodes)
+    policies = {'first': first_holder}
+    _, choice = cheapest_plans(pairs, model, policies, prepared=True, **kwargs)
+    assert choice.seconds == {'first': pytest.approx(0.25 + 2 * 10), 'first+relay': pytest.approx(2 * 0.25 + 2 * 10)}
+    _, choice = cheapest_plans(pairs, model, policies, prepared=True, fused=True, **kwargs)
+    assert choice.seconds == {'first': pytest.approx(0.25 + 1), 'first+relay': pytest.approx(2 * 0.25 + 1)}
+
+
+def test_a_relay_runs_within_the_budgets_it_is_given():
+    pairs, nodes, model = _two_engines(network=1e18)
+    fast = {'network_send': 1e18, 'network_receive': 1e18, 'device_pair': 1e18}
+    model = replace(model, capacity=fast, seconds_per_round=1.0)
+    kwargs = dict(ENGINES, nodes=nodes, budget=StagingBudget(WEIGHT // 4))
+    # A message is at most a quarter of the parameter, and an engine gets all of it directly but half of it in each
+    # call of a relay.
+    _, choice = cheapest_plans(pairs, model, {'first': first_holder}, **kwargs)
+    assert choice.seconds == {'first': pytest.approx(4.0), 'first+relay': pytest.approx(2.0 + 2.0)}
+
+    # The second plan of the relay meets two targets with two relay shards, and the direct one two targets with one.
+    limits = PlanBudget(max_pair_checks=3)
+    cheapest_plans(pairs, model, {'first': first_holder}, limits=limits, **ENGINES)
+    with pytest.raises(AffineTransferError, match='max_pair_checks 3'):
+        cheapest_plans(pairs, model, {'first': first_holder}, limits=limits, nodes=nodes, **ENGINES)
+
+
+def test_a_relay_keeps_the_smallest_part_of_a_split():
+    # Half of the parameter is 128 KiB, but half of a relay shard is only 64 KiB.
+    def halves(requests):
+        answers = []
+        for request in requests:
+            (row, column), (rows, columns) = request.logical_origin, request.shape
+            half = (rows // 2, columns)
+            answers.append([ReplicaPart((row, column), half, 0), ReplicaPart((row + rows // 2, column), half, 0)])
+        return answers
+
+    pairs, nodes, model = _two_engines(network=10e9)
+    cheapest_plans(pairs, model, {'halves': halves}, min_split_bytes=100 << 10, **ENGINES)
+    with pytest.raises(InvalidReplicaPolicyError, match='65536 bytes, under min_split_bytes'):
+        cheapest_plans(pairs, model, {'halves': halves}, min_split_bytes=100 << 10, nodes=nodes, **ENGINES)
+
+
+def test_cheapest_plans_refuses_nodes_and_names_it_cannot_use():
+    pairs, nodes, model = _two_engines(network=10e9)
+    for process in nodes:
+        rest = {other: node for other, node in nodes.items() if other != process}
+        with pytest.raises(AffineTransferError, match=f'process {process} has no node'):
+            cheapest_plans(pairs, model, {'first': first_holder}, nodes=rest, **ENGINES)
+    policies = {'first': first_holder, 'first+relay': local_first_least_loaded}
+    with pytest.raises(AffineTransferError, match="'first\\+relay'"):
+        cheapest_plans(pairs, model, policies, nodes=nodes, **ENGINES)
 
 
 # Three processes of one node, joined pairwise by NVLink.
