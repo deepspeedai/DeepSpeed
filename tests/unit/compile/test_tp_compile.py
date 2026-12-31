@@ -979,6 +979,22 @@ def test_init_autotp_rejects_unusable_or_ambiguous_group_names():
     assert legacy.column.defer_collectives_to_compiler and legacy.row.defer_collectives_to_compiler
     assert legacy.column._mp_group_name == "" and legacy.row._mp_group_name == ""
 
+    g_layer, g_engine = SimpleNamespace(group_name="tp_0"), SimpleNamespace(group_name="tp_1")
+    g_diff, g_reordered = SimpleNamespace(group_name="tp_2"), SimpleNamespace(group_name="tp_3")
+    ranks = {id(g_layer): (0, 1), id(g_engine): (0, 1), id(g_diff): (0, 2), id(g_reordered): (1, 0)}
+    with patch.object(dist, "is_initialized", return_value=True), \
+         patch.object(dist, "get_world_size", side_effect=lambda group: len(ranks[id(group)])), \
+         patch.object(dist, "get_global_rank", side_effect=lambda group, r: ranks[id(group)][r]):
+        same = make_model(g_layer, g_layer)
+        init_autotp(same, tp_group=g_engine)
+        assert same.column.defer_collectives_to_compiler and same.row.defer_collectives_to_compiler
+        assert same.column._mp_group_name == same.row._mp_group_name == "tp_1"
+        for bad in (g_diff, g_reordered):
+            model = make_model(g_layer, g_layer)
+            with pytest.raises(RuntimeError):
+                init_autotp(model, tp_group=bad)
+            assert not model.column.defer_collectives_to_compiler and not model.row.defer_collectives_to_compiler
+
 
 class TestAutoTPCompileMultipleLayouts(DistributedTest):
     world_size = 4

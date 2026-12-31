@@ -56,7 +56,7 @@ def _in_family(layer_type, family) -> bool:
     return issubclass(layer_type, family)
 
 
-def defer_collectives_to_compiler(model) -> None:
+def defer_collectives_to_compiler(model, tp_group_name: Optional[str] = None) -> None:
     """Suppress the module-level TP collectives on layers this pass will handle in the graph."""
     tp_modules = []
     deferred_names = set()
@@ -75,7 +75,8 @@ def defer_collectives_to_compiler(model) -> None:
             raise NotImplementedError("AutoTP compile pass does not support tp_overlap_comm. Set "
                                       "'tp_overlap_comm': false to emit the collectives into the graph.")
 
-        tp_modules.append((module, get_tp_group_name(module.mp_group)))
+        group_name = tp_group_name if tp_group_name is not None else get_tp_group_name(module.mp_group)
+        tp_modules.append((module, group_name))
         deferred_names.add(name)
 
     for module, group_name in tp_modules:
