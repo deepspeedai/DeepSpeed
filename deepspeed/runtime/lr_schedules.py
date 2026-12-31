@@ -378,6 +378,8 @@ class LRRangeTest(object):
 
         if last_batch_iteration == -1:
             self._last_lr = update_lr(self.optimizer.param_groups, self.min_lr)
+        else:
+            self._last_lr = [group['lr'] for group in self.optimizer.param_groups]
 
     def _staircase_interval(self):
         return math.floor(float(self.last_batch_iteration + 1) / self.step_size)
@@ -409,6 +411,7 @@ class LRRangeTest(object):
 
     def load_state_dict(self, sd):
         self.last_batch_iteration = sd['last_batch_iteration']
+        self._last_lr = self.get_lr()
 
 
 class OneCycle(object):
@@ -753,6 +756,8 @@ class WarmupLR(object):
         # Initialize lr in optimizer
         if last_batch_iteration == -1:
             self._last_lr = update_lr(self.optimizer.param_groups, self.get_lr())
+        else:
+            self._last_lr = [group['lr'] for group in self.optimizer.param_groups]
 
     def get_lr(self):
         if self.last_batch_iteration < 0:
@@ -778,6 +783,7 @@ class WarmupLR(object):
 
     def load_state_dict(self, sd):
         self.last_batch_iteration = sd['last_batch_iteration']
+        self._last_lr = self.get_lr()
 
     def _get_gamma(self):
         if self.last_batch_iteration < self.warmup_num_steps:
