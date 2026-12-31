@@ -548,6 +548,59 @@ moves one dtype. ``order`` names the parameters in the order they are handed to
 ``execute_transfers``, since that order packs their chunks into rounds; it
 defaults to sorted names. Maintenance contact: ``@Achyuthan-S``.
 
+Relaying inside a node
+----------------------
+
+When several processes of a node need the same block, as the engines of a
+rollout do, a direct plan sends it across the network once for each of them.
+``affine_relay`` plans the same move as two calls: the first brings each element
+to every node that needs it once, and the second spreads it inside the nodes::
+
+    from deepspeed.checkpoint.affine_relay import plan_relay_transfers
+
+    relay = plan_relay_transfers(pairs, node_of_process, source_processes=source_processes,
+                                 target_processes=target_processes)
+    prepared = relay.prepare(sources, targets, dtype, node_group=node_group)
+    prepared.run()  # after each optimizer step
+
+``pairs`` and the process mappings are those of ``plan_transfers``, and
+``node_of_process`` maps every process to its node. The first call puts a part of
+each block in its final place in every target that needs it, and the second one
+copies the parts between them, so a relay needs no buffers of its own beside the
+staging. A parameter that no node needs twice goes directly, in the first call. The
+targets must not share memory with each other or with a source.
+
+``prepare`` agrees on both calls over the whole group: if one process cannot make
+its part of either, every process refuses. ``run`` makes one check for both, so
+if a buffer has moved, every process refuses before any data moves. Prepare again
+then. Views such as ``zero_param_storage_shard`` returns are rebuilt from the live
+state and passed as ``run(sources, targets)``, as for ``PreparedTransfer.run``.
+
+``node_group`` is a group of just the processes of this process's node
+(``dist.new_group``), and the second call runs over it. Every process passes one,
+also on a node without targets. Without it, the second call runs over the same
+group as the first. With NCCL that can be slower, because a group in which some
+peers are behind the network can give each pair of GPUs fewer channels, also
+inside a node.
+
+A relay pays when the network is the slower link. ``relay.stages(element_size)``
+gives its two calls in the form ``cheapest`` compares with a direct plan. The
+GPUs of a node often share one network card, while ``node_route`` gives each its
+own; a route that names the node instead prices that::
+
+    def route(sender, receiver):
+        source, target = node_of_process[sender], node_of_process[receiver]
+        if source != target:
+            return (('network_send', source), ('network_receive', target))
+        return (('device_pair', sender, receiver), )
+
+The model has one speed for the links inside a node. Measure it in the group the
+second call runs over, with ``calibrate_links(group=node_group)`` when that is a
+group of the node; measured over all nodes, it can make a relay look slower than
+it is. Each node then has a result of its own, so share one of them with every
+process: all of them must build the same model. Maintenance contact:
+``@Achyuthan-S``.
+
 Refreshing an inference copy
 ----------------------------
 
