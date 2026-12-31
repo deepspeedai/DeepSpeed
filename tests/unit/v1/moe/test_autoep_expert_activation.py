@@ -260,6 +260,28 @@ class TestGroupedExpertsActivation:
         (live_grad, ) = torch.autograd.grad(live_out, live, live_upstream)
         assert live_grad.data_ptr() == live_upstream.data_ptr()
 
+    @pytest.mark.skipif(get_accelerator().device_name() != "cuda",
+                        reason="host synchronization checks use CUDA's sync debug mode")
+    @pytest.mark.parametrize("expanded", [False, True])
+    def test_empty_expert_grad_guard_does_not_wait_for_the_device(self, expanded):
+        # The guard runs for every expert weight in every backward pass. A host-side check of the expert counts would
+        # block the host until the GPU caught up each time, leaving the GPU idle while the next kernels are queued.
+        device = get_accelerator().current_device_name()
+        weight = torch.ones(4, 17, 257, device=device, requires_grad=True)
+        counts = torch.tensor([[2, 9], [0, 9], [1, 9], [3, 9]], device=device)[:, 0]
+        guarded = _zero_empty_expert_grad(weight, counts)
+        upstream = torch.ones((), device=device).expand_as(weight) if expanded else torch.ones_like(weight)
+        version = upstream._version
+        previous_mode = torch.cuda.get_sync_debug_mode()  #ignore-cuda
+        torch.cuda.set_sync_debug_mode("error")  #ignore-cuda
+        try:
+            (grad, ) = torch.autograd.grad(guarded, weight, upstream)
+        finally:
+            torch.cuda.set_sync_debug_mode(previous_mode)  #ignore-cuda
+        assert upstream._version == version + (0 if expanded else 1)
+        assert grad[1].eq(0).all()
+        assert grad[0].eq(1).all() and grad[2].eq(1).all() and grad[3].eq(1).all()
+
     @pytest.mark.parametrize("activation", tuple(EXPERT_ACTIVATIONS))
     def test_for_loop_matches_dense_reference(self, activation):
         torch.manual_seed(0)
@@ -617,10 +639,10 @@ class TestFusedGateUp:
 
     def test_overlap_weight_grad_settings_are_validated(self, monkeypatch):
 
-        def validate(zero_stage=1, **settings):
+        def validate(zero_stage=1, tp_size=1, **settings):
             base = {"enabled": True, "autoep_size": 2, "comm_backend": "deepep", "comm_max_tokens_per_rank": 64}
             config = parse_autoep_config({**base, **settings})
-            validate_autoep_config(config, 2, 1, 1, 1, zero_stage=zero_stage)
+            validate_autoep_config(config, 2 * tp_size, 1, tp_size, 1, zero_stage=zero_stage)
 
         assert parse_autoep_config({"enabled": True}).overlap_weight_grad is False
         validate(overlap_weight_grad=True, zero_stage=1)
@@ -635,6 +657,8 @@ class TestFusedGateUp:
         for stage in (0, 3):
             with pytest.raises(ValueError, match=f"ZeRO stage {stage}"):
                 validate(overlap_weight_grad=True, zero_stage=stage)
+        with pytest.raises(ValueError, match="AutoTP folding"):
+            validate(overlap_weight_grad=True, tp_size=2)
         for name in ("_get_sm_carveout_experimental", "_set_sm_carveout_experimental"):
             with monkeypatch.context() as missing_api:
                 missing_api.delattr(torch._C, name, raising=False)

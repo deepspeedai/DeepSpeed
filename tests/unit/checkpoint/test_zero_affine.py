@@ -16,9 +16,9 @@ from deepspeed.checkpoint.affine_transfer import PlanBudget, plan_transfer, plan
 from deepspeed.checkpoint.affine_transfer_executor import (AffineTransferExecutionError, TransferEndpoints,
                                                            TransferRequest, execute_transfers, prepare_transfers)
 from deepspeed.checkpoint.zero_affine import (autotp_storage_affine_maps, zero3_gathered_copy_affine_map,
-                                              zero3_gathered_copy_shard, zero_optimizer_storage_shard,
-                                              zero_param_storage_affine_map, zero_param_storage_shard,
-                                              zero_storage_affine_map)
+                                              zero3_gathered_copy_shard, zero_optimizer_storage_affine_maps,
+                                              zero_optimizer_storage_shard, zero_param_storage_affine_map,
+                                              zero_param_storage_shard, zero_storage_affine_map)
 from deepspeed.runtime.zero.offload_config import OffloadDeviceEnum
 from unit.common import DistributedTest
 from unit.simple_model import random_dataloader
@@ -33,6 +33,13 @@ def test_param_shard_write_invalidates_saved_weight():
     # Backward must detect the write rather than silently use the overwritten weight.
     with pytest.raises(RuntimeError, match="modified by an inplace operation"):
         loss.backward()
+
+
+def test_a_transposed_parameter_has_no_flat_shard():
+    # ZenFlow leaves the 2-D weights of a ZeRO-1/2 model as such views of its flat buffer (#9450).
+    param = torch.nn.Parameter(torch.arange(6.).view(2, 3).t())
+    with pytest.raises(NotImplementedError, match='contiguous'):
+        zero_param_storage_shard(param)
 
 
 def test_replicas_list_every_holder():
@@ -382,6 +389,63 @@ class TestAutoTPStorageMaps(DistributedTest):
             assert torch.equal(master, affine_map.extract(full_param, rank))
 
         engine.destroy()
+
+
+class TestZenFlowStorageRefused(DistributedTest):
+    """ZenFlow keeps 2-D parameters transposed: in ZeRO-1/2's flat buffer, and in ZeRO-3's partitions."""
+    world_size = 2
+
+    @pytest.mark.parametrize('stage', [1, 2, 3])
+    def test_every_rank_refuses(self, stage):
+        model = torch.nn.Sequential(torch.nn.Linear(16, 16, bias=False), torch.nn.Linear(16, 2, bias=False))
+        config = {
+            'train_micro_batch_size_per_gpu': 1,
+            # For the optimizer that ZenFlow adds; the engine uses the one it is given.
+            'optimizer': {
+                'type': 'Adam',
+                'params': {
+                    'lr': 1e-3
+                }
+            },
+            'zero_allow_untested_optimizer': True,
+            'zero_force_ds_cpu_optimizer': False,
+            'zero_optimization': {
+                'stage': stage,
+                'offload_optimizer': {
+                    'device': 'cpu'
+                },
+                'zenflow': {
+                    'topk_ratio': 0.5,
+                    'select_strategy': 'step',
+                    'select_interval': 2,
+                    'update_interval': 2,
+                    'full_warm_up_rounds': 0,
+                    'overlap_step': False
+                }
+            },
+        }
+        engine = deepspeed.initialize(model=model, optimizer=torch.optim.Adam(model.parameters()), config=config)[0]
+        large, small = engine.module.parameters()
+
+        def refused(read):
+            try:
+                read()
+            except NotImplementedError as error:
+                return 'ZenFlow' in str(error)
+            return False
+
+        # Under ZeRO-1/2 only rank 1 holds a part of the small parameter, and rank 0 must refuse its map too.
+        maps = [refused(lambda: zero_optimizer_storage_affine_maps([param])) for param in (large, small)]
+        shards = [refused(lambda: zero_optimizer_storage_shard(param)) for param in (large, small)]
+        weights = [refused(lambda: read(large)) for read in (zero_param_storage_affine_map, zero_param_storage_shard)]
+        everyone = [None] * 2
+        dist.all_gather_object(everyone, (maps, shards, weights))
+        assert all(maps == [True, True] for maps, _, _ in everyone), everyone
+        if stage == 3:
+            assert all(shards == weights == [True, True] for _, shards, weights in everyone), everyone
+        else:
+            # A rank without a part of a parameter has no shard of it to misread.
+            assert [shards for _, shards, _ in everyone] == [[True, False], [True, True]], everyone
 
 
 class TestZero3GatheredCopy(DistributedTest):

@@ -66,6 +66,18 @@ class TestAutoEPCommBackendSelection(unittest.TestCase):
 
         self.validate(config)
 
+    def test_deepep_accepts_folded_tensor_parallelism(self):
+        # AutoEP+AutoTP folding splits the routed assignments between the TP peers; the DeepEP route
+        # does that by masking, so the combination is no longer refused.
+        config = parse_autoep_config({
+            "enabled": True,
+            "autoep_size": 2,
+            "comm_backend": "deepep",
+            "comm_max_tokens_per_rank": 4096,
+        })
+
+        validate_autoep_config(config, world_size=4, pp_size=1, tp_size=2, sp_size=1)
+
     def test_sm_budget_and_qp_margin_are_configurable(self):
         config = parse_autoep_config({"enabled": True, "comm_num_sm": 24, "comm_qp_margin": 8})
 
@@ -895,6 +907,8 @@ class TestWeightGradOverlap(unittest.TestCase):
         def combine(self, rows, *, handle, topk_weights=None, async_with_compute_stream=False, **kwargs):
             test, log = self.test, self.log
             log.append("combine_async" if async_with_compute_stream else "combine")
+            if async_with_compute_stream:
+                test.async_combine_settings.append(os.environ.get("EP_AVOID_RECORD_STREAM"))
             combined = rows.new_zeros(test.TOKENS, rows.shape[1]).index_add(0, handle.token_of_row, rows)
             combined_weights = None
             if topk_weights is not None:
@@ -908,6 +922,7 @@ class TestWeightGradOverlap(unittest.TestCase):
         except (AttributeError, RuntimeError, NotImplementedError):
             self.skipTest("this PyTorch build has no CPU torch._grouped_mm")
         torch.manual_seed(0)
+        self.async_combine_settings = []
         self.routing = torch.randint(0, self.EXPERTS - 1, (self.TOKENS, self.TOP_K))  # one expert stays empty
         self.inputs = torch.randn(self.TOKENS, self.HIDDEN)
         self.gate = torch.randn(self.HIDDEN, self.TOP_K)
@@ -1000,6 +1015,80 @@ class TestWeightGradOverlap(unittest.TestCase):
                     for name, expected in serial.items():
                         torch.testing.assert_close(overlap[name], expected, rtol=0, atol=0, msg=name)
                     self.assertEqual(log[-3:], ["combine_async", "weight_grads_with_12_sms_withheld", "wait"])
+
+    def test_async_combine_keeps_its_tensors_in_the_event(self):
+        # Unless EP_AVOID_RECORD_STREAM is set, DeepEP records an asynchronous call's tensors on both streams, and the
+        # allocator cannot reuse their blocks until DeepEP's stream catches up. Under non-reentrant checkpointing that
+        # ran the overlapped backward out of cached memory on every combine. The setting must be on for the call and
+        # must leave the user's own value, set or not, as it was.
+        saved = os.environ.pop("EP_AVOID_RECORD_STREAM", None)
+        try:
+            for user_value in (None, "0"):
+                with self.subTest(user_value=user_value):
+                    if user_value is not None:
+                        os.environ["EP_AVOID_RECORD_STREAM"] = user_value
+                    self.async_combine_settings.clear()
+                    self.run_route(True, "fused", "non_reentrant")
+                    self.assertTrue(self.async_combine_settings)
+                    self.assertEqual(set(self.async_combine_settings), {"1"})
+                    self.assertEqual(os.environ.get("EP_AVOID_RECORD_STREAM"), user_value)
+        finally:
+            os.environ.pop("EP_AVOID_RECORD_STREAM", None)
+            if saved is not None:
+                os.environ["EP_AVOID_RECORD_STREAM"] = saved
+
+    def test_async_combine_setting_is_not_restored_under_another_threads_call(self):
+        # Pins a fixed race (#9105 review): the setting is process-wide, so without serialization a call in one thread
+        # restored the user's value while another thread's call was still inside DeepEP. Thread B enters while thread A
+        # is inside, then reads the setting only after A has left.
+        import threading
+        saved = os.environ.pop("EP_AVOID_RECORD_STREAM", None)
+        a_inside, b_entering, a_left = threading.Event(), threading.Event(), threading.Event()
+        seen = {}
+
+        def call_a():
+            with auto_ep_comm._event_holds_async_tensors():
+                a_inside.set()
+                b_entering.wait(timeout=5)
+                seen["a"] = os.environ.get("EP_AVOID_RECORD_STREAM")
+            a_left.set()
+
+        def call_b():
+            a_inside.wait(timeout=5)
+            b_entering.set()
+            with auto_ep_comm._event_holds_async_tensors():
+                a_left.wait(timeout=5)
+                seen["b"] = os.environ.get("EP_AVOID_RECORD_STREAM")
+
+        try:
+            threads = [threading.Thread(target=call_a), threading.Thread(target=call_b)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=30)
+            self.assertEqual(seen, {"a": "1", "b": "1"})
+            self.assertIsNone(os.environ.get("EP_AVOID_RECORD_STREAM"))
+        finally:
+            os.environ.pop("EP_AVOID_RECORD_STREAM", None)
+            if saved is not None:
+                os.environ["EP_AVOID_RECORD_STREAM"] = saved
+
+    def test_async_combine_leaves_the_environment_alone_when_already_set(self):
+        # With the setting already on (e.g. from the launcher), no call changes the process environment.
+        saved = os.environ.get("EP_AVOID_RECORD_STREAM")
+        os.environ["EP_AVOID_RECORD_STREAM"] = "1"
+        try:
+            # os.environ[...] looks these up on the class, so patch them there.
+            environ_type = type(os.environ)
+            with mock.patch.object(environ_type, "__setitem__", side_effect=AssertionError("set")), \
+                    mock.patch.object(environ_type, "__delitem__", side_effect=AssertionError("deleted")):
+                with auto_ep_comm._event_holds_async_tensors():
+                    self.assertEqual(os.environ.get("EP_AVOID_RECORD_STREAM"), "1")
+            self.assertEqual(os.environ.get("EP_AVOID_RECORD_STREAM"), "1")
+        finally:
+            os.environ.pop("EP_AVOID_RECORD_STREAM", None)
+            if saved is not None:
+                os.environ["EP_AVOID_RECORD_STREAM"] = saved
 
     def test_the_sm_carveout_is_restored(self):
         torch._C._set_sm_carveout_experimental(None)

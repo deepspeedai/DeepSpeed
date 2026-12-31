@@ -616,6 +616,9 @@ class TestAutoTPEnginesWithDifferentLayouts(DistributedTest):
                                      optimizer=lambda params: torch.optim.SGD(params, lr=lr),
                                      extra_config={"gradient_clipping": max_norm})
         world_engine = build_engine(tp_size=1, mpu=WorldMPU())
+        start = dist.get_rank() // half * half
+        assert subset_engine.get_parallel_layout().dp.ranks == tuple(range(start, start + half))
+        assert world_engine.get_parallel_layout().dp.ranks == tuple(range(dist.get_world_size()))
         assert groups.mpu is world_engine.mpu
         assert subset_engine.get_data_parallel_rank() == dist.get_rank() % half
         assert subset_engine.get_model_parallel_rank() == 0
@@ -735,6 +738,13 @@ class TestAutoTPEnginesWithDifferentLayouts(DistributedTest):
         engine = build_engine(tp_size=1)
         assert engine.mpu is None
         assert groups.mpu is None
+        layout = engine.get_parallel_layout()
+        assert layout.tp.ranks == (dist.get_rank(), )
+        assert layout.dp.ranks == tuple(range(dist.get_world_size()))
+        with pytest.raises(AttributeError):
+            layout.tp.rank = 1
+        with pytest.raises(AttributeError):
+            layout.dp = layout.tp
 
     def test_checkpoint_writer_with_moe_layers(self, monkeypatch):
         # The writer also queries the expert groups, which only the groups module has.
@@ -743,6 +753,8 @@ class TestAutoTPEnginesWithDifferentLayouts(DistributedTest):
         writer = {"checkpoint": {"writer": {"type": "mock"}}}
         engine = build_engine(tp_size=2, model=SimpleMoEModel(hidden_dim=8), extra_config=writer)
         assert engine.has_moe_layers
+        with pytest.raises(NotImplementedError):
+            engine.get_parallel_layout()
         assert engine.checkpoint_engine is not None
 
     def test_autotp_engine_shares_another_engines_groups(self):
@@ -751,6 +763,7 @@ class TestAutoTPEnginesWithDifferentLayouts(DistributedTest):
         batch = {"train_batch_size": 4, "gradient_accumulation_steps": 1}
         second = build_engine(tp_size=4, extra_config=batch)
         third = build_engine(tp_size=4, mpu=second.mpu, extra_config=batch)
+        assert third.get_parallel_layout() == second.get_parallel_layout()
         assert third.mpu is second.mpu
         assert third.data_parallel_group is second.data_parallel_group
         assert third.dp_world_size == dist.get_world_size() // 4
@@ -803,6 +816,8 @@ class TestAutoTPEnginesWithDifferentLayouts(DistributedTest):
         kept_mesh = groups.mesh_device
         assert mesh_engine.dp_world_size == 2
         assert mesh_engine.sequence_parallel_size == 2
+        with pytest.raises(NotImplementedError):
+            mesh_engine.get_parallel_layout()
 
         # Same mesh layout reuses groups.mesh_device; incompatible mesh or explicit mpu raises.
         same_mesh = build_engine(tp_size=1, mesh_param=(2, 2))
@@ -1303,6 +1318,16 @@ class TestAutoTPEnginesWithDifferentTPSizesTrain(DistributedTest):
             engines.append(engine)
 
         for engine, tp_size in zip(engines, tp_sizes):
+            # A process-wide lookup would describe the first engine for both layouts.
+            layout = engine.get_parallel_layout()
+            rank = dist.get_rank()
+            dp_rank, tp_rank = divmod(rank, tp_size)
+            assert layout.dp.rank == dp_rank
+            assert layout.tp.rank == tp_rank
+            assert layout.dp.world_size == dist.get_world_size() // tp_size
+            assert layout.tp.world_size == tp_size
+            assert layout.dp.ranks == tuple(range(tp_rank, dist.get_world_size(), tp_size))
+            assert layout.tp.ranks == tuple(range(dp_rank * tp_size, (dp_rank + 1) * tp_size))
             if tp_size > 1:
                 assert engine.mpu.get_tensor_model_parallel_world_size() == tp_size
             else:
