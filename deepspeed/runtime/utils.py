@@ -333,18 +333,20 @@ def move_to_device(item, device, criterion_func=None):
     Returns:
         None
     """
-    if (criterion_func is not None and criterion_func(item)):
-        device_copy = item.to(device)
-        item.data = device_copy.data
-        return item
-    elif isinstance(item, list):
+    if isinstance(item, list):
         return [move_to_device(v, device, criterion_func) for v in item]
     elif isinstance(item, tuple):
+        if hasattr(item, '_fields'):
+            return type(item)(*(move_to_device(v, device, criterion_func) for v in item))
         return tuple([move_to_device(v, device, criterion_func) for v in item])
     elif isinstance(item, dict):
         return {k: move_to_device(v, device, criterion_func) for k, v in item.items()}
+    elif torch.is_tensor(item) and (criterion_func is None or criterion_func(item)):
+        device_copy = item.to(device)
+        item.data = device_copy.data
+        return item
     else:
-        return item.to(device)
+        return item
 
 
 def get_norm_with_moe_layers_fast(all_groups_norm, group):

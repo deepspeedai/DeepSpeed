@@ -31,6 +31,58 @@ def test_call_to_str():
     assert c2s('hello', 1138, val=3) == 'hello(1138, val=3)'
 
 
+def test_move_to_device_respects_criterion_func():
+
+    class _TrackedTensor(torch.Tensor):
+
+        @staticmethod
+        def __new__(cls, data):
+            obj = torch.Tensor._make_subclass(cls, data, require_grad=False)
+            obj.to_called = False
+            return obj
+
+        def to(self, *args, **kwargs):
+            out = super().to(*args, **kwargs)
+            if not isinstance(out, _TrackedTensor):
+                out = _TrackedTensor(out)
+            out.to_called = True
+            return out
+
+    excluded = _TrackedTensor(torch.tensor([1.0, 2.0]))
+    included = _TrackedTensor(torch.tensor([3.0, 4.0]))
+
+    # Use a tensor predicate that would fail if called on the outer list itself.
+    result = ds_utils.move_to_device([excluded, included],
+                                     "cpu",
+                                     criterion_func=lambda t: t.numel() == 2 and t is included)
+
+    assert result[0] is excluded
+    assert not excluded.to_called
+    assert result[1] is included
+    assert included.to_called
+
+
+def test_move_to_device_preserves_non_tensors_and_namedtuples():
+    from collections import namedtuple
+
+    Pair = namedtuple("Pair", ["left", "right"])
+    pair = Pair(torch.tensor([1.0]), None)
+
+    assert ds_utils.move_to_device(None, "cpu") is None
+    assert ds_utils.move_to_device(42, "cpu") == 42
+    assert ds_utils.move_to_device("label", "cpu") == "label"
+
+    moved_pair = ds_utils.move_to_device(pair, "cpu")
+    assert isinstance(moved_pair, Pair)
+    assert torch.equal(moved_pair.left, pair.left)
+    assert moved_pair.right is None
+
+    nested = {"t": torch.tensor([2.0]), "meta": ("tag", None, 7)}
+    moved_nested = ds_utils.move_to_device(nested, "cpu")
+    assert torch.equal(moved_nested["t"], nested["t"])
+    assert moved_nested["meta"] == ("tag", None, 7)
+
+
 class TestClipGradNorm(DistributedTest):
     world_size = 2
 
