@@ -31,6 +31,7 @@ def make_optimizer(dtype=torch.bfloat16, device=None, low_precision=False, cpu_o
         device = get_accelerator().device_name()
     opt = zero.DeepSpeedZeroOptimizer.__new__(zero.DeepSpeedZeroOptimizer)
     opt.cpu_offload = cpu_offload
+    opt._uses_low_precision = False
     opt._offload_gradient_safety_enabled = cpu_offload
     opt._host_owned_compact_partitions = set()
     opt._offload_unpublished_param_ids = set()

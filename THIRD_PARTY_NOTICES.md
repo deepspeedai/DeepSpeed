@@ -3,6 +3,28 @@
 This file records third-party source notices for code incorporated into
 DeepSpeed source files.
 
+## ZipSR-AdamW
+
+The following files adapt optimizer equations, NF4/Dyn4 codebooks, packing,
+preconditioner-space stochastic rounding, and BF16 stochastic writeback from
+[a2o-labs/zipsr-adamw](https://github.com/a2o-labs/zipsr-adamw), revision
+`7f3f520804529d2f323e4f6cb4257cb5af5e12eb` (version 0.2.0):
+
+- `deepspeed/ops/adam/zipsr.py`
+- `deepspeed/ops/adam/zipsr_triton.py`
+- `csrc/adam/cpu_adamw_low_precision.cpp`
+
+Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version
+2.0; see this repository's `LICENSE` and the
+[upstream license](https://github.com/a2o-labs/zipsr-adamw/blob/7f3f520804529d2f323e4f6cb4257cb5af5e12eb/LICENSE).
+
+DeepSpeed adaptations include logical-parameter layouts for ZeRO partitions,
+FP32 boundary fallback, engine-owned master weights, separate FP32 gradient
+handoff, independent logical-offset random streams, dtype-preserving
+checkpointing, and fused execution over owned segments. Cautious updates default
+to disabled and never apply to vector parameters. This port does not include
+upstream paging, model-specific mutation, or framework integration.
+
 ## TorchTitan
 
 The following files contain portions derived from TorchTitan:

@@ -10,7 +10,7 @@ from typing import Dict, Iterable, List, Optional, Tuple
 import torch
 from deepspeed import comm as dist
 from deepspeed.utils import logger
-from deepspeed.ops.adam import DeepSpeedCPUAdam, ZenFlowCPUAdam
+from deepspeed.ops.adam import DeepSpeedCPUAdam, ZenFlowCPUAdam, AdamWLowPrecision
 from deepspeed.ops.adagrad import DeepSpeedCPUAdagrad
 from deepspeed.ops.adam import FusedAdam
 from deepspeed.ops.lion import DeepSpeedCPULion, FusedLion
@@ -123,7 +123,7 @@ def is_zero_supported_optimizer(optimizer):
             ZERO_SUPPORTED_OPTIMIZERS.append(MuonWithAuxAdam)
     except ImportError:
         pass
-    return type(optimizer) in ZERO_SUPPORTED_OPTIMIZERS
+    return isinstance(optimizer, AdamWLowPrecision) or type(optimizer) in ZERO_SUPPORTED_OPTIMIZERS
 
 
 def agreement_ids(objects: Iterable, positions: Optional[Dict[int, int]]) -> List[int]:

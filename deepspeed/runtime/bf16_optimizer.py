@@ -60,6 +60,8 @@ class BF16_Optimizer(ZeROOptimizer):
         see_memory_usage('begin bf16_optimizer', force=True)
         self.timers = timers
         self.optimizer = init_optimizer
+        from deepspeed.ops.adam import AdamWLowPrecision
+        self._uses_low_precision = isinstance(init_optimizer, AdamWLowPrecision)
         from deepspeed.runtime.zero.muon.muon_optimizer import MuonWithAuxAdam
         self._uses_muon = isinstance(init_optimizer, MuonWithAuxAdam)
         if self._uses_muon:
@@ -191,10 +193,25 @@ class BF16_Optimizer(ZeROOptimizer):
             self.bf16_partitioned_groups.append(bf16_dp_partitions)
 
             # create fp32 params partition
-            self.fp32_groups_flat_partition.append(bf16_dp_partitions[partition_id].clone().float().detach())
+            masterless = self._uses_low_precision and not self.optimizer.master_weights
+            weight_dtype = torch.bfloat16 if masterless else torch.float32
+            self.fp32_groups_flat_partition.append(bf16_dp_partitions[partition_id].detach().to(dtype=weight_dtype,
+                                                                                                copy=not masterless))
             self.fp32_groups_flat_partition[i].requires_grad = True
 
             num_elem_list = [t.numel() for t in self.bf16_groups[i]]
+            if self._uses_low_precision:
+                offsets = []
+                offset = 0
+                for count in num_elem_list:
+                    offsets.append(offset)
+                    offset += count
+                self.optimizer.bind_partition(self.fp32_groups_flat_partition[i],
+                                              trainable_parameters,
+                                              offsets,
+                                              partition_id * partition_size,
+                                              rank=partition_id,
+                                              world_size=real_dp_world_size)
             self._muon_exchange_layouts.append(
                 self._build_muon_exchange_layout(num_elem_list, partition_size, real_dp_world_size, partition_id
                                                  ) if param_group.get('use_muon', False) else None)
@@ -434,8 +451,11 @@ class BF16_Optimizer(ZeROOptimizer):
         for param_partition, grad_partition in zip(self.fp32_groups_flat_partition,
                                                    self.fp32_groups_gradient_flat_partition):
             # In case of grad acc dtype different than FP32, need to cast to high precision.
-            param_partition.grad = grad_partition.to(
-                param_partition.dtype) if grad_partition.dtype != param_partition.dtype else grad_partition
+            if self._uses_low_precision:
+                self.optimizer.set_gradient(param_partition, grad_partition)
+            else:
+                param_partition.grad = grad_partition.to(
+                    param_partition.dtype) if grad_partition.dtype != param_partition.dtype else grad_partition
 
         if self._uses_muon:
             self._prepare_muon_updates()
@@ -623,7 +643,8 @@ class BF16_Optimizer(ZeROOptimizer):
         for i, (bf16_partitions,
                 fp32_partition) in enumerate(zip(self.bf16_partitioned_groups, self.fp32_groups_flat_partition)):
             partition_id = dist.get_rank(group=self.real_dp_process_group[i])
-            bf16_partitions[partition_id].copy_(fp32_partition)
+            if not (self._uses_low_precision and not self.optimizer.master_weights):
+                bf16_partitions[partition_id].copy_(fp32_partition)
 
         all_gather_dp_groups(groups_flat=self.bf16_groups_flat,
                              partitioned_param_groups=self.bf16_partitioned_groups,

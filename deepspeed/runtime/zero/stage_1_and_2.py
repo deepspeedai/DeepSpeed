@@ -264,6 +264,8 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
         if not get_accelerator().is_available():
             raise SystemError("Accelerator is not detected, cannot perform low precision training (e.g., fp16, bf16).")
         self.optimizer = init_optimizer
+        from deepspeed.ops.adam import AdamWLowPrecision
+        self._uses_low_precision = isinstance(init_optimizer, AdamWLowPrecision)
 
         # Use torch or zenflow (un)flatten ops
         self.flatten = _flatten_dense_tensors if not self.zenflow else zenflow_utils._flatten_dense_tensors
@@ -354,6 +356,10 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
             bf16_offload_validator=_enforce_cpu_offload)
 
         self.low_precision_master_weights_and_grads = self.master_weights_and_grads_dtype != torch.float32
+        # Weight storage is independent of gradient accumulation and clipping.
+        # Do not enable the legacy low-precision-master-and-gradient path.
+        if self._uses_low_precision and not self.optimizer.master_weights:
+            self.master_weights_and_grads_dtype = torch.bfloat16
 
         if self.reduce_scatter and self.partition_gradients:
             valid_reduce_scatter_dtypes = (torch.float16, torch.bfloat16, torch.float32)
@@ -566,27 +572,33 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
             for partitioned_data in data_parallel_partitions:
                 assert (partitioned_data.data_ptr() % (2 * self.nccl_start_alignment_factor) == 0)
 
-            # A partition of the fp32 master weights that will be updated by this process.
-            # Note that the params in single_partition_of_fp32_groups is cloned and detached
-            # from the origin params of the model.
-            weights_partition = self.parallel_partitioned_bit16_groups[i][partition_id].detach().clone().to(
-                device=self.device, dtype=self.master_weights_and_grads_dtype)
+            # GPU masterless updates can write directly into the owned model partition.
+            model_partition = self.parallel_partitioned_bit16_groups[i][partition_id]
+            if self._uses_low_precision and not self.optimizer.master_weights and not self.cpu_offload:
+                weights_partition = model_partition.detach()
+            else:
+                weights_partition = model_partition.detach().clone().to(device=self.device,
+                                                                        dtype=self.master_weights_and_grads_dtype)
 
             if self.cpu_offload:
                 if self.cpu_offload_pin_memory:
                     weights_partition = get_accelerator().pin_memory(weights_partition)
-                temp_dtype = self.parallel_partitioned_bit16_groups[i][partition_id].dtype
-                temp_buffer_bit16 = torch.full(weights_partition.shape,
-                                               fill_value=0.0,
-                                               dtype=temp_dtype,
-                                               device=weights_partition.device)
-                if self.cpu_offload_pin_memory:
-                    temp_pinned = get_accelerator().pin_memory(temp_buffer_bit16)
-                    self.param_buffer_of_bit16_for_cpu_offload_groups.append(temp_pinned)
+                if self._uses_low_precision and not self.optimizer.master_weights:
+                    self.param_buffer_of_bit16_for_cpu_offload_groups.append(weights_partition)
                 else:
+                    temp_buffer_bit16 = torch.zeros_like(weights_partition, dtype=model_partition.dtype)
+                    if self.cpu_offload_pin_memory:
+                        temp_buffer_bit16 = get_accelerator().pin_memory(temp_buffer_bit16)
                     self.param_buffer_of_bit16_for_cpu_offload_groups.append(temp_buffer_bit16)
 
             self.single_partition_of_fp32_groups.append(weights_partition)
+            if self._uses_low_precision:
+                self.optimizer.bind_partition(weights_partition,
+                                              self.round_robin_bit16_groups[i],
+                                              self.round_robin_bit16_offsets[i],
+                                              left_boundary,
+                                              rank=partition_id,
+                                              world_size=dist.get_world_size(group=self.real_dp_process_group[i]))
 
             # Set local optimizer to have flat params of its own partition.
             # After this, the local optimizer will only contain its own partition of params.
@@ -798,8 +810,12 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
             accelerator.unpin_memory(fp32_partition)
             if fp32_partition.grad is not None:
                 accelerator.unpin_memory(fp32_partition.grad)
-        for buffer in self.param_buffer_of_bit16_for_cpu_offload_groups:
-            accelerator.unpin_memory(buffer)
+        for gradient in self._low_precision_offload_gradients:
+            accelerator.unpin_memory(gradient)
+        for buffer, weights in zip(self.param_buffer_of_bit16_for_cpu_offload_groups,
+                                   self.single_partition_of_fp32_groups):
+            if buffer is not weights:
+                accelerator.unpin_memory(buffer)
         for buffer in self.accumulated_grads_in_cpu:
             if buffer is not None:
                 accelerator.unpin_memory(buffer)
@@ -956,12 +972,17 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
 
     def initialize_optimizer_states(self):
 
+        self._low_precision_offload_gradients = []
         for i, group in enumerate(self.bit16_groups):
-            single_grad_partition = torch.zeros(int(self.partition_size[i]),
-                                                dtype=self.single_partition_of_fp32_groups[i].dtype,
-                                                device=self.device)
-            self.single_partition_of_fp32_groups[i].grad = get_accelerator().pin_memory(
-                single_grad_partition) if self.cpu_offload_pin_memory else single_grad_partition
+            gradient_dtype = torch.float32 if self.cpu_offload and self._uses_low_precision else self.single_partition_of_fp32_groups[
+                i].dtype
+            single_grad_partition = torch.zeros(int(self.partition_size[i]), dtype=gradient_dtype, device=self.device)
+            if self.cpu_offload_pin_memory:
+                single_grad_partition = get_accelerator().pin_memory(single_grad_partition)
+            if self.cpu_offload and self._uses_low_precision:
+                self._low_precision_offload_gradients.append(single_grad_partition)
+            else:
+                self.single_partition_of_fp32_groups[i].grad = single_grad_partition
 
         # Initialize the optimizer states with the flattened fp32 partition.
         # State initialization for the Adagrad optimizer occurs at construction as opposed to other optimizers
@@ -974,6 +995,11 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
                 group.grad = None  #class init
 
         return
+
+    def _offload_gradient(self, group_idx):
+        if self._uses_low_precision:
+            return self._low_precision_offload_gradients[group_idx]
+        return self.single_partition_of_fp32_groups[group_idx].grad
 
     #########################################################################
     #################### ZeRO Stage 1 - reduce gradients ####################
@@ -1383,7 +1409,7 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
             if grad_group is None or not self._use_compact_grad_partition_buffer(group_idx):
                 continue
             partition_id = dist.get_rank(group=self.real_dp_process_group[group_idx])
-            host_grad = self.single_partition_of_fp32_groups[group_idx].grad.view(-1)
+            host_grad = self._offload_gradient(group_idx).view(-1)
             for param in self.params_in_partition[group_idx]:
                 param_id = self.get_param_id(param)
                 if param_id not in self._offload_accumulated_param_ids:
@@ -1415,7 +1441,7 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
         # The restore may run on another stream than the boundary copy that filled the host gradient.
         self._wait_for_offload_copies()
         partition_id = dist.get_rank(group=self.real_dp_process_group[group_idx])
-        host_grad = self.single_partition_of_fp32_groups[group_idx].grad.view(-1)
+        host_grad = self._offload_gradient(group_idx).view(-1)
         for param in self.params_in_partition[group_idx]:
             param_id = self.get_param_id(param)
             if param_id not in self._offload_accumulated_param_ids:
@@ -1931,8 +1957,7 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
             for lp_param in self.params_in_partition[param_group_index]:
                 param_id = self.get_param_id(lp_param)
                 [_, _, dest_offset, num_elements] = self.grad_position[param_id]
-                dest_tensor = self.single_partition_of_fp32_groups[param_group_index].grad.view(-1).narrow(
-                    0, dest_offset, num_elements)
+                dest_tensor = self._offload_gradient(param_group_index).view(-1).narrow(0, dest_offset, num_elements)
                 self.offload_gradient_dict[param_group_index].append(dest_tensor)
 
     def async_accumulate_grad_in_cpu_via_gpu(self, param):
@@ -1954,7 +1979,7 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
             dest_buffer = self.temp_grad_buffer_for_gpu_offload.view(-1).narrow(0, 0, num_elements)
             if param_id in self._offload_partition_only_param_ids:
                 # The running sum so far lives only in the optimizer partition.
-                previous = self.single_partition_of_fp32_groups[i].grad.view(-1).narrow(0, dest_offset, num_elements)
+                previous = self._offload_gradient(i).view(-1).narrow(0, dest_offset, num_elements)
             else:
                 previous = accumulated
             dest_buffer.copy_(previous, non_blocking=True)
@@ -1966,9 +1991,9 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
     def _get_cpu_offload_accumulator_slice(self, param):
         """Return the host slice that holds this rank's running sum for ``param``."""
         [group_idx, _, dest_offset, num_elements] = self.grad_position[self.get_param_id(param)]
-        if self.low_precision_master_weights_and_grads:
-            # Low-precision masters accumulate in the optimizer's partition gradient.
-            buffer = self.single_partition_of_fp32_groups[group_idx].grad
+        if self.low_precision_master_weights_and_grads or self._uses_low_precision:
+            # Custom recipes have a separate FP32 gradient regardless of weight dtype.
+            buffer = self._offload_gradient(group_idx)
         else:
             buffer = self.accumulated_grads_in_cpu[group_idx]
             if buffer is None:
@@ -2002,14 +2027,14 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
 
         [i, source_offset, dest_offset, num_elements] = self.grad_position[param_id]
 
-        dest_tensor = self.single_partition_of_fp32_groups[i].grad.view(-1).narrow(0, dest_offset, num_elements)
+        dest_tensor = self._offload_gradient(i).view(-1).narrow(0, dest_offset, num_elements)
 
         grad_accum = self.get_param_gradient_attribute(param)
         assert grad_accum is not None
 
         src_tensor = grad_accum.view(-1).narrow(0, source_offset, num_elements)
-        if src_tensor.dtype != self.master_weights_and_grads_dtype:
-            src_tensor = src_tensor.to(self.master_weights_and_grads_dtype)
+        if src_tensor.dtype != dest_tensor.dtype:
+            src_tensor = src_tensor.to(dest_tensor.dtype)
 
         dest_tensor.copy_(src_tensor, non_blocking=True)
         self._record_gradient_stream(grad_accum, get_accelerator().current_stream())
@@ -2177,7 +2202,7 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
             process_group = self.real_dp_process_group[group_idx]
             rank = dist.get_rank(group=process_group)
             partition_size = int(self.partition_size[group_idx])
-            local_grad = self.single_partition_of_fp32_groups[group_idx].grad
+            local_grad = self._offload_gradient(group_idx)
 
             flat_param = self.single_partition_of_fp32_groups[group_idx]
             state = self.optimizer.state.setdefault(flat_param, {})
@@ -3119,9 +3144,10 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
         self.local_overflow.zero_()
         self._host_owned_compact_partitions.clear()
         # Adam consumes the partition gradient; a parameter idle in the next window must not reuse it.
-        for fp32_partition in self.single_partition_of_fp32_groups:
-            if fp32_partition.grad is not None:
-                fp32_partition.grad.zero_()
+        for group_idx in range(len(self.single_partition_of_fp32_groups)):
+            gradient = self._offload_gradient(group_idx)
+            if gradient is not None:
+                gradient.zero_()
 
     def set_lr(self, lr):
         """Set the learning rate."""
@@ -3293,8 +3319,16 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
             self.timers(OPTIMIZER_GRADIENTS_TIMER).start()
             partition_id = dist.get_rank(group=self.real_dp_process_group[i])
             if self.cpu_offload:
-                single_grad_partition = self.single_partition_of_fp32_groups[i].grad
-                self.unscale_and_clip_grads([single_grad_partition], scaled_global_grad_norm)
+                single_grad_partition = self._offload_gradient(i)
+                if self._uses_low_precision:
+                    scale = self.unscale_and_clip_grads([single_grad_partition],
+                                                        scaled_global_grad_norm,
+                                                        apply_scale=False)
+                    self.optimizer.set_gradient(self.single_partition_of_fp32_groups[i],
+                                                single_grad_partition,
+                                                scale=scale)
+                else:
+                    self.unscale_and_clip_grads([single_grad_partition], scaled_global_grad_norm)
 
                 self.timers(OPTIMIZER_GRADIENTS_TIMER).stop()
                 self.timers(OPTIMIZER_STEP_TIMER).start()
@@ -3309,8 +3343,10 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
                 bit16_partitions = self.parallel_partitioned_bit16_groups[i]
                 fp32_partition = self.single_partition_of_fp32_groups[i]
                 bit16_partition_buffer = self.param_buffer_of_bit16_for_cpu_offload_groups[i]
-                bit16_partition_buffer.data.copy_(fp32_partition.data)
+                if bit16_partition_buffer is not fp32_partition:
+                    bit16_partition_buffer.data.copy_(fp32_partition.data)
                 bit16_partitions[partition_id].data.copy_(bit16_partition_buffer.data, non_blocking=True)
+                self._record_offload_copy()
                 self._release_preflattened_grad_buffers(i)
                 self.averaged_gradients[i] = None
 
@@ -3332,7 +3368,9 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
                                                                                  int(self.partition_size[i]))
                     else:
                         flat_grad_partition = self.flatten(self.averaged_gradients[i])
-                single_grad_partition = flat_grad_partition.to(self.single_partition_of_fp32_groups[i].dtype)
+                update_dtype = torch.float32 if self._uses_low_precision else self.single_partition_of_fp32_groups[
+                    i].dtype
+                single_grad_partition = flat_grad_partition.to(update_dtype)
                 del flat_grad_partition
                 if self._muon_update_lacks_loss_scale(i):
                     single_grad_partition.mul_(self.loss_scale)
@@ -3340,7 +3378,10 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
                     "averaged gradients have different number of elements that partition size {} {} {} {}".format(
                         single_grad_partition.numel(), self.partition_size[i], i, partition_id)
 
-                self.single_partition_of_fp32_groups[i].grad = single_grad_partition
+                if self._uses_low_precision:
+                    self.optimizer.set_gradient(self.single_partition_of_fp32_groups[i], single_grad_partition)
+                else:
+                    self.single_partition_of_fp32_groups[i].grad = single_grad_partition
                 # release all the gradient since we have already created a necessary copy in dp_grad_partition(ZeRO stage2)
                 self.free_grad_in_param_list(self.params_in_partition[i])
 
@@ -3359,7 +3400,8 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
                 del single_grad_partition
                 bit16_partitions = self.parallel_partitioned_bit16_groups[i]
                 fp32_partition = self.single_partition_of_fp32_groups[i]
-                bit16_partitions[partition_id].data.copy_(fp32_partition.data)
+                if not (self._uses_low_precision and not self.optimizer.master_weights):
+                    bit16_partitions[partition_id].data.copy_(fp32_partition.data)
                 self.timers(OPTIMIZER_STEP_TIMER).stop()
 
         see_memory_usage('After optimizer before all-gather')
@@ -3407,9 +3449,9 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
                 dist.all_reduce(scaled_norm_tensor, group=self.real_dp_process_group[i])
                 norm_groups[i] = scaled_norm_tensor.to(self.device)
 
-    def unscale_and_clip_grads(self, grad_groups_flat, total_norm):
+    def unscale_and_clip_grads(self, grad_groups_flat, total_norm, apply_scale=True):
         if self.clip_grad == 0.0 and self.loss_scale == 1.0:
-            return
+            return None if apply_scale else 1.0
 
         # compute combined scale factor for this group
         combined_scale = self.loss_scale
@@ -3423,6 +3465,9 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
             clip = ((clip_norm / self.loss_scale) + 1e-6) / self.clip_grad
             clip = torch.clamp(clip, min=1.0)
             combined_scale = clip * self.loss_scale
+
+        if not apply_scale:
+            return float(1. / combined_scale)
 
         for grad in grad_groups_flat:
             if isinstance(grad, list):

@@ -52,6 +52,7 @@ EXPERT_PARALLEL = "expert_parallel"
 ADAGRAD_OPTIMIZER = 'adagrad'
 ADAM_OPTIMIZER = 'adam'
 ADAMW_OPTIMIZER = 'adamw'
+ADAMW_LOW_PRECISION_OPTIMIZER = 'adamwlowprecision'
 LAMB_OPTIMIZER = 'lamb'
 
 MUADAM_OPTIMIZER = 'muadam'
@@ -62,7 +63,7 @@ MUON_OPTIMIZER = 'muon'
 
 DEEPSPEED_OPTIMIZERS = [
     ADAGRAD_OPTIMIZER, ADAM_OPTIMIZER, ADAMW_OPTIMIZER, LAMB_OPTIMIZER, MUADAM_OPTIMIZER, MUADAMW_OPTIMIZER,
-    MUSGD_OPTIMIZER, LION_OPTIMIZER, MUON_OPTIMIZER
+    MUSGD_OPTIMIZER, LION_OPTIMIZER, MUON_OPTIMIZER, ADAMW_LOW_PRECISION_OPTIMIZER
 ]
 
 # extra optimizer parameters for adam/adamw
@@ -549,6 +550,14 @@ class DeepSpeedConfig(object):
             self.optimizer_name = self.optimizer_name.lower()
 
         self.optimizer_params = get_optimizer_params(param_dict)
+        if (self.optimizer_name == ADAMW_LOW_PRECISION_OPTIMIZER
+                and "master_weights" in (self.optimizer_params or {})):
+            raise ValueError("Use optimizer.master_weights, not optimizer.params.master_weights")
+        self.optimizer_master_weights = param_dict.get(OPTIMIZER, {}).get("master_weights", True)
+        if type(self.optimizer_master_weights) is not bool:
+            raise ValueError("optimizer.master_weights must be a boolean")
+        if "master_weights" in param_dict.get(OPTIMIZER, {}) and self.optimizer_name != ADAMW_LOW_PRECISION_OPTIMIZER:
+            raise ValueError("optimizer.master_weights is supported only by AdamWLowPrecision")
         self.optimizer_legacy_fusion = get_optimizer_legacy_fusion(param_dict)
 
         self.zero_allow_untested_optimizer = get_zero_allow_untested_optimizer(param_dict)
@@ -710,6 +719,8 @@ class DeepSpeedConfig(object):
         self.print_user_config()
 
     def _do_error_check(self):
+        if self.optimizer_name == ADAMW_LOW_PRECISION_OPTIMIZER:
+            self._validate_low_precision_optimizer()
         assert (self.train_micro_batch_size_per_gpu
                 ), "DeepSpeedConfig: {} is not defined".format(TRAIN_MICRO_BATCH_SIZE_PER_GPU)
 
@@ -763,6 +774,38 @@ class DeepSpeedConfig(object):
                 ZeroStageEnum.optimizer_states, ZeroStageEnum.gradients,
                 ZeroStageEnum.weights), "bf16_optimizer_states is only supported with ZeRO Stage 1, 2, or 3."
             assert self.bfloat16_config.bf16_master_weights_and_grads, "bf16_optimizer_states requires bf16_master_weights_and_grads to be enabled."
+
+    def _validate_low_precision_optimizer(self):
+        if (self.optimizer_params or {}).get("flavor") not in ("zipsr_a2o", "zero_exclusive_v4"):
+            raise ValueError("AdamWLowPrecision requires optimizer.params.flavor='zipsr_a2o' or 'zero_exclusive_v4'")
+        if (self.float16_config.enabled or self.float16_config.fp16_master_weights_and_grads
+                or self.bfloat16_config.bf16_master_weights_and_grads or self.bfloat16_config.bf16_optimizer_states):
+            raise ValueError(
+                "AdamWLowPrecision requires FP32 or BF16 without legacy master-weight/optimizer-state flags")
+        if not self.optimizer_master_weights and not self.bfloat16_config.enabled:
+            raise ValueError("AdamWLowPrecision master_weights=false requires bf16.enabled=true")
+        if ((self.bfloat16_config.enabled and self.grad_accum_dtype is None)
+                or (self.grad_accum_dtype is not None and DtypeEnum(self.grad_accum_dtype).value != torch.float32)):
+            raise ValueError("AdamWLowPrecision requires data_types.grad_accum_dtype='fp32' for BF16 training "
+                             "and does not support non-FP32 gradient accumulation")
+        if self.zero_optimization_stage > ZeroStageEnum.gradients:
+            raise ValueError("AdamWLowPrecision supports only ZeRO stages 0, 1 and 2")
+        offload = self.zero_config.offload_optimizer
+        if offload is not None and offload.device != "none":
+            if offload.device != "cpu" or self.zero_optimization_stage not in (1, 2):
+                raise ValueError("AdamWLowPrecision supports CPU optimizer offload only with ZeRO stages 1 and 2")
+            if offload.ratio != 1.0 or offload.super_offload:
+                raise ValueError("AdamWLowPrecision does not support hybrid or super optimizer offload")
+            if (self.optimizer_params or {}).get("backend", "auto") not in ("auto", "cpu_native", "reference"):
+                raise ValueError("AdamWLowPrecision CPU offload requires a CPU backend")
+        if (self.zero_config.reflow is not None or self.zero_config.zenflow is not None
+                or self.compile_config.deepcompile or self.hybrid_engine.enabled):
+            raise ValueError("AdamWLowPrecision does not support Reflow, ZenFlow, DeepCompile or hybrid execution")
+        if self.zero_config.elastic_checkpoint:
+            raise ValueError("AdamWLowPrecision supports only same-topology optimizer checkpoints")
+        if (self.tensor_parallel_config.autotp_size > 1 or self.expert_parallel_config.autoep_size > 1
+                or self._param_dict.get("sequence_parallel_size", 1) > 1):
+            raise ValueError("AdamWLowPrecision currently supports dense data parallel training only")
 
     def _do_warning_check(self):
         vocabulary_size = self._param_dict.get(VOCABULARY_SIZE, VOCABULARY_SIZE_DEFAULT)

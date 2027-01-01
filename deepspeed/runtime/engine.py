@@ -59,7 +59,7 @@ from deepspeed.module_inject.auto_ep_folding import (clear_autoep_folding_gradie
                                                      is_autoep_folding_gradient_corrected,
                                                      reduce_autoep_folding_gradient)
 from deepspeed.runtime.config import DEEPSPEED_OPTIMIZERS, \
-    ADAGRAD_OPTIMIZER, ADAM_OPTIMIZER, ADAMW_OPTIMIZER, LAMB_OPTIMIZER, \
+    ADAGRAD_OPTIMIZER, ADAM_OPTIMIZER, ADAMW_OPTIMIZER, ADAMW_LOW_PRECISION_OPTIMIZER, LAMB_OPTIMIZER, \
     TORCH_ADAM_PARAM, ADAM_W_MODE, ADAM_W_MODE_DEFAULT, MUADAM_OPTIMIZER, MUADAMW_OPTIMIZER, \
     MUSGD_OPTIMIZER, LION_OPTIMIZER, MUON_OPTIMIZER
 
@@ -2443,6 +2443,10 @@ class DeepSpeedEngine(Module):
 
         log_dist(f'DeepSpeed LR Scheduler = {self.lr_scheduler}', ranks=[0])
 
+    def _has_partitioned_optimizer_state(self):
+        return self.zero_optimization() or (isinstance(self.optimizer, BF16_Optimizer)
+                                            and self.optimizer._uses_low_precision)
+
     def _configure_checkpointing(self):
         # Enable optimization to parallelize checkpointing of DP state
         optimize_dp_state = not self.zero_optimization_partition_weights()
@@ -2896,6 +2900,21 @@ class DeepSpeedEngine(Module):
 
     def _do_optimizer_sanity_check(self, basic_optimizer):
         model_dtype, grad_accum_dtype = self.get_data_types()
+        from deepspeed.ops.adam import AdamWLowPrecision
+        if isinstance(basic_optimizer, AdamWLowPrecision):
+            if self._config.optimizer_name != ADAMW_LOW_PRECISION_OPTIMIZER:
+                raise ValueError("A client AdamWLowPrecision optimizer requires a matching optimizer configuration")
+            if (self.has_moe_layers or self.pipeline_parallelism or self.mpu is not None
+                    or self.sequence_parallel_size > 1):
+                raise ValueError("AdamWLowPrecision currently supports dense data parallel training only")
+            basic_optimizer.master_weights = self._config.optimizer_master_weights
+            log_dist(
+                f"AdamWLowPrecision: master_weights={basic_optimizer.master_weights}, "
+                f"optimizer_weights={torch.float32 if basic_optimizer.master_weights else torch.bfloat16}, "
+                f"gradient_accumulation={grad_accum_dtype}, moments=recipe-owned packed states",
+                ranks=[0])
+            if model_dtype == torch.bfloat16 and not self.zero_optimization():
+                return BFLOAT16
         zero_enabled = self.zero_optimization()
         if zero_enabled:
             if not is_zero_supported_optimizer(basic_optimizer):
@@ -2943,6 +2962,7 @@ class DeepSpeedEngine(Module):
                 log_dist('Using client callable to create basic optimizer', ranks=[0])
 
             if (self.zero_use_cpu_optimizer() and not isinstance(basic_optimizer, deepspeed.ops.adam.DeepSpeedCPUAdam)
+                    and not isinstance(basic_optimizer, deepspeed.ops.adam.CPUAdamWLowPrecision)
                     and not isinstance(basic_optimizer, deepspeed.ops.lion.DeepSpeedCPULion)):
                 if self.zero_force_ds_cpu_optimizer():
                     msg = f'You are using ZeRO-Offload with a client provided optimizer ({type(basic_optimizer)}) which in most cases will yield poor performance. Please either use deepspeed.ops.adam.DeepSpeedCPUAdam or set an optimizer in your ds-config (https://www.deepspeed.ai/docs/config-json/#optimizer-parameters). If you really want to use a custom optimizer w. ZeRO-Offload and understand the performance impacts you can also set <"zero_force_ds_cpu_optimizer": false> in your configuration file.'
@@ -3105,6 +3125,13 @@ class DeepSpeedEngine(Module):
                 optimizer_parameters, effective_adam_w_mode)
             optimizer = adam_optimizer(model_parameters, **optimizer_parameters, **adam_optimizer_kwargs)
 
+        elif self.optimizer_name() == ADAMW_LOW_PRECISION_OPTIMIZER:
+            from deepspeed.ops.adam import ZipSRA2OAdamW, CPUZipSRA2OAdamW, ZeroExclusiveAdamW, CPUZeroExclusiveAdamW
+            flavors = {
+                "zipsr_a2o": CPUZipSRA2OAdamW if self.zero_use_cpu_optimizer() else ZipSRA2OAdamW,
+                "zero_exclusive_v4": CPUZeroExclusiveAdamW if self.zero_use_cpu_optimizer() else ZeroExclusiveAdamW
+            }
+            optimizer = flavors[optimizer_parameters.pop("flavor")](model_parameters, **optimizer_parameters)
         elif self.optimizer_name() == ADAGRAD_OPTIMIZER:
             if self.zero_use_cpu_optimizer():
                 from deepspeed.ops.adagrad import DeepSpeedCPUAdagrad
@@ -5271,7 +5298,7 @@ class DeepSpeedEngine(Module):
 
         zero3 = self.zero_optimization_partition_weights()
         universal = self.load_universal_checkpoint()
-        zero_checkpoint_requested = load_path is not None and self.zero_optimization()
+        zero_checkpoint_requested = load_path is not None and self._has_partitioned_optimizer_state()
         # Universal checkpoints keep the model weights only under zero/, so module-only loads still need it.
         load_zero_checkpoint = zero_checkpoint_requested and (not load_module_only or zero3 or universal)
         load_zero_optimizer_states = load_optimizer_states and not load_module_only
@@ -5551,7 +5578,7 @@ class DeepSpeedEngine(Module):
                     and not self.zero_nvme_offload_optimizer()):
                 self.optimizer.refresh_fp32_params()
         else:
-            has_zero_optimizer_state = self.zero_optimization()
+            has_zero_optimizer_state = self._has_partitioned_optimizer_state()
             if load_optimizer_states and self.optimizer is not None and not has_zero_optimizer_state:
                 if self.has_moe_layers:
                     largest_group_name = groups._get_max_expert_size_name()
@@ -6305,7 +6332,7 @@ class DeepSpeedEngine(Module):
 
         save_path = self._get_ckpt_name(save_dir, tag)
 
-        zero_optimizer_state = self.zero_optimization()
+        zero_optimizer_state = self._has_partitioned_optimizer_state()
 
         save_frozen_param = self.zero_optimization_partition_gradients() and not exclude_frozen_parameters
 
