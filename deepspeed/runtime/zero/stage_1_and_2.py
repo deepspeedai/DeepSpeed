@@ -24,7 +24,7 @@ from deepspeed.runtime.base_optimizer import ZeROOptimizer
 from deepspeed.runtime.fp16.loss_scaler import CreateLossScaler
 from deepspeed.runtime.torch_autocast import get_all_comm_dtypes, sort_dtypes
 from deepspeed.runtime.utils import (empty_cache, see_memory_usage, has_inf_or_nan, inf, is_model_parallel_parameter,
-                                     align_dense_tensors, all_gather_dp_groups, mask_nan_or_inf_with_val_inplace,
+                                     align_dense_tensors, all_gather_dp_groups, mask_nan_or_inf_inplace,
                                      combine_grad_norm_groups, count_used_parameters_in_backward, is_invalid_grad_norm,
                                      is_optimized_parameter, get_tp_replicated_flat_range, iter_tp_replicated_slices,
                                      nonfinite_sentinel_for_slices, validate_muon_tp_replicated_param)
@@ -2886,7 +2886,7 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
 
             total_norm = total_norm.pow(1. / norm_type)
 
-        mask_nan_or_inf_with_val_inplace(total_norm, device=self.device)
+        mask_nan_or_inf_inplace(total_norm)
 
         return total_norm
 
@@ -3240,8 +3240,12 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
 
         # First compute norm for all group so we know if there is overflow
         self.overflow = False
-        if self.check_grad_overflow:
-            self.check_overflow(partition_gradients=self.partition_gradients)
+        # The norm below reads the same gradients and turns an inf/NaN into an invalid norm. With offload, the flag
+        # also covers the cast to the host gradient dtype, which the norm does not see. With tensor parallelism, the
+        # norm counts replicated parameters on TP rank 0 only, so it misses an inf/NaN in another rank's copy.
+        norm_misses_overflow = not self.compute_grad_norm or self.cpu_offload or self.model_parallel_world_size > 1
+        if self.check_grad_overflow and norm_misses_overflow:
+            self.overflow = self.has_overflow(partition_gradients=self.partition_gradients)
 
         scaled_global_grad_norm = None
         if self.compute_grad_norm and not self.overflow:
@@ -3417,8 +3421,9 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
             clip_norm = total_norm
             # step() rejects invalid norms; keep direct callers from interpreting
             # the negative sentinel as a finite clipping magnitude.
-            if is_invalid_grad_norm(clip_norm):
-                clip_norm = torch.tensor(float("inf"), dtype=torch.float, device=self.device)
+            # Map the sentinel on the device: a host check here would synchronize on every step.
+            invalid = ~torch.isfinite(clip_norm) | (clip_norm < 0)
+            clip_norm = torch.where(invalid, torch.full_like(clip_norm, float("inf")), clip_norm)
             # norm is in fact norm*scale
             clip = ((clip_norm / self.loss_scale) + 1e-6) / self.clip_grad
             clip = torch.clamp(clip, min=1.0)
@@ -3431,9 +3436,6 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
                     g.data.mul_(1. / combined_scale)
             else:
                 grad.data.mul_(1. / combined_scale)
-
-    def _check_overflow(self, partition_gradients=True):
-        self.overflow = self.has_overflow(partition_gradients)
 
     # `params` is a list / generator of torch.Variable
     def has_overflow_serial(self, params):
@@ -3508,7 +3510,7 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
             self.fill_grad_accum_attribute()
 
     def check_overflow(self, partition_gradients=True):
-        self._check_overflow(partition_gradients)
+        self.overflow = self.has_overflow(partition_gradients)
 
     def _update_scale(self, has_overflow=False):
         self.loss_scaler.update_scale(has_overflow)

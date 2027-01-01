@@ -28,7 +28,7 @@ from deepspeed.runtime.comm.coalesced_collectives import reduce_scatter_coalesce
 from deepspeed.runtime.utils import (combine_grad_norm_groups, count_used_parameters_in_backward,
                                      get_tp_replicated_flat_range, has_inf_or_nan, inf, is_invalid_grad_norm,
                                      is_model_parallel_parameter, is_optimized_parameter, iter_tp_replicated_slices,
-                                     mask_nan_or_inf_with_val_inplace, nonfinite_sentinel_for_slices,
+                                     mask_nan_or_inf_inplace, nonfinite_sentinel_for_slices,
                                      validate_muon_tp_replicated_param)
 from deepspeed.runtime.zero.partition_parameters import *
 from deepspeed.runtime.zero.weight_quantizer import get_weight_quantizer
@@ -2306,7 +2306,7 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
 
         total_norm = total_norm_cuda[0]**(1. / norm_type)
 
-        mask_nan_or_inf_with_val_inplace(total_norm, device=total_norm.device)
+        mask_nan_or_inf_inplace(total_norm)
 
         return total_norm.cpu()
 

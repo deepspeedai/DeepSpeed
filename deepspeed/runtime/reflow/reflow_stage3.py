@@ -24,7 +24,7 @@ from deepspeed.runtime.zero.partitioned_param_coordinator import iter_params
 from deepspeed.runtime.zero.stage3 import DeepSpeedZeroOptimizer_Stage3, INIT_OPTIMIZER_TIMER
 from deepspeed.runtime.zero.utils import get_norm_dtype
 from deepspeed.runtime.utils import (combine_grad_norm_groups, has_inf_or_nan, is_invalid_grad_norm,
-                                     mask_nan_or_inf_with_val_inplace)
+                                     mask_nan_or_inf_inplace)
 from deepspeed.utils import logger, z3_leaf_module
 from deepspeed.utils.nvtx import instrument_w_nvtx
 
@@ -1652,7 +1652,7 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         self._all_reduce_norm_entries_by_group(total_norms, expert_groups)
 
         total_norms = total_norms.sqrt()
-        mask_nan_or_inf_with_val_inplace(total_norms, device=total_norms.device)
+        mask_nan_or_inf_inplace(total_norms)
         return list(total_norms.cpu().unbind())
 
     # ------------------------------------------------------------------ #
