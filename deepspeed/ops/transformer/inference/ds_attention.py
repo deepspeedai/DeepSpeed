@@ -259,7 +259,9 @@ class BloomSelfAttention(DeepSpeedSelfAttention):
         # change view to [batch_size, num_heads, q_length, k_length]
         attention_scores = matmul_result.view(output_size[0], output_size[1], output_size[2], -1)
 
-        offset = dist.get_rank() * self.num_attention_heads_per_partition if dist.is_initialized() else 0
+        # ALiBi holds every head; this rank's heads start at its rank in the tensor-parallel group.
+        tp_rank = dist.get_rank(group=self.mp_group) if pg_utils.is_parallel(self.mp_group) else 0
+        offset = tp_rank * self.num_attention_heads_per_partition
         target_dtype = torch.float16 if self.config.dtype == torch.int8 else self.config.dtype
 
         # When using the hybrid engine with BLOOM, input_mask needs to be converted from torch.bool -> torch.int64

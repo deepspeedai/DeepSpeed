@@ -11,6 +11,11 @@ from .megatron import MegatronContainer
 
 class HybridMegatronContainer(MegatronContainer, HybridEngineContainer):
 
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        # Whether transform_for_inference has put the QKV weight in its inference layout.
+        self._qkv_inference_layout = False
+
     def _align_qkv(self, x: torch.Tensor):
         """
         Internal helper for accepting the head-contiguous weight matrix and chunking
@@ -51,6 +56,7 @@ class HybridMegatronContainer(MegatronContainer, HybridEngineContainer):
         else:
             self._align_qkv(self.qkvw)
             self._align_qkv(self.qkvb)
+        self._qkv_inference_layout = True
 
     def _partition_qkv(self, x: torch.Tensor):
         """
@@ -88,3 +94,16 @@ class HybridMegatronContainer(MegatronContainer, HybridEngineContainer):
         else:
             self._partition_qkv(self.qkvw)
             self._partition_qkv(self.qkvb)
+        self._qkv_inference_layout = False
+
+    def _lora_update(self, lora_param, param) -> torch.Tensor:
+        """
+        Overrides the HybridEngineContainer implementation.
+
+        The QKV adapter is trained against the head-interleaved layout. While the QKV weight is in
+        the inference layout, its update is rearranged the same way before it is fused.
+        """
+        update = super()._lora_update(lora_param, param)
+        if param is self.qkvw and self._qkv_inference_layout:
+            self._align_qkv(update)
+        return update

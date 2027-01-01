@@ -3,6 +3,7 @@
 
 # DeepSpeed Team
 
+import pytest
 import torch
 
 from deepspeed.module_inject.containers.gptneox import DS_GPTNEOXContainer
@@ -51,3 +52,29 @@ def test_zero3_qkv_layout_round_trip_persists_mutation(monkeypatch):
     assert torch.equal(container.qkvw, initial_weight)
     assert torch.equal(container.qkvb, initial_bias)
     assert _RecordedGather.calls == [0, 0]
+
+
+def _inference_qkv_layout(weight, num_heads):
+    """Reorder head-interleaved QKV rows into all Qs, then all Ks, then all Vs."""
+    return weight.view(num_heads, 3, -1, weight.shape[-1]).transpose(0, 1).reshape(weight.shape)
+
+
+@pytest.mark.parametrize("inference_layout", [True, False])
+def test_lora_is_fused_in_the_current_qkv_layout(inference_layout):
+    container = object.__new__(DS_GPTNEOXContainer)
+    container.num_attention_heads = 2
+    container._qkv_inference_layout = False
+    weight = torch.randn(12, 4)
+    container.qkvw = torch.nn.Parameter(weight.clone())
+    container.qkvb = torch.nn.Parameter(torch.zeros(12))
+    container._h4h_w = container._4hh_w = container.dense_w = None
+    lora_right, lora_left, lora_scaling = torch.randn(4, 2), torch.randn(2, 12), 0.5
+    container.lora_params = [[], [], [lora_right, lora_left, lora_scaling], []]
+    fused = weight + lora_scaling * torch.matmul(lora_left.t(), lora_right.t())
+    if inference_layout:
+        container.transform_for_inference()
+
+    container.fuse_lora()
+
+    expected = _inference_qkv_layout(fused, num_heads=2) if inference_layout else fused
+    torch.testing.assert_close(container.qkvw.data, expected)
