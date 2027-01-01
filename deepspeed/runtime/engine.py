@@ -5919,14 +5919,14 @@ class DeepSpeedEngine(Module):
             fd.write(tag)
             fd.flush()
             os.fsync(fd.fileno())
-        # Remove any stale `latest_universal` pointer before publishing `latest` so a later
+        os.replace(tmp_path, latest_path)
+        # Remove any stale `latest_universal` pointer once `latest` is published so a later
         # tagless universal load cannot silently fall back to an older converted checkpoint.
         latest_universal_path = os.path.join(save_dir, 'latest_universal')
         try:
             os.unlink(latest_universal_path)
         except FileNotFoundError:
             pass
-        os.replace(tmp_path, latest_path)
 
     def _get_non_moe_state_dict(self, full_state_dict):
         """Remove expert-param keys from state dict, keeping all non-expert params.
