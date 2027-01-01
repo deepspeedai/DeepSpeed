@@ -619,16 +619,20 @@ class TestNewGroupTimeout(DistributedTest):
     init_distributed = False
 
     def test(self):
-        # Only DeepSpeed gets the short timeout; the default group keeps a long one so the final barrier can wait
-        # for the late rank. Gloo raises when a collective times out, where NCCL would abort the process.
+        # Only DeepSpeed gets the short timeout; the default group keeps a long one so it can line the ranks up
+        # around the late join. Gloo raises when a collective times out, where NCCL would abort the process.
         torch.distributed.init_process_group(backend='gloo', timeout=timedelta(minutes=5))
         timeout = timedelta(seconds=3)
         deepspeed.init_distributed(dist_backend='gloo', timeout=timeout)
         group = dist.new_group(ranks=[0, 1])
+        if dist.get_rank() == 0:
+            work = dist.all_reduce(torch.ones(1), group=group, async_op=True)
+        # Rank 1 starts its delay only once rank 0's all-reduce is in flight, so a slow rank 0 cannot shrink the gap.
+        dist.barrier()
         timed_out = False
         if dist.get_rank() == 0:
             try:
-                dist.all_reduce(torch.ones(1), group=group)
+                work.wait()
             except RuntimeError:
                 timed_out = True
         else:
