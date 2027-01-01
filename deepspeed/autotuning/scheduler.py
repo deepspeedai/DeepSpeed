@@ -91,15 +91,18 @@ class ResourceManager:
         exp["master_port"] = self.args.master_port + exp_id
         exp["result_dir"] = os.path.join(self.results_dir, exp['name'])
         user_script = self.args.user_script
-        user_args = self.args.user_args
+        user_args = list(self.args.user_args) if self.args.user_args else []
 
         # overwrite the user arg in the arg_mappings
         for key, val in self.arg_mappings.items():
             nval = get_val_by_key(exp, key)
-            if nval and str(nval) != "auto":
+            if nval is not None and str(nval) != "auto":
                 if val in user_args:
                     idx = user_args.index(val)
-                    user_args[idx + 1] = str(nval)
+                    if idx + 1 < len(user_args):
+                        user_args[idx + 1] = str(nval)
+                    else:
+                        user_args.append(str(nval))
                 else:
                     user_args.append(val)
                     user_args.append(str(nval))
@@ -122,7 +125,7 @@ class ResourceManager:
                 self.finished_experiments[exp_id] = (exp_json, err)
                 duration = time.time() - start_time
                 logger.debug(f"Finished exp_id = {exp_id}, duration={duration:.2f} sec")
-                pbar.update(len(finished_exps))
+                pbar.update(1)
         for exp_id, reservations in finished_exps:
             for reservation in reservations:
                 reservation.restore_slots()
@@ -220,6 +223,7 @@ class ResourceManager:
         """
         max_throughput = sys.float_info.min
         best_exp_id = -1
+        best_exp = None
         for exp_id, (exp, err) in self.finished_experiments.items():
             if err:
                 logger.info(
@@ -242,7 +246,7 @@ class ResourceManager:
             best_exp, _ = self.finished_experiments[best_exp_id]
             return best_exp, max_throughput
 
-        return exp, None
+        return best_exp, None
 
     def clear(self):
         """Clear experiment queues, does not reset self.experiment_count
@@ -354,15 +358,20 @@ def run_experiment(exp: dict, reservations, user_script, user_args):
         logger.info(f"Scheduler wrote exp to {path}, {os.path.abspath(path)}")
 
     # remove "--deepspeed_config ds_config.json" from user_args
+    user_args = list(user_args) if user_args else []
     if user_args:
         if "--deepspeed_config" in user_args:
             idx = user_args.index("--deepspeed_config")
         # "--deepspeed_config" is omitted in HF
         elif "--deepspeed" in user_args:
             idx = user_args.index("--deepspeed")
-        assert idx < len(user_args), "there is no ds_config file specified after --deepspeed_config or --deepspeed"
-        # pass base64 serialized ds_config to launcher
-        user_args[idx + 1] = exp["ds_config_base64"]
+        else:
+            idx = None
+        if idx is not None:
+            assert idx + 1 < len(
+                user_args), "there is no ds_config file specified after --deepspeed_config or --deepspeed"
+            # pass base64 serialized ds_config to launcher
+            user_args[idx + 1] = exp["ds_config_base64"]
 
     exp["user_script"] = user_script
     exp["user_args"] = user_args
