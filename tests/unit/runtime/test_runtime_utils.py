@@ -42,10 +42,10 @@ def test_move_to_device_respects_criterion_func():
             return obj
 
         def to(self, *args, **kwargs):
+            self.to_called = True
             out = super().to(*args, **kwargs)
             if not isinstance(out, _TrackedTensor):
                 out = _TrackedTensor(out)
-            out.to_called = True
             return out
 
     excluded = _TrackedTensor(torch.tensor([1.0, 2.0]))
@@ -81,6 +81,208 @@ def test_move_to_device_preserves_non_tensors_and_namedtuples():
     moved_nested = ds_utils.move_to_device(nested, "cpu")
     assert torch.equal(moved_nested["t"], nested["t"])
     assert moved_nested["meta"] == ("tag", None, 7)
+
+
+def test_move_to_device_out_of_place_when_criterion_is_none():
+
+    class _NewStorageTrackedTensor(torch.Tensor):
+
+        @staticmethod
+        def __new__(cls, data):
+            obj = torch.Tensor._make_subclass(cls, data.clone(), require_grad=False)
+            obj.to_called = False
+            return obj
+
+        def to(self, *args, **kwargs):
+            self.to_called = True
+            # Always return a distinct instance with fresh storage to exercise cross-device behavior on CPU.
+            out = super().to(*args, **kwargs)
+            return _NewStorageTrackedTensor(out)
+
+    # 1. When criterion_func is provided and matches, backing storage is updated in-place.
+    excluded = _NewStorageTrackedTensor(torch.tensor([1.0, 2.0]))
+    included = _NewStorageTrackedTensor(torch.tensor([3.0, 4.0]))
+    orig_excluded_ptr = excluded.data_ptr()
+
+    moved_filtered = ds_utils.move_to_device([excluded, included],
+                                             "cpu",
+                                             criterion_func=lambda t: t is included)
+    assert moved_filtered[0] is excluded
+    assert moved_filtered[0].data_ptr() == orig_excluded_ptr
+    assert not excluded.to_called
+    assert moved_filtered[1] is included
+    assert included.to_called
+
+    # 2. When criterion_func is None, tensors are moved strictly out-of-place.
+    t = _NewStorageTrackedTensor(torch.tensor([5.0, 6.0]))
+    orig_ptr = t.data_ptr()
+    moved = ds_utils.move_to_device(t, "cpu")
+    assert moved is not t
+    assert moved.data_ptr() != orig_ptr
+    assert moved.data_ptr() != t.data_ptr()
+    assert t.to_called
+
+    # 3. Real torch.Tensor with criterion_func=None does not mutate the original tensor or break autograd.
+    real_t = torch.tensor([1.0, 2.0], device="cpu")
+    moved_meta = ds_utils.move_to_device(real_t, "meta")
+    assert moved_meta.device.type == "meta"
+    assert real_t.device.type == "cpu"
+
+    x = torch.tensor([1.0, 2.0], requires_grad=True)
+    y = x * 3.0
+    moved_y = ds_utils.move_to_device(y, "cpu")
+    assert moved_y.requires_grad
+    assert moved_y.grad_fn is y.grad_fn
+    moved_y.sum().backward()
+    assert torch.equal(x.grad, torch.tensor([3.0, 3.0]))
+
+
+def test_move_to_device_preserves_mappings_and_custom_to_objects():
+    from collections import Counter, OrderedDict, UserDict, defaultdict
+    from collections.abc import Mapping
+    from types import MappingProxyType, SimpleNamespace
+
+    class _ExtraAttrUserDict(UserDict):
+
+        def __init__(self, data=None, tag="default"):
+            super().__init__(data)
+            self.tag = tag
+
+    class _ReadOnlyMapping(Mapping):
+
+        def __init__(self, data):
+            self._data = dict(data)
+
+        def __getitem__(self, key):
+            return self._data[key]
+
+        def __iter__(self):
+            return iter(self._data)
+
+        def __len__(self):
+            return len(self._data)
+
+    class _CustomTensorWrapper:
+
+        def __init__(self, tensor):
+            self.tensor = tensor
+            self.moved_to = []
+
+        def to(self, device):
+            self.moved_to.append(device)
+            return _CustomTensorWrapper(self.tensor.to(device))
+
+    t1 = torch.tensor([1.0, 2.0], device="cpu")
+    t2 = torch.tensor([3.0, 4.0], device="cpu")
+
+    # defaultdict preserves default_factory (both callable and None)
+    dd = defaultdict(list, {"a": t1, "meta": None})
+    moved_dd = ds_utils.move_to_device(dd, "meta")
+    assert isinstance(moved_dd, defaultdict)
+    assert moved_dd.default_factory is list
+    assert moved_dd["a"].device.type == "meta"
+    assert moved_dd["meta"] is None
+    assert moved_dd["missing"] == []
+    assert dd["a"].device.type == "cpu"
+
+    dd_none = defaultdict(None, {"a": t1})
+    moved_dd_none = ds_utils.move_to_device(dd_none, "cpu")
+    assert isinstance(moved_dd_none, defaultdict)
+    assert moved_dd_none.default_factory is None
+
+    # OrderedDict, Counter, UserDict, and UserDict subclass with extra attributes (e.g., BatchEncoding-like)
+    od = OrderedDict([("first", t1), ("second", t2)])
+    moved_od = ds_utils.move_to_device(od, "meta")
+    assert isinstance(moved_od, OrderedDict)
+    assert list(moved_od.keys()) == ["first", "second"]
+    assert moved_od["first"].device.type == "meta"
+    assert od["first"].device.type == "cpu"
+
+    cnt = Counter({"hits": 3})
+    moved_cnt = ds_utils.move_to_device(cnt, "cpu")
+    assert isinstance(moved_cnt, Counter)
+    assert moved_cnt["hits"] == 3
+
+    ud = _ExtraAttrUserDict({"x": [t1, t2], "label": "ok"}, tag="keep")
+    moved_ud = ds_utils.move_to_device(ud, "meta")
+    assert isinstance(moved_ud, _ExtraAttrUserDict)
+    assert moved_ud.tag == "keep"
+    assert moved_ud.data is not ud.data
+    assert moved_ud["x"][0].device.type == "meta"
+    assert moved_ud["label"] == "ok"
+    assert ud["x"][0].device.type == "cpu"
+
+    seen_values = []
+    moved_ud_filtered = ds_utils.move_to_device(
+        _ExtraAttrUserDict({"x": [t1, t2], "label": "ok"}, tag="keep"),
+        "cpu",
+        criterion_func=lambda v: seen_values.append(v) or (torch.is_tensor(v) and v is t1),
+    )
+    assert isinstance(moved_ud_filtered, _ExtraAttrUserDict)
+    assert moved_ud_filtered["x"][0] is t1
+    assert moved_ud_filtered["x"][1] is t2
+    assert any(v is t1 for v in seen_values) and any(v is t2 for v in seen_values)
+
+    # Custom read-only Mapping and MappingProxyType
+    ro = _ReadOnlyMapping({"a": t1})
+    moved_ro = ds_utils.move_to_device(ro, "meta")
+    assert isinstance(moved_ro, _ReadOnlyMapping)
+    assert moved_ro["a"].device.type == "meta"
+    assert ro["a"].device.type == "cpu"
+
+    mp = MappingProxyType({"a": t1})
+    moved_mp = ds_utils.move_to_device(mp, "meta")
+    assert isinstance(moved_mp, MappingProxyType)
+    assert moved_mp["a"].device.type == "meta"
+    assert mp["a"].device.type == "cpu"
+
+    # Custom .to() wrapper object: moved when permitted, skipped when filtered out by criterion_func
+    wrapper = _CustomTensorWrapper(t1)
+    moved_wrapper = ds_utils.move_to_device(wrapper, "meta")
+    assert isinstance(moved_wrapper, _CustomTensorWrapper)
+    assert moved_wrapper.tensor.device.type == "meta"
+    assert wrapper.tensor.device.type == "cpu"
+    assert wrapper.moved_to == ["meta"]
+
+    skipped_wrapper = _CustomTensorWrapper(t2)
+    assert ds_utils.move_to_device(skipped_wrapper, "meta", criterion_func=lambda _: False) is skipped_wrapper
+    assert skipped_wrapper.moved_to == []
+
+    allowed_wrapper = _CustomTensorWrapper(t2)
+    moved_allowed = ds_utils.move_to_device(allowed_wrapper, "meta", criterion_func=lambda x: x is allowed_wrapper)
+    assert isinstance(moved_allowed, _CustomTensorWrapper)
+    assert moved_allowed.tensor.device.type == "meta"
+    assert allowed_wrapper.moved_to == ["meta"]
+
+    # Object with non-callable .to attribute does not raise AttributeError/TypeError
+    non_callable = SimpleNamespace(to="not_a_method")
+    assert ds_utils.move_to_device(non_callable, "cpu") is non_callable
+
+    # nn.Module parameters with criterion_func update matching params in-place and leave others intact
+    linear = torch.nn.Linear(4, 4)
+    weight_ref = linear.weight
+    bias_ref = linear.bias
+    moved_params = ds_utils.move_to_device(list(linear.parameters()),
+                                           "cpu",
+                                           criterion_func=lambda p: p is weight_ref)
+    assert moved_params[0] is weight_ref
+    assert moved_params[1] is bias_ref
+    assert ds_utils.move_to_device(linear, "cpu", criterion_func=torch.is_tensor) is linear
+
+    # Real HuggingFace BatchEncoding when transformers is installed
+    try:
+        from transformers import BatchEncoding
+    except ImportError:
+        BatchEncoding = None
+    if BatchEncoding is not None:
+        batch = BatchEncoding({"input_ids": t1.to(torch.long), "attention_mask": t2.to(torch.long)},
+                              tensor_type="pt")
+        batch["note"] = "keep"
+        moved_batch = ds_utils.move_to_device(batch, "meta")
+        assert isinstance(moved_batch, BatchEncoding)
+        assert moved_batch["input_ids"].device.type == "meta"
+        assert moved_batch["note"] == "keep"
+        assert batch["input_ids"].device.type == "cpu"
 
 
 class TestClipGradNorm(DistributedTest):
