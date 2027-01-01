@@ -43,8 +43,7 @@ from deepspeed.accelerator import get_accelerator
 from deepspeed.module_inject.auto_ep_folding import apply_folding_correction_to_grad_buffer
 from deepspeed.checkpoint.constants import (DS_VERSION, GROUP_PADDINGS, PARAM_ALIGNMENT_PADDINGS, PARTITION_COUNT,
                                             LOSS_SCALER, SINGLE_PARTITION_OF_FP32_GROUPS, BASE_OPTIMIZER_STATE,
-                                            BASE_OPTIMIZER_STATE_STEP, CLIP_GRAD, ZERO_STAGE, PARAM_SLICE_MAPPINGS,
-                                            ZENFLOW_TRANSPOSED)
+                                            BASE_OPTIMIZER_STATE_STEP, CLIP_GRAD, ZERO_STAGE, PARAM_SLICE_MAPPINGS)
 from deepspeed.utils import link_hp_params, lazy_init_hp_params_optimizer_state
 from deepspeed.checkpoint import enable_universal_checkpoint
 from deepspeed.checkpoint.constants import UNIVERSAL_CHECKPOINT_INFO
@@ -3619,8 +3618,6 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
         state_dict[GROUP_PADDINGS] = self.groups_padding
         state_dict[PARAM_ALIGNMENT_PADDINGS] = self.round_robin_bit16_padding
         state_dict[PARTITION_COUNT] = self.partition_count
-        if self.zenflow:
-            state_dict[ZENFLOW_TRANSPOSED] = True
 
         state_dict[DS_VERSION] = version
         state_dict[PARAM_SLICE_MAPPINGS] = self._param_slice_mappings
@@ -3967,11 +3964,6 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
             raise RuntimeError("The ZeRO checkpoint parameter-alignment layout does not match the current "
                                "zero_optimization.parameter_alignment setting. Load with the setting used to save "
                                "the checkpoint, or use load_module_only=True for a module-only warm start.")
-        # ZenFlow checkpoints from before #8277 have neither key and are transposed, so they still load.
-        untransposed_layout = has_param_alignment_layout and ZENFLOW_TRANSPOSED not in current_rank_sd
-        if self.zenflow and untransposed_layout and (load_optimizer_states or load_from_fp32_weights):
-            raise RuntimeError("This ZeRO checkpoint stores 2-D weights untransposed, so ZenFlow cannot resume it. "
-                               "Use load_module_only=True for a module-only warm start.")
 
         # padding is always at the last rank/partition
         # if DP=1024 and param-group elems=16 -> padding will be 1024-16 across all but one rank

@@ -6,6 +6,8 @@
 import torch
 from deepspeed import comm as dist
 
+from deepspeed.checkpoint.constants import BASE_OPTIMIZER_STATE, SINGLE_PARTITION_OF_FP32_GROUPS
+from deepspeed.checkpoint.utils import clone_tensors_for_torch_save
 from deepspeed.runtime.zero.stage_1_and_2 import DeepSpeedZeroOptimizer
 from deepspeed.runtime.zenflow.zenflow_utils import start_optimizer_process, ZENFLOW_OPTIMIZER_WAIT_POLL_SECONDS
 from deepspeed.runtime.utils import is_invalid_grad_norm, see_memory_usage
@@ -597,6 +599,71 @@ class ZenFlowZeroOptimizer(DeepSpeedZeroOptimizer):
 
     def log_selective_optimizer_timers(self):
         self.timers.log(SELECTIVE_OPTIMIZER_TIMERS)
+
+    def checkpoint_state_dict(self):
+        """Return state_dict() in the regular layout, without ZenFlow's. Every rank has to call it."""
+        state_dict = self.state_dict()
+        # Training goes on with the originals, so only copies can change their layout.
+        for key in (SINGLE_PARTITION_OF_FP32_GROUPS, BASE_OPTIMIZER_STATE):
+            state_dict[key] = clone_tensors_for_torch_save(state_dict[key])
+
+        optimizer_states = state_dict[BASE_OPTIMIZER_STATE]
+        if not self.elastic_checkpoint:
+            saved_states = optimizer_states['state']
+            optimizer_states = [saved_states.get(i, {}) for i in range(len(self.bit16_groups))]
+        self._convert_layout(state_dict[SINGLE_PARTITION_OF_FP32_GROUPS], optimizer_states, to_zenflow=False)
+        return state_dict
+
+    def restore_zenflow_layout(self, load_optimizer_states):
+        """Convert what was loaded from a checkpoint back to ZenFlow's layout. Every rank has to call it."""
+        optimizer_states = None
+        if load_optimizer_states:
+            optimizer_states = [self.optimizer.state.get(p, {}) for p in self.single_partition_of_fp32_groups]
+        self._convert_layout(self.single_partition_of_fp32_groups, optimizer_states, to_zenflow=True)
+
+    def _convert_layout(self, fp32_partitions, optimizer_states, to_zenflow):
+        for i, fp32_partition in enumerate(fp32_partitions):
+            self._convert_partition_layout(fp32_partition, i, to_zenflow)
+            if optimizer_states is not None:
+                # A rank that holds only padding may have no states, but still has to take part in the exchange.
+                for key in ('exp_avg', 'exp_avg_sq'):
+                    self._convert_partition_layout(optimizer_states[i].get(key), i, to_zenflow)
+
+    @torch.no_grad()
+    def _convert_partition_layout(self, partition, group_id, to_zenflow):
+        """Convert the 2-D parameters in this rank's partition in place, between the regular layout and ZenFlow's."""
+        process_group = self.real_dp_process_group[group_id]
+        partition_size = self.partition_size[group_id]
+        partition_start = dist.get_rank(group=process_group) * partition_size
+
+        for meta, offset in zip(self.round_robin_bit16_meta[group_id], self.round_robin_bit16_offsets[group_id]):
+            if meta.dim() != 2:
+                continue
+
+            param_end = offset + meta.numel()
+            start = max(offset, partition_start)
+            end = min(param_end, partition_start + partition_size)
+            fragment = None
+            if partition is not None and start < end:
+                fragment = partition.narrow(0, start - partition_start, end - start)
+
+            if offset // partition_size == (param_end - 1) // partition_size:
+                full_param = fragment
+            else:
+                # The parameter lies on several ranks, and each needs elements of the others.
+                full_param = torch.zeros(meta.numel(),
+                                         dtype=torch.float32,
+                                         device=get_accelerator().current_device_name())
+                if fragment is not None:
+                    full_param.narrow(0, start - offset, end - start).copy_(fragment)
+                dist.all_reduce(full_param, group=process_group)
+
+            if fragment is not None:
+                if to_zenflow:
+                    converted = self.flatten([full_param.view(meta.shape)])
+                else:
+                    converted = self.unflatten(full_param, [meta])[0].reshape(-1)
+                fragment.copy_(converted.narrow(0, start - offset, end - start))
 
     def _sync_selective_optimizer_lr(self):
         for group_selected, group in zip(self.selective_optimizer.param_groups, self.optimizer.param_groups):

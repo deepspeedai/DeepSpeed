@@ -6,10 +6,10 @@
 import pytest
 import torch
 import deepspeed.comm as dist
-from deepspeed.checkpoint.constants import OPTIMIZER_STATE_DICT, ZENFLOW_TRANSPOSED
 from deepspeed.accelerator import get_accelerator
 from deepspeed.runtime.zenflow.zenflow_stage_1_and_2 import _num_selected_columns
 from deepspeed.ops.adam.zenflow_torch_adam import ZenFlowSelectiveAdamW, ZenFlowSelectiveAdamW_stage3
+from deepspeed.utils import safe_get_full_fp32_param, safe_get_full_optimizer_state
 
 from unit.common import DistributedTest
 from unit.simple_model import SimpleFrozenModel, SimpleModel, random_dataloader
@@ -224,32 +224,58 @@ class TestZenFlowInitialWeights(DistributedTest, BaseZenFlowTest):
 
 @pytest.mark.parametrize("stage", [1, 2])
 class TestZenFlowCheckpointLayout(DistributedTest, BaseZenFlowTest):
-    world_size = 1
+    world_size = 2
 
-    def _init_engine(self, stage):
-        config_dict = self.get_config_dict(stage, False, "step", 1, 1, 1)
-        # With lr 0 the CPU step only copies its fp32 weights back, so any change comes from their layout.
-        config_dict["optimizer"]["params"]["lr"] = 0.0
-        model = SimpleModel(self.hidden_dim)
+    def _init_engine(self, stage, zenflow):
+        torch.manual_seed(0)
+        # The first weight has 40 of the 64 elements, so it lies across the border between the two ranks.
+        model = torch.nn.Sequential(torch.nn.Linear(self.hidden_dim, 4), torch.nn.Linear(4, 4))
+        # ZenFlow trains like ZeRO-Offload until its warm-up ends.
+        config_dict = self.get_config_dict(stage, False, "step", 1, 1, 100)
+        config_dict["optimizer"]["params"]["lr"] = 1e-2
+        if not zenflow:
+            del config_dict["zero_optimization"]["zenflow"]
         return deepspeed.initialize(model=model, model_parameters=model.parameters(), config=config_dict)[0]
 
-    def test_resume_needs_transposed_weights(self, tmpdir, stage):
-        saved = self._init_engine(stage)
-        saved.save_checkpoint(tmpdir, tag="ckpt")
-        engine = self._init_engine(stage)
-        engine.load_checkpoint(tmpdir, tag="ckpt")
-        x, y = next(iter(random_dataloader(engine, self.batch_size, self.hidden_dim, engine.device)))
-        engine.backward(engine(x, y))
-        engine.step()
-        for param, want in zip(engine.module.parameters(), saved.module.parameters()):
-            torch.testing.assert_close(param, want)
+    def _train(self, engine, steps):
+        dtype = next(engine.module.parameters()).dtype
+        for step in range(steps):
+            x = torch.arange(20., device=engine.device).view(2, self.hidden_dim).add(step).sin()
+            engine.backward(engine(x.to(dtype)).float().pow(2).sum())
+            engine.step()
 
-        optim_file = next(path for path in tmpdir.join("ckpt").listdir() if "optim_states" in path.basename)
-        checkpoint = torch.load(optim_file, weights_only=False)
-        checkpoint[OPTIMIZER_STATE_DICT].pop(ZENFLOW_TRANSPOSED, None)
-        torch.save(checkpoint, optim_file)
-        with pytest.raises(RuntimeError, match="load_module_only=True"):
-            engine.load_checkpoint(tmpdir, tag="ckpt")
+    def _full_states(self, engine):
+        states = []
+        for param in engine.module.parameters():
+            states += [param.detach().clone(), safe_get_full_fp32_param(param)]
+            states += [safe_get_full_optimizer_state(param, key) for key in ("exp_avg", "exp_avg_sq")]
+        return states
+
+    def test_checkpoint_does_not_depend_on_zenflow(self, tmpdir, stage):
+        plain = self._init_engine(stage, zenflow=False)
+        self._train(plain, steps=2)
+        plain.save_checkpoint(tmpdir, tag="plain")
+        expected = self._full_states(plain)
+
+        trained = self._init_engine(stage, zenflow=True)
+        self._train(trained, steps=2)
+        trained.save_checkpoint(tmpdir, tag="trained")
+        resumed = self._init_engine(stage, zenflow=True)
+        resumed.load_checkpoint(tmpdir, tag="plain")
+        resumed.save_checkpoint(tmpdir, tag="resumed")
+
+        for tag in ("trained", "resumed"):
+            loaded = self._init_engine(stage, zenflow=False)
+            loaded.load_checkpoint(tmpdir, tag=tag)
+            torch.testing.assert_close(self._full_states(loaded), expected, rtol=1e-4, atol=1e-7)
+            model_file = tmpdir.join(tag, "mp_rank_00_model_states.pt")
+            assert all(weight.is_contiguous()
+                       for weight in torch.load(model_file, weights_only=False)["module"].values())
+
+        # Saving must not change the tensors that training goes on with.
+        for engine in (plain, trained):
+            self._train(engine, steps=2)
+        torch.testing.assert_close(list(trained.module.parameters()), list(plain.module.parameters()))
 
 
 @pytest.mark.parametrize("offload", [False, True])
