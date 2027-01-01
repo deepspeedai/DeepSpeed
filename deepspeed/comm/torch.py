@@ -629,7 +629,7 @@ class TorchBackend(Backend):
 
     def new_group(self, ranks):
         _ensure_gloo_subgroup_split()
-        # Without a timeout, torch gives the group its backend default (10 minutes for NCCL), not the default group's.
+        # DeepSpeed's groups use the init_distributed timeout, which may differ from a caller-created default group's.
         return torch.distributed.new_group(ranks, timeout=self.timeout)
 
     def get_global_rank(self, group, group_rank):
