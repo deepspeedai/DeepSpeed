@@ -8,7 +8,7 @@ import pytest
 from unit.simple_model import create_config_from_dict
 from deepspeed.launcher import runner as dsrun
 from deepspeed.autotuning.autotuner import Autotuner
-from deepspeed.autotuning.scheduler import ResourceManager
+from deepspeed.autotuning.scheduler import ResourceManager, Reservation, run_experiment
 from deepspeed.autotuning.utils import get_val_by_key, set_val_by_key
 
 RUN_OPTION = 'run'
@@ -119,3 +119,119 @@ def test_get_val_by_key_searches_all_nested_subdicts():
     # The getter agrees with the setter, which already reaches this field.
     set_val_by_key(exp, "device", "nvme")
     assert get_val_by_key(exp, "device") == "nvme"
+
+
+def test_run_job_does_not_mutate_shared_user_args_and_handles_falsy_and_trailing_values(tmpdir):
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    args = SimpleNamespace(master_port=29500,
+                           user_script="train.py",
+                           user_args=["--deepspeed_config", "ds.json", "--zero_stage", "1", "--extra"])
+    rm = ResourceManager(args=args,
+                         hosts=["worker-0"],
+                         num_gpus_per_node=2,
+                         results_dir=str(tmpdir),
+                         exps_dir=str(tmpdir),
+                         arg_mappings={
+                             "zero_stage": "--zero_stage",
+                             "weight_decay": "--extra",
+                         })
+
+    launched = []
+
+    class _DummyThread:
+
+        def __init__(self, target, args):
+            self._args = args
+
+        def start(self):
+            launched.append(list(self._args[3]))
+
+    with patch("deepspeed.autotuning.scheduler.threading.Thread", _DummyThread):
+        res = [Reservation(rm.nodes[0], [0])]
+        rm.run_job({"exp_id": 0, "name": "exp0", "zero_stage": 2, "weight_decay": 0}, res)
+        rm.run_job({"exp_id": 1, "name": "exp1", "zero_stage": 0}, res)
+
+    # Each job must receive its own copy without mutating self.args.user_args,
+    # falsy numeric values like 0 must be written, and a trailing flag must append cleanly.
+    assert args.user_args == ["--deepspeed_config", "ds.json", "--zero_stage", "1", "--extra"]
+    assert launched[0] == ["--deepspeed_config", "ds.json", "--zero_stage", "2", "--extra", "0"]
+    assert launched[1] == ["--deepspeed_config", "ds.json", "--zero_stage", "0", "--extra"]
+
+
+def test_run_experiment_handles_missing_or_trailing_deepspeed_flag(tmpdir):
+    from unittest.mock import patch
+
+    class _Node:
+
+        def __init__(self):
+            self.host = "worker-0"
+
+    # Neither --deepspeed_config nor --deepspeed present: must not crash with UnboundLocalError.
+    exp_no_flag = {
+        "exp_id": 0,
+        "name": "exp0",
+        "result_dir": os.path.join(str(tmpdir), "exp0"),
+        "hostfile": "hostfile",
+        "master_port": 29500,
+        "ds_config": {},
+    }
+    orig_args = ["--epochs", "1"]
+    with patch("deepspeed.autotuning.scheduler.subprocess.Popen") as mock_popen, \
+         patch("deepspeed.autotuning.scheduler.clean_up"):
+        mock_popen.return_value.wait.return_value = 0
+        run_experiment(exp_no_flag, [Reservation(_Node(), [0])], "train.py", orig_args)
+    assert orig_args == ["--epochs", "1"]
+    assert exp_no_flag["user_args"] == ["--epochs", "1"]
+
+    # Trailing --deepspeed_config with no value must raise AssertionError rather than IndexError.
+    exp_trailing = {
+        "exp_id": 1,
+        "name": "exp1",
+        "result_dir": os.path.join(str(tmpdir), "exp1"),
+        "hostfile": "hostfile",
+        "master_port": 29501,
+        "ds_config": {},
+    }
+    with pytest.raises(AssertionError, match="no ds_config file specified"):
+        run_experiment(exp_trailing, [Reservation(_Node(), [0])], "train.py", ["--deepspeed_config"])
+
+
+def test_parse_results_empty_and_experiment_check_progress_update(tmpdir):
+    import threading
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    rm = ResourceManager(args=SimpleNamespace(master_port=29500, user_script="train.py", user_args=[]),
+                         hosts=["worker-0"],
+                         num_gpus_per_node=2,
+                         results_dir=str(tmpdir),
+                         exps_dir=str(tmpdir),
+                         arg_mappings=None)
+    assert rm.parse_results("throughput") == (None, None)
+
+    updates = []
+
+    class _FakePbar:
+
+        def update(self, n=1):
+            updates.append(n)
+
+    done = threading.Thread(target=lambda: None)
+    done.start()
+    done.join()
+    for exp_id in (0, 1):
+        exp_dir = os.path.join(str(tmpdir), f"exp_{exp_id}")
+        os.makedirs(exp_dir, exist_ok=True)
+        open(os.path.join(exp_dir, "stderr.log"), "w").close()
+        rm.running_experiments[exp_id] = (done, {
+            "exp_id": exp_id,
+            "name": f"exp_{exp_id}",
+            "result_dir": exp_dir
+        }, [], 0.0)
+
+    with patch("deepspeed.autotuning.scheduler.time.sleep"):
+        rm.experiment_check(_FakePbar())
+
+    assert updates == [1, 1]
