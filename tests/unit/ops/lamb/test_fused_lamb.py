@@ -34,13 +34,15 @@ def _reference_lamb_step(param,
                          min_coeff,
                          max_coeff,
                          grad_scale=1.0):
-    """FP64 reference matching csrc/lamb/fused_lamb_cuda_kernel.cu."""
+    """FP64 reference of LAMB, Algorithm 2 of https://arxiv.org/abs/1904.00962."""
     p = param.double()
     g = grad.double() / grad_scale
     m = beta1 * exp_avg.double() + (1.0 - beta1) * g
     v = beta2 * exp_avg_sq.double() + (1.0 - beta2) * g * g
-    denom = torch.sqrt(v + eps) if eps_inside_sqrt else torch.sqrt(v) + eps
-    update = (m / denom) + (weight_decay * p)
+    m_hat = m / (1.0 - beta1**step) if bias_correction else m
+    v_hat = v / (1.0 - beta2**step) if bias_correction else v
+    denom = torch.sqrt(v_hat + eps) if eps_inside_sqrt else torch.sqrt(v_hat) + eps
+    update = (m_hat / denom) + (weight_decay * p)
 
     reg_w = torch.sqrt(torch.sum(p * p))
     reg_u = torch.sqrt(torch.sum(update * update))
@@ -49,12 +51,7 @@ def _reference_lamb_step(param,
         lamb_coeff = float((reg_w / reg_u).item())
         lamb_coeff = max(min_coeff, min(max_coeff, lamb_coeff))
 
-    if bias_correction:
-        step_size = lr * math.sqrt(1.0 - beta2**step) / (1.0 - beta1**step)
-    else:
-        step_size = lr
-
-    p_new = p - step_size * lamb_coeff * update
+    p_new = p - lr * lamb_coeff * update
     return p_new, m, v, lamb_coeff
 
 
@@ -95,8 +92,8 @@ def test_fused_lamb_large_norm_no_overflow(numel, weight_decay, bias_correction)
     assert math.isfinite(coeffs[0]), f"Expected finite trust coefficient, got {coeffs[0]}"
     assert coeffs[0] == pytest.approx(expected_coeff, rel=1e-5)
 
-    step_size = lr * math.sqrt(1.0 - betas[1]) / (1.0 - betas[0]) if bias_correction else lr
-    expected = init_fp64 * (1.0 - step_size * expected_coeff * weight_decay)
+    # The gradients are zero, so both moments are zero and bias correction changes nothing.
+    expected = init_fp64 * (1.0 - lr * expected_coeff * weight_decay)
     assert torch.isfinite(param).all(), "Parameter update produced non-finite values"
     torch.testing.assert_close(param.detach().double(), expected, rtol=1e-5, atol=0.0)
 
