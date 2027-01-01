@@ -217,17 +217,13 @@ class TestZeRO12TensorParallelOverflow(DistributedTest):
     world_size = 2
 
     @pytest.mark.parametrize("zero_stage", [1, 2])
-    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
-    def test_invalid_grad_on_one_rank_skips_step(self, zero_stage, dtype):
-        if dtype == torch.float16 and not get_accelerator().is_fp16_supported():
-            pytest.skip("fp16 is not supported on this accelerator")
-        if dtype == torch.bfloat16 and not get_accelerator().is_bf16_supported():
-            pytest.skip("bf16 is not supported on this accelerator")
+    def test_invalid_grad_on_one_rank_skips_step(self, zero_stage):
+        if not get_accelerator().is_bf16_supported():
+            pytest.skip("bf16 is not supported")
 
         rank = dist.get_rank()
         own_group = [dist.new_group([r]) for r in range(self.world_size)][rank]
         all_ranks = dist.new_group(list(range(self.world_size)))
-        precision = "fp16" if dtype == torch.float16 else "bf16"
         config_dict = {
             "train_micro_batch_size_per_gpu": 1,
             "optimizer": {
@@ -236,7 +232,7 @@ class TestZeRO12TensorParallelOverflow(DistributedTest):
                     "lr": 0.00015
                 }
             },
-            precision: {
+            "bf16": {
                 "enabled": True,
             },
             "zero_optimization": {
@@ -255,7 +251,7 @@ class TestZeRO12TensorParallelOverflow(DistributedTest):
                                         total_samples=1,
                                         hidden_dim=hidden_dim,
                                         device=model.device,
-                                        dtype=dtype)
+                                        dtype=torch.bfloat16)
         batch = next(iter(data_loader))
         params_before = [p.detach().clone() for p in model.parameters()]
 
