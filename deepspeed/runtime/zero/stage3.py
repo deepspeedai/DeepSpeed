@@ -2306,7 +2306,7 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
 
         total_norm = total_norm_cuda[0]**(1. / norm_type)
 
-        mask_nan_or_inf_with_val_inplace(total_norm, device=total_norm.device)
+        mask_nan_or_inf_with_val_inplace(total_norm)
 
         return total_norm.cpu()
 

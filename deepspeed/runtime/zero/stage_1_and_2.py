@@ -2886,7 +2886,7 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
 
             total_norm = total_norm.pow(1. / norm_type)
 
-        mask_nan_or_inf_with_val_inplace(total_norm, device=self.device)
+        mask_nan_or_inf_with_val_inplace(total_norm)
 
         return total_norm
 

@@ -1652,7 +1652,7 @@ class ReflowOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         self._all_reduce_norm_entries_by_group(total_norms, expert_groups)
 
         total_norms = total_norms.sqrt()
-        mask_nan_or_inf_with_val_inplace(total_norms, device=total_norms.device)
+        mask_nan_or_inf_with_val_inplace(total_norms)
         return list(total_norms.cpu().unbind())
 
     # ------------------------------------------------------------------ #

@@ -1149,12 +1149,11 @@ def get_only_unique_item(items):
     return unique_item
 
 
-def mask_nan_or_inf_with_val_inplace(input, device=None, val=-1.):
+def mask_nan_or_inf_with_val_inplace(input):
     norm_is_inf = input.isinf()
     norm_is_nan = input.isnan()
     inf_or_nan = norm_is_nan.logical_or(norm_is_inf)
-    # A Python scalar fill value, unlike a device tensor, does not synchronize with the host.
-    input.masked_fill_(inf_or_nan, val)
+    input.masked_fill_(inf_or_nan, -1.)
 
 
 def combine_grad_norm_groups(norm_groups, norm_type=2):
@@ -1236,7 +1235,7 @@ def get_global_norm_of_tensors(input_tensors, norm_type=2, mpu=None, moe_ep_grou
     if norm_type != inf:
         total_norm = total_norm.pow(1. / norm_type)
 
-    mask_nan_or_inf_with_val_inplace(total_norm, device=total_norm.device)
+    mask_nan_or_inf_with_val_inplace(total_norm)
 
     return total_norm
 
