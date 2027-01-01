@@ -5,7 +5,6 @@
 
 import importlib
 import os
-import time
 import torch
 import deepspeed.comm as dist
 import deepspeed
@@ -622,32 +621,31 @@ class TestNewGroupTimeout(GlooRanksWithoutDevices, DistributedTest):
     init_distributed = False
 
     def test(self):
-        # Only DeepSpeed gets the short timeout; the default group keeps a long one so it can line the ranks up
-        # around the late join. Gloo raises when a collective times out, where NCCL would abort the process.
+        # Only DeepSpeed gets the short timeout; the default group keeps a long one for coordinating the ranks.
+        # Gloo raises when a collective times out, where NCCL would abort the process.
         torch.distributed.init_process_group(backend='gloo', timeout=timedelta(minutes=5))
         timeout = timedelta(seconds=3)
         deepspeed.init_distributed(dist_backend='gloo', timeout=timeout)
         group = dist.new_group(ranks=[0, 1])
-        # Probe the Gloo group through torch: a CCL backend would run dist.all_reduce natively, ignoring its timeout.
-        if dist.get_rank() == 0:
-            work = torch.distributed.all_reduce(torch.ones(1), group=group, async_op=True)
-        # Rank 1 starts its delay only once rank 0's all-reduce is in flight, so a slow rank 0 cannot shrink the gap.
-        dist.barrier()
         error = ''
+        pending = torch.zeros(1)
         if dist.get_rank() == 0:
+            # Probe the Gloo group through torch: a CCL backend would run dist.all_reduce natively.
+            work = torch.distributed.all_reduce(torch.ones(1), group=group, async_op=True)
             try:
-                work.wait()
+                # Rank 1 has not joined, so only the group's own timeout can end this wait early.
+                work.wait(2 * timeout)
             except RuntimeError as e:
                 error = str(e)
-        else:
-            # Join after rank 0 should have given up. If the group ignored the timeout, this completes
-            # rank 0's all-reduce instead.
-            time.sleep(2 * timeout.total_seconds())
-            try:
+            pending[0] = not work.is_completed()
+        # Rank 1 joins only to finish an all-reduce the group failed to time out: sending into a receive that
+        # already timed out aborts the process on Gloo's libuv transport (macOS).
+        dist.broadcast(pending, src=0)
+        if pending.item():
+            if dist.get_rank() == 0:
+                work.wait()
+            else:
                 torch.distributed.all_reduce(torch.ones(1), group=group)
-            except RuntimeError:
-                pass
-        dist.barrier()
         if dist.get_rank() == 0:
             # Gloo names the timeout it waited for, which tells the 3 s group timeout apart from other failures.
             assert f'Timed out waiting {int(timeout.total_seconds() * 1000)}ms' in error, error
