@@ -2016,7 +2016,7 @@ Example of <i>**comms_logger**</i> configuration for logging specific operations
 
 | Description                            | Default |
 | -------------------------------------- | ------- |
-| Load the latest checkpoint for all.    | `false` |
+| Load a Universal Checkpoint. When `load_checkpoint` is called without a tag, it loads the tag in `latest_universal`; disable this option after saving newer regular checkpoints into the same directory. | `false` |
 
 <i>**universal_skip_expert_fp32**</i>: [boolean]
 

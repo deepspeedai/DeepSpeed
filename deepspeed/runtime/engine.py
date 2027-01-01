@@ -5246,6 +5246,16 @@ class DeepSpeedEngine(Module):
                     tag = fd.read().strip()
             else:
                 if self.load_universal_checkpoint():
+                    regular_latest_path = os.path.join(load_dir, "latest")
+                    regular_tag = None
+                    if os.path.isfile(regular_latest_path):
+                        with open(regular_latest_path, "r") as fd:
+                            regular_tag = fd.read().strip()
+                    if regular_tag:
+                        raise ValueError(f"Invalid for universal checkpoint: {latest_path} does not exist; "
+                                         f"{regular_latest_path} points to regular checkpoint '{regular_tag}'. "
+                                         "Disable checkpoint.load_universal to load it, convert it with "
+                                         "ds_to_universal, or pass an explicit checkpoint tag.")
                     raise ValueError(f'Invalid for universal checkpoint: {latest_path} does not exist')
                 else:
                     logger.warning(
@@ -5910,6 +5920,13 @@ class DeepSpeedEngine(Module):
             fd.flush()
             os.fsync(fd.fileno())
         os.replace(tmp_path, latest_path)
+        # Remove any stale `latest_universal` pointer once `latest` is published so a later
+        # tagless universal load cannot silently fall back to an older converted checkpoint.
+        latest_universal_path = os.path.join(save_dir, 'latest_universal')
+        try:
+            os.unlink(latest_universal_path)
+        except FileNotFoundError:
+            pass
 
     def _get_non_moe_state_dict(self, full_state_dict):
         """Remove expert-param keys from state dict, keeping all non-expert params.
