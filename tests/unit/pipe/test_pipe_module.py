@@ -12,7 +12,7 @@ import deepspeed.comm as dist
 import pytest
 
 import deepspeed
-from deepspeed.pipe import PipelineModule
+from deepspeed.pipe import DualPipeVModule, PipelineModule
 from deepspeed.runtime.activation_checkpointing import checkpointing as ds_checkpointing
 from deepspeed.utils import RepeatingLoader
 from deepspeed.accelerator import get_accelerator
@@ -196,3 +196,81 @@ class TestPipeModuleCheckpointInterval(DistributedTest):
 
         assert engine.module.activation_checkpoint_func is ds_checkpointing.non_reentrant_checkpoint
         assert not engine._reentrant_activation_checkpointing()
+
+    def test_init_precomputes_checkpointable_values_and_forward_runs_all_layers(self, mixed_param_model):
+        torch.manual_seed(0)
+        base_model = copy.deepcopy(mixed_param_model)
+        x = torch.randn(2, HIDDEN_DIM)
+        expected = base_model(x)
+
+        pipe_model = PipelineModule(layers=copy.deepcopy(mixed_param_model),
+                                    num_stages=1,
+                                    activation_checkpoint_interval=4)
+        assert pipe_model.is_checkpointable_results == [False, True]
+
+        actual = pipe_model(x)
+        assert torch.allclose(actual, expected, atol=1e-6)
+
+    def test_precompute_recomputes_when_checkpoint_func_changes(self):
+
+        class ParallelTransformerLayerPipe(nn.Module):
+
+            def forward(self, x):
+                return x
+
+        class GPT2ModelPipe(PipelineModule):
+
+            def __init__(self, **kwargs):
+                super().__init__(layers=[ParallelTransformerLayerPipe(),
+                                         ParallelTransformerLayerPipe()],
+                                 num_stages=1,
+                                 activation_checkpoint_interval=2,
+                                 checkpointable_layers=[],
+                                 **kwargs)
+
+        pipe_model = GPT2ModelPipe()
+        # Reentrant GPT2ModelPipe checkpoints ParallelTransformerLayerPipe blocks.
+        assert pipe_model.is_checkpointable_results == [True]
+
+        # Switching to non_reentrant_checkpoint takes the generic branch in _is_checkpointable().
+        pipe_model.activation_checkpoint_func = ds_checkpointing.non_reentrant_checkpoint
+        pipe_model._precompute_checkpointable_values()
+        assert pipe_model.is_checkpointable_results == [False]
+
+    def test_forward_recomputes_after_direct_interval_change(self, mixed_param_model):
+        torch.manual_seed(0)
+        base_model = copy.deepcopy(mixed_param_model)
+        x = torch.randn(2, HIDDEN_DIM)
+        expected = base_model(x)
+
+        pipe_model = PipelineModule(layers=copy.deepcopy(mixed_param_model), num_stages=1)
+        pipe_model.activation_checkpoint_interval = 4
+        actual = pipe_model(x)
+
+        assert pipe_model.is_checkpointable_results == [False, True]
+        assert torch.allclose(actual, expected, atol=1e-6)
+
+    def test_dualpipev_precomputes_both_phases_and_preserves_active_phase(self, mixed_param_model):
+        torch.manual_seed(0)
+        base_model = copy.deepcopy(mixed_param_model)
+        x = torch.randn(2, HIDDEN_DIM)
+        expected = base_model(x)
+
+        model = DualPipeVModule(layers=copy.deepcopy(mixed_param_model),
+                                num_stages=1,
+                                activation_checkpoint_interval=2)
+        assert model.active_phase == 0
+        # Phase 0 holds 4 ReLU + 2 Linear -> 3 blocks of size 2; phase 1 holds 2 Linear -> 1 block.
+        assert model.phase_checkpointable == [[False, False, True], [True]]
+
+        phase0_out = model(x)
+        model.activate_phase(1)
+        phase1_in = phase0_out.detach().clone().requires_grad_(True)
+        phase1_out = model(phase1_in)
+
+        assert torch.allclose(phase1_out, expected, atol=1e-6)
+
+        model.activate_phase(0)
+        model.set_checkpoint_interval(4)
+        assert model.active_phase == 0
+        assert model.phase_checkpointable == [[False, True], [True]]
