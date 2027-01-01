@@ -6,11 +6,14 @@
 import os
 import threading
 import time
+from types import SimpleNamespace
 
 import deepspeed
 import deepspeed.comm as dist
 
 import pytest
+from deepspeed.checkpoint import UNIVERSAL_CHECKPOINT_INFO
+from deepspeed.checkpoint.ds_to_universal import main as convert_to_universal
 from unit.common import DistributedTest
 from unit.simple_model import *
 
@@ -132,3 +135,123 @@ class TestLatestWrittenAfterAllRanks(DistributedTest):
             # `latest` is replaced atomically, so no temporary file is left behind.
             leftovers = [name for name in os.listdir(save_dir) if name.startswith("latest.")]
             assert leftovers == []
+
+
+class TestLatestUniversalInvalidatedOnSave(DistributedTest):
+    world_size = 2
+
+    @staticmethod
+    def _make_config(load_universal=False):
+        return {
+            "train_batch_size": 2,
+            "steps_per_print": 1,
+            "optimizer": {
+                "type": "Adam",
+                "params": {
+                    "lr": 0.00015,
+                    "torch_adam": True
+                }
+            },
+            "zero_optimization": {
+                "stage": 1
+            },
+            "checkpoint": {
+                "load_universal": load_universal
+            }
+        }
+
+    def _init_engine(self, hidden_dim, load_universal=False):
+        config_dict = self._make_config(load_universal=load_universal)
+        model = SimpleModel(hidden_dim)
+        engine, _, _, _ = deepspeed.initialize(config=config_dict, model=model, model_parameters=model.parameters())
+        return engine
+
+    @staticmethod
+    def _train_steps(engine, hidden_dim, steps):
+        data_loader = random_dataloader(model=engine,
+                                        total_samples=steps,
+                                        hidden_dim=hidden_dim,
+                                        device=engine.device,
+                                        dtype=torch.float32)
+        for batch in data_loader:
+            loss = engine(batch[0], batch[1])
+            engine.backward(loss)
+            engine.step()
+
+    def test_regular_save_invalidates_stale_latest_universal(self, tmpdir):
+        # A regular save into a directory holding a converted checkpoint must remove any
+        # stale `latest_universal` pointer so a tagless universal restart cannot silently
+        # roll back to the older converted checkpoint.
+        hidden_dim = 10
+        save_dir = os.path.join(str(tmpdir), "ckpt")
+        latest_path = os.path.join(save_dir, "latest")
+        latest_universal_path = os.path.join(save_dir, "latest_universal")
+
+        # Run 1: train 2 steps and save global_step2.
+        engine = self._init_engine(hidden_dim, load_universal=False)
+        self._train_steps(engine, hidden_dim, 2)
+        assert engine.global_steps == 2
+        client_state = {UNIVERSAL_CHECKPOINT_INFO: {}, "iteration": engine.global_steps, "run": "run1"}
+        engine.save_checkpoint(save_dir, client_state=client_state)
+        engine.destroy()
+
+        # Convert global_step2 into the same checkpoint root, which writes `latest_universal`.
+        dist.barrier()
+        if dist.get_rank() == 0:
+            args = SimpleNamespace(input_folder=os.path.join(save_dir, "global_step2"),
+                                   output_folder=os.path.join(save_dir, "global_step2_universal"),
+                                   num_extract_workers=1,
+                                   num_merge_workers=1,
+                                   keep_temp_folder=False,
+                                   strict=True,
+                                   inject_missing_state=False)
+            convert_to_universal(args)
+        dist.barrier()
+
+        with open(latest_universal_path) as fd:
+            assert fd.read().strip() == "global_step2_universal"
+
+        # Run 2: resume from the converted checkpoint with load_universal=True.
+        engine = self._init_engine(hidden_dim, load_universal=True)
+        load_path, client_state = engine.load_checkpoint(save_dir, tag="global_step2_universal")
+        assert os.path.basename(os.path.dirname(load_path)) == "global_step2_universal"
+        assert engine.global_steps == 2
+        assert client_state["run"] == "run1"
+
+        # save_latest=False must leave both `latest` and `latest_universal` intact.
+        self._train_steps(engine, hidden_dim, 1)
+        assert engine.global_steps == 3
+        engine.save_checkpoint(save_dir, save_latest=False, client_state={"run": "run2_no_latest"})
+        with open(latest_universal_path) as fd:
+            assert fd.read().strip() == "global_step2_universal"
+        with open(latest_path) as fd:
+            assert fd.read().strip() == "global_step2"
+
+        # A regular save with save_latest=True removes stale `latest_universal` and updates `latest`.
+        self._train_steps(engine, hidden_dim, 1)
+        assert engine.global_steps == 4
+        engine.save_checkpoint(save_dir, client_state={"run": "run2"})
+        assert not os.path.exists(latest_universal_path)
+        with open(latest_path) as fd:
+            assert fd.read().strip() == "global_step4"
+        engine.destroy()
+
+        # Restart with load_universal=True and no tag must fail loudly and name global_step4,
+        # without mutating load_universal so an explicit universal tag still loads step 2.
+        engine = self._init_engine(hidden_dim, load_universal=True)
+        with pytest.raises(ValueError, match=r"Invalid for universal checkpoint:.*global_step4"):
+            engine.load_checkpoint(save_dir)
+        assert engine.load_universal_checkpoint()
+        load_path, client_state = engine.load_checkpoint(save_dir, tag="global_step2_universal")
+        assert os.path.basename(os.path.dirname(load_path)) == "global_step2_universal"
+        assert engine.global_steps == 2
+        assert client_state["run"] == "run1"
+        engine.destroy()
+
+        # Restart with load_universal=False and no tag loads the newer regular checkpoint.
+        engine = self._init_engine(hidden_dim, load_universal=False)
+        load_path, client_state = engine.load_checkpoint(save_dir)
+        assert os.path.basename(os.path.dirname(load_path)) == "global_step4"
+        assert engine.global_steps == 4
+        assert client_state["run"] == "run2"
+        engine.destroy()
