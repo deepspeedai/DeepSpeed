@@ -52,6 +52,7 @@ class DualPipeVModule(PipelineModule):
     def _build(self):
         self.phase_funcs = []
         self.phase_checkpointable = [[], []]
+        self._phase_checkpointable_meta = [(None, None), (None, None)]
         for start, stop in self.phase_bounds:
             self._set_bounds(start, stop)
             super()._build()
@@ -64,16 +65,19 @@ class DualPipeVModule(PipelineModule):
         self.active_phase = phase
         self.forward_funcs = self.phase_funcs[phase]
         self.is_checkpointable_results = self.phase_checkpointable[phase]
+        self.is_checkpointable_results_interval, self._is_checkpointable_results_func = (
+            self._phase_checkpointable_meta[phase])
         self._local_start, self._local_stop = self.phase_bounds[phase]
 
     def _precompute_checkpointable_values(self):
+        previous_phase = self.active_phase
         for phase in (0, 1):
             self.activate_phase(phase)
-            # the parent caches per interval
-            # the cache must not carry over between phases
-            self.is_checkpointable_results_interval = None
             super()._precompute_checkpointable_values()
             self.phase_checkpointable[phase] = self.is_checkpointable_results
+            self._phase_checkpointable_meta[phase] = (self.is_checkpointable_results_interval,
+                                                      self._is_checkpointable_results_func)
+        self.activate_phase(previous_phase)
 
     def save_state_dict(self, *args, **kwargs):
         for phase in (0, 1):
