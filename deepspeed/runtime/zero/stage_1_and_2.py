@@ -24,7 +24,7 @@ from deepspeed.runtime.base_optimizer import ZeROOptimizer
 from deepspeed.runtime.fp16.loss_scaler import CreateLossScaler
 from deepspeed.runtime.torch_autocast import get_all_comm_dtypes, sort_dtypes
 from deepspeed.runtime.utils import (empty_cache, see_memory_usage, has_inf_or_nan, inf, is_model_parallel_parameter,
-                                     align_dense_tensors, all_gather_dp_groups, mask_nan_or_inf_with_val_inplace,
+                                     align_dense_tensors, all_gather_dp_groups, mask_nan_or_inf_inplace,
                                      combine_grad_norm_groups, count_used_parameters_in_backward, is_invalid_grad_norm,
                                      is_optimized_parameter, get_tp_replicated_flat_range, iter_tp_replicated_slices,
                                      nonfinite_sentinel_for_slices, validate_muon_tp_replicated_param)
@@ -2886,7 +2886,7 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
 
             total_norm = total_norm.pow(1. / norm_type)
 
-        mask_nan_or_inf_with_val_inplace(total_norm)
+        mask_nan_or_inf_inplace(total_norm)
 
         return total_norm
 

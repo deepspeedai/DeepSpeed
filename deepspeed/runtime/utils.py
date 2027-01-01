@@ -1149,7 +1149,7 @@ def get_only_unique_item(items):
     return unique_item
 
 
-def mask_nan_or_inf_with_val_inplace(input):
+def mask_nan_or_inf_inplace(input):
     norm_is_inf = input.isinf()
     norm_is_nan = input.isnan()
     inf_or_nan = norm_is_nan.logical_or(norm_is_inf)
@@ -1235,7 +1235,7 @@ def get_global_norm_of_tensors(input_tensors, norm_type=2, mpu=None, moe_ep_grou
     if norm_type != inf:
         total_norm = total_norm.pow(1. / norm_type)
 
-    mask_nan_or_inf_with_val_inplace(total_norm)
+    mask_nan_or_inf_inplace(total_norm)
 
     return total_norm
 
