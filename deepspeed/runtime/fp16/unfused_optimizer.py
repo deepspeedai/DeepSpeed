@@ -7,17 +7,18 @@ Copyright NVIDIA/apex
 This file is adapted from FP16_Optimizer in NVIDIA/apex
 """
 
-from deepspeed.moe.utils import is_moe_param, split_params_grads_into_shared_and_expert_params
+from itertools import chain
+
+from deepspeed.moe.utils import is_moe_param
 import torch
-from torch._utils import _flatten_dense_tensors
 
 from deepspeed.runtime.base_optimizer import DeepSpeedOptimizer
-from deepspeed.runtime.utils import (CheckOverflow, get_global_norm, get_global_norm_of_tensors, get_weight_norm,
-                                     is_invalid_grad_norm, is_model_parallel_parameter, is_optimized_parameter,
+from deepspeed.runtime.utils import (CheckOverflow, get_global_norm_of_tensors, is_invalid_grad_norm,
+                                     is_model_parallel_parameter, is_optimized_parameter,
                                      nonfinite_sentinel_for_slices, split_tp_replicated_tensor)
 from deepspeed.runtime.constants import PIPE_REPLICATED
 from deepspeed.runtime.fp16.loss_scaler import LossScaleConfig, LossScaleProfile
-from deepspeed.utils import logger
+from deepspeed.utils import groups, logger
 from deepspeed.utils.bwc import bwc_tensor_model_parallel_rank
 from deepspeed.utils.torch import required_torch_version
 from deepspeed.checkpoint.constants import OPTIMIZER_STATE_DICT
@@ -135,18 +136,29 @@ class FP16_UnfusedOptimizer(DeepSpeedOptimizer):
                 param.grad = None
         return self.overflow
 
-    def _shared_grads_norm(self, group):
-        """The norm of the non-expert gradients of ``group`` over the model-parallel group.
+    def _grad_norm(self):
+        """The norm of all gradients over the model-parallel group, which clipping is decided from.
 
         Every rank adds its model-parallel shards (excluding slices replicated across all tensor-parallel ranks on
         ranks > 0), and only tensor-parallel rank 0 adds the parameters each rank holds whole. That choice is made on
         the parameters, because their gradients do not carry the model-parallel attribute: handed the gradients,
         ``get_weight_norm`` counts tensor-parallel rank 0's alone.
+
+        Experts are split across their expert-parallel group, so their norm is taken over that group first. A pipeline
+        stage knows only the expert groups of its own layers, so that norm joins the shared gradients in the one
+        reduction that every rank enters, whatever experts or param groups it holds.
         """
         tensor_mp_rank = bwc_tensor_model_parallel_rank(mpu=self.mpu)
         grads = []
-        for param in group:
-            if param.grad is None or is_moe_param(param):
+        # All expert groups of this rank, also without a gradient here, since the other ranks of the group wait for it.
+        # An optimizer without experts joins none of them, as in the overflow check.
+        names = sorted(groups._get_expert_parallel_group_dict()) if self.overflow_checker.has_moe_params else []
+        expert_grads = {name: [] for name in names}
+        for param in chain(*self.fp16_groups):
+            if param.grad is None:
+                continue
+            if is_moe_param(param):
+                expert_grads[param.group_name].append(param.grad)
                 continue
             if (hasattr(param, PIPE_REPLICATED)
                     and param.ds_pipe_replicated) or (tensor_mp_rank > 0 and not is_model_parallel_parameter(param)):
@@ -159,6 +171,13 @@ class FP16_UnfusedOptimizer(DeepSpeedOptimizer):
             sentinel = nonfinite_sentinel_for_slices(excluded, dtype=torch.float32, device=param.grad.device)
             if sentinel is not None:
                 grads.append(sentinel)
+        for name, tensors in expert_grads.items():
+            norm = get_global_norm_of_tensors(tensors, moe_ep_group=groups._get_expert_parallel_group(name))
+            if is_invalid_grad_norm(norm):
+                grads.append(torch.full_like(norm, float("inf")))  # it comes back as -1, which would count as 1
+            elif tensor_mp_rank == 0 or groups._get_expert_model_parallel_world_size() > 1:
+                # Every tensor-parallel rank has the same norm, unless the experts are tensor parallel themselves.
+                grads.append(norm)
         # Every rank joins the reduction, also with nothing to add, since the others wait in it.
         return get_global_norm_of_tensors(grads, mpu=self.mpu).item()
 
@@ -167,29 +186,16 @@ class FP16_UnfusedOptimizer(DeepSpeedOptimizer):
         Not supporting closure.
         """
         # First compute norm for all group so we know if there is overflow
-        grads_groups_flat = []
         grads_groups = []
-        norm_groups = []
-        expert_norm_groups = []
         for i, group in enumerate(self.fp16_groups):
             grads = [
                 torch.zeros(p.size(), dtype=p.dtype, device=p.device) if p.grad is None else p.grad for p in group
             ]
             grads_groups.append(grads)
-            grads_groups_flat.append(_flatten_dense_tensors(grads))
-            _, expert_grads_for_norm = split_params_grads_into_shared_and_expert_params(group)
-            norm_groups.append(self._shared_grads_norm(group))
-            expert_norm_group_value = 0.0
-            if len(expert_grads_for_norm) > 0:
-                expert_norm_group_value = get_weight_norm(_flatten_dense_tensors(expert_grads_for_norm), mpu=self.mpu)
-            expert_norm_groups.append(expert_norm_group_value)
 
-        self.overflow = self.overflow_checker.check_using_norm(norm_groups + expert_norm_groups)
+        self._global_grad_norm = self._grad_norm()
+        self.overflow = self.overflow_checker.check_using_norm([self._global_grad_norm])
         if self.overflow:
-            return self._skip_invalid_grad_norm()
-
-        self._global_grad_norm = get_global_norm(norm_list=norm_groups)
-        if is_invalid_grad_norm(self._global_grad_norm):
             return self._skip_invalid_grad_norm()
         self._update_scale(False)
         combined_scale = self.unscale_and_clip_grads(self._global_grad_norm, apply_scale=False)
@@ -233,10 +239,7 @@ class FP16_UnfusedOptimizer(DeepSpeedOptimizer):
         if self.overflow:
             return self._skip_invalid_grad_norm()
 
-        norm_groups = []
         for i, group in enumerate(self.fp16_groups):
-            norm_groups.append(self._shared_grads_norm(group))
-
             # copying gradients to fp32 to work with fp32 parameters
             for fp32_param, fp16_param in zip(self.fp32_groups[i], self.fp16_groups[i]):
                 if fp16_param.grad is None:
@@ -244,7 +247,7 @@ class FP16_UnfusedOptimizer(DeepSpeedOptimizer):
                 else:
                     fp32_param.grad = fp16_param.grad.to(fp32_param.dtype)
 
-        self._global_grad_norm = get_global_norm(norm_list=norm_groups)
+        self._global_grad_norm = self._grad_norm()
         if is_invalid_grad_norm(self._global_grad_norm):
             return self._skip_invalid_grad_norm()
         self._update_scale(False)
