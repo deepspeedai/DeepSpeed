@@ -9,8 +9,9 @@ import pytest
 
 from deepspeed.accelerator import get_accelerator
 from deepspeed.ops.op_builder import AsyncIOBuilder
+from deepspeed.runtime.model_checkpointing.constants import CheckpointDataParallel
 from deepspeed.runtime.model_checkpointing.data_parallel_writer_factory import DataParallelWriterFactory
-from deepspeed.runtime.model_checkpointing.utils import MPUInfo, UniversalParallelInfo
+from deepspeed.runtime.model_checkpointing.utils import ExpertParallelInfo, MPUInfo, UniversalParallelInfo
 from deepspeed.runtime.zero.config import ZeroStageEnum
 
 from unit.common import DistributedTest
@@ -74,6 +75,26 @@ def test_data_parallel_unset_with_node_local_storage_writes_the_model_states_on_
     assert (config.world_size, config.rank) == (1, 0)
     local_model_states_writers = (0, 1) if with_mpu else (0, )
     assert config.model_states == (global_rank % 4 in local_model_states_writers)
+
+
+@pytest.mark.parametrize("parallel_unit", [CheckpointDataParallel.SOCKET, CheckpointDataParallel.MACHINE])
+def test_one_rank_writes_each_expert_slice(parallel_unit):
+    """8 ranks on one machine with two sockets; the expert data-parallel groups are strided by ep_size."""
+    world_size, ep_size = 8, 2
+    writers = []
+    for rank in range(world_size):
+        info = _parallel_info(rank, world_size=world_size, ranks_per_machine=world_size)
+        info.ep_info = ExpertParallelInfo(ep_world_size=ep_size,
+                                          ep_rank=rank % ep_size,
+                                          dp_world_size=world_size // ep_size,
+                                          dp_peer_ranks=list(range(rank % ep_size, world_size, ep_size)),
+                                          dp_rank=rank // ep_size)
+        config = DataParallelWriterFactory(info, parallel_unit).create_config(ZeroStageEnum.disabled,
+                                                                              has_moe_layers=True)
+        assert (config.world_size, config.rank) == (1, 0)
+        if config.model_states:
+            writers.append(rank)
+    assert sorted(rank % ep_size for rank in writers) == list(range(ep_size))
 
 
 @pytest.mark.skipif(get_accelerator().device_name() != "cuda", reason="the FAST writer needs CUDA pinned memory")
