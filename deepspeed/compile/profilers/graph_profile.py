@@ -162,18 +162,10 @@ def _get_mem_usage_out_of_torch():
 
     adjust = 0
     try:
-        import pynvml
-        pynvml.nvmlInit()
-
         accelerator = get_accelerator()
-        current_dev_id = accelerator.current_device()
-        map_nvml_device = getattr(accelerator, "_get_nvml_gpu_id", None)
-        nvml_dev_id = map_nvml_device(current_dev_id) if callable(map_nvml_device) else current_dev_id
-        if isinstance(nvml_dev_id, str):
-            handle = pynvml.nvmlDeviceGetHandleByUUID(nvml_dev_id.encode())
-        else:
-            handle = pynvml.nvmlDeviceGetHandleByIndex(nvml_dev_id)
-        info = pynvml.nvmlDeviceGetMemoryInfo(handle)
+        device_used = accelerator.device_memory_used()
+        if device_used is None:
+            return adjust
 
         # Reserved, not allocated. This number is meant to be the memory *other* things hold, and
         # it is added to every node's reading. Subtracting only what torch has handed out counts
@@ -181,9 +173,9 @@ def _get_mem_usage_out_of_torch():
         # most of the card while live tensors are a fraction of it, which inflated a measured
         # 125GiB peak to a reported 239GiB and left the planner reading it as hopeless.
         torch_held = accelerator.memory_reserved()
-        adjust = max(0, int(info.used) - int(torch_held or 0))
+        adjust = max(0, int(device_used) - int(torch_held or 0))
     except Exception:
-        # pynvml not available
+        # Device-wide memory information may be unavailable on this backend.
         pass
 
     return adjust

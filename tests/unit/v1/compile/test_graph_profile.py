@@ -12,6 +12,8 @@ import torch
 from torch.fx import Graph, GraphModule
 
 import deepspeed.compile.profilers.graph_profile as graph_profile
+from accelerator import cuda_accelerator
+from accelerator.cpu_accelerator import CPU_Accelerator
 from accelerator.cuda_accelerator import CUDA_Accelerator
 
 
@@ -23,6 +25,7 @@ from accelerator.cuda_accelerator import CUDA_Accelerator
 ])
 def test_external_memory_respects_visible_devices(monkeypatch, visible_devices, expected_device):
     accelerator = object.__new__(CUDA_Accelerator)
+    monkeypatch.setattr(torch.version, "hip", None)
     monkeypatch.setattr(accelerator, "current_device", lambda: 1)
     monkeypatch.setattr(accelerator, "memory_reserved", lambda: 256)
     monkeypatch.setattr(graph_profile, "get_accelerator", lambda: accelerator)
@@ -40,8 +43,39 @@ def test_external_memory_respects_visible_devices(monkeypatch, visible_devices, 
         nvmlDeviceGetMemoryInfo=lambda handle: SimpleNamespace(used={"selected-device": 1024}[handle]),
     )
     monkeypatch.setitem(sys.modules, "pynvml", fake_pynvml)
+    monkeypatch.setattr(cuda_accelerator, "pynvml", fake_pynvml)
 
     assert graph_profile._get_mem_usage_out_of_torch() == 768
+
+
+@pytest.mark.parametrize("reserved,expected_external", [(256, 1280), (2048, 0)])
+def test_external_memory_uses_hip_runtime(monkeypatch, reserved, expected_external):
+    accelerator = object.__new__(CUDA_Accelerator)
+    monkeypatch.setattr(torch.version, "hip", "6.4.0")
+    runtime = cuda_accelerator.torch.cuda  #ignore-cuda
+    monkeypatch.setattr(runtime, "mem_get_info", lambda index=None: (512, 2048))
+    monkeypatch.setattr(accelerator, "memory_reserved", lambda: reserved)
+    monkeypatch.setattr(graph_profile, "get_accelerator", lambda: accelerator)
+    monkeypatch.setitem(sys.modules, "pynvml", None)
+    monkeypatch.setattr(cuda_accelerator, "pynvml", None)
+
+    assert graph_profile._get_mem_usage_out_of_torch() == expected_external
+
+
+def test_external_memory_unknown_backend_does_not_query_nvml(monkeypatch):
+    accelerator = object.__new__(CPU_Accelerator)
+    monkeypatch.setattr(accelerator, "current_device", lambda: 0)
+    monkeypatch.setattr(graph_profile, "get_accelerator", lambda: accelerator)
+    fake_pynvml = SimpleNamespace(
+        nvmlInit=lambda: None,
+        nvmlDeviceGetHandleByIndex=lambda index: {0: "unrelated-nvidia-device"}[c_uint(index).value],
+        nvmlDeviceGetMemoryInfo=lambda handle: SimpleNamespace(used=1024),
+    )
+    monkeypatch.setitem(sys.modules, "pynvml", fake_pynvml)
+    monkeypatch.setattr(accelerator, "memory_reserved", lambda: 256)
+
+    assert graph_profile._get_mem_usage_out_of_torch() == 0
+    assert accelerator.device_memory_used() is None
 
 
 class FakeRandom:
