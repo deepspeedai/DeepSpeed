@@ -3240,7 +3240,10 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
 
         # First compute norm for all group so we know if there is overflow
         self.overflow = False
-        if self.check_grad_overflow:
+        # The norm below reads the same gradients and turns an inf/NaN into an invalid norm. With offload, the flag
+        # also covers the cast to the host gradient dtype, which the norm does not see.
+        norm_misses_overflow = not self.compute_grad_norm or self.cpu_offload
+        if self.check_grad_overflow and norm_misses_overflow:
             self.check_overflow(partition_gradients=self.partition_gradients)
 
         scaled_global_grad_norm = None
@@ -3417,8 +3420,9 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
             clip_norm = total_norm
             # step() rejects invalid norms; keep direct callers from interpreting
             # the negative sentinel as a finite clipping magnitude.
-            if is_invalid_grad_norm(clip_norm):
-                clip_norm = torch.tensor(float("inf"), dtype=torch.float, device=self.device)
+            # Map the sentinel on the device: a host check here would synchronize on every step.
+            invalid = ~torch.isfinite(clip_norm) | (clip_norm < 0)
+            clip_norm = torch.where(invalid, torch.full_like(clip_norm, float("inf")), clip_norm)
             # norm is in fact norm*scale
             clip = ((clip_norm / self.loss_scale) + 1e-6) / self.clip_grad
             clip = torch.clamp(clip, min=1.0)
