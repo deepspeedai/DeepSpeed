@@ -48,7 +48,7 @@ import torch.distributed.nn
 
 class UlyssesSPAttentionHF(torch.nn.Module):
     """Re-Implementation of deepspeed.sequence.layer.DistributedAttention. This implementation enforces the input shape
-    to be standard [sl, bs, hc, hs] form. Any deviation from this shape will raise an error.
+    to be standard HF [bs, hc, sl_l, hs] form. Any deviation from this shape will raise an error.
 
     The primary reason for the re-implementation is to make this less error prone, and remove what seemed like bugs in scenarios where batch size > 1 and when using different versions of
     flash attention each of which takes different input shape. Those should be handled by
@@ -153,55 +153,52 @@ class UlyssesSPAttentionHF(torch.nn.Module):
 
         if self.seq_length_is_variable:
             # the self.required_*_shape depending on the following will get updated in `forward`
-            # use 1 as a placeholder for dim=0 to keep torch.Size happy
+            # use 1 as a placeholder for the sequence dimension to keep torch.Size happy
             local_seq_length = 1
             global_seq_length = 1
 
-        # [sl_l bs hc hs]
-        self.required_query_shape = torch.Size([local_seq_length, batch_size, attn_head_count, attn_head_size])
-        self.required_key_value_shape = torch.Size([local_seq_length, batch_size, kv_head_count, attn_head_size])
+        # [bs hc sl_l hs]
+        self.required_query_shape = torch.Size([batch_size, attn_head_count, local_seq_length, attn_head_size])
+        self.required_key_value_shape = torch.Size([batch_size, kv_head_count, local_seq_length, attn_head_size])
 
         # [sl bs em_l]
         self.required_context_shape = torch.Size(
             [global_seq_length, batch_size, attn_head_size * attn_head_count // self.world_size])
 
     def _combine_local_sequences(self, query, key, value) -> Tuple[Tensor, Tensor, Tensor]:
+        """Exchange sequence and head shards for Q, K, and V while preserving HF layout.
 
-        def combine_sequence(input, head_type):
-            """
-            expects inputs in shape: [sl_l bs hc hs]
-            returns output in shape: [sl bs hc_l hs]
+        Expects inputs in HF layout ``[bs, hc, sl_l, hs]`` and returns ``[bs, hc_l, sl, hs]``.
+        Keeping ``[sl_l, hs]`` contiguous through each exchange avoids fine-grained token/head
+        transposes on both sides of the collective.
+        """
 
-            local_head_count could be different for k,v vs q if it's not an MHA situation
-            """
-            if head_type == "q":
-                local_head_count = self.local_q_head_count
-            else:  # kv
-                local_head_count = self.local_kv_head_count
-
-                # MQA and some GQA cases:
-                if self.kv_replication_factor > 1:
-                    # replicate heads to the kv_replication_factor on hc dimension [sl_l bs hc hs] - so dim=2
-                    input = input.repeat_interleave(self.kv_replication_factor, dim=2)
-
-            # [sl_l bs hc hs] -> [sl_l bs ws hc_l hs]
-            input = input.reshape(
-                [self.local_seq_length, self.batch_size, self.world_size, local_head_count, self.attn_head_size])
-
-            input = rearrange(input, "sl_l bs ws hc_l hs -> ws sl_l bs hc_l hs").contiguous()
-
-            output = _dim_zero_all_to_all(self.process_group, input)
-
-            # [ws sl_l bs hc_l hs] -> [sl bs hc_l hs]
-            output = output.reshape([self.global_seq_length, *output.shape[2:]]).contiguous()
-
-            # [sl bs hc_l hs]
-            return output
+        def exchange_tensor(tensor: Tensor, local_head_count: int, replicate_kv: bool = False) -> Tensor:
+            # MQA and some GQA cases replicate KV heads so each SP rank receives its matching KV head.
+            if replicate_kv and self.kv_replication_factor > 1:
+                tensor = tensor.repeat_interleave(self.kv_replication_factor, dim=1)
+            # [bs, ws * hc_l, sl_l, hs] -> [ws, bs, hc_l, sl_l, hs]
+            tensor = tensor.reshape(
+                self.batch_size,
+                self.world_size,
+                local_head_count,
+                self.local_seq_length,
+                self.attn_head_size,
+            ).permute(1, 0, 2, 3, 4)
+            output = _dim_zero_all_to_all(self.process_group, tensor)
+            del tensor
+            # [ws, bs, hc_l, sl_l, hs] -> [bs, hc_l, sl, hs]
+            return output.permute(1, 2, 0, 3, 4).reshape(
+                self.batch_size,
+                local_head_count,
+                self.global_seq_length,
+                self.attn_head_size,
+            ).contiguous()
 
         return (
-            combine_sequence(query, head_type="q"),
-            combine_sequence(key, head_type="kv"),
-            combine_sequence(value, head_type="kv"),
+            exchange_tensor(query, self.local_q_head_count),
+            exchange_tensor(key, self.local_kv_head_count, replicate_kv=True),
+            exchange_tensor(value, self.local_kv_head_count, replicate_kv=True),
         )
 
     def _partition_global_sequence(self, input) -> Tensor:
@@ -249,10 +246,8 @@ class UlyssesSPAttentionHF(torch.nn.Module):
         Returns:
             * output (Tensor): context output
         """
-        # HF incoming shapes are:
+        # HF incoming and core-attention shapes are:
         # [batch_size, num_heads, seqlen, head_size]
-        # UlyssesSPAttentionHF expects:
-        # [seqlen, batch_size, num_heads, head_size]
 
         # Skip SP operations during eval if disable_in_eval is True
         # This avoids issues with frameworks like HF Trainer that may run eval with different data distribution
@@ -264,15 +259,11 @@ class UlyssesSPAttentionHF(torch.nn.Module):
             self.local_seq_length = current_local_seq_length
             self.global_seq_length = current_local_seq_length * self.world_size
             # update the required seqlen shapes
-            self.required_query_shape = torch.Size([self.local_seq_length] + list(self.required_query_shape)[1:])
-            self.required_key_value_shape = torch.Size([self.local_seq_length] +
-                                                       list(self.required_key_value_shape)[1:])
+            self.required_query_shape = torch.Size(
+                [*self.required_query_shape[:2], self.local_seq_length, self.required_query_shape[3]])
+            self.required_key_value_shape = torch.Size(
+                [*self.required_key_value_shape[:2], self.local_seq_length, self.required_key_value_shape[3]])
             self.required_context_shape = torch.Size([self.global_seq_length] + list(self.required_context_shape)[1:])
-
-        # make the blocks contiguous as early as possible to minimize fragmentation
-        query = rearrange(query, "bs hc sl hs -> sl bs hc hs")  # .contiguous()
-        key = rearrange(key, "bs hc sl hs -> sl bs hc hs")  # .contiguous()
-        value = rearrange(value, "bs hc sl hs -> sl bs hc hs")  # .contiguous()
 
         # All attention backends need unsharded position_ids after the all-to-all.
         # FA2 uses them for packed-sequence detection (flash_varlen_fn), sdpa/flex_attention
@@ -298,13 +289,8 @@ class UlyssesSPAttentionHF(torch.nn.Module):
             f"[{dist.get_rank()}]: key or value input tensor does not match the required shape\n            "
             f" {self.required_key_value_shape}:\n {query.shape=}\n   {key.shape=}\n {value.shape=}")
 
-        # expects: [sl_l bs hc hs]
+        # expects: [bs hc sl_l hs], returns: [bs hc_l sl hs]
         query_layer, key_layer, value_layer = self._combine_local_sequences(query, key, value)
-        # returns: [sl bs hc_l hs]
-
-        query_layer = rearrange(query_layer, "sl bs hc_l hs -> bs hc_l sl hs").contiguous()
-        key_layer = rearrange(key_layer, "sl bs hc_l hs -> bs hc_l sl hs").contiguous()
-        value_layer = rearrange(value_layer, "sl bs hc_l hs -> bs hc_l sl hs").contiguous()
 
         # crucial in the case of MQA and some GQA cases we need to fix `module.num_key_value_groups`
         # XXX: could move this somewhere to do it only once per run
