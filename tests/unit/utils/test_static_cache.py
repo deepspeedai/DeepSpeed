@@ -278,3 +278,74 @@ def test_static_layer_accepts_values_in_a_different_dtype_than_keys(per_row_deco
     else:
         assert torch.equal(cached_values[:, :, :seq_len, :], values.float())
         assert torch.equal(cached_keys[:, :, :seq_len, :], keys)
+
+
+def test_hybrid_cache_trim_left_memory_bytes_and_query_offset():
+    config = type(
+        "Config", (), {
+            "num_hidden_layers": 2,
+            "num_attention_heads": 1,
+            "hidden_size": 2,
+            "layer_types": ["linear_attention", "full_attention"],
+        })()
+    cache = DeepSpeedStaticCache(config=config, batch_size=1, max_cache_len=4, device="cpu", dtype=torch.float32)
+    cache.set_write_position(torch.tensor(2, dtype=torch.long))
+    kv_layer = cache.layers[1]
+    kv_layer.keys[0, 0, :, 0] = torch.tensor([0.0, 1.0, 2.0, 3.0])
+    kv_layer.values.copy_(kv_layer.keys)
+
+    # Hybrid container methods must handle a leading linear-attention slot without crashing.
+    assert cache.memory_bytes() == 1 * 1 * 4 * (2 + 2) * 4
+    assert cache.get_query_offset().item() == 2
+
+    cache.trim_left(1)
+    assert kv_layer.keys[0, 0, :, 0].tolist() == [1.0, 2.0, 3.0, 0.0]
+    assert kv_layer.values[0, 0, :, 0].tolist() == [1.0, 2.0, 3.0, 0.0]
+
+
+def test_static_cache_compact_and_trim_left_handle_uninitialized_cache():
+    config = type("Config", (), {"num_hidden_layers": 1, "num_attention_heads": 1, "hidden_size": 2})()
+    cache = DeepSpeedStaticCache(config=config, max_cache_len=4)
+
+    cache.compact(torch.tensor([0], dtype=torch.long))
+    cache.trim_left(1)
+    assert not cache.layers[0].is_initialized
+
+
+def test_static_cache_query_offset_and_seq_length_clamp_after_empty_compact():
+    config = type("Config", (), {"num_hidden_layers": 1, "num_attention_heads": 1, "hidden_size": 2})()
+    cache = DeepSpeedStaticCache(config=config,
+                                 batch_size=2,
+                                 max_cache_len=4,
+                                 device=torch.device("cpu"),
+                                 dtype=torch.float32)
+    cache.set_write_position(torch.tensor([1, 2], dtype=torch.long))
+
+    cache.compact(torch.empty(0, dtype=torch.long))
+
+    assert cache.get_query_offset().item() == 0
+    assert cache.get_seq_length().item() == 0
+
+
+def test_static_cache_rejects_negative_layer_idx():
+    config = type("Config", (), {"num_hidden_layers": 2, "num_attention_heads": 1, "hidden_size": 2})()
+    cache = DeepSpeedStaticCache(config=config, batch_size=1, max_cache_len=4, device="cpu", dtype=torch.float32)
+
+    with pytest.raises(IndexError, match="out of range"):
+        cache.update(torch.zeros(1, 1, 1, 2), torch.zeros(1, 1, 1, 2), -1)
+    with pytest.raises(IndexError, match="out of range"):
+        cache.get_conv_state(-1)
+    with pytest.raises(IndexError, match="out of range"):
+        cache.get_recurrent_state(-1)
+    with pytest.raises(IndexError, match="out of range"):
+        cache.update_conv_state(torch.zeros(1), -1)
+    with pytest.raises(IndexError, match="out of range"):
+        cache.update_recurrent_state(torch.zeros(1), -1)
+    with pytest.raises(IndexError, match="out of range"):
+        cache.is_recording_past(-1)
+
+    assert cache.get_seq_length(-1) == 0
+    assert cache.get_query_offset(-1) == 0
+    assert cache.get_mask_sizes(1, -1) == (1, 0)
+    assert cache.has_previous_state(-1) is False
+    assert cache.get_max_cache_shape(-1) == 4
