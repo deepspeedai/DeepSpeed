@@ -8,7 +8,9 @@ Copyright NVIDIA/Megatron
 Helper functions and classes from multiple sources.
 """
 
-from collections.abc import Iterable
+from collections import defaultdict
+from collections.abc import Iterable, Mapping, MutableMapping
+import copy
 import os
 import sys
 import psutil
@@ -321,30 +323,65 @@ def copy_to_device(item, device, criterion_func):
         return item
 
 
+def _move_mapping_to_device(item, device, criterion_func):
+    moved_items = {k: move_to_device(v, device, criterion_func) for k, v in item.items()}
+    if type(item) is dict:
+        return moved_items
+    if type(item) is defaultdict:
+        return defaultdict(item.default_factory, moved_items)
+    if isinstance(item, MutableMapping):
+        try:
+            copied = copy.copy(item)
+            copied.clear()
+            copied.update(moved_items)
+            return copied
+        except (TypeError, AttributeError, NotImplementedError):
+            pass
+    try:
+        return type(item)(moved_items)
+    except TypeError:
+        return moved_items
+
+
 def move_to_device(item, device, criterion_func=None):
     """
-    Move tensor on to specified device by changing the storage.
-    Works on individual tensors, and tensors contained/nested in lists, tuples, and dicts.
+    Move tensors (or objects implementing ``.to``) onto the specified device.
+    Works on individual tensors and tensors nested in lists, tuples (including namedtuples),
+    and mappings (including dicts, defaultdicts, OrderedDicts, UserDicts, and BatchEncodings).
+
     Parameters:
-        item: tensor to move or (possibly nested) container of tensors to move.
+        item: tensor, object with ``.to``, or (possibly nested) container to move.
         device: target device
-        criterion_func: Function to restrict move operation to items meet criterion, defaults to `None` which is an equivalent to always move
+        criterion_func: Function to restrict move operation to items meeting criterion.
+            When provided, matching ``torch.Tensor`` leaves have their backing storage updated
+            in-place; when ``None``, tensors are moved out-of-place via ``.to(device)``.
 
     Returns:
-        None
+        Moved item (or container with moved items).
     """
-    if (criterion_func is not None and criterion_func(item)):
-        device_copy = item.to(device)
-        item.data = device_copy.data
-        return item
-    elif isinstance(item, list):
+    if isinstance(item, list):
         return [move_to_device(v, device, criterion_func) for v in item]
     elif isinstance(item, tuple):
-        return tuple([move_to_device(v, device, criterion_func) for v in item])
-    elif isinstance(item, dict):
-        return {k: move_to_device(v, device, criterion_func) for k, v in item.items()}
+        moved = [move_to_device(v, device, criterion_func) for v in item]
+        if hasattr(item, '_fields') and isinstance(item._fields, tuple):
+            return type(item)(*moved)
+        return tuple(moved)
+    elif isinstance(item, Mapping):
+        return _move_mapping_to_device(item, device, criterion_func)
+    elif torch.is_tensor(item):
+        if criterion_func is None:
+            return item.to(device)
+        if criterion_func(item):
+            device_copy = item.to(device)
+            item.data = device_copy.data
+            return item
+        return item
+    elif callable(getattr(item, "to", None)):
+        if criterion_func is None or criterion_func(item):
+            return item.to(device)
+        return item
     else:
-        return item.to(device)
+        return item
 
 
 def get_norm_with_moe_layers_fast(all_groups_norm, group):
