@@ -3241,8 +3241,9 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
         # First compute norm for all group so we know if there is overflow
         self.overflow = False
         # The norm below reads the same gradients and turns an inf/NaN into an invalid norm. With offload, the flag
-        # also covers the cast to the host gradient dtype, which the norm does not see.
-        norm_misses_overflow = not self.compute_grad_norm or self.cpu_offload
+        # also covers the cast to the host gradient dtype, which the norm does not see. With tensor parallelism, the
+        # norm counts replicated parameters on TP rank 0 only, so it misses an inf/NaN in another rank's copy.
+        norm_misses_overflow = not self.compute_grad_norm or self.cpu_offload or self.model_parallel_world_size > 1
         if self.check_grad_overflow and norm_misses_overflow:
             self.overflow = self.has_overflow(partition_gradients=self.partition_gradients)
 

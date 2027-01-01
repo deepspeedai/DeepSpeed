@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 import deepspeed
+import deepspeed.comm as dist
 import deepspeed.runtime.utils as ds_utils
 from deepspeed.accelerator import get_accelerator
 from deepspeed.runtime.bf16_optimizer import BF16_Optimizer
@@ -15,6 +16,7 @@ from deepspeed.runtime.zero.stage_1_and_2 import DeepSpeedZeroOptimizer
 from deepspeed.utils import safe_set_full_grad
 from unit.common import DistributedTest
 from unit.simple_model import SimpleModel, random_dataloader
+from unit.v1.zero.test_zero import _GroupMPU
 
 
 def has_inf_or_nan(x):
@@ -209,3 +211,54 @@ class TestZeROBFloat16Stage3InvalidNormRecovery(DistributedTest):
         assert model.was_step_applied()
         assert model.skipped_steps == 1
         assert all([not has_inf_or_nan(p) for p in model.parameters()])
+
+
+class TestZeRO12TensorParallelOverflow(DistributedTest):
+    world_size = 2
+
+    @pytest.mark.parametrize("zero_stage", [1, 2])
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
+    def test_invalid_grad_on_one_rank_skips_step(self, zero_stage, dtype):
+        if dtype == torch.float16 and not get_accelerator().is_fp16_supported():
+            pytest.skip("fp16 is not supported on this accelerator")
+        if dtype == torch.bfloat16 and not get_accelerator().is_bf16_supported():
+            pytest.skip("bf16 is not supported on this accelerator")
+
+        rank = dist.get_rank()
+        own_group = [dist.new_group([r]) for r in range(self.world_size)][rank]
+        all_ranks = dist.new_group(list(range(self.world_size)))
+        precision = "fp16" if dtype == torch.float16 else "bf16"
+        config_dict = {
+            "train_micro_batch_size_per_gpu": 1,
+            "optimizer": {
+                "type": "Adam",
+                "params": {
+                    "lr": 0.00015
+                }
+            },
+            precision: {
+                "enabled": True,
+            },
+            "zero_optimization": {
+                "stage": zero_stage,
+            }
+        }
+        hidden_dim = 10
+        model = SimpleModel(hidden_dim)
+        # Both ranks form one TP group. No parameter is marked tensor-parallel, so each rank holds a replica of every
+        # parameter, like a LayerNorm weight in a TP model, and the grad norm counts them on TP rank 0 only.
+        model, _, _, _ = deepspeed.initialize(config=config_dict,
+                                              model=model,
+                                              model_parameters=model.parameters(),
+                                              mpu=_GroupMPU(own_group, all_ranks))
+        data_loader = random_dataloader(model=model,
+                                        total_samples=1,
+                                        hidden_dim=hidden_dim,
+                                        device=model.device,
+                                        dtype=dtype)
+        batch = next(iter(data_loader))
+        params_before = [p.detach().clone() for p in model.parameters()]
+
+        run_model_step(model, batch[0], batch[1], float("inf") if rank == 1 else 0.1)
+        assert not model.was_step_applied()
+        assert all(torch.equal(before, p) for before, p in zip(params_before, model.parameters()))
