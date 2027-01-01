@@ -3244,7 +3244,7 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
         # also covers the cast to the host gradient dtype, which the norm does not see.
         norm_misses_overflow = not self.compute_grad_norm or self.cpu_offload
         if self.check_grad_overflow and norm_misses_overflow:
-            self.check_overflow(partition_gradients=self.partition_gradients)
+            self.overflow = self.has_overflow(partition_gradients=self.partition_gradients)
 
         scaled_global_grad_norm = None
         if self.compute_grad_norm and not self.overflow:
@@ -3436,9 +3436,6 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
             else:
                 grad.data.mul_(1. / combined_scale)
 
-    def _check_overflow(self, partition_gradients=True):
-        self.overflow = self.has_overflow(partition_gradients)
-
     # `params` is a list / generator of torch.Variable
     def has_overflow_serial(self, params):
         invalid_grad_count = torch.zeros([1], dtype=torch.float, device=get_accelerator().current_device_name())
@@ -3512,7 +3509,7 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
             self.fill_grad_accum_attribute()
 
     def check_overflow(self, partition_gradients=True):
-        self._check_overflow(partition_gradients)
+        self.overflow = self.has_overflow(partition_gradients)
 
     def _update_scale(self, has_overflow=False):
         self.loss_scaler.update_scale(has_overflow)
