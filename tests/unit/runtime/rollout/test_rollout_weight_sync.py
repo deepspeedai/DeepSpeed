@@ -146,10 +146,14 @@ class TestRolloutWeightSync(DistributedTest):
             _check_rollout(rollout, trainer, _causal_lm(2))
 
     def test_the_trainer_moves_to_other_ranks_between_syncs(self):
-        four, two = TrainerMPU([0, 1, 2, 3]), TrainerMPU([0, 1])
+        four = TrainerMPU([0, 1, 2, 3])
         trainer = _trainer(_causal_lm(0), 3, mpu=four)
-        moves = {(0, 1): Zero3Repartition(trainer, two), (0, 1, 2, 3): Zero3Repartition(trainer, four)}
         rollout = HybridEngineRollout(_generation_engine(_causal_lm(1), 2), TOKENIZER, CONFIG, train_engine=trainer)
+        # Only after AutoTP has made its groups. Before 2.14, torch names those by how many groups a rank is in, and it
+        # destroys groups in the order of their names. If ranks 0 and 1 were in one more by then, the orders would
+        # differ, and NCCL would wait forever after the test.
+        two = TrainerMPU([0, 1])
+        moves = {(0, 1): Zero3Repartition(trainer, two), (0, 1, 2, 3): Zero3Repartition(trainer, four)}
         with mock.patch.object(weight_sync, 'AffineWeightSync', wraps=weight_sync.AffineWeightSync) as planned:
             for step, ranks in enumerate([(0, 1, 2, 3), (0, 1), (0, 1, 2, 3), (0, 1)]):
                 if step:
