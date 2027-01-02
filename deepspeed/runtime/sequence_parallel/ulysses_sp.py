@@ -30,6 +30,9 @@ https://github.com/snowflakedb/ArcticTraining/blob/main/projects/sequence-parall
 """
 
 from collections import defaultdict, deque
+from deepspeed.accelerator import get_accelerator
+from deepspeed.runtime.activation_checkpointing.checkpointing import get_cuda_rng_tracker
+from deepspeed.runtime.zero.linear import _get_autocast_device_type, _get_autocast_dtype, _is_autocast_enabled
 from deepspeed.sequence.layer import _dim_zero_all_to_all, register_all_to_all_group
 from deepspeed.utils.logging import logger
 from einops import rearrange
@@ -806,8 +809,22 @@ class SequenceTiledCompute(torch.autograd.Function):
 
             kwargs_to_shard = {k: args.pop(0) for k in keys_to_shard}
             kwargs_to_pass = {k: args.pop(0) for k in keys_to_pass}
-            ctx.kwargs_to_shard = kwargs_to_shard
-            ctx.kwargs_to_pass = kwargs_to_pass
+
+            saved_tensors = []
+
+            def pack_inputs(inputs):
+                packed = []
+                for key, value in inputs.items():
+                    if torch.is_tensor(value):
+                        packed.append((key, True, len(saved_tensors)))
+                        saved_tensors.append(value)
+                    else:
+                        packed.append((key, False, value))
+                return tuple(packed)
+
+            ctx._shard_inputs = pack_inputs(kwargs_to_shard)
+            ctx._pass_inputs = pack_inputs(kwargs_to_pass)
+            ctx.save_for_backward(*saved_tensors)
 
         with torch.no_grad():
             shard_step = math.ceil(seqlen / shards)
@@ -843,8 +860,13 @@ class SequenceTiledCompute(torch.autograd.Function):
     def backward(ctx, *grads) -> torch.Tensor:
         fn = ctx.fn
         shards = ctx.shards
-        kwargs_to_shard = ctx.kwargs_to_shard
-        kwargs_to_pass = ctx.kwargs_to_pass
+        saved_tensors = ctx.saved_tensors
+
+        def unpack_inputs(packed):
+            return {key: (saved_tensors[payload] if is_tensor else payload) for key, is_tensor, payload in packed}
+
+        kwargs_to_shard = unpack_inputs(ctx._shard_inputs)
+        kwargs_to_pass = unpack_inputs(ctx._pass_inputs)
         output_reduction = ctx.output_reduction
 
         grad_requiring_tensor_key = ctx.grad_requiring_tensor_key
@@ -1057,6 +1079,25 @@ class TiledMLP(torch.autograd.Function):
         return (None, None, x_grad, None, None)
 
 
+def _tiled_loss_rng_state(device):
+    state = {
+        "cpu": torch.get_rng_state(),
+        "tracker": get_cuda_rng_tracker().get_states(),
+    }
+    if device.type != "cpu":
+        device_index = device.index if device.index is not None else get_accelerator().current_device()
+        state["device"] = get_accelerator().get_rng_state(device_index)
+    return state
+
+
+def _restore_tiled_loss_rng_state(state, device):
+    torch.set_rng_state(state["cpu"])
+    get_cuda_rng_tracker().set_states(state["tracker"])
+    if "device" in state:
+        device_index = device.index if device.index is not None else get_accelerator().current_device()
+        get_accelerator().set_rng_state(state["device"], device_index)
+
+
 class TiledFusedLogitsLoss(torch.autograd.Function):
     """
     Perform a tiled loss computation while not manifesting a full logits tensor to massively reduce memory usage.
@@ -1074,7 +1115,8 @@ class TiledFusedLogitsLoss(torch.autograd.Function):
     Returns:
     - the computed `loss`
 
-    Note, that since this autograd function is typically the last one in the call stack, it performs `backward` inside `forward` and compensates for `output_reduction` artificially. This removes the need to re-run `forward` a second time inside `backward`
+    Each tile is recomputed during backward so external loss weighting, normalization and loss
+    scaling apply to both hidden-state and parameter gradients without retaining the full logits.
 
     For a generic tiled compute implementation that can handle many other types of `forward` see `SequenceTiledCompute`.
 
@@ -1130,86 +1172,63 @@ class TiledFusedLogitsLoss(torch.autograd.Function):
             if mask.shape != x.shape[:2]:
                 raise ValueError(f"mask shape must match x and y batch/seq")
 
-        compute_params = [p for p in compute_params if p.requires_grad]
+        ctx.x_shape = x.shape
+        autocast_device_type = _get_autocast_device_type(x)
+        ctx._autocast_device_type = autocast_device_type
+        ctx._autocast_enabled = _is_autocast_enabled(autocast_device_type)
+        ctx._autocast_dtype = _get_autocast_dtype(autocast_device_type) if ctx._autocast_enabled else None
 
         x_requires_grad = x.requires_grad
-        x = x.detach().requires_grad_(x_requires_grad)
-
-        bs, seqlen = x.shape[:2]
-
-        # flatten bs+seqlen to avoid having stride issues when narrowing into seqlen w/ bs>1
-        # reshape rather than view: a caller may pass a non-contiguous x, y or mask (a transposed or
-        # channel-sliced activation), for which view cannot produce the flattened shape
-        x = x.reshape(-1, *x.shape[2:])
-        y = y.reshape(-1, *y.shape[2:])
+        # Flatten batch and sequence so SequenceTiledCompute uses the same token-order tiles.
+        x = x.detach().reshape(1, -1, *x.shape[2:]).requires_grad_(x_requires_grad)
+        y = y.reshape(1, -1, *y.shape[2:])
+        inputs = {"x": x, "y": y}
         if mask is not None:
-            mask = mask.reshape(-1)
-        incoming_grad = torch.tensor(1.0, dtype=x.dtype, device=x.device)
+            inputs["mask"] = mask.reshape(1, -1)
 
-        # we are faking the incoming gradient, and since we perform a reduction outside of `autograd.backward` below we need to pre-adjust the incoming gradient. in the case of "sum" the gradient is 1.0, in the case of "mean" it's 1.0/num_elements, which in this case is 1/shards.
-        if output_reduction == "mean":
-            incoming_grad /= shards
+        compute_params = list(compute_params) if compute_params is not None else []
+        # torch.chunk can return fewer pieces than requested; use the actual count for reduction and ZeRO readiness.
+        shards = len(torch.chunk(x, chunks=shards, dim=1))
 
-        # XXX: deal with the use case of running in inference mode, where we don't need backward
-        x_grad = torch.zeros_like(x) if x_requires_grad else None
-        x_shards = list(torch.chunk(x, chunks=shards, dim=0))
-        y_shards = list(torch.chunk(y, chunks=shards, dim=0))
-        if mask is not None:
-            mask_shards = list(torch.chunk(mask, chunks=shards, dim=0))
-
-        output_shards = []
-        for i, (x_shard, y_shard) in enumerate(zip(x_shards, y_shards)):
-            # Tell deepspeed not to add a new grad to its ipg bucket until the last shard is run
-            # XXX: DDP, FSDP will need something similar to make it work
-            if compute_params is not None:
-                if i + 1 < shards:
-                    for param in compute_params:
-                        param.ds_grad_is_ready = False
-                else:
-                    # last shard, can add the grad
-                    for param in compute_params:
-                        param.ds_grad_is_ready = True
-
-            x_shard.requires_grad_(x_requires_grad)
-
-            # if seqlen is not exactly divisible by shards the last step will be shorter than shard_step
-            shard_step = x_shards[i].shape[0]
-            shard_offset = i * x_shards[0].shape[0]
-
-            args = (self, x_shard, y_shard)
+        def loss_fn(x, y, mask=None):
+            args = (self, x.squeeze(0), y.squeeze(0))
             if mask is not None:
-                args += (mask_shards[i], )
-            if x_grad is not None:
-                x_shard.grad = x_grad.narrow(0, shard_offset, shard_step).view_as(x_shard)
-                with torch.enable_grad():
-                    output = fn(*args)
-                    output_shards.append(output)
-                torch.autograd.backward(output, incoming_grad)
-            else:
-                output = fn(*args)
-                output_shards.append(output)
+                args += (mask.squeeze(0), )
+            return fn(*args)
 
-        output_unsharded = torch.cat([l.unsqueeze(0) for l in output_shards], dim=0)
-
-        if output_reduction == "mean":
-            output = output_unsharded.mean()
-        elif output_reduction == "sum":
-            output = output_unsharded.sum()
-
-        # unflatten
-        if x_grad is not None:
-            x_grad = x_grad.view(bs, seqlen, *x_grad.shape[1:])
-            ctx.save_for_backward(x_grad.detach())
-
-        return output
+        # Backward recomputes the tiles with the real upstream gradient, so restore the forward RNG state.
+        ctx._rng_device = x.device
+        ctx._forward_rng_state = _tiled_loss_rng_state(x.device)
+        # Reuse the generic tiler's backward recomputation so external scaling reaches parameter gradients.
+        return SequenceTiledCompute.forward(
+            ctx,
+            loss_fn,
+            x.shape[1],
+            shards,
+            list(inputs),
+            [],
+            "x",
+            compute_params,
+            0,
+            output_reduction,
+            *inputs.values(),
+        )
 
     @staticmethod
     def backward(ctx, *grads) -> torch.Tensor:
-        (x_grad, ) = ctx.saved_tensors
-        # grads[0] should normally be 1.0 as it should be coming from loss.backward()
-        if grads[0] != 1.0:
-            x_grad *= grads[0]
-        return (None, None, x_grad, None, None, None, None, None, None)
+        # SequenceTiledCompute scales its incoming gradient in place when output_reduction is "mean".
+        upstream_grad = grads[0].clone()
+        caller_rng_state = _tiled_loss_rng_state(ctx._rng_device)
+        try:
+            _restore_tiled_loss_rng_state(ctx._forward_rng_state, ctx._rng_device)
+            with torch.autocast(device_type=ctx._autocast_device_type,
+                                enabled=ctx._autocast_enabled,
+                                dtype=ctx._autocast_dtype):
+                grad_outputs = SequenceTiledCompute.backward(ctx, upstream_grad)
+        finally:
+            _restore_tiled_loss_rng_state(caller_rng_state, ctx._rng_device)
+        x_grad = grad_outputs[9].reshape(ctx.x_shape)
+        return (None, None, x_grad, None, None, None, None, None)
 
 
 class AutogradComputeMLP(torch.autograd.Function):

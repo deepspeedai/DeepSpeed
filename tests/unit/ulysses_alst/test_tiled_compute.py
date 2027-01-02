@@ -396,8 +396,9 @@ class TestTiledFusedLogitsLoss(DistributedTest):
         x_a = x.clone().detach().requires_grad_(True)
         y_a = y.clone().detach()
 
+        loss_scale = 0.375
         loss_a = model_a(x_a, y_a)
-        model_a.backward(loss_a)
+        model_a.backward(loss_a * loss_scale)
         param_grad_a = get_grad(model_a.module.lm_head.weight, zero_stage)
         x_grad_a = x_a.grad
         assert param_grad_a is not None
@@ -417,7 +418,7 @@ class TestTiledFusedLogitsLoss(DistributedTest):
         loss_b = model_b(x_b, y_b)
 
         with CaptureStderr() as cs:
-            model_b.backward(loss_b)
+            model_b.backward(loss_b * loss_scale)
         # see the explanation inside TiledMLP.backward
         assert "grad and param do not obey the gradient layout contract" not in cs.err, f"stride issue: {cs.err}"
 
@@ -487,3 +488,163 @@ class TestTiledFusedLogitsLossInputLayout:
         torch_assert_close(strided.grad, contiguous.grad)
         for grad_a, grad_b in zip(*param_grads):
             torch_assert_close(grad_a, grad_b)
+
+
+@pytest.mark.parametrize("shards", [3, 16])
+def test_tiled_fused_logits_loss_external_scaling_sum(shards):
+    torch.manual_seed(0)
+    model = Linear(4, 5, bias=False).double()
+    reference = Linear(4, 5, bias=False).double()
+    reference.load_state_dict(model.state_dict())
+    x = torch.randn(2, 7, 4, dtype=torch.float64, requires_grad=True)
+    reference_x = x.detach().clone().requires_grad_()
+    y = torch.tensor([[0, 1, -100, 2, 3, 4, 0], [1, 2, 3, -100, 4, 0, -100]])
+    valid_tokens = (y != -100).sum()
+
+    def sum_loss(model, hidden, labels):
+        logits = model(hidden)
+        return torch.nn.functional.cross_entropy(logits.reshape(-1, 5), labels.reshape(-1), reduction="sum")
+
+    tiled_loss = TiledFusedLogitsLoss.apply(sum_loss, model, x, y, None, shards, list(model.parameters()), "sum")
+    loss = tiled_loss / valid_tokens + 0.5 * (model.weight**2).sum()
+    reference_loss = sum_loss(reference, reference_x, y) / valid_tokens + 0.5 * (reference.weight**2).sum()
+    loss.backward()
+    reference_loss.backward()
+
+    torch_assert_close(loss, reference_loss)
+    torch_assert_close(x.grad, reference_x.grad)
+    torch_assert_close(model.weight.grad, reference.weight.grad)
+
+
+def test_tiled_fused_logits_loss_external_scaling_mean():
+    torch.manual_seed(1)
+    model = Linear(4, 5, bias=False).double()
+    reference = Linear(4, 5, bias=False).double()
+    reference.load_state_dict(model.state_dict())
+    x = torch.randn(2, 6, 4, dtype=torch.float64, requires_grad=True)
+    reference_x = x.detach().clone().requires_grad_()
+    y = torch.randint(0, 5, (2, 6))
+
+    def mean_loss(model, hidden, labels):
+        logits = model(hidden)
+        return torch.nn.functional.cross_entropy(logits.reshape(-1, 5), labels.reshape(-1), reduction="mean")
+
+    tiled_loss = TiledFusedLogitsLoss.apply(mean_loss, model, x, y, None, 2, list(model.parameters()), "mean") * 0.3
+    reference_loss = mean_loss(reference, reference_x, y) * 0.3
+    tiled_loss.backward()
+    reference_loss.backward()
+
+    torch_assert_close(tiled_loss, reference_loss)
+    torch_assert_close(x.grad, reference_x.grad)
+    torch_assert_close(model.weight.grad, reference.weight.grad)
+
+
+def test_tiled_fused_logits_loss_recompute_preserves_rng():
+    torch.manual_seed(0)
+    model = Linear(4, 5, bias=False).double()
+    reference = Linear(4, 5, bias=False).double()
+    reference.load_state_dict(model.state_dict())
+    x = torch.randn(2, 7, 4, dtype=torch.float64, requires_grad=True)
+    reference_x = x.detach().clone().requires_grad_()
+    y = torch.randn(2, 7, 5, dtype=torch.float64)
+
+    def dropout_loss(model, hidden, target):
+        dropped = torch.nn.functional.dropout(model(hidden), p=0.5, training=True)
+        return torch.nn.functional.mse_loss(dropped, target, reduction="sum")
+
+    torch.manual_seed(13)
+    tiled_loss = TiledFusedLogitsLoss.apply(dropout_loss, model, x, y, None, 3, list(model.parameters()), "sum") * 0.5
+    rng_after_forward = torch.get_rng_state().clone()
+    tiled_loss.backward()
+    assert torch.equal(rng_after_forward, torch.get_rng_state())
+
+    torch.manual_seed(13)
+    x_shards = torch.chunk(reference_x.reshape(-1, 4), 3, dim=0)
+    y_shards = torch.chunk(y.reshape(-1, 5), 3, dim=0)
+    reference_loss = sum(dropout_loss(reference, x_shard, y_shard)
+                         for x_shard, y_shard in zip(x_shards, y_shards)) * 0.5
+    reference_loss.backward()
+
+    torch_assert_close(tiled_loss, reference_loss)
+    torch_assert_close(x.grad, reference_x.grad)
+    torch_assert_close(model.weight.grad, reference.weight.grad)
+
+
+def test_tiled_fused_logits_loss_releases_saved_inputs_after_backward(monkeypatch):
+    import deepspeed.runtime.sequence_parallel.ulysses_sp as ulysses_sp_module
+
+    captured = {}
+    original_forward = ulysses_sp_module.SequenceTiledCompute.forward
+
+    def capture_forward(ctx, *args, **kwargs):
+        captured["ctx"] = ctx
+        return original_forward(ctx, *args, **kwargs)
+
+    monkeypatch.setattr(ulysses_sp_module.SequenceTiledCompute, "forward", staticmethod(capture_forward))
+
+    torch.manual_seed(0)
+    model = Linear(4, 5, bias=False).double()
+    x = torch.randn(2, 7, 4, dtype=torch.float64, requires_grad=True)
+    y = torch.randint(0, 5, (2, 7))
+
+    def loss_fn(model, hidden, labels):
+        logits = model(hidden)
+        return torch.nn.functional.cross_entropy(logits.reshape(-1, 5), labels.reshape(-1), reduction="sum")
+
+    loss = TiledFusedLogitsLoss.apply(loss_fn, model, x, y, None, 3, list(model.parameters()), "sum") * 0.25
+    loss.backward()
+
+    ctx = captured["ctx"]
+    assert "kwargs_to_shard" not in vars(ctx)
+    assert "kwargs_to_pass" not in vars(ctx)
+    assert all(not torch.is_tensor(payload) for _, _, payload in ctx._shard_inputs)
+    assert all(not torch.is_tensor(payload) for _, _, payload in ctx._pass_inputs)
+    with pytest.raises(RuntimeError, match="saved tensors after they have already been freed"):
+        _ = ctx.saved_tensors
+
+
+def test_tiled_fused_logits_loss_recompute_restores_rng_tracker():
+    from deepspeed.runtime.activation_checkpointing.checkpointing import get_cuda_rng_tracker
+
+    tracker = get_cuda_rng_tracker()
+    tracker_name = "tiled-fused-logits-loss-test"
+    seed = 1234
+    tracker.states_.pop(tracker_name, None)
+    tracker.seeds_.discard(seed)
+    tracker.add(tracker_name, seed)
+    try:
+        state_before = tracker.get_states()[tracker_name].clone()
+        torch.manual_seed(0)
+        model = Linear(4, 5, bias=False).double()
+        reference = Linear(4, 5, bias=False).double()
+        reference.load_state_dict(model.state_dict())
+        x = torch.randn(2, 7, 4, dtype=torch.float64, requires_grad=True)
+        reference_x = x.detach().clone().requires_grad_()
+        y = torch.randn(2, 7, 5, dtype=torch.float64)
+
+        def dropout_loss(model, hidden, target):
+            with tracker.fork(tracker_name):
+                dropped = torch.nn.functional.dropout(model(hidden), p=0.5, training=True)
+            return torch.nn.functional.mse_loss(dropped, target, reduction="sum")
+
+        torch.manual_seed(13)
+        tiled_loss = TiledFusedLogitsLoss.apply(dropout_loss, model, x, y, None, 3, list(model.parameters()),
+                                                 "sum") * 0.5
+        tracker_after_forward = tracker.get_states()[tracker_name].clone()
+        tiled_loss.backward()
+        assert torch.equal(tracker_after_forward, tracker.get_states()[tracker_name])
+
+        tracker.set_states({tracker_name: state_before})
+        torch.manual_seed(13)
+        x_shards = torch.chunk(reference_x.reshape(-1, 4), 3, dim=0)
+        y_shards = torch.chunk(y.reshape(-1, 5), 3, dim=0)
+        reference_loss = sum(dropout_loss(reference, x_shard, y_shard)
+                             for x_shard, y_shard in zip(x_shards, y_shards)) * 0.5
+        reference_loss.backward()
+
+        torch_assert_close(tiled_loss, reference_loss)
+        torch_assert_close(x.grad, reference_x.grad)
+        torch_assert_close(model.weight.grad, reference.weight.grad)
+    finally:
+        tracker.states_.pop(tracker_name, None)
+        tracker.seeds_.discard(seed)
