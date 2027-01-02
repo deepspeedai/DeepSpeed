@@ -450,7 +450,7 @@ and offload have not been validated.
 }
 ```
 
-See [HiFloat8 training](../tutorials/hifloat8_training/) for numerical fields and
+See [HiFloat8 training](/tutorials/hifloat8_training/) for numerical fields and
 the conversion lifecycle.
 
 ### PyTorch Automatic Mixed Precision (torch.autocast) training options
