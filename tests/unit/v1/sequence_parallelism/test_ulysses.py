@@ -15,7 +15,8 @@ import deepspeed.runtime.sequence_parallel.parallel_state_sp as sp_mpu
 from deepspeed.runtime.sequence_parallel.ulysses_sp import UlyssesSPAttentionHF
 from transformers import AutoModel
 from unit.common import DistributedTest, preferred_dtype
-from deepspeed.sequence.layer import (DistributedAttention, _SeqAllToAll, _generate_layout_params, post_all2all,
+from deepspeed.sequence.layer import (DistributedAttention, _SeqAllToAll, _generate_layout_params,
+                                      _head_to_seq_post_all_to_all, _head_to_seq_pre_all_to_all, post_all2all,
                                       pre_all2all_fun, single_all_to_all)
 from deepspeed.sequence.fpdt_layer import (_FPDTGPUAttentionImpl_, _FPDTGPUOffloadingAttentionImpl_,
                                            FPDT_InputConstruct, FPDT_Attention, FPDT_LogitsLoss)
@@ -209,6 +210,46 @@ class TestUlyssesAll2AllLayout:
         got = _run_layout_all_to_all(seq_dim, batch_dim_idx, seq_world_size, head_parallel)
         for rank, (actual, expected) in enumerate(zip(got, seq_parallel)):
             assert torch.equal(actual, expected), f"rank {rank} got {actual.shape}, expected {expected.shape}"
+
+
+@pytest.mark.parametrize("bs", [1, 2])
+@pytest.mark.parametrize("seq_world_size", [2, 4])
+@pytest.mark.parametrize("local_num_heads", [1, 2])
+@pytest.mark.parametrize("non_contiguous", [False, True])
+class TestHeadToSeqLayoutHelpers:
+    """Verify the HF-layout [B, N, S/P, H] -> [B, N/P, S, H] helpers shared by
+    UlyssesSPAttentionHF and AutoSP without requiring a process group."""
+
+    def test_roundtrip_and_zero_copy_pre_view(self, bs, seq_world_size, local_num_heads, non_contiguous):
+        local_seq_len, head_dim = 3, 4
+        seq_len = local_seq_len * seq_world_size
+        num_heads = local_num_heads * seq_world_size
+
+        full = torch.arange(bs * num_heads * seq_len * head_dim,
+                            dtype=torch.float32).reshape(bs, num_heads, seq_len, head_dim)
+        seq_parallel = []
+        for r in range(seq_world_size):
+            shard = full.narrow(2, r * local_seq_len, local_seq_len).contiguous()
+            if non_contiguous:
+                shard = shard.transpose(1, 2).contiguous().transpose(1, 2)
+                assert not shard.is_contiguous()
+            seq_parallel.append(shard)
+
+        sent = []
+        for shard in seq_parallel:
+            pre = _head_to_seq_pre_all_to_all(shard, seq_world_size)
+            # Pre-exchange must remain a pure view so callers control .contiguous() placement.
+            assert pre.data_ptr() == shard.data_ptr()
+            if bs == 1 and not non_contiguous:
+                assert pre.is_contiguous()
+            sent.append(pre.contiguous())
+
+        received = _emulate_all_to_all(sent)
+        for r, recv in enumerate(received):
+            actual = _head_to_seq_post_all_to_all(recv).contiguous()
+            expected = full.narrow(1, r * local_num_heads, local_num_heads).contiguous()
+            assert actual.is_contiguous()
+            assert torch.equal(actual, expected)
 
 
 @pytest.mark.parametrize("d0", [2, 4])  #batch or sequence dimension
