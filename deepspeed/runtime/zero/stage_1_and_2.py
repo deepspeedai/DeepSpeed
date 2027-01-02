@@ -922,7 +922,10 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
         for p, meta, offset in zip(self.round_robin_bit16_groups[group_index],
                                    self.round_robin_bit16_meta[group_index],
                                    self.round_robin_bit16_offsets[group_index]):
-            set_tensor_data(p, flat_group.narrow(0, offset, meta.numel()).view(meta.shape))
+            flat_param = flat_group.narrow(0, offset, meta.numel())
+            # ZenFlow's flatten stores 2-D parameters transposed, so only its unflatten reads them back correctly.
+            model_param = self.unflatten(flat_param, [meta])[0] if self.zenflow else flat_param.view(meta.shape)
+            set_tensor_data(p, model_param)
 
         # set model fp16 weight to slices of reordered flattened buffer
         for param_index, param in enumerate(self.bit16_groups[group_index]):

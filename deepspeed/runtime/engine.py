@@ -44,7 +44,7 @@ from deepspeed.runtime.zero.utils import (is_zero_supported_optimizer, ZeRORunti
 from deepspeed.runtime.zero.parameter_offload import DeepSpeedZeRoOffload, ZeROOrderedDict, ensure_zero_ordered_dict
 from deepspeed.runtime.zero.config import ZERO_OPTIMIZATION
 from deepspeed.runtime.zenflow.engine import (configure_zenflow, zenflow_step, is_zenflow_update_boundary,
-                                              sync_zenflow_optimizer_lr)
+                                              sync_zenflow_optimizer_lr, copy_to_regular_layout)
 from deepspeed.runtime.reflow import engine as reflow_engine
 
 from deepspeed.runtime.fp16.fused_optimizer import FP16_Optimizer
@@ -5720,6 +5720,8 @@ class DeepSpeedEngine(Module):
                                        checkpoint_folder=checkpoint_folder,
                                        load_serial=load_serial,
                                        param_shapes=param_shapes)
+        if isinstance(self.optimizer, ZenFlowZeroOptimizer):
+            self.optimizer.restore_zenflow_layout(load_optimizer_states)
 
         if self.load_universal_checkpoint():
             logger.info(f'loaded universal zero checkpoints from {checkpoint_folder} for rank {self.global_rank}')
@@ -6391,6 +6393,8 @@ class DeepSpeedEngine(Module):
         log_dist(message=f'Saving model checkpoint: {save_path}', ranks=[0])
 
         if self.save_non_zero_checkpoint:
+            if isinstance(self.optimizer, ZenFlowZeroOptimizer):
+                copy_to_regular_layout(self.module, state['module'])
             self.checkpoint_engine.save(state_dict=state, path=save_path)
 
     def _get_buffer_names(self):
@@ -6559,7 +6563,11 @@ class DeepSpeedEngine(Module):
 
     def _save_zero_checkpoint(self, save_path, tag):
         zero_checkpoint_name = self._get_zero_ckpt_name(save_path, tag)
-        zero_sd = dict(optimizer_state_dict=self.optimizer.state_dict(), ds_config=self.config, ds_version=version)
+        if isinstance(self.optimizer, ZenFlowZeroOptimizer):
+            optimizer_state_dict = self.optimizer.checkpoint_state_dict()
+        else:
+            optimizer_state_dict = self.optimizer.state_dict()
+        zero_sd = dict(optimizer_state_dict=optimizer_state_dict, ds_config=self.config, ds_version=version)
         if (getattr(self, "_pipeline_checkpoint_groups", False) and self.zero_elastic_checkpoint()
                 and self.lr_scheduler is not None):
             from .pipe.checkpoint import uses_native_scheduler_step, scheduled_group_settings
@@ -6764,6 +6772,8 @@ class DeepSpeedEngine(Module):
         if dist.get_rank() == 0:
             self.checkpoint_engine.makedirs(save_dir, exist_ok=True)
             logger.info(f"Saving model weights to {path}, tag: {tag}")
+            if isinstance(self.optimizer, ZenFlowZeroOptimizer):
+                copy_to_regular_layout(self.module, state_dict)
             self.checkpoint_engine.save(state_dict, path)
 
         self.checkpoint_engine.commit(commit_info)

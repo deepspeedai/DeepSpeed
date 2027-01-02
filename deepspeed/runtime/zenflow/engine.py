@@ -3,6 +3,7 @@
 
 # DeepSpeed Team
 
+import torch
 from deepspeed import comm as dist
 from typing import TYPE_CHECKING
 from deepspeed.utils.torch import required_torch_version
@@ -149,3 +150,19 @@ def sync_zenflow_optimizer_lr(engine: "DeepSpeedEngine"):
     engine.optimizer._sync_selective_optimizer_lr()
     if engine.auto_update:
         engine.update_interval += 1
+
+
+def copy_to_regular_layout(module, module_state_dict):
+    """
+    Replace the trained weights in a module's state dict with contiguous copies on the CPU.
+    ZenFlow's 2-D weights are transposed views of its flat buffer, and torch.save would keep that layout.
+    """
+    if module_state_dict is None:  # PipelineEngine saves its layers itself.
+        return
+    copies = {}
+    for name, param in module.named_parameters(remove_duplicate=False):
+        value = module_state_dict.get(name)
+        if param.requires_grad and torch.is_tensor(value) and value.is_set_to(param):
+            if param not in copies:
+                copies[param] = value.to("cpu", copy=True, memory_format=torch.contiguous_format)
+            module_state_dict[name] = copies[param]
