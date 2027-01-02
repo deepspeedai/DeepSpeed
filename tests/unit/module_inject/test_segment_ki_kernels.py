@@ -1302,6 +1302,58 @@ class TestLmHeadSplitsOverTheTensorParallelGroup(DistributedTest):
         torch.testing.assert_close(actual, expected, atol=2e-2, rtol=2e-2)
 
 
+class TestTensorParallelGluGradients(DistributedTest):
+    """The merged MLP forward trains a sharded MLP like the unsharded one."""
+    world_size = 2
+
+    # Up to 32 tokens may use the native kernel, more use the composite.
+    @pytest.mark.parametrize("tokens", [4, 40])
+    def test_input_gradient_is_summed_over_the_group(self, tokens):
+        import copy
+        from deepspeed.module_inject.layers import LinearAllreduce, LinearLayer
+        from deepspeed.module_inject.segment_ki import apply_segment_ki
+        from deepspeed.module_inject.tp_shard import AutoTPMeta
+
+        class GatedMLP(torch.nn.Module):
+
+            def __init__(self):
+                super().__init__()
+                self.gate_proj = torch.nn.Linear(32, 64, bias=False)
+                self.up_proj = torch.nn.Linear(32, 64, bias=False)
+                self.down_proj = torch.nn.Linear(64, 32, bias=False)
+                self.act_fn = torch.nn.SiLU()
+
+            def forward(self, x):
+                return self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
+
+        torch.manual_seed(0)
+        device = get_accelerator().current_device_name()
+        reference = GatedMLP().bfloat16().to(device)
+        model = copy.deepcopy(reference)
+        group = dist.new_group(ranks=[0, 1])
+        meta = AutoTPMeta(training=True)
+        model.gate_proj = LinearLayer(model.gate_proj, group, tp_meta=meta)
+        model.up_proj = LinearLayer(model.up_proj, group, tp_meta=meta)
+        model.down_proj = LinearAllreduce(model.down_proj, group, tp_meta=meta)
+        report = apply_segment_ki(model)
+        assert report["fused_glu"]["segments_replaced"] == 1
+
+        x = torch.randn(1, tokens, 32, dtype=torch.bfloat16, device=device, requires_grad=True)
+        x_ref = x.detach().clone().requires_grad_()
+        out, expected = model(x), reference(x_ref)
+        torch.testing.assert_close(out, expected, atol=2e-2, rtol=2e-2)
+        grad = torch.randn_like(expected)
+        out.backward(grad)
+        expected.backward(grad)
+
+        # Each rank computes only its shards' part; the layers below need the sum.
+        torch.testing.assert_close(x.grad, x_ref.grad, atol=5e-2, rtol=5e-2)
+        rank = dist.get_rank(group=group)
+        for name in ("gate_proj", "up_proj"):
+            shard = reference.get_submodule(name).weight.grad.chunk(2, dim=0)[rank]
+            torch.testing.assert_close(model.get_submodule(name).weight.grad, shard, atol=5e-2, rtol=5e-2)
+
+
 # ---------------------------------------------------------------------------
 # 3. Rollout -> train -> rollout integration (GPU + real model)
 # ---------------------------------------------------------------------------
