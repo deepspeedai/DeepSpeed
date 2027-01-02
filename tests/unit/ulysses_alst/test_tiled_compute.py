@@ -219,6 +219,55 @@ class TestTiledCompute(DistributedTest):
         torch_assert_close(x_grad_a, x_grad_c)
 
 
+@pytest.mark.parametrize("seqlen,expected_ready", [(5, [False, False, True]), (1, [True])])
+def test_tiled_mlp_grad_ready_on_last_chunk(seqlen, expected_ready):
+    # ZeRO reads this flag when each gradient arrives, before TiledMLP.backward returns.
+    mlp = SimpleMLP(4)
+    x = torch.ones(1, seqlen, 4, requires_grad=True)
+    weight = mlp.up_proj.weight
+    ready = []
+    with weight.register_hook(lambda grad: ready.append(weight.ds_grad_is_ready)):
+        mlp_forward_tiled_mlp(mlp, x).sum().backward()
+    assert ready == expected_ready
+
+
+class TestTiledMLPGradReduction(DistributedTest):
+    world_size = 1
+
+    def test_fewer_chunks_than_requested(self):
+
+        class Tiled(SimpleMLP):
+            forward = mlp_forward_tiled_mlp
+
+        # Five rows split into four requested chunks give three backward calls (2, 2, 1).
+        model = Tiled(4)
+        for param in model.parameters():
+            torch.nn.init.constant_(param, 0.25)
+        reference = SimpleMLP(4)
+        reference.load_state_dict(model.state_dict())
+        config = {
+            "train_micro_batch_size_per_gpu": 1,
+            "zero_optimization": {
+                "stage": 3
+            },
+            "gradient_clipping": 0.0,
+            "zero_allow_untested_optimizer": True
+        }
+        engine, _, _, _ = deepspeed.initialize(model=model,
+                                               optimizer=torch.optim.SGD(model.parameters(), lr=0.125),
+                                               config=config)
+        x = torch.ones(1, 5, 4, requires_grad=True, device=engine.device)
+        engine.backward(engine(x).sum())
+        engine.step()
+
+        # A leftover local gradient can look correct even when ZeRO never applies it.
+        reference(x.detach().cpu()).sum().backward()
+        torch.optim.SGD(reference.parameters(), lr=0.125).step()
+        with deepspeed.zero.GatheredParameters(list(model.parameters())):
+            for actual, expected in zip(model.parameters(), reference.parameters()):
+                torch.testing.assert_close(actual.cpu(), expected)
+
+
 @pytest.mark.parametrize("batch_size", [1, 2])
 @pytest.mark.parametrize("seqlen,shards", [(5, 4), (2, 4), (7, 4), (8, 4)])
 @pytest.mark.parametrize("output_reduction", [None, "sum", "mean"])
