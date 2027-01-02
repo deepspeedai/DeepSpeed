@@ -307,6 +307,7 @@ class Zero12:
         self.write = [_handle(par), _handle(par)]
         self.capacity = 0
         self.rbuf = self.bbuf = None
+        self.tensor_nbytes = None
         self.xbuf, self.xcap = None, 0  # staging for fragments read from a shard at unaligned offsets
         self.pending = [False, False]
         self.slot = 0
@@ -413,6 +414,7 @@ class Zero12:
             if t is not None:
                 self.read.free_cpu_locked_tensor(t)
         self.rbuf = self.bbuf = self.rnp = self.bnp = None
+        self.tensor_nbytes = None
         self.capacity = 0
         t0 = time.monotonic()
         bufs = []
@@ -433,10 +435,11 @@ class Zero12:
             flush=True)
 
     def tensor(self, total_bytes, shape):
-        # torch.save stores a view's whole storage, so the slack behind the data goes into the file: keep it zero
-        # (the files are then reproducible rather than carrying whatever an earlier state left there)
-        self.rnp[total_bytes:] = 0
-        return self.rbuf.narrow(0, 0, total_bytes).view(torch.float32).view(*shape)
+        # torch.save writes an entire storage, even for a narrowed tensor. Alias only the logical bytes as a new
+        # storage; the tensor still shares the page-locked buffer and no data is copied.
+        view = self.rbuf.narrow(0, 0, total_bytes)
+        self.tensor_nbytes = total_bytes
+        return torch.from_numpy(view.numpy()).view(torch.float32).view(*shape)
 
     def serialize(self, obj, slot):
         """``torch.save(obj)`` into output buffer ``slot``; returns the serialized size. The buffer must be idle.
@@ -449,7 +452,7 @@ class Zero12:
             self.serialize_check()
         if self.fast_ok:
             try:
-                n = fast_zip.save(obj, self.bnp[slot], self.rnp, self.save_threads)
+                n = fast_zip.save(obj, self.bnp[slot], self.rnp[:self.tensor_nbytes], self.save_threads)
             except (ValueError, OverflowError) as e:
                 print(f"[universal checkpoint] pid {os.getpid()}: fast zip writer not used ({e}); using torch.save",
                       flush=True)
@@ -471,7 +474,11 @@ class Zero12:
             t0 = time.monotonic()
             try:
                 segments = [(dest, self.xnp[p + shift:p + shift + nbytes]) for _, _, shift, dest, nbytes, p, _ in plan]
-                n = fast_zip.save(obj, self.bnp[slot], segments, self.save_threads, size=len(self.rnp))
+                n = fast_zip.save(obj,
+                                  self.bnp[slot],
+                                  segments,
+                                  self.save_threads,
+                                  size=len(self.rnp[:self.tensor_nbytes]))
                 self.stat["save"] += time.monotonic() - t0
                 return n, 0.0
             except (ValueError, OverflowError) as e:

@@ -57,6 +57,67 @@ class TestLocatingTensorsInAShard:
             assert f.read(16) == tensor[:4].detach().numpy().tobytes()
 
 
+@pytest.mark.parametrize("planned", [False, True])
+@pytest.mark.parametrize("use_fast_zip", [False, True])
+def test_zero12_serializes_only_the_current_tensor(tmp_path, planned, use_fast_zip):
+    import io
+    import zipfile
+
+    import numpy as np
+
+    # Exercise the real serializers and file write without requiring large page-locked allocations.
+    if use_fast_zip and not aio_io.fast_zip.selfcheck():
+        pytest.skip("fast zip writer is not supported by this torch")
+    z12 = aio_io.Zero12.__new__(aio_io.Zero12)
+    z12.rbuf = torch.empty(64 << 10, dtype=torch.uint8)
+    z12.rnp = z12.rbuf.numpy()
+    z12.bnp = [np.empty(128 << 10, dtype=np.uint8)]
+    z12.unit = 1 << 20
+    z12.fast_ok = use_fast_zip
+    z12.save_threads = 2
+    z12.stat = {"save": 0.0}
+
+    # The same backing buffer is reused for different-sized states, including a smaller one after a larger one.
+    for numel in (4096, 30, 1024):
+        expected = torch.arange(numel, dtype=torch.float32).view(2, -1)
+        raw = expected.view(torch.uint8).numpy().reshape(-1)
+        z12.rnp[:] = 0xA5
+        view = z12.tensor(raw.size, expected.shape)
+        assert view.data_ptr() == z12.rbuf.data_ptr()
+        obj = {PARAM: view, "cat_dim": 0}
+        if planned:
+            # Two staged rows with nonzero source offsets.
+            cut = raw.size // 2
+            z12.xnp = np.zeros(raw.size + 13, dtype=np.uint8)
+            z12.xnp[3:3 + cut] = raw[:cut]
+            z12.xnp[13 + cut:13 + raw.size] = raw[cut:]
+            plan = [("shard", 0, 3, 0, cut, 0, cut + 3),
+                    ("shard", 0, 10, cut, raw.size - cut, cut + 3, raw.size - cut + 10)]
+            nbytes, _ = z12.serialize_planned(obj, 0, plan)
+            if use_fast_zip:
+                assert np.all(z12.rnp[:raw.size] == 0xA5)
+        else:
+            z12.rnp[:raw.size] = raw
+            nbytes = z12.serialize(obj, 0)
+        assert z12.fast_ok == use_fast_zip
+
+        target = str(tmp_path / f"state-{numel}.pt")
+        z12.submit_write(0, nbytes, target)
+        restored = torch.load(target, weights_only=False)[PARAM]
+        assert torch.equal(restored, expected)
+        storage_bytes = restored.untyped_storage().nbytes()
+        assert storage_bytes == raw.size
+        with zipfile.ZipFile(target) as archive:
+            record = next(info for info in archive.infolist() if "/data/" in info.filename)
+            assert record.file_size == raw.size
+            assert archive.testzip() is None
+        normal = io.BytesIO()
+        torch.save({PARAM: expected, "cat_dim": 0}, normal)
+        assert os.path.getsize(target) == len(normal.getvalue())
+        with open(target, "rb") as state_file:
+            assert state_file.read() == normal.getvalue()
+
+
 class _Handle:
     """An ``aio_handle`` (see csrc/aio/py_lib/py_ds_aio.cpp): ``async_pread`` and ``async_pwrite`` return 0 once the
     transfer is queued and nonzero when it is not, as when the file cannot be opened with O_DIRECT; ``wait()`` returns
@@ -406,6 +467,12 @@ def test_phased_consolidation_after_a_pool_left_by_another_conversion(autoep_che
     _convert(ckpt_dir, out_dir, num_workers=2)
 
     _assert_rebuilds_every_state(_contents(out_dir), shapes)
+    for weight in WEIGHTS:
+        for state in STATES:
+            tensor = torch.load(os.path.join(out_dir, "zero", f"layer.experts.{weight}", f"{state}.pt"),
+                                weights_only=False)[PARAM]
+            storage_bytes = tensor.untyped_storage().nbytes()
+            assert storage_bytes == tensor.numel() * tensor.element_size()
     output = capfd.readouterr().out
     assert "phased consolidation pid" in output and "redoing it without phases" not in output
 
