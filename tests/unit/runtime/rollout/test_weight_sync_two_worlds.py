@@ -33,7 +33,7 @@ def _role(rank):
     return True, TRAINERS - 1 - (rank - ROLLOUTS), TRAINERS
 
 
-def _worker(rank, tmp, zero_stage):
+def _worker(rank, tmp, zero_stage, delta):
     # Using torch.distributed directly is intended: RL frameworks build these worlds and this group outside
     # deepspeed.comm.
     import torch.distributed as tdist
@@ -63,12 +63,13 @@ def _worker(rank, tmp, zero_stage):
     _world.pg_group_ranks[group] = {member: member for member in range(TRAINERS + ROLLOUTS)}
 
     from deepspeed.runtime.rollout.weight_sync import weight_sync
-    from unit.runtime.rollout.test_weight_sync import _arena, _dtype, _engine, _layouts, _train_step
+    from unit.runtime.rollout.test_weight_sync import (_arena, _change_one_element_each, _dtype, _engine, _layouts,
+                                                       _train_step)
 
     dtype = _dtype()
     # The trainer's world is its two ranks, so ZeRO-3 sets up its optimizer there alone.
     # Its config is not known to the rollout's world, which must still take part in the check.
-    affine_transfer = {'verify': True}
+    affine_transfer = {'verify': True, 'delta': delta}
     engine = _engine(zero_stage, list(range(TRAINERS)), dtype, affine_transfer=affine_transfer) if trainer else None
     layouts = _layouts(ROLLOUTS)
     # One TP=2 replica on the rollout's ranks of the weight-update group.
@@ -79,8 +80,10 @@ def _worker(rank, tmp, zero_stage):
 
     mismatched, synced = [], []
     for step in range(2):
-        # The first sync prepares the batch, and the second runs it prepared.
-        sync(dict(arena.items()) if arena is not None else {})
+        # The first sync prepares the batch, and the second runs it prepared or sends the changes alone.
+        stats = sync(dict(arena.items()) if arena is not None else {})
+        if delta:
+            assert (stats.full is None) == (step == 1), stats.reason
         # The reference crosses the group as pickled objects, not through the affine path under test.
         full = None
         if engine is not None:
@@ -95,7 +98,10 @@ def _worker(rank, tmp, zero_stage):
             mismatched += [(step, name) for name, layout in layouts.items()
                            if not torch.equal(arena[name].cpu(), layout.extract(full[name], tp_rank))]
             synced.append(arena.buffer.cpu().clone())
-        if engine is not None:
+        if engine is not None and delta:
+            # A step at this learning rate changes too many elements for a delta.
+            _change_one_element_each(engine)
+        elif engine is not None:
             _train_step(engine, dtype)
 
     # Leave together, so that no process tears the group down while another still uses it.
@@ -111,10 +117,11 @@ def _worker(rank, tmp, zero_stage):
         assert not torch.equal(synced[0], synced[1])
 
 
-@pytest.mark.parametrize('zero_stage', [2, 3], ids=['zero2', 'zero3'])
-def test_a_trainer_and_a_rollout_in_two_torch_worlds_sync_over_a_weight_update_group(zero_stage):
+@pytest.mark.parametrize('zero_stage, delta', [(2, False), (3, False), (3, True)],
+                         ids=['zero2', 'zero3', 'zero3-delta'])
+def test_a_trainer_and_a_rollout_in_two_torch_worlds_sync_over_a_weight_update_group(zero_stage, delta):
     accelerator = get_accelerator()
     if accelerator.device_name() != 'cpu' and accelerator.device_count() < TRAINERS + ROLLOUTS:
         pytest.skip(f'needs {TRAINERS + ROLLOUTS} devices')
     with tempfile.TemporaryDirectory() as tmp:
-        mp.spawn(_worker, args=(tmp, zero_stage), nprocs=TRAINERS + ROLLOUTS, join=True)
+        mp.spawn(_worker, args=(tmp, zero_stage, delta), nprocs=TRAINERS + ROLLOUTS, join=True)

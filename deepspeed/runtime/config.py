@@ -388,6 +388,9 @@ class AffineTransferConfig(DeepSpeedConfigModel):
     verify: bool = False
     """ After each transfer, compare a digest of what every process received with one of what was sent. """
 
+    delta: bool = False
+    """ Send only the elements that changed since the last transfer, and everything whenever that cannot be done. """
+
     calibration_file: Optional[str] = None
     """ A ``calibrate_links`` result saved as JSON, measured with ``path_of=node_path_of(...)``. Data that several
     processes hold is then read over the links that finish soonest. """

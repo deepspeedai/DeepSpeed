@@ -80,6 +80,26 @@ def test_both_ends_have_the_same_element_at_the_same_place(window_bytes, monkeyp
     assert moved == between_processes > 0
 
 
+@pytest.mark.parametrize('window_bytes', [24, affine_streams.WINDOW_BYTES])
+def test_unpacking_what_the_senders_packed_fills_every_target(window_bytes, monkeypatch):
+    monkeypatch.setattr(affine_streams, 'WINDOW_BYTES', window_bytes)
+    plans, sources, targets = _setup()
+    empty = {name: {rank: torch.zeros_like(shard) for rank, shard in held.items()} for name, held in targets.items()}
+    bound = [_bound(plans, sources, empty, process) for process in range(WORLD)]
+
+    for receiver in range(WORLD):
+        bound[receiver].copy_local()
+        for sender, windows in bound[receiver].incoming.items():
+            for theirs, ours in zip(bound[sender].outgoing[receiver], windows):
+                contents = theirs.pack().clone()
+                ours.pack().copy_(contents)
+                ours.unpack()
+
+    for name, held in targets.items():
+        for rank, shard in held.items():
+            assert torch.equal(empty[name][rank], shard)
+
+
 def test_only_a_moved_buffer_needs_new_streams():
     plans, sources, targets = _setup()
     bound = _bound(plans, sources, targets, 1)

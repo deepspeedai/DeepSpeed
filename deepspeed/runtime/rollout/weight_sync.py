@@ -13,26 +13,29 @@ passes only the inference layout and, at each sync, the inference shards.
 import json
 import pickle
 import socket
-from typing import Dict, Mapping, Optional, Sequence
+from dataclasses import dataclass
+from typing import Dict, Mapping, Optional, Sequence, Union
 
 import torch
 
 import deepspeed.comm as dist
 from deepspeed.accelerator import get_accelerator
 from deepspeed.checkpoint.affine import AffinePiece, ParamAffineMap
+from deepspeed.checkpoint.affine_delta import DeltaResult, DeltaTransfer
 from deepspeed.checkpoint.affine_digest import digest_length, stream_digest
 from deepspeed.checkpoint.affine_replica_policy import least_time
 from deepspeed.checkpoint.affine_streams import BoundStreams, PeerStreams, exchange
 from deepspeed.checkpoint.affine_transfer_calibration import INTER_NODE, INTRA_NODE, fit_links
 from deepspeed.checkpoint.affine_transfer_cost import TransferCostModel, node_route
 from deepspeed.checkpoint.affine_transfer_executor import (AffineTransferExecutionError, PreparedTransfer,
-                                                           StagingBudget, TransferRequest, TransferStats)
+                                                           StagingBudget, TransferRequest, TransferStats,
+                                                           _buffers_alias)
 from deepspeed.checkpoint.zero_affine import zero_param_storage_shard
 from deepspeed.runtime.rollout.affine_weight_sync import (AffineWeightSync, replicated_layout_map,
                                                           zero_param_shaped_storage_map)
 from deepspeed.runtime.rollout.zero3_repartition import Zero3Repartition
 
-__all__ = ['weight_sync', 'WeightSync']
+__all__ = ['weight_sync', 'WeightSync', 'DeltaStats']
 
 
 def weight_sync(*,
@@ -45,8 +48,9 @@ def weight_sync(*,
 
     Collective over ``group``: every rank of it calls this with the same ``target_layouts`` and ``replicas``.
 
-    The engine's ``affine_transfer`` config sets the staging budget, whether each sync is verified and the link
-    calibration that decides which holder a replicated block is read from, on the ranks without an engine too.
+    The engine's ``affine_transfer`` config sets the staging budget, whether each sync is verified, whether it sends
+    only the elements that changed, and the link calibration that decides which holder a replicated block is read from,
+    on the ranks without an engine too.
 
     Args:
         engine: the DeepSpeed engine on the ranks that hold it, ``None`` on the other ranks of ``group``. ZeRO
@@ -81,7 +85,7 @@ def weight_sync(*,
                 # Whatever is wrong with the file, the ranks without an engine must hear of it too, below.
                 reason = f'{type(error).__name__}: {error}'
                 unusable = f'calibration_file {config.calibration_file!r} cannot be used: {reason}'
-        settings = (config.staging_bytes_per_peer, config.verify, capacity, unusable)
+        settings = (config.staging_bytes_per_peer, config.verify, config.delta, capacity, unusable)
         dtypes = sorted({param.dtype for param in params.values()}, key=str)
         unsupported = None
         try:
@@ -97,7 +101,7 @@ def weight_sync(*,
     if not engine_ranks:
         raise ValueError('No rank of the group passed an engine.')
     dtypes, unsupported, _, settings = gathered[engine_ranks[0]]
-    staging_bytes_per_peer, verify, capacity, unusable = settings
+    staging_bytes_per_peer, verify, delta, capacity, unusable = settings
     if unsupported is not None:
         raise NotImplementedError(unsupported)
     if unusable is not None:
@@ -136,7 +140,7 @@ def weight_sync(*,
                             budget=StagingBudget(staging_bytes_per_peer),
                             replica_policy=replica_policy,
                             ranks=ranks)
-    return WeightSync(engine, sync, verify=verify)
+    return WeightSync(engine, sync, verify=verify, delta=delta)
 
 
 def _broadcast_object(obj, src: int, group):
@@ -186,6 +190,20 @@ def _relabeled(affine_map: ParamAffineMap, ranks: Mapping[int, int]) -> ParamAff
     return ParamAffineMap(affine_map.logical_shape, shard_shapes, pieces_by_rank)
 
 
+@dataclass(frozen=True)
+class DeltaStats:
+    """What one call with ``delta`` did on this process.
+
+    ``changed_elements`` counts the elements sent, once per peer, and the bytes include their positions and the
+    digests. When every rank ran a full sync instead, ``full`` has its stats and ``reason`` says why.
+    """
+    changed_elements: int = 0
+    sent_bytes: int = 0
+    received_bytes: int = 0
+    full: Optional[TransferStats] = None
+    reason: Optional[str] = None
+
+
 class WeightSync:
     """Copies the engine's current weights into the inference shards at each call; made by :func:`weight_sync`.
 
@@ -194,28 +212,36 @@ class WeightSync:
 
     With ``verify``, each call ends by comparing a digest of every region a rank received with one of the region it was
     read from, and raises on every rank if any differs.
+
+    With ``delta``, the first call is a full sync, after which every rank keeps a copy of its source shards. Each later
+    call sends only the elements whose bits changed since the last one, and checks a digest of everything that crossed
+    between ranks, now or before. Every rank runs a full sync instead when a digest differs, when the changes would
+    take more than half the bytes, or when a rank cannot use a shard it was given. See #9026, section 4.
     """
 
-    def __init__(self, engine, sync: AffineWeightSync, verify: bool = False):
+    def __init__(self, engine, sync: AffineWeightSync, verify: bool = False, delta: bool = False):
         self._engine = engine
         self._sync = sync
         self._verify = verify
         self._prepared: Optional[PreparedTransfer] = None
-        # The plans' regions packed per peer, for the check.
+        # The plans' regions packed per peer, for the check and for delta.
         self._streams: Optional[PeerStreams] = None
         self._bound: Optional[BoundStreams] = None
-        if verify:
+        if verify or delta:
             endpoints, rank = sync.endpoints, sync.rank
             # None for a rank that holds no part of any parameter.
             process = endpoints.source.get(rank, endpoints.target.get(rank))
             self._streams = PeerStreams(list(sync.plans.values()), endpoints, sync.dtype, process)
+        self._delta: Optional[DeltaTransfer] = None
+        if delta:
+            self._delta = DeltaTransfer(self._streams, get_accelerator().current_device_name(), sync.group)
 
-    def __call__(self, target_buffers: Mapping[str, torch.Tensor]) -> TransferStats:
+    def __call__(self, target_buffers: Mapping[str, torch.Tensor]) -> Union[TransferStats, DeltaStats]:
         """Copy every parameter. Collective; synchronous on return.
 
         ``target_buffers[name]`` is this rank's layout shard of ``name``, a contiguous tensor; ranks outside
         ``replicas`` pass ``{}``. Pass the same buffers at every call, such as a ``WeightArena``'s: other buffers make
-        the call prepare again.
+        the call prepare again. Returns ``DeltaStats`` with ``delta``, and a full sync's ``TransferStats`` without.
         """
         try:
             sources = self._sources()
@@ -224,8 +250,11 @@ class WeightSync:
             # Raising here would leave the other ranks waiting in the batch's preflight, so it raises on all of them.
             reason = f'{type(error).__name__}: {error}'
             requests = [TransferRequest('weight_sync', None, {}, {}, preflight_error=reason)]
-        stats = self._copy(requests)
+        stats = self._copy(requests) if self._delta is None else self._copy_changes(requests)
         if self._verify and self._differs(requests):
+            if self._delta is not None:
+                # The targets don't hold what the next delta would compare with.
+                self._delta.forget()
             names = self._differing_names(sources, target_buffers)
             raise AffineTransferExecutionError(f'the sync left {names} different from the trainer on some rank')
         return stats
@@ -241,6 +270,29 @@ class WeightSync:
                 self._prepared = None
         self._prepared = self._sync.prepare(requests)
         return self._prepared.run()
+
+    def _copy_changes(self, requests) -> DeltaStats:
+        if self._delta.ready:
+            result = self._delta.run(lambda: self._bind_for_delta(requests))
+            if result.reason is None:
+                return DeltaStats(*result[:3])
+        else:
+            result = DeltaResult(reason='no last sync to compare with')
+        # Until it has run, nobody knows what the targets hold.
+        self._delta.forget()
+        full = self._copy(requests)
+        # Not kept for the next full sync, which may never come: it holds staging memory, and the memory of shards
+        # that move later. Every rank must drop it here: a rank that prepares waits for all the others to prepare.
+        self._prepared = None
+        self._delta.remember(self._bind(requests))
+        return DeltaStats(*result[:3], full, result.reason)
+
+    def _bind_for_delta(self, requests) -> BoundStreams:
+        if not (self._bound is not None and self._bound.holds(requests)) and _buffers_alias(requests):
+            # A delta would write before anything has checked whether that overwrites a shard it still reads. The full
+            # sync that runs instead does, region by region, and the deltas after it use what it accepted.
+            raise AffineTransferExecutionError('some of the new shards share memory')
+        return self._bind(requests)
 
     def _bind(self, requests) -> BoundStreams:
         """The streams over the shards of ``requests``, made again only when a shard moved."""
@@ -296,9 +348,12 @@ class WeightSync:
         """Drop the prepared batch, which keeps every buffer it was prepared with allocated; the next call prepares.
 
         Call it before ``engine.offload_states()``, or the device memory that offloading should free stays allocated.
+        With ``delta`` it also drops the copy of the source shards, so the next call is a full sync.
         """
         self._prepared = None
         self._bound = None
+        if self._delta is not None:
+            self._delta.forget()
 
     def release_staging(self) -> None:
         """Free the staging buffers until the next call, which allocates them again."""

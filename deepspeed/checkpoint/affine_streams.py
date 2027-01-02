@@ -11,8 +11,9 @@ same element has the same place on both, whatever the layouts of their shards ar
 digest a whole window.
 """
 
+import functools
 import itertools
-from typing import Callable, Dict, List, NamedTuple, Sequence
+from typing import Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 import torch
 
@@ -20,8 +21,9 @@ import deepspeed.comm as dist
 
 from .affine_transfer import TransferPlan
 from .affine_transfer_copy import fused_copies
-from .affine_transfer_executor import (StagingBudget, TransferEndpoints, TransferRequest, _buffer_layout,
-                                       _indexed_operations, _operation_region, _packed_rounds)
+from .affine_transfer_executor import (AffineTransferExecutionError, StagingBudget, TransferEndpoints, TransferRequest,
+                                       _buffer_layout, _indexed_operations, _operation_region, _packed_rounds,
+                                       _validate_buffers)
 
 __all__ = ['BoundStreams', 'BoundWindow', 'PeerStreams', 'exchange']
 
@@ -37,7 +39,7 @@ class PeerStreams:
     """
 
     def __init__(self, plans: Sequence[TransferPlan], endpoints: TransferEndpoints, dtype: torch.dtype, process: int):
-        self.dtype = dtype
+        self.endpoints, self.dtype, self.process = endpoints, dtype, process
         element_size = torch.empty(0, dtype=dtype).element_size()
         outgoing, incoming, local = {}, {}, []
         for item, operation in _indexed_operations(plans, endpoints, StagingBudget(WINDOW_BYTES), element_size):
@@ -63,34 +65,58 @@ class BoundWindow(NamedTuple):
     """One window of a stream over this process's shards."""
     packed: torch.Tensor
     copy_in: Callable[[], None]
+    copy_out: Optional[Callable[[], None]]
 
     def pack(self) -> torch.Tensor:
         """Copy the regions into the scratch buffer, which every window shares, and return the part they fill."""
         self.copy_in()
         return self.packed
 
+    def unpack(self) -> None:
+        """Copy the scratch buffer back into the regions, which must be of a target."""
+        self.copy_out()
+
 
 class BoundStreams:
     """``streams`` over the shards of ``requests``, ready to pack: the regions' addresses are worked out once.
 
     It holds the shards, so it must go before their memory can be freed, and it is valid as long as they stay where
-    they are; see :meth:`holds`. The shards must be ones that the executor accepts, as after a transfer of ``requests``.
-
-    ``local`` are the windows of what stays on this process, over its source shards and over its target shards.
+    they are; see :meth:`holds`. Shards that the executor would refuse raise its ``AffineTransferExecutionError`` here.
     """
 
     def __init__(self, streams: PeerStreams, requests: Sequence[TransferRequest], device):
+        for request in requests:
+            if request.preflight_error is not None:
+                raise AffineTransferExecutionError(request.preflight_error)
+            _validate_buffers(request.plan, request.source_buffers, request.target_buffers, streams.dtype,
+                              torch.device(device), streams.endpoints, streams.process)
+        self._streams, self.requests = streams, requests
         self._layout = _buffer_layout(requests)
-        scratch = streams.scratch(device)
+        self.scratch = streams.scratch(device)
         self.outgoing = {
-            peer: bind_windows(windows, requests, scratch, source=True)
+            peer: bind_windows(windows, requests, self.scratch, source=True)
             for peer, windows in streams.outgoing.items()
         }
         self.incoming = {
-            peer: bind_windows(windows, requests, scratch, source=False)
+            peer: bind_windows(windows, requests, self.scratch, source=False)
             for peer, windows in streams.incoming.items()
         }
-        self.local = [bind_windows(streams.local, requests, scratch, source) for source in (True, False)]
+
+    @functools.cached_property
+    def local(self) -> Tuple[List[BoundWindow], List[BoundWindow]]:
+        """The windows of what stays on this process, over its source shards and over its target shards."""
+        windows = self._streams.local
+        return (bind_windows(windows, self.requests, self.scratch,
+                             source=True), bind_windows(windows, self.requests, self.scratch, source=False))
+
+    @functools.cached_property
+    def copy_local(self) -> Callable[[], None]:
+        """Copies what stays on this process from source to target, without the scratch buffer."""
+        sides = (False, True)
+        return fused_copies([
+            tuple(_operation_region(self.requests, item, operation, self._streams.dtype, source) for source in sides)
+            for entries, _ in self._streams.local for item, operation, _ in entries
+        ])
 
     def holds(self, requests: Sequence[TransferRequest]) -> bool:
         """Whether ``requests`` have the same buffers, at the same addresses, as the ones bound here."""
@@ -106,7 +132,9 @@ def bind_windows(windows, requests: Sequence[TransferRequest], scratch: torch.Te
         for item, operation, first in entries:
             region = _operation_region(requests, item, operation, scratch.dtype, source)
             pairs.append((scratch[first:first + operation.elements].view(operation.chunk_shape), region))
-        bound.append(BoundWindow(scratch[:elements], fused_copies(pairs)))
+        # A source is only read.
+        copy_out = None if source else fused_copies([(region, packed) for packed, region in pairs])
+        bound.append(BoundWindow(scratch[:elements], fused_copies(pairs), copy_out))
     return bound
 
 

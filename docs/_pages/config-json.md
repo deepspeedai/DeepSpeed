@@ -1103,6 +1103,7 @@ Settings of the live transfers that DeepSpeed plans on affine maps, such as `wei
   "affine_transfer": {
     "staging_bytes_per_peer": 8388608,
     "verify": false,
+    "delta": false,
     "calibration_file": null
   }
 ```
@@ -1118,6 +1119,12 @@ Settings of the live transfers that DeepSpeed plans on affine maps, such as `wei
 | Description                                                                                                                                                                                | Default |
 | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------- |
 | After each transfer, compare a digest of every region a rank received with one of the region it was read from, and raise on every rank if any differs. It reads all the copied data once more. | `false` |
+
+***delta***: [boolean]
+
+| Description | Default |
+| ----------- | ------- |
+| After a first full sync, send only the elements whose bits changed since the last one, and check a digest of everything that crossed between ranks. Every rank runs a full sync instead if a digest differs or if the changes would take more than half the bytes. It pays where the link is slow, such as between nodes, and keeps a copy of each rank's source shards on the device. | `false` |
 
 ***calibration_file***: [string]
 

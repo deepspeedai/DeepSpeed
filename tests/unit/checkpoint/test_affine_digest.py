@@ -19,12 +19,12 @@ def random_bits(numel, dtype, seed=0):
     return raw.view(dtype)
 
 
-def defined_digest(stream):
+def defined_digest(stream, turn=0):
     raw = bytes(stream.view(torch.uint8).numpy())
     digest = []
     for start in range(0, len(raw), ROW_BYTES):
         row = raw[start:start + ROW_BYTES]
-        total, weight = 0, 1
+        total, weight = 0, pow(WEIGHT_BASE, turn, WEIGHT_PRIME)
         for at in range(0, len(row), 4):
             total += int.from_bytes(row[at:at + 4].ljust(4, b'\0'), 'little', signed=True) * weight
             weight = weight * WEIGHT_BASE % WEIGHT_PRIME
@@ -36,12 +36,13 @@ def defined_digest(stream):
 # An odd number of 2-byte elements ends in half a word, and the last case ends one element into its second row.
 @pytest.mark.parametrize('dtype, numel', [(torch.bfloat16, 1), (torch.bfloat16, 4097), (torch.float32, 1000),
                                           (torch.int8, 7), (torch.float64, 33), (torch.bfloat16, ROW_BYTES // 2 + 1)])
-def test_the_digest_is_the_defined_one(dtype, numel):
+@pytest.mark.parametrize('turn', [0, 1, 12345])
+def test_the_digest_is_the_defined_one(dtype, numel, turn):
     stream = random_bits(numel, dtype)
 
-    digest = stream_digest(stream)
+    digest = stream_digest(stream, turn)
 
-    assert digest.tolist() == defined_digest(stream)
+    assert digest.tolist() == defined_digest(stream, turn)
     assert digest.numel() == digest_length(numel * stream.element_size())
 
 
@@ -74,3 +75,15 @@ def test_two_words_that_trade_places_are_noticed():
     swapped[[7, 4000]] = swapped[[4000, 7]]
 
     assert not torch.equal(stream_digest(swapped), stream_digest(stream))
+
+
+def test_a_change_that_cancels_at_one_turn_shows_at_another():
+    # The first two weights of turn 0 are 1 and the base.
+    stream = torch.arange(1000, dtype=torch.int32)
+    changed = stream.clone()
+    changed[0] += WEIGHT_BASE
+    changed[1] -= 1
+
+    differs = [not torch.equal(stream_digest(changed, turn), stream_digest(stream, turn)) for turn in range(4)]
+
+    assert differs == [False, True, True, True]

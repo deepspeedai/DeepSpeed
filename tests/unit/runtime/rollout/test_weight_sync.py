@@ -15,6 +15,7 @@ import torch
 import deepspeed
 import deepspeed.comm as dist
 from deepspeed.accelerator import get_accelerator
+from deepspeed.checkpoint import affine_delta, affine_digest, affine_streams
 from deepspeed.checkpoint.affine import contiguous_split_map, replicated_map
 from deepspeed.checkpoint.affine_transfer_calibration import CALIBRATION_SCHEMA, calibrate_links, node_path_of
 from deepspeed.checkpoint.affine_transfer_executor import (AffineTransferExecutionError, PreparedTransfer,
@@ -22,7 +23,7 @@ from deepspeed.checkpoint.affine_transfer_executor import (AffineTransferExecuti
 from deepspeed.checkpoint.zero_affine import zero_param_storage_shard
 from deepspeed.runtime.config import AffineTransferConfig
 from deepspeed.runtime.rollout.affine_weight_sync import WeightArena, zero_param_shaped_storage_map
-from deepspeed.runtime.rollout.weight_sync import weight_sync
+from deepspeed.runtime.rollout.weight_sync import DeltaStats, weight_sync
 from deepspeed.runtime.rollout.zero3_repartition import TrainerMPU, Zero3Repartition
 from deepspeed.runtime.zero.offload_config import OffloadStateTypeEnum
 from unit.common import DistributedTest
@@ -65,7 +66,7 @@ def _dtype():
     return torch.bfloat16 if get_accelerator().is_bf16_supported() else torch.float32
 
 
-def _engine(zero_stage, trainer_ranks, dtype, mpu=None, affine_transfer=None):
+def _engine(zero_stage, trainer_ranks, dtype, mpu=None, affine_transfer=None, lr=1e-2):
     """A ZeRO engine of a two-layer ``SimpleModel`` on ``trainer_ranks``, and ``None`` on the other ranks."""
     if mpu is None and len(trainer_ranks) < dist.get_world_size():
         mpu = _DataParallelMPU(trainer_ranks)
@@ -76,7 +77,7 @@ def _engine(zero_stage, trainer_ranks, dtype, mpu=None, affine_transfer=None):
         'optimizer': {
             'type': 'Adam',
             'params': {
-                'lr': 1e-2,
+                'lr': lr,
                 'torch_adam': True
             }
         },
@@ -360,7 +361,7 @@ class TestWeightSync(DistributedTest):
 
 def test_the_default_config_changes_nothing():
     config = AffineTransferConfig()
-    assert not config.verify and config.calibration_file is None
+    assert not config.verify and not config.delta and config.calibration_file is None
     assert config.staging_bytes_per_peer == StagingBudget().bytes_per_peer
 
 
@@ -483,3 +484,301 @@ class TestWeightSyncConfig(DistributedTest):
             weight_sync(engine=engine, target_layouts=_layouts(2), replicas=[[2, 3]])
         if engine is not None:
             engine.destroy()
+
+
+NO_LAST_SYNC = 'no last sync to compare with'
+
+
+def _change_one_element_each(engine):
+    """Give one element of every parameter, or of this rank's part of it, a new value, as a small update would."""
+    if engine is None:
+        return
+    if engine.zero_optimization_stage() == 3:
+        engine.empty_partition_cache()
+    for param in engine.module.parameters():
+        shard = zero_param_storage_shard(param)
+        shard[shard.numel() // 2] += 1
+
+
+class TestWeightSyncDelta(DistributedTest):
+    """``delta``: after a full first sync, each sync sends only the elements that changed since the last one."""
+    world_size = 4
+
+    def _start(self,
+               zero_stage=3,
+               trainer_ranks=(0, 1, 2, 3),
+               replicas=((0, 1), (2, 3)),
+               verify=False,
+               **engine_options):
+        """A trainer and replicas that hold its weights after a first sync."""
+        self.dtype = _dtype()
+        affine_transfer = {'delta': True, 'verify': verify}
+        self.engine = _engine(zero_stage,
+                              list(trainer_ranks),
+                              self.dtype,
+                              affine_transfer=affine_transfer,
+                              **engine_options)
+        self.layouts = _layouts(len(replicas[0]))
+        self.sync = weight_sync(engine=self.engine, target_layouts=self.layouts, replicas=replicas)
+        self.tp_rank = _tp_rank(replicas, dist.get_rank())
+        self.arena = _arena(self.layouts, self.tp_rank, self.dtype)
+        self.targets = dict(self.arena.items()) if self.arena is not None else {}
+        first = self.sync(self.targets)
+        assert first.reason == NO_LAST_SYNC and first.full is not None
+
+    def _check_replicas(self):
+        full = _full_params(self.engine)
+        if self.arena is not None:
+            _check(self.arena, self.layouts, self.tp_rank, full)
+
+    def _check_nothing_is_left_to_send(self):
+        stats = self.sync(self.targets)
+        # A full sync sends no delta either.
+        assert stats.full is None and stats.changed_elements == 0
+
+    def _sum(self, number):
+        total = torch.tensor([number], device=get_accelerator().current_device_name())
+        dist.all_reduce(total)
+        return total.item()
+
+    # The smallest windows cut every parameter and mix their pieces.
+    @pytest.mark.parametrize('window_bytes', [16, affine_streams.WINDOW_BYTES])
+    @pytest.mark.parametrize('zero_stage, trainer_ranks, replicas', [
+        (1, [0, 1, 2, 3], [[0, 1], [2, 3]]),
+        (3, [0, 1, 2, 3], [[0, 1], [2, 3]]),
+        (2, [0, 1], [[2, 3]]),
+        (3, [2, 3], [[0, 1]]),
+    ],
+                             ids=['zero1-colocated', 'zero3-colocated', 'zero2-apart', 'zero3-apart'])
+    def test_after_each_delta_every_replica_holds_the_trainers_weights(self, zero_stage, trainer_ranks, replicas,
+                                                                       window_bytes, monkeypatch):
+        monkeypatch.setattr(affine_streams, 'WINDOW_BYTES', window_bytes)
+        self._start(zero_stage, trainer_ranks, replicas)
+        for _ in range(2):
+            before = self.arena.buffer.clone() if self.arena is not None else None
+            _change_one_element_each(self.engine)
+
+            stats = self.sync(self.targets)
+
+            assert stats.full is None and stats.reason is None
+            self._check_replicas()
+            if self.arena is not None:
+                assert not torch.equal(self.arena.buffer, before)
+            # Colocated with a ZeRO-1 trainer, every rank copies from its own shards.
+            crossed = self._sum(stats.changed_elements)
+            assert crossed == 0 if zero_stage == 1 else crossed > 0
+            assert self._sum(stats.sent_bytes) == self._sum(stats.received_bytes)
+        # The last delta is what the next one compares with.
+        self._check_nothing_is_left_to_send()
+
+    @pytest.mark.skipif(not get_accelerator().is_bf16_supported(),
+                        reason='in fp32 every element changes at every step')
+    def test_a_small_optimizer_step_is_sent_as_a_delta(self):
+        # In bf16 most weights round back to what they were.
+        self._start(lr=1e-5)
+        for _ in range(3):
+            _train_step(self.engine, self.dtype)
+
+            stats = self.sync(self.targets)
+
+            assert stats.full is None
+            self._check_replicas()
+
+    def test_with_nothing_changed_no_element_is_sent(self):
+        self._start()
+
+        stats = self.sync(self.targets)
+
+        assert stats == DeltaStats(changed_elements=0,
+                                   sent_bytes=stats.sent_bytes,
+                                   received_bytes=stats.received_bytes)
+        self._check_replicas()
+
+    def test_a_change_of_sign_alone_is_sent(self):
+        # 0.0 == -0.0, but their bits differ.
+        self._start(2, [0, 1], [[2, 3]])
+        weight = self.engine.module.linears[0].weight if self.engine is not None else None
+        for zero in (0.0, -0.0):
+            if weight is not None:
+                zero_param_storage_shard(weight)[4] = zero
+            stats = self.sync(self.targets)
+            assert stats.full is None
+            assert self._sum(stats.changed_elements) == 1
+        self._check_replicas()
+        if self.arena is not None and self.tp_rank == 0:
+            assert torch.signbit(self.arena['linears.0.weight'].view(-1)[4])
+
+    def test_many_changes_are_synced_in_full(self):
+        self._start()
+        self.engine.empty_partition_cache()
+        for param in self.engine.module.parameters():
+            # On one rank alone, and still every rank must run the full sync.
+            if dist.get_rank() == 1:
+                param.ds_tensor.data += 1
+
+        stats = self.sync(self.targets)
+
+        assert stats.full is not None and stats.reason == 'too many changes'
+        self._check_replicas()
+        # That sync is the new baseline.
+        self._check_nothing_is_left_to_send()
+
+    def test_a_target_changed_between_syncs_is_caught_and_synced_in_full(self):
+        # Nothing changes on the trainer, so the delta itself sends nothing: only the digest can see the edit.
+        self._start(2, [0, 1], [[2, 3]])
+        if dist.get_rank() == 3:
+            self.arena['linears.1.weight'][0, 0] += 1
+
+        stats = self.sync(self.targets)
+
+        assert stats.full is not None and stats.reason == 'digests differ'
+        self._check_replicas()
+        assert self.sync(self.targets).full is None
+
+    def test_an_error_that_cancels_in_the_digest_does_not_stay(self):
+        # The first two weights of a stream are 1 and the base, so these changes of its first two words cancel in the
+        # digest as it is defined. Each trainer holds whole parameters, and the first one starts a stream.
+        self._start(1, [0, 1], [[2], [3]])
+        if self.arena is not None:
+            words = self.arena['linears.0.bias'].view(torch.int8)[:8].view(torch.int32)
+            sign = -1 if words[0] > 0 else 1  # so that nothing overflows
+            words += torch.tensor([sign * affine_digest._WEIGHT_BASE, -sign], dtype=torch.int32, device=words.device)
+
+        reasons = [self.sync(self.targets).reason for _ in range(2)]
+
+        assert 'digests differ' in reasons
+        self._check_replicas()
+
+    def test_a_target_over_the_trainers_own_weights_is_refused(self):
+        # A buffer given after the first sync, which only that one checks against all the others.
+        self._start(1)
+        overlapping = self.engine.module.linears[0].bias.data
+        weights = _full_params(self.engine)
+
+        with pytest.raises(AffineTransferExecutionError):
+            self.sync({**self.targets, 'linears.1.bias': overlapping})
+
+        for name, value in _full_params(self.engine).items():
+            assert torch.equal(value, weights[name]), name
+        assert self.sync(self.targets).reason == NO_LAST_SYNC
+        self._check_replicas()
+
+    def test_targets_that_are_the_trainers_own_shards_are_synced_in_place(self):
+        # Every rank holds the model whole on both sides. A full sync accepts such targets, and then deltas use them.
+        self._start(1, replicas=[[0], [1], [2], [3]])
+        self.targets = {name: param.data for name, param in self.engine.module.named_parameters()}
+
+        assert self.sync(self.targets).full is not None
+        _change_one_element_each(self.engine)
+        weights = _full_params(self.engine)
+
+        assert self.sync(self.targets).full is None
+        for name, value in _full_params(self.engine).items():
+            assert torch.equal(value, weights[name]), name
+
+    def test_a_sync_that_fails_its_check_is_nothing_to_compare_with(self, monkeypatch):
+        self._start(verify=True)
+        run = affine_delta.DeltaTransfer.run
+
+        def run_and_corrupt(transfer, bind):
+            result = run(transfer, bind)
+            if dist.get_rank() == 3:
+                self.arena['linears.1.weight'][0, 0] += 1
+            return result
+
+        with monkeypatch.context() as patched:
+            patched.setattr(affine_delta.DeltaTransfer, 'run', run_and_corrupt)
+            with pytest.raises(AffineTransferExecutionError, match='different from the trainer'):
+                self.sync(self.targets)
+
+        assert self.sync(self.targets).reason == NO_LAST_SYNC
+        self._check_replicas()
+
+    def test_other_target_buffers_are_filled(self):
+        self._start(2, [0, 1], [[2, 3]])
+        self.arena = _arena(self.layouts, self.tp_rank, self.dtype)
+        self.targets = dict(self.arena.items()) if self.arena is not None else {}
+
+        assert self.sync(self.targets).full is not None
+
+        self._check_replicas()
+
+    def test_shards_that_moved_are_compared_by_value(self):
+        # As after offload_states() and reload_states(), which give every ZeRO-3 partition new storage.
+        self._start()
+        self._move_the_shards()
+        self.sync.release()
+        # Of the shards' storage, the engine knows only the one it made itself, so only the sync could keep this one.
+        assert self.sync(self.targets).full is not None
+        old_storage = self._move_the_shards()
+
+        self._check_nothing_is_left_to_send()
+        gc.collect()
+        assert old_storage() is None
+
+        for _ in range(2):
+            self._move_the_shards()
+            _change_one_element_each(self.engine)
+            stats = self.sync(self.targets)
+            assert stats.full is None and self._sum(stats.changed_elements) > 0
+            self._check_replicas()
+            self._check_nothing_is_left_to_send()
+
+    def _move_the_shards(self):
+        """Give every partition new storage with the same values; returns a weak reference to an old one."""
+        self.engine.empty_partition_cache()
+        old_storage = None
+        for param in self.engine.module.parameters():
+            old = param.ds_tensor.data
+            param.ds_tensor.data = old.clone()
+            # A sync that still read the old storage would send these.
+            old.fill_(7)
+            old_storage = weakref.ref(old.untyped_storage())
+        return old_storage
+
+    @pytest.mark.parametrize('shard', ['missing', 'too small'])
+    def test_a_shard_that_cannot_be_used_is_refused_on_every_rank(self, shard):
+        self._start()
+        if dist.get_rank() == 2:
+            whole = self.targets.pop('linears.0.bias')
+            if shard == 'too small':
+                # Part of a larger storage, so writing past its end would raise nothing.
+                self.targets['linears.0.bias'] = whole[:-1]
+
+        with pytest.raises(AffineTransferExecutionError):
+            self.sync(self.targets)
+
+    def test_an_engine_that_moved_and_came_back_is_compared_by_value(self):
+        # Zero3Repartition frees the partitions of ranks 2 and 3 and allocates new ones when they come back.
+        all_ranks, half = TrainerMPU([0, 1, 2, 3]), TrainerMPU([0, 1])
+        self._start(mpu=all_ranks)
+        to_half, to_all = Zero3Repartition(self.engine, half), Zero3Repartition(self.engine, all_ranks)
+        _change_one_element_each(self.engine)
+        assert self.sync(self.targets).full is None
+
+        # A move makes the weights anew from the fp32 master, which undoes that change.
+        to_half.execute()
+        to_all.execute()
+        stats = self.sync(self.targets)
+        assert stats.full is None and self._sum(stats.changed_elements) > 0
+        self._check_replicas()
+
+        synced = self.arena.buffer.clone()
+        to_half.execute()
+        with pytest.raises(AffineTransferExecutionError):
+            self.sync(self.targets)
+        assert torch.equal(self.arena.buffer, synced)
+
+        # The refused sync dropped what there was to compare with.
+        to_all.execute()
+        assert self.sync(self.targets).reason == NO_LAST_SYNC
+        self._check_nothing_is_left_to_send()
+        self._check_replicas()
+
+    def test_after_release_the_next_sync_is_a_full_one(self):
+        self._start()
+        self.sync.release()
+
+        assert self.sync(self.targets).reason == NO_LAST_SYNC
+        assert self.sync(self.targets).full is None
+        self._check_replicas()
