@@ -54,12 +54,6 @@ def _kernel_op_available() -> bool:
 GPU_AVAILABLE = _kernel_op_available()
 
 
-def _as_concat(parts):
-    """Normalize grouped_linear output: some routing paths return
-    concatenated (list of 1), others separate (list of n)."""
-    return torch.cat(parts, dim=-1) if len(parts) > 1 else parts[0]
-
-
 def _op():
     from deepspeed.ops.module_inject import get_fused_glu_op
     return get_fused_glu_op()
@@ -243,9 +237,12 @@ class TestKernelReferenceConsistency:
     def test_quad_gemv(self):
         h = _rand_bf16(128)
         ws = [_rand_bf16(rows, 128) for rows in (96, 48, 6, 6)]
-        cat = _as_concat(_op().grouped_linear(h, list(ws), False))
-        expected = torch.cat(ref_grouped_linear(h.float(), [w.float() for w in ws], False), dim=-1)
-        torch.testing.assert_close(cat.float(), expected, atol=5e-2, rtol=5e-2)
+        parts = _op().grouped_linear(h, list(ws), False)
+        assert len(parts) == len(ws)
+        expected_parts = ref_grouped_linear(h.float(), [w.float() for w in ws], False)
+        for got, exp in zip(parts, expected_parts):
+            assert got.shape == exp.shape
+            torch.testing.assert_close(got.float(), exp, atol=5e-2, rtol=5e-2)
 
     def test_gdn_gates(self):
         # a/b are [batch, seq, heads]; a_log/dt are per-head [heads] (real usage shapes)
@@ -386,6 +383,37 @@ class TestInjectionInvariants:
         GDNInputProj.apply(h, *ws, None).pow(2).sum().backward()
         for i, w in enumerate(ws):
             assert w.grad is not None, f"weight {i} got no gradient"
+
+    def test_gdn_grouped_linear_contract(self):
+        """GDN callers consume per-weight outputs and reject legacy concat."""
+        from types import SimpleNamespace
+        from deepspeed.module_inject.segment_ki import GDNInputProj
+
+        K = 128
+        w4 = [_rand_bf16(r, K) for r in (64, 32, 8, 8)]
+        w6 = [_rand_bf16(r, K) for r in (32, 32, 64, 64, 8, 8)]
+        w2a, w2b = _rand_bf16(96, K), _rand_bf16(48, K)
+        backends = [SimpleNamespace(grouped_linear=ref_grouped_linear)]
+        if GPU_AVAILABLE:
+            backends.append(_op())
+
+        for shape in ((K, ), (4, 1, K)):
+            x = _rand_bf16(*shape)
+            exp4 = torch.cat(ref_grouped_linear(x.float(), [w.float() for w in w4], False), dim=-1)
+            exp6 = torch.cat(ref_grouped_linear(x.float(), [w.float() for w in w6], False), dim=-1)
+            exp2 = torch.cat(ref_grouped_linear(x.float(), [w2a.float(), w2b.float()], False), dim=-1)
+            for backend in backends:
+                for got, exp in (
+                    (GDNInputProj.apply(x, *w4, backend), exp4),
+                    (GDNInputProj.apply6(x, *w6, backend), exp6),
+                    (GDNInputProj.apply6(x, w2a, w2a, w2a, w2b, w2b, w2b, backend), exp2),
+                ):
+                    assert got.shape == exp.shape
+                    torch.testing.assert_close(got.float(), exp, atol=6e-2, rtol=6e-2)
+
+        bad = SimpleNamespace(grouped_linear=lambda x, ws, glu: [torch.cat(ref_grouped_linear(x, ws, glu), dim=-1)])
+        with pytest.raises(ValueError):
+            GDNInputProj.apply(_rand_bf16(4, K), *w4, bad)
 
     def test_install_decode_attention_rejects_dense_attention_and_accepts_gated(self):
         """Only exact attention classes in SUPPORTED_ATTENTION with valid gated
@@ -1430,15 +1458,18 @@ class TestRolloutTrainRollout:
             gz_w, b_w, a_w = _rand_bf16(48, K), _rand_bf16(16, K), _rand_bf16(16, K)
             w4 = [qw, gz_w, b_w, a_w]
             parts = _op().grouped_linear(x, w4, False)
-            cat = torch.cat(parts, dim=-1) if len(parts) > 1 else parts[0]
+            assert len(parts) == 4
             ref_parts = ref.grouped_linear(x.float(), [w.float() for w in w4], False)
-            ref_cat = torch.cat(ref_parts, dim=-1)
-            torch.testing.assert_close(cat.float(), ref_cat, atol=5e-2, rtol=5e-2)
+            for got, exp in zip(parts, ref_parts):
+                assert got.shape == exp.shape
+                torch.testing.assert_close(got.float(), exp, atol=5e-2, rtol=5e-2)
 
             gw, uw = _rand_bf16(fq, K), _rand_bf16(fq, K)
-            glu = _op().grouped_linear(x, [gw, uw], True)[0]
+            glu_parts = _op().grouped_linear(x, [gw, uw], True)
+            assert len(glu_parts) == 1
             ref_glu = ref.grouped_linear(x.float(), [gw.float(), uw.float()], True)[0]
-            torch.testing.assert_close(glu.float(), ref_glu, atol=5e-2, rtol=5e-2)
+            assert glu_parts[0].shape == ref_glu.shape
+            torch.testing.assert_close(glu_parts[0].float(), ref_glu, atol=5e-2, rtol=5e-2)
 
     def test_grouped_gemm_rejects_out_of_range(self):
         import pytest as _pytest
@@ -1447,60 +1478,42 @@ class TestRolloutTrainRollout:
         with _pytest.raises(RuntimeError):
             # 7 weights exceeds the dispatcher's supported range (1..6)
             _op().grouped_linear(x, [w] * 7, False)
+        with _pytest.raises(RuntimeError):
+            # glu_epilogue=True requires exactly 2 weights
+            _op().grouped_linear(x, [w] * 3, True)
 
     def test_grouped_linear_dispatcher(self):
-        """The portable interface entry: weight count x batch routing vs the
-        reference for every combination (gemv / grouped / aten composite)."""
+        """The portable interface entry: weight count x batch x rank contract
+        and parity vs the reference across gemv / grouped / aten composite."""
         from deepspeed.module_inject import kernel_reference as ref
         op = _op()
         K = 128
-        for M in (1, 8, 32, 64):
-            x = _rand_bf16(M, K) if M > 1 else _rand_bf16(K)
-            w1 = _rand_bf16(64, K)
-            out = op.grouped_linear(x, [w1], False)
-            assert len(out) >= 1, f"grouped_linear returned empty for M={M}, n=1"
-            if M > op.capabilities()["max_grouped_batch"]:
-                # composite route: bf16 matmul (same rounding as the route)
-                exp = torch.matmul(x.reshape(-1, K) if M > 1 else x, w1.t())
-            else:
-                exp = torch.matmul(x.float().reshape(-1, K), w1.float().t())
-            torch.testing.assert_close(out[0].float(), exp.float().reshape(out[0].shape), atol=5e-2, rtol=5e-2)
-
-            gw, uw = _rand_bf16(64, K), _rand_bf16(64, K)
-            out = op.grouped_linear(x, [gw, uw], True)
-            # batches above the grouped range route to the composite, whose
-            # matmul output rounds to bf16 before the epilogue (matching HF
-            # eager semantics); the fp32 reference skips that rounding, so
-            # anchor large batches on the same-dtype reference instead
-            if M > op.capabilities()["max_grouped_batch"]:
-                ref_glu = ref.grouped_linear(x, [gw, uw], True)[0]
-                torch.testing.assert_close(out[0].float(), ref_glu.float().reshape(out[0].shape), atol=5e-2, rtol=5e-2)
-            else:
-                ref_glu = ref.grouped_linear(x.float().reshape(-1, K) if M > 1 else x.float(),
-                                             [gw.float(), uw.float()], True)[0]
-                torch.testing.assert_close(out[0].float(), ref_glu.reshape(out[0].shape), atol=5e-2, rtol=5e-2)
-
-            kw, vw = _rand_bf16(32, K), _rand_bf16(32, K)
-            q, k, v = op.grouped_linear(x, [w1, kw, vw], False)
-            if M > op.capabilities()["max_grouped_batch"]:
-                rq = torch.matmul(x.reshape(-1, K) if M > 1 else x, w1.t())  # composite: bf16 matmul
-            else:
-                rq = torch.matmul(x.float().reshape(-1, K), w1.float().t())
-            torch.testing.assert_close(q.float(), rq.float().reshape(q.shape), atol=5e-2, rtol=5e-2)
-
-            z, b, a = _rand_bf16(48, K), _rand_bf16(16, K), _rand_bf16(16, K)
-            q_parts = op.grouped_linear(x, [w1, z, b, a], False)
-            assert len(q_parts) >= 1, f"grouped_linear returned empty for M={M}, n=4"
-            cat = _as_concat(q_parts)
-            xq = x.reshape(-1, K) if M > 1 else x
-            if M > op.capabilities()["max_grouped_batch"]:
-                rc = torch.cat(ref.grouped_linear(xq, [w1, z, b, a], False), dim=-1).float()
-                torch.testing.assert_close(cat.float(), rc.reshape(cat.shape), atol=5e-2, rtol=5e-2)
-            else:
-                rc = torch.cat(ref.grouped_linear(
-                    xq.float(), [w1.float(), z.float(), b.float(), a.float()], False),
-                               dim=-1)
-                torch.testing.assert_close(cat.float(), rc.reshape(cat.shape), atol=5e-2, rtol=5e-2)
+        cases = (
+            ("n1", [_rand_bf16(64, K)], False),
+            ("n2_noglu", [_rand_bf16(96, K), _rand_bf16(48, K)], False),
+            ("n2_glu", [_rand_bf16(64, K), _rand_bf16(64, K)], True),
+            ("n3_neq", [_rand_bf16(32, K), _rand_bf16(32, K), _rand_bf16(64, K)], False),
+            ("n4", [_rand_bf16(r, K) for r in (64, 48, 16, 16)], False),
+            ("n6_neq", [_rand_bf16(r, K) for r in (32, 32, 64, 64, 8, 8)], False),
+        )
+        max_grouped = op.capabilities()["max_grouped_batch"]
+        for shape in ((K, ), (1, K), (1, 1, K), (8, K), (32, K), (64, K)):
+            x = _rand_bf16(*shape)
+            M = x.numel() // K
+            for name, ws, glu in cases:
+                out = op.grouped_linear(x, ws, glu)
+                expected_len = 1 if glu else len(ws)
+                assert len(out) == expected_len, (
+                    f"{name} shape={shape}: expected {expected_len} tensors, got {len(out)}")
+                # Batches above max_grouped_batch route to the bf16 composite;
+                # anchor them on the same-dtype reference to avoid rounding drift.
+                if M > max_grouped:
+                    exp_parts = ref.grouped_linear(x, ws, glu)
+                else:
+                    exp_parts = ref.grouped_linear(x.float(), [w.float() for w in ws], glu)
+                for got, exp in zip(out, exp_parts):
+                    assert got.shape == exp.shape, f"{name} shape={shape}: {got.shape} != {exp.shape}"
+                    torch.testing.assert_close(got.float(), exp.float(), atol=5e-2, rtol=5e-2)
         caps = op.capabilities()
         assert caps["max_grouped_batch"] >= 32 and "bf16" in list(caps["dtypes"])
 

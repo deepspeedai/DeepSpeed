@@ -314,6 +314,35 @@ def _native_kernel_ready(kernel_op, hidden, *weights) -> bool:
     return all(w.is_contiguous() and w.dtype is torch.bfloat16 and not w.is_neg() for w in weights)
 
 
+def _consume_grouped_linear(parts, weights, glu_epilogue=False):
+    """Validate and unpack grouped_linear outputs against the contract.
+
+    - glu_epilogue=True: requires 2 weights and returns the single fused tensor.
+    - glu_epilogue=False: returns a tuple of len(weights) per-weight tensors.
+    Raises ValueError on any length or width mismatch.
+    """
+    if not isinstance(parts, (list, tuple)):
+        raise ValueError(f"grouped_linear must return a list/tuple of tensors, got {type(parts).__name__}")
+    if glu_epilogue:
+        if len(weights) != 2:
+            raise ValueError(f"grouped_linear with glu_epilogue=True requires 2 weights, got {len(weights)}")
+        if len(parts) != 1:
+            raise ValueError(f"grouped_linear with glu_epilogue=True must return 1 tensor, got {len(parts)}")
+        expected = weights[0].shape[0]
+        if parts[0].shape[-1] != expected:
+            raise ValueError(
+                f"grouped_linear fused GLU output width {parts[0].shape[-1]} does not match expected {expected}")
+        return parts[0]
+    if len(parts) != len(weights):
+        raise ValueError(
+            f"grouped_linear must return {len(weights)} per-weight tensors when glu_epilogue=False, got {len(parts)}")
+    expected_widths = [w.shape[0] for w in weights]
+    actual_widths = [t.shape[-1] for t in parts]
+    if actual_widths != expected_widths:
+        raise ValueError(f"grouped_linear output widths {actual_widths} do not match weights {expected_widths}")
+    return tuple(parts)
+
+
 class DualWeightGluGEMV(torch.autograd.Function):
     """silu(hidden @ gate_w.T) * (hidden @ up_w.T) reading weights directly.
 
@@ -327,17 +356,21 @@ class DualWeightGluGEMV(torch.autograd.Function):
     @staticmethod
     def forward(ctx, hidden, gate_w, up_w, kernel_op):
         ctx.save_for_backward(hidden, gate_w, up_w)
+        ws = [gate_w, up_w]
         if _native_kernel_ready(kernel_op, hidden, gate_w, up_w):
             if hidden.dim() == 1:
                 # grouped_linear's flat path dispatches M=1 to the GEMV
                 # kernels internally
-                return kernel_op.grouped_linear(hidden, [gate_w, up_w], True)[0]
+                out = _consume_grouped_linear(kernel_op.grouped_linear(hidden, ws, True), ws, glu_epilogue=True)
+                return out.reshape(*hidden.shape[:-1], gate_w.shape[0])
             if hidden.dim() == 2:
                 # Route through grouped_linear: the backend dispatcher owns
                 # the WMMA-vs-composite crossover (arch-adaptive since loop 2)
-                return kernel_op.grouped_linear(hidden, [gate_w, up_w], True)[0]
+                out = _consume_grouped_linear(kernel_op.grouped_linear(hidden, ws, True), ws, glu_epilogue=True)
+                return out.reshape(*hidden.shape[:-1], gate_w.shape[0])
         from deepspeed.module_inject.kernel_reference import grouped_linear
-        return grouped_linear(hidden, [gate_w, up_w], True)[0]
+        out = _consume_grouped_linear(grouped_linear(hidden, ws, True), ws, glu_epilogue=True)
+        return out.reshape(*hidden.shape[:-1], gate_w.shape[0])
 
     @staticmethod
     def backward(ctx, grad_out):
@@ -376,19 +409,19 @@ class GDNInputProj(torch.autograd.Function):
     @staticmethod
     def forward(ctx, hidden, w_qkv, w_z, w_b, w_a, kernel_op):
         ctx.save_for_backward(hidden, w_qkv, w_z, w_b, w_a)
-        if _native_kernel_ready(kernel_op, hidden, w_qkv, w_z, w_b, w_a):
-            if hidden.dim() == 1:
-                return kernel_op.grouped_linear(hidden, [w_qkv, w_z, w_b, w_a], False)[0]
-            if hidden.dim() == 3 and hidden.shape[1] == 1:
+        ws = [w_qkv, w_z, w_b, w_a]
+        parts = None
+        if _native_kernel_ready(kernel_op, hidden, *ws):
+            if hidden.dim() == 1 or hidden.dim() == 2:
+                parts = _consume_grouped_linear(kernel_op.grouped_linear(hidden, ws, False), ws)
+            elif hidden.dim() == 3 and hidden.shape[1] == 1:
                 # decode activations arrive [B,1,H]; flatten for the grouped kernel
                 x2 = hidden.reshape(hidden.shape[0], -1)
-                out = kernel_op.grouped_linear(x2, [w_qkv, w_z, w_b, w_a], False)[0]
-                return out.view(hidden.shape[0], 1, -1)
-            if hidden.dim() == 2:
-                return kernel_op.grouped_linear(hidden, [w_qkv, w_z, w_b, w_a], False)[0]
-        from deepspeed.module_inject.kernel_reference import grouped_linear
-        parts = grouped_linear(hidden, [w_qkv, w_z, w_b, w_a], False)
-        return torch.cat(parts, dim=-1) if len(parts) > 1 else parts[0]
+                parts = _consume_grouped_linear(kernel_op.grouped_linear(x2, ws, False), ws)
+        if parts is None:
+            from deepspeed.module_inject.kernel_reference import grouped_linear
+            parts = _consume_grouped_linear(grouped_linear(hidden, ws, False), ws)
+        return torch.cat(parts, dim=-1).reshape(*hidden.shape[:-1], -1)
 
     @classmethod
     def apply6(cls, x, q_w, k_w, v_w, z_w, b_w, a_w, kernel_op):
@@ -400,12 +433,9 @@ class GDNInputProj(torch.autograd.Function):
             ws = [q_w, z_w]
         else:
             ws = [q_w, k_w, v_w, z_w, b_w, a_w]
-        if _native_kernel_ready(kernel_op, x, *ws):
-            if hasattr(kernel_op, "grouped_linear"):
-                out = kernel_op.grouped_linear(x, ws, False)
-                if len(out) == 2:
-                    return torch.cat(out, -1)
-                return out[0]
+        if _native_kernel_ready(kernel_op, x, *ws) and hasattr(kernel_op, "grouped_linear"):
+            parts = _consume_grouped_linear(kernel_op.grouped_linear(x, ws, False), ws)
+            return torch.cat(parts, dim=-1).reshape(*x.shape[:-1], -1)
         return torch.cat([torch.nn.functional.linear(x, w) for w in ws], dim=-1)
 
     @staticmethod
@@ -1140,9 +1170,9 @@ def _decode_attn_forward(self,
         if cw is None or cw[0] is not self.q_proj.weight:
             cw = (self.q_proj.weight, torch.cat([self.q_proj.weight, self.k_proj.weight, self.v_proj.weight]))
             self._ki_attn_cat_w = cw
-        fused = qkv_op.grouped_linear(hidden_states.reshape(-1, hidden_states.shape[-1]), [cw[1]], False)[0]
-        if fused.dim() == 1:
-            fused = fused.view(1, -1)  # flat GEMV path returns [N] for M=1
+        fused = _consume_grouped_linear(
+            qkv_op.grouped_linear(hidden_states.reshape(-1, hidden_states.shape[-1]), [cw[1]], False),
+            [cw[1]])[0].reshape(-1, cw[1].shape[0])
         qn, kn = self.q_proj.weight.shape[0], self.k_proj.weight.shape[0]
         # decode_attn needs contiguous k/v; the tiny materialization (B*k_dims
         # bf16) is far cheaper than the two extra GEMM launches it replaces
@@ -1150,19 +1180,6 @@ def _decode_attn_forward(self,
         k_flat = fused[:, qn:qn + kn].contiguous()
         v_flat = fused[:, qn + kn:].contiguous()
         query_states, gate = torch.chunk(q_out.reshape(*input_shape, -1, self.head_dim * 2), 2, dim=-1)
-    elif qkv_op is not None and batch == 1:
-        # One GEMV launch over q/k/v weights directly — replaces the
-        # three separate F.linear launches. q_proj keeps its 2x-wide
-        # query|gate layout, so the gate split below is unchanged from HF.
-        q_out, k_flat, v_flat = qkv_op.grouped_linear(hidden_states.view(-1),
-                                                      [self.q_proj.weight, self.k_proj.weight, self.v_proj.weight],
-                                                      False)
-        query_states, gate = torch.chunk(q_out.view(*input_shape, -1, self.head_dim * 2), 2, dim=-1)
-    elif qkv_op is not None:
-        q_out, k_flat, v_flat = qkv_op.grouped_linear(hidden_states.reshape(-1, hidden_states.shape[-1]),
-                                                      [self.q_proj.weight, self.k_proj.weight, self.v_proj.weight],
-                                                      False)
-        query_states, gate = torch.chunk(q_out.view(*input_shape, -1, self.head_dim * 2), 2, dim=-1)
     else:
         query_states, gate = torch.chunk(self.q_proj(hidden_states).view(*input_shape, -1, self.head_dim * 2),
                                          2,
@@ -1273,14 +1290,15 @@ def install_lm_head(model: torch.nn.Module, kernel_op) -> int:
                 half = self.weight.shape[0] // tp
                 w_loc = self.weight[tp_rank * half:(tp_rank + 1) * half]
                 if 16 <= b <= 32 and x2.is_contiguous():
-                    loc = self._ki_gemm_op.grouped_linear(x2, [w_loc], False)[0]
+                    loc = _consume_grouped_linear(self._ki_gemm_op.grouped_linear(x2, [w_loc], False), [w_loc])[0]
                 else:
                     loc = torch.nn.functional.linear(x2, w_loc)
                 parts = [torch.empty_like(loc) for _ in range(tp)]
                 dist.all_gather(parts, loc.contiguous(), group=tp_group)
                 return torch.cat(parts, dim=-1).view(b, 1, -1)
             if 16 <= b <= 32 and hidden_states.is_contiguous():
-                out = self._ki_gemm_op.grouped_linear(x2, [self.weight], False)[0]
+                out = _consume_grouped_linear(self._ki_gemm_op.grouped_linear(x2, [self.weight], False),
+                                              [self.weight])[0]
                 return out.view(b, 1, -1)
         return torch.nn.functional.linear(hidden_states, self.weight, self.bias)
 

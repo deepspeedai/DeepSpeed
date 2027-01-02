@@ -49,7 +49,7 @@ and other backends must not see internal kernels leak through the boundary.
 
 | method | kind | notes |
 |---|---|---|
-| `grouped_linear` | compute | single entry for ALL GEMV/GEMM paths; flat / WMMA / composite routing inside |
+| `grouped_linear` | compute | single entry for ALL GEMV/GEMM paths (1..6 weights); returns per-weight list when `glu_epilogue=False`, or `[y]` when `glu_epilogue=True` (§3.5) |
 | `decode_attn` | compute | single-query attention, GQA, fused partial-RoPE + q-norm + output gate |
 | `gdn_gates` | compute | beta/g gating |
 | `gated_norm` | compute | z-gated RMSNorm (multi-line lambda m.def — grep accordingly) |
@@ -229,7 +229,7 @@ Collectives and compute are separate ops by design, at two levels:
   accelerator library, plain NCCL); transport and topology evolve without
   touching segKI.
 
-### 3.5 Arch-adaptive routing is transparent to the opbuilder interface
+### 3.5 Arch-adaptive routing and the `grouped_linear` output contract
 
 `grouped_linear` routes by batch/weight-count/arch (flat GEMV at M=1; WMMA ≤
 threshold; cuBLAS composite above; Ada keeps WMMA for GLU at M≤32, Ampere
@@ -237,10 +237,20 @@ prefers composite+concat-cache) — all inside the method, behind the §2.1
 boundary. The interface exposes a single `grouped_linear` entry regardless of
 what routes underneath, so callers never route and a porting backend is free
 to route differently for its own silicon. Every Python call site goes through
-`grouped_linear` (the interface cleanup, 38ee22cd6). Known wart:
-return format is inconsistent (n=4 flat concatenates into one tensor; other
-paths return per-weight lists) — callers use the `_as_concat` normalization;
-fixing the format is a small breaking change for a quiet day.
+`grouped_linear` (the interface cleanup, 38ee22cd6).
+
+Output contract (aligned across `kernel_reference.py` and every backend,
+across flat 1-D and batched 2-D/3-D inputs and all internal routing tiers):
+- Accepts `1..6` weight matrices.
+- `glu_epilogue=False`: always returns a list `[y_0, ..., y_{n-1}]` of length
+  `len(weights)` with `y_i.shape == (*x.shape[:-1], weights[i].shape[0])`.
+  Internal kernels that write into one contiguous buffer (e.g., `quad_gemv`)
+  expose zero-copy `narrow()` views per weight.
+- `glu_epilogue=True`: requires `len(weights) == 2` and returns a 1-element
+  list `[y]` with `y.shape == (*x.shape[:-1], weights[0].shape[0])`.
+- Python callers validate and unpack results through
+  `_consume_grouped_linear`, raising `ValueError` on contract violations
+  rather than silently truncating outputs.
 
 ### 3.6 Layout assumptions of injected paths must be asserted loudly
 
