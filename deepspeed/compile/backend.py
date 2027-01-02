@@ -308,7 +308,28 @@ def run_opt_passes(opt_passes: List[Callable],
             get_accelerator().empty_cache()
 
 
-def make_backend(backend, compile_config, compile_kwargs={}, process_group=None, owned_frames=None):
+def _graph_parameter_indices(real_inputs, zero3=False):
+    # ZeRO-3 may leave logical zero-element parameters unpartitioned.
+    # They are ordinary graph inputs, not registered parameter partitions.
+    z3_partition = any(hasattr(v, "ds_id") for v in real_inputs)
+    if zero3 or z3_partition:
+        param_indices = [(i, value.ds_id, value.ds_shape) for i, value in enumerate(real_inputs)
+                         if isinstance(value, torch.nn.Parameter) and hasattr(value, "ds_id")]
+        real_zero_params = {
+            value.ds_id: value
+            for value in real_inputs if isinstance(value, torch.nn.Parameter) and hasattr(value, "ds_id")
+            and hasattr(value, "all_gather") and hasattr(value, "partition")
+        }
+    else:
+        assert all(hasattr(v, "param_id") for v in real_inputs
+                   if isinstance(v, torch.nn.Parameter)), "All param inputs should have param_id"
+        param_indices = [(i, value.param_id, value.shape) for i, value in enumerate(real_inputs)
+                         if isinstance(value, torch.nn.Parameter)]
+        real_zero_params = {}
+    return z3_partition, param_indices, real_zero_params
+
+
+def make_backend(backend, compile_config, compile_kwargs={}, process_group=None, owned_frames=None, zero3=False):
 
     register_custom_ops()
 
@@ -335,21 +356,7 @@ def make_backend(backend, compile_config, compile_kwargs={}, process_group=None,
         frame_key = (owner_token, frame_id)
         graph_order_with_frame_id.add_graph(graph_id, frame_id)
 
-        z3_partition = any(hasattr(v, "ds_id") for v in real_inputs)
-        if z3_partition:
-            param_indices = [(i, input_val.ds_id, input_val.ds_shape) for i, input_val in enumerate(real_inputs)
-                             if isinstance(input_val, torch.nn.Parameter)]
-            real_zero_params = {
-                input_val.ds_id: input_val
-                for input_val in real_inputs if isinstance(input_val, torch.nn.Parameter)
-                and hasattr(input_val, "all_gather") and hasattr(input_val, "partition")
-            }
-        else:
-            assert all(hasattr(v, "param_id") for v in real_inputs
-                       if isinstance(v, torch.nn.Parameter)), "All param inputs should have param_id"
-            param_indices = [(i, input_val.param_id, input_val.shape) for i, input_val in enumerate(real_inputs)
-                             if isinstance(input_val, torch.nn.Parameter)]
-            real_zero_params = {}
+        z3_partition, param_indices, real_zero_params = _graph_parameter_indices(real_inputs, zero3=zero3)
 
         # Create an InputStorage instance for this specific graph
         # It will be captured by the make_fw_graph closure, eliminating the need for graph ID management

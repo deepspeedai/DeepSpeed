@@ -1013,3 +1013,66 @@ class TestAutoEPZero3UniversalTopologyChange(DistributedTest):
         with pytest.raises(ZeRORuntimeException, match="holds 256 elements, but the parameter loading it has 512"):
             engine.load_checkpoint(save_dir, tag=f"{TOPOLOGY_TAG}_universal")
         engine.destroy()
+
+
+class TestAutoEPZero3DenseEmptyCheckpoint(DistributedTest):
+    world_size = 1
+
+    @pytest.mark.parametrize("exclude_frozen", [False, True])
+    def test_native_dense_empty_parameter_roundtrip(self, tmpdir, exclude_frozen):
+        from deepspeed.checkpoint.constants import ZERO3_EMPTY_PARAM_METADATA
+
+        config = make_autoep_integration_config(zero_stage=3, ep_size=1)
+        config["optimizer"]["params"]["torch_adam"] = True
+
+        def create(shape):
+            model = MockMoETransformer(num_layers=1)
+            model.empty = nn.Parameter(torch.empty(shape))
+            return deepspeed.initialize(model=model, config=config)[0]
+
+        source = create((0, ))
+        try:
+            assert source.has_moe_layers
+            # The default engine preserves storage sharing, so the MoE save
+            # path clones tensors (including state_dict metadata).
+            assert source.checkpoint_engine.preserves_storage_sharing()
+            assert source.save_checkpoint(tmpdir, tag="empty", exclude_frozen_parameters=exclude_frozen)
+            state = torch.load(source._get_ckpt_name(tmpdir, "empty"), map_location="cpu", weights_only=False)
+            assert state["module"]["empty"].shape == (0, )
+            assert state["module"]._metadata[""][ZERO3_EMPTY_PARAM_METADATA]["shapes"]["empty"] == (0, )
+        finally:
+            source.destroy()
+
+        for strict in (True, False):
+            target = create((0, ))
+            try:
+                assert target.load_checkpoint(tmpdir, tag="empty", load_module_only=True, load_module_strict=strict)[0]
+                assert target.module.empty.shape == (0, )
+            finally:
+                target.destroy()
+
+            changed_target = create((0, 8))
+            try:
+                with pytest.raises(RuntimeError, match="size mismatch"):
+                    changed_target.load_checkpoint(tmpdir,
+                                                   tag="empty",
+                                                   load_module_only=True,
+                                                   load_module_strict=strict)
+
+                def adapt_empty(src, dst):
+                    assert src["empty"].shape == (0, )
+                    src["empty"] = src["empty"].reshape(0, 8)
+                    # Expert weights live in separate files and are already loaded.
+                    result = dst.load_state_dict(src, strict=False)
+                    if strict:
+                        assert set(result.missing_keys) == {name for name, _, _ in _expert_params(changed_target)}
+                        assert not result.unexpected_keys
+
+                assert changed_target.load_checkpoint(tmpdir,
+                                                      tag="empty",
+                                                      load_module_only=True,
+                                                      custom_load_fn=adapt_empty,
+                                                      load_module_strict=strict)[0]
+                assert changed_target.module.empty.shape == (0, 8)
+            finally:
+                changed_target.destroy()

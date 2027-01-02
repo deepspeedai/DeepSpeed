@@ -38,7 +38,7 @@ from deepspeed.runtime.zero.parameter_offload import DeepSpeedZeRoOffload
 import deepspeed.runtime.zenflow.engine_stage3 as zf_engine_stage3
 from deepspeed.runtime.zero.utils import (ZeRORuntimeException, agreement_ids, get_mapping_to_flat_buffer, defragment,
                                           get_norm_dtype, is_quantized_partition,
-                                          should_quantize_nontrainable_partition, QUANT_SCALE_ATTR)
+                                          should_quantize_nontrainable_partition, QUANT_SCALE_ATTR, zero_parameters)
 from deepspeed.runtime.zero.offload_states import (offload_adam_states, reload_adam_states,
                                                    unpin_offloaded_optimizer_states)
 from deepspeed.ops.adam import DeepSpeedCPUAdam
@@ -1022,13 +1022,13 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
                 self.sub_group_process_groups.append(sub_group_process_group)
                 self.sub_group_partition_counts.append(sub_group_partition_count)
 
-                if self.zenflow:
-                    for param in sub_group:
-                        param.group_id = param_group_idx
-
                 # record sub group -> group mapping
                 self.sub_group_to_group_id[sub_group_idx] = fp16_param_groups[param_group_idx].get(
                     "_ds_source_param_group_id", param_group_idx)
+
+                if self.zenflow:
+                    for param in sub_group:
+                        param.group_id = self.sub_group_to_group_id[sub_group_idx]
 
                 # record total elements of parameter partitions in sub group
                 self.fp16_partitioned_groups_flat_numel.append(sum(p.partition_numel() for p in sub_group))
@@ -4527,6 +4527,20 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
                     self.fp16_partitioned_groups_flat[i] = master
             offset += sub_group_numel
 
+    def _independent_parameter_partitions(self):
+        # The flat LP buffer contains optimizer-owned primary partitions only.
+        # Frozen/excluded primary partitions and secondary partitions have
+        # their own storage, as do the scales of quantized partitions.
+        seen = {id(tensor) for tensor in self._get_parameter_partitions()}
+        for param in zero_parameters(self.module):
+            for partition in (param.ds_tensor, param.ds_secondary_tensor):
+                if partition is None:
+                    continue
+                for tensor in (partition, getattr(partition, QUANT_SCALE_ATTR, None)):
+                    if tensor is not None and id(tensor) not in seen:
+                        seen.add(id(tensor))
+                        yield tensor
+
     def offload_states(self,
                        include: Container[OffloadStateTypeEnum] = None,
                        device: OffloadDeviceEnum = OffloadDeviceEnum.cpu,
@@ -4587,9 +4601,20 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
                 cpu_buffer = self.lp_param_buffer.to(device, non_blocking=non_blocking)
 
             self.lp_param_buffer.data = cpu_buffer
-            for tensor, offset, tensor_numel in get_mapping_to_flat_buffer(
-                [p.ds_tensor for p in self.module.parameters()]):
+            for tensor, offset, tensor_numel in get_mapping_to_flat_buffer(self._get_parameter_partitions()):
                 tensor.data = cpu_buffer.narrow(0, offset, tensor_numel)
+
+            self._independent_lp_offload = []
+            for tensor in self._independent_parameter_partitions():
+                if tensor.device == torch.device(device):
+                    continue
+                self._independent_lp_offload.append((tensor, tensor.device))
+                if pin_memory:
+                    pin_buffer = get_accelerator().pin_memory(torch.empty_like(tensor, device=device))
+                    pin_buffer.copy_(tensor, non_blocking=non_blocking)
+                    tensor.data = pin_buffer
+                else:
+                    tensor.data = tensor.data.to(device, non_blocking=non_blocking)
 
             self.fp16_partitioned_groups_flat.clear()
             self._point_aliased_fp32_partitions_at_lp_buffer()
@@ -4645,15 +4670,18 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
 
         # LP Param
         if OffloadStateTypeEnum.lp_params in self.offloaded_states:
-            cpu_buffer = self.lp_param_contiguous_pin_buffer if hasattr(
-                self, "lp_param_contiguous_pin_buffer") else self.lp_param_buffer
-            self.lp_param_buffer.data = cpu_buffer.data.to(device, non_blocking=non_blocking)
+            # lp_param_buffer points to the CPU storage selected by the last
+            # offload call, regardless of whether a pinned buffer was used earlier.
+            self.lp_param_buffer.data = self.lp_param_buffer.data.to(device, non_blocking=non_blocking)
             self._set_fp16_partitioned_groups_flat()
             self._point_aliased_fp32_partitions_at_lp_buffer()
 
             parameter_partitions = self._get_parameter_partitions()
             for tensor, offset, tensor_numel in get_mapping_to_flat_buffer(parameter_partitions):
                 tensor.data = self.lp_param_buffer.narrow(0, offset, tensor_numel)
+            for tensor, original_device in self._independent_lp_offload:
+                tensor.data = tensor.data.to(original_device, non_blocking=non_blocking)
+            self._independent_lp_offload = []
             self.offloaded_states.remove(OffloadStateTypeEnum.lp_params)
 
         # LP grad

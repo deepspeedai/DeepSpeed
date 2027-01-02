@@ -1212,6 +1212,9 @@ class Init(InsertPostInitMethodToModuleSubClasses):
         Init.model_persistence_threshold = ds_config.zero_config.model_persistence_threshold // self.num_partitions
 
     def _zero_init_param(self, param):
+        if param.numel() == 0:
+            param.__dict__.pop("_ds_zero_init_dtype", None)
+            return
         self._convert_to_deepspeed_param(param)
         partition_group = self.get_partition_dp_group(param)
         if dist.get_world_group() == partition_group:
@@ -1261,6 +1264,10 @@ class Init(InsertPostInitMethodToModuleSubClasses):
                 if (self.tensor_overrides and DeepSpeedTensorOverride.dtype in self.tensor_overrides
                         and param.is_floating_point() and param.dtype != self.dtype):
                     param.data = param.data.to(self.dtype)
+
+                if param.numel() == 0:
+                    param.__dict__.pop("_ds_zero_init_dtype", None)
+                    continue
 
                 if name == 'weight' and self.quantized_initialization and type(module) in WEIGHT_QUANTIZATION_LAYERS:
                     _quantize_param(param, self.quantized_initialization)

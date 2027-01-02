@@ -35,7 +35,8 @@ from deepspeed.checkpoint.constants import (DS_VERSION, OPTIMIZER_STATE_DICT, SI
                                             FP32_FLAT_GROUPS, ZERO_STAGE, PARTITION_COUNT, PARAM_SHAPES, BUFFER_NAMES,
                                             FROZEN_PARAM_SHAPES, FROZEN_PARAM_FRAGMENTS, AUTOEP_LAYERS_KEY,
                                             AUTOEP_LAYERS_KEY_LEGACY, AUTOEP_ZERO3_EXPERT_STATE_FORMAT_KEY,
-                                            AUTOEP_ZERO3_PARTITIONED_EXPERT_STATE_FORMAT, PARAM_ALIGNMENT_PADDINGS)
+                                            AUTOEP_ZERO3_PARTITIONED_EXPERT_STATE_FORMAT, PARAM_ALIGNMENT_PADDINGS,
+                                            ZERO3_EMPTY_PARAM_METADATA)
 
 
 @dataclass
@@ -46,6 +47,7 @@ class zero_model_state:
     ds_version: int
     frozen_param_shapes: dict()
     frozen_param_fragments: dict()
+    unpartitioned_trainable_shapes: dict = None
 
 
 debug = 0
@@ -186,12 +188,17 @@ def parse_model_states(files):
 
         frozen_param_fragments = state_dict.get(FROZEN_PARAM_FRAGMENTS, None)
 
+        module_metadata = getattr(state_dict["module"], "_metadata", {})
+        empty_metadata = module_metadata.get("", {}).get(ZERO3_EMPTY_PARAM_METADATA, {})
+        empty_shapes = empty_metadata.get("shapes", {})
+        unpartitioned_trainable_shapes = {name: empty_shapes[name] for name in empty_metadata.get("trainable", [])}
         z_model_state = zero_model_state(buffers=buffers,
                                          param_shapes=param_shapes,
                                          shared_params=shared_params,
                                          ds_version=ds_version,
                                          frozen_param_shapes=frozen_param_shapes,
-                                         frozen_param_fragments=frozen_param_fragments)
+                                         frozen_param_fragments=frozen_param_fragments,
+                                         unpartitioned_trainable_shapes=unpartitioned_trainable_shapes)
         zero_model_states.append(z_model_state)
 
     return zero_model_states
@@ -573,6 +580,11 @@ def _get_fp32_state_dict_from_zero3_checkpoint(world_size, fp32_flat_groups, zer
         _zero3_merge_frozen_params(state_dict, world_size, zero_model_states)
 
     _zero3_merge_trainable_params(state_dict, world_size, fp32_flat_groups, zero_model_states)
+    # Empty trainable parameters are not in flat optimizer groups, but are
+    # still required when frozen parameters are excluded from the checkpoint.
+    for name, shape in (zero_model_states[0].unpartitioned_trainable_shapes or {}).items():
+        if name not in state_dict:
+            state_dict[name] = torch.empty(shape, dtype=torch.float32)
 
     # recover shared parameters
     for pair in zero_model_states[0].shared_params:

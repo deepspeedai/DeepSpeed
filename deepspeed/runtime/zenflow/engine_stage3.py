@@ -10,7 +10,7 @@ import math
 from deepspeed import comm as dist
 from deepspeed.utils import logger
 from deepspeed.ops.adam import ZenFlowSelectiveAdamW_stage3
-from deepspeed.runtime.utils import combine_grad_norm_groups, is_invalid_grad_norm, see_memory_usage
+from deepspeed.runtime.utils import combine_grad_norm_groups, is_invalid_grad_norm, is_optimized_parameter, see_memory_usage
 from typing import List
 from deepspeed.accelerator import get_accelerator
 from typing import TYPE_CHECKING
@@ -82,7 +82,9 @@ def _initialize_zenflow_stage3_prologue(optimizer_z3: "DeepSpeedZeroOptimizer_St
     optimizer_z3.pt_reserved_cores_perc = zenflow_config.pt_reserved_cores_perc
 
     for p in module.parameters():
-        p.data = p.data.t().contiguous() if len(p.shape) != 1 else p.data
+        # Empty parameters are not gathered or transposed by the ZeRO hooks.
+        if getattr(p, 'ds_numel', p.numel()) > 0 and len(p.shape) != 1:
+            p.data = p.data.t().contiguous()
 
 
 def _initialize_zenflow_stage3_epilogue(optimizer_z3: "DeepSpeedZeroOptimizer_Stage3",
@@ -121,12 +123,12 @@ def _initialize_zenflow_stage3_epilogue(optimizer_z3: "DeepSpeedZeroOptimizer_St
         k: v
         for k, v in group.items() if k != "params"
     } | {
-        "params": group["params"]
+        "params": [param for param in group["params"] if is_optimized_parameter(param)]
     } for group in optimizer_z3.optimizer.param_groups],
                                                                     offload=optimizer_z3.offload_selective_optimizer)
     optimizer_z3.num_total_param = sum(
         sum(1 for param in group["params"] if len(param.ds_shape) != 1)
-        for group in optimizer_z3.optimizer.param_groups)
+        for group in optimizer_z3.selective_optimizer.param_groups)
 
 
 def zenflow_cpu_optimizer_step(optimizer_z3: "DeepSpeedZeroOptimizer_Stage3"):
