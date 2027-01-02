@@ -82,16 +82,16 @@ def configure(block_size=None, queue_depth=None, intra_op_parallelism=None, enab
     on, so the caller chooses them (``ds_to_universal --aio_block_size`` and so on). ``intra_op_parallelism`` is per
     handle and replaces the worker-count heuristic of ``default_par``. ``enabled`` is the decision of
     ``enable_if_usable``, which a worker process receives through ``settings``."""
-    for name, value in (("block_size", block_size), ("queue_depth", queue_depth), ("intra_op_parallelism",
-                                                                                   intra_op_parallelism)):
+    options = dict(block_size=block_size, queue_depth=queue_depth, intra_op_parallelism=intra_op_parallelism)
+    for name, value in options.items():
         if value is not None and value < 1:
             raise ValueError(f"aio {name} must be positive, got {value}")
     if block_size is not None and block_size % BLOCK != 0:
         raise ValueError(f"aio block_size must be a multiple of {BLOCK} bytes, got {block_size}")
-    _settings.update(block_size=block_size,
-                     queue_depth=queue_depth,
-                     intra_op_parallelism=intra_op_parallelism,
-                     enabled=enabled)
+    # Release the previous conversion's locked buffers before probing the new settings.
+    if any(_settings[name] != value for name, value in options.items()):
+        _reset_handles()
+    _settings.update(options, enabled=enabled)
 
 
 def settings():
@@ -403,17 +403,26 @@ class Zero12:
                 f"write wait {s['write_wait']:.1f}s",
                 flush=True)
 
-    def ensure(self, nbytes):
-        """Buffers for one stacked tensor of ``nbytes`` (grown, never shrunk). Growing them waits for the writes in
-        flight and discards what the output buffers hold. ``Unsupported`` if they cannot be locked."""
-        if nbytes <= self.capacity:
-            return
+    def _free_buffers(self):
         self.flush()
         for t in [self.rbuf] + (self.bbuf or []):
             if t is not None:
                 self.read.free_cpu_locked_tensor(t)
         self.rbuf = self.bbuf = self.rnp = self.bnp = None
         self.capacity = 0
+
+    def close(self):
+        self._free_buffers()
+        if self.xbuf is not None:
+            self.read.free_cpu_locked_tensor(self.xbuf)
+            self.xbuf, self.xnp, self.xcap = None, None, 0
+
+    def ensure(self, nbytes):
+        """Buffers for one stacked tensor of ``nbytes`` (grown, never shrunk). Growing them waits for the writes in
+        flight and discards what the output buffers hold. ``Unsupported`` if they cannot be locked."""
+        if nbytes <= self.capacity:
+            return
+        self._free_buffers()
         t0 = time.monotonic()
         bufs = []
         try:
@@ -534,13 +543,19 @@ _zero12 = None
 
 def zero12(par=None):
     global _zero12
+    if _io_pid != os.getpid():
+        _reset_handles()
+    par = par if par is not None else default_par(16)
+    if _zero12 is not None and _zero12.par != par:
+        _zero12.close()
+        _zero12 = None
     if _zero12 is None:
-        _zero12 = Zero12(par if par is not None else default_par(16))
+        _zero12 = Zero12(par)
     return _zero12
 
 
 def flush_zero12():
-    if _zero12 is not None:
+    if _zero12 is not None and _io_pid == os.getpid():
         _zero12.flush()
 
 
@@ -562,19 +577,32 @@ class _Io:
         self.reader = FastFileReader(par, block_size=block_size(), queue_depth=queue_depth())
 
 
-_io, _io_pid = None, None
+_io, _io_pid = None, os.getpid()
 _unlocked_pid = None  # a process whose _Io could not lock its buffers, which does not try again
 # What a forked child inherited: destroying a handle joins its I/O threads, which only the parent has, and hangs.
 _inherited = []
 
 
+def _reset_handles():
+    global _io, _io_pid, _zero12, _unlocked_pid
+    if _io_pid != os.getpid():
+        _inherited.extend(io for io in (_io, _zero12) if io is not None)
+    else:
+        if _zero12 is not None:
+            _zero12.close()
+        if _io is not None:
+            _io.reader.close()
+            _io.handle.free_cpu_locked_tensor(_io.buffer)
+    _io = _zero12 = _unlocked_pid = None
+    _io_pid = os.getpid()
+
+
 def _io_for_process():
     """This process's ``_Io``; ``Unsupported`` if it cannot lock its buffers."""
-    global _io, _io_pid, _unlocked_pid
-    if _io is None or _io_pid != os.getpid():  # a forked child makes its own
-        if _io is not None:
-            _inherited.append(_io)
-            _io = None
+    global _io, _unlocked_pid
+    if _io_pid != os.getpid():
+        _reset_handles()
+    if _io is None:
         if _unlocked_pid == os.getpid():
             raise Unsupported("this process cannot lock the DeepNVMe write buffers")
         try:
@@ -582,7 +610,6 @@ def _io_for_process():
         except Unsupported:
             _unlocked_pid = os.getpid()
             raise
-        _io_pid = os.getpid()
     return _io
 
 
