@@ -129,6 +129,11 @@ def fill_indices_wrapper(
             max_len,
         ).to(tokens_per_expert_group.device)
 
+    # _fill_indices_kernel indexes these with flat offsets and no strides,
+    # so strided inputs (e.g. a [:, 0] slice) would be read at wrong offsets.
+    tokens_per_expert_group = tokens_per_expert_group.contiguous()
+    start_index_values = start_index_values.contiguous()
+    write_offsets = write_offsets.contiguous()
     permuted_indices = torch.full((max_len, ), -1, dtype=torch.int32, device=tokens_per_expert_group.device)
 
     num_blocks = min(experts_per_rank, max_blocks)
