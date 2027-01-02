@@ -1126,6 +1126,12 @@ class Init(InsertPostInitMethodToModuleSubClasses):
             raise RuntimeError(_pg_contradiction)
 
         self.zero_param_process_group = zero_param_parallel_group
+        if _ds_config is not None and _ds_config.zero_config.zero_optimizer_replicas > 1:
+            groups._validate_optimizer_replica_topology(_ds_config.zero_config.zero_optimizer_replicas,
+                                                        self.ds_process_group)
+            # The cached hpZ group outlives engine.destroy(), so reuse it only when hpZ is enabled.
+            if self.zero_param_process_group is None and _ds_config.zero_config.zero_hpz_partition_size > 1:
+                self.zero_param_process_group = groups._get_zero_param_intra_parallel_group()
         if _ds_config is not None and _ds_config.zero_config.zero_hpz_partition_size > 1 and self.zero_param_process_group is None:
             groups._create_zero_param_parallel_group(_ds_config.zero_config.zero_hpz_partition_size)
             self.zero_param_process_group = groups._get_zero_param_intra_parallel_group()

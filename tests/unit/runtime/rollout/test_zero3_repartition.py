@@ -665,6 +665,17 @@ class TestZero3Repartition(DistributedTest):
         assert engine.dp_world_size == 4
         step(601)
 
+    def test_optimizer_replicas_are_refused_on_every_rank(self):
+        config = copy.deepcopy(CONFIG)
+        config["zero_optimization"].update(zero_optimizer_replicas=2, zero_hpz_partition_size=1)
+        with deepspeed.zero.Init(data_parallel_group=groups._get_data_parallel_group(), config_dict_or_path=config):
+            model = torch.nn.Linear(8, 8)
+        engine = deepspeed.initialize(model=model, model_parameters=model.parameters(), config=config)[0]
+
+        errors = raised(Zero3Repartition(engine, TrainerMPU([0, 1])).execute)
+        assert all("zero_optimizer_replicas" in e for e in errors), errors
+        assert engine.dp_world_size == 4
+
     @pytest.mark.parametrize(
         "mode", ["torch_autocast", "quantized_gradients", "quantized_weights", "zenflow", "lanes", "sequence_lanes"])
     def test_unsupported_modes_are_refused_on_every_rank(self, mode):
