@@ -72,12 +72,16 @@ rank-local measurement. A plan's one-time preparation is not priced here.
 
 import math
 from dataclasses import dataclass
-from typing import AbstractSet, Callable, Dict, Hashable, List, Mapping, Optional, Sequence, Set, Tuple, Union
+from typing import (TYPE_CHECKING, AbstractSet, Callable, Dict, Hashable, List, Mapping, Optional, Sequence, Set,
+                    Tuple, Union)
 
 from .affine import ParamAffineMap
 from .affine_transfer import AffineTransferError, PlanBudget, ReplicaPolicy, TransferPlan, plan_transfers
 from .affine_transfer_executor import (ROUNDS_PER_WAIT, ProcessSchedule, ScheduledRound, StagingBudget,
                                        TransferEndpoints, schedule_transfers)
+
+if TYPE_CHECKING:
+    from .affine_relay import RelayPlans
 
 __all__ = [
     'TransferCostModel', 'TransferStage', 'PlanChoice', 'node_route', 'estimate_seconds', 'cheapest', 'cheapest_plans'
@@ -181,16 +185,23 @@ class PlanChoice:
     seconds: Mapping[str, float]
 
 
-def node_route(nodes: Mapping[int, int], intra_node: Sequence[str] = ('device_send', 'device_receive')) -> Route:
+def node_route(nodes: Mapping[int, int],
+               intra_node: Sequence[str] = ('device_send', 'device_receive'),
+               network_cards: Optional[Mapping[int, Hashable]] = None) -> Route:
     """Route each message by the nodes of its two processes.
 
     Across nodes, a message occupies the sender's ``network_send`` and the receiver's
     ``network_receive``. Within a node, it occupies the kinds named in ``intra_node``:
     ``device_send`` and ``device_receive`` are each process's own link, as on NVSwitch, and
     ``device_pair`` is the link from the sender to the receiver, as with NVLink between two GPUs.
+
+    ``network_cards`` is for nodes whose GPUs share a network card. It gives the card of each process, by any name
+    that tells the cards of one node apart. A message across nodes then also occupies the ``card_send`` of the
+    sender's card and the ``card_receive`` of the receiver's, which are shared by all the processes of that card.
     """
     nodes = dict(nodes)
     intra_node = tuple(intra_node)
+    cards = None if network_cards is None else dict(network_cards)
     for kind in intra_node:
         if kind not in _INTRA_NODE_KINDS:
             raise AffineTransferError(f'unknown intra-node resource {kind!r}; expected one of {_INTRA_NODE_KINDS}')
@@ -200,7 +211,14 @@ def node_route(nodes: Mapping[int, int], intra_node: Sequence[str] = ('device_se
             if process not in nodes:
                 raise AffineTransferError(f'process {process} has no node')
         if nodes[sender] != nodes[receiver]:
-            return (('network_send', sender), ('network_receive', receiver))
+            across = (('network_send', sender), ('network_receive', receiver))
+            if cards is None:
+                return across
+            for process in (sender, receiver):
+                if process not in cards:
+                    raise AffineTransferError(f'process {process} has no network card')
+            return across + (('card_send', nodes[sender], cards[sender]),
+                             ('card_receive', nodes[receiver], cards[receiver]))
         resources = []
         for kind in intra_node:
             if kind == 'device_send':
@@ -248,7 +266,10 @@ def cheapest_plans(pairs: Mapping[str, Tuple[ParamAffineMap, ParamAffineMap]],
                    budget: StagingBudget = StagingBudget(),
                    limits: Optional[PlanBudget] = None,
                    min_split_bytes: Optional[int] = None,
-                   order: Optional[Sequence[str]] = None) -> Tuple[Dict[str, TransferPlan], PlanChoice]:
+                   order: Optional[Sequence[str]] = None,
+                   nodes: Optional[Mapping[int, int]] = None,
+                   prepared: bool = False,
+                   fused: bool = False) -> Tuple[Union[Dict[str, TransferPlan], 'RelayPlans'], PlanChoice]:
     """Plan one move with each replica policy, and keep the plans the model prices cheapest.
 
     Each policy plans the whole move with ``plan_transfers``, which checks every answer, so when the
@@ -260,14 +281,23 @@ def cheapest_plans(pairs: Mapping[str, Tuple[ParamAffineMap, ParamAffineMap]],
     that order packs their chunks into rounds; it defaults to ``sorted(pairs)``. Every rank must pass the
     same arguments, so that every rank keeps the same plans.
 
-    Returns the chosen plans by parameter name, and the ``PlanChoice`` with every candidate's estimate.
+    With ``nodes``, the node of every process, each policy also plans a relay with
+    ``affine_relay.plan_relay_transfers``, which sends a block across the network once for each node that needs it. It
+    is named after its policy, as in ``'least_time+relay'``. Where no node needs a block twice there is none, since it
+    would be the direct plan again. Pass ``nodes`` only when ``RelayPlans.prepare`` can take the targets, which must
+    not share memory with each other or with a source.
+
+    ``prepared`` and ``fused`` say how the calls will run, as in ``TransferStage``. A relay runs prepared.
+
+    Returns the chosen plans and the ``PlanChoice`` with every candidate's estimate. The plans are a dictionary by
+    parameter name, or the ``RelayPlans`` when a relay is the cheapest.
     """
     names = sorted(pairs) if order is None else list(order)
     if sorted(names) != sorted(pairs):
         raise AffineTransferError(f'order {names} must name every parameter of pairs exactly once')
     endpoints = TransferEndpoints(source=source_processes, target=target_processes)
     sizes = {name: element_size for name in pairs}
-    plans_of: Dict[str, Dict[str, TransferPlan]] = {}
+    plans_of: Dict[str, Union[Dict[str, TransferPlan], 'RelayPlans']] = {}
     candidates: Dict[str, Sequence[TransferStage]] = {}
     for candidate, policy in policies.items():
         plans = plan_transfers(pairs,
@@ -278,7 +308,31 @@ def cheapest_plans(pairs: Mapping[str, Tuple[ParamAffineMap, ParamAffineMap]],
                                min_split_bytes=min_split_bytes,
                                replica_policy=policy)
         plans_of[candidate] = plans
-        candidates[candidate] = [TransferStage([plans[name] for name in names], endpoints, element_size, budget)]
+        candidates[candidate] = [
+            TransferStage([plans[name] for name in names],
+                          endpoints,
+                          element_size,
+                          budget,
+                          prepared=prepared,
+                          fused=fused)
+        ]
+    if nodes is not None:
+        from .affine_relay import plan_relay_transfers  # affine_relay imports this module
+        for policy_name, policy in policies.items():
+            candidate = f'{policy_name}+relay'
+            if candidate in policies:
+                raise AffineTransferError(f'policy {candidate!r} has the name of the relay of {policy_name!r}')
+            relay = plan_relay_transfers(pairs,
+                                         nodes,
+                                         limits,
+                                         source_processes=source_processes,
+                                         target_processes=target_processes,
+                                         element_size=sizes,
+                                         min_split_bytes=min_split_bytes,
+                                         replica_policy=policy)
+            if relay.relays:
+                plans_of[candidate] = relay
+                candidates[candidate] = relay.stages(element_size, budget, prepared=prepared, fused=fused)
     choice = cheapest(candidates, model)
     return plans_of[choice.name], choice
 
