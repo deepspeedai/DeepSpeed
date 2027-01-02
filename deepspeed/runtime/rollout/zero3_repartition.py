@@ -152,13 +152,34 @@ def _drop_host_copies(opt) -> None:
             accelerator.unpin_memory(buffer)
 
 
-def _free(tensors) -> None:
+def _free(tensors, saved: Optional[List[tuple]] = None) -> None:
     """Free the storage of ``tensors``. They and their views keep their objects and shapes, with no memory behind
-    them."""
+    them. Given a list ``saved``, first add a host copy of each storage to it, for :func:`_restore`."""
     get_accelerator().synchronize()
     for tensor in tensors:
         if tensor is not None:
-            tensor.untyped_storage().resize_(0)
+            storage = tensor.untyped_storage()
+            if saved is not None and storage.nbytes():
+                host_copy = torch.UntypedStorage(storage.nbytes())
+                host_copy.copy_(storage)
+                saved.append((storage, host_copy))
+            storage.resize_(0)
+
+
+def _error_of(step, *args) -> Optional[Exception]:
+    """What ``step(*args)`` raised, or None."""
+    try:
+        step(*args)
+    except Exception as e:
+        return e
+    return None
+
+
+def _restore(saved: List[tuple]) -> None:
+    """Put the contents back that :func:`_free` saved."""
+    for storage, host_copy in saved:
+        storage.resize_(host_copy.nbytes())
+        storage.copy_(host_copy)
 
 
 def _nbytes(tensors) -> int:
@@ -220,6 +241,10 @@ class _NewLayout(NamedTuple):
     moments: List[Dict[str, torch.Tensor]]  # optimizer state of a partition's size, per sub-group
     buckets: Dict[object, torch.Tensor]  # reduce buckets this rank had released, by their key in ``ipg_buckets``
 
+    def buffers(self) -> List[torch.Tensor]:
+        moments = [flat for state in self.moments for flat in state.values()]
+        return [*self.lp.values(), *self.grads.values(), *self.masters, *moments, *self.buckets.values()]
+
 
 class Zero3Repartition:
     """Re-partition one ZeRO-3 engine's training state over other data-parallel ranks, in place.
@@ -247,10 +272,16 @@ class Zero3Repartition:
 
     A rank that stays does not hold both layouts at once: the old buffers of the master, and then of each moment, are
     freed before the next one's new buffers are allocated. During the move its partitions take the memory of the new
-    layout, or of the old one and a new master partition, whichever is more, and the staging. That much is reserved
-    before the engine changes. If something else on the device takes it before the move does, the move fails halfway
-    and the state is lost: every rank raises a RuntimeError that says so, and the engine has to be built again and to
-    load a checkpoint. Views of the old partitions held outside the engine have no memory behind them afterwards.
+    layout, or of the old one and a new master partition, whichever is more, and the staging. That much must be free
+    before the engine changes. It can still run out, because a device gives freed memory back in whole segments, which
+    an old buffer may share with something that stays. So if one rank has no room for all of the new layout beside the
+    old one, every rank keeps host copies of what it frees until the move is over. A move that runs out of memory then
+    puts them back, and every rank raises a RuntimeError with the engine as it was.
+
+    Where every rank has that room, no copies are made. If something else on the device takes the memory while such a
+    move runs, the state is lost: every rank raises a RuntimeError that says so, and the engine has to be built again
+    and to load a checkpoint. Views of the old partitions held outside the engine have no memory behind them
+    afterwards.
 
     Args:
         engine: the ZeRO-3 engine, or None on a rank that never holds its state.
@@ -498,23 +529,33 @@ class Zero3Repartition:
         })
         return [*lp.values(), *new.grads.values(), *new.buckets.values()]
 
-    def _reserve(self, engine, info, kinds, device) -> None:
-        """Allocate and free the most memory the move needs at one time beyond what this rank holds now. A move that
-        does not fit then fails here, before the engine changes, and not after some of the old buffers are gone."""
+    def _reserve(self, engine, info, kinds, device) -> bool:
+        """Allocate and free the most memory the move needs at one time beyond what this rank holds now, so that a move
+        that cannot fit fails here, before the engine changes. Returns whether there is even room for all of the new
+        layout beside the old one, which makes the move independent of the memory it frees."""
         opt = _zero3_optimizer(engine)
         planned = self._new_layout(opt)
         peers = len(set(info['layout'][0]) | set(self.new_ranks)) - 1
-        held = most = 0
+        held = most = most_staging = everything = 0
         for kind in kinds:
             old, new = _nbytes(_master_or_state(opt, kind)), _nbytes(self._allocate(engine, planned, kind, 'meta'))
             # A batch stages at most its budget per peer and direction, and never more than it moves.
             staging = min(peers * self.budget.bytes_per_peer, new) + min(peers * self.budget.bytes_per_peer, old)
             held += new
             most = max(most, held + staging)
+            most_staging = max(most_staging, staging)
+            everything += new
             held -= old + (_nbytes(_unmoved_partitions(opt)) if kind == 'fp32' else 0)
-        most = max(most, held + _nbytes(self._allocate_rest(engine, planned, 'meta')))
-        torch.empty(most, dtype=torch.uint8, device=device)
+        rest = _nbytes(self._allocate_rest(engine, planned, 'meta'))
+        most = max(most, held + rest)
+        try:
+            torch.empty(everything + rest + most_staging, dtype=torch.uint8, device=device)
+            roomy = True
+        except RuntimeError:
+            torch.empty(most, dtype=torch.uint8, device=device)
+            roomy = False
         get_accelerator().empty_cache()
+        return roomy
 
     def _new_shards(self, engine, new, kind) -> Dict[Tuple[str, str], torch.Tensor]:
         """What :meth:`_shards` returns for ``kind`` once the engine uses ``new``: this rank's shards in the new
@@ -552,6 +593,20 @@ class Zero3Repartition:
         except Exception as e:
             requests = [TransferRequest('zero3_repartition', None, {}, {}, preflight_error=f'{type(e).__name__}: {e}')]
         return prepare_transfers(requests, endpoints, torch.float32, self.budget)
+
+    @staticmethod
+    def _gathered(value) -> list:
+        """Every rank's ``value``."""
+        everyone = [None] * dist.get_world_size()
+        dist.all_gather_object(everyone, value)
+        return everyone
+
+    def _raise_together(self, error: Optional[Exception]) -> None:
+        """Raise on every rank if one has an ``error``."""
+        mine = None if error is None else f'rank {dist.get_rank()}: {type(error).__name__}: {error}'
+        failed = [e for e in self._gathered(mine) if e]
+        if failed:
+            raise RuntimeError('; '.join(failed)) from error
 
     @torch.no_grad()
     def execute(self) -> TransferStats:
@@ -595,7 +650,7 @@ class Zero3Repartition:
         # Over the world group, a global rank is its own process.
         endpoints = TransferEndpoints(source={r: r for r in info['layout'][0]}, target={r: r for r in self.new_ranks})
         # Up to the agreement on the first batch the engine is not touched.
-        sources, new, error = {}, None, None
+        sources, new, error, roomy = {}, None, None, True
         try:
             self.plans = self._plan(info, endpoints)
             if old_member:
@@ -604,39 +659,45 @@ class Zero3Repartition:
                 engine.optimizer.empty_partition_cache()
                 sources = self._shards(engine, kinds)
             if new_member:
-                self._reserve(engine, info, kinds, acc.current_device_name())
+                roomy = self._reserve(engine, info, kinds, acc.current_device_name())
                 new = self._new_layout(engine.optimizer)
         except Exception as e:
             error = e
+        # A move fails on all ranks together, so all of them need copies if one can run out of memory.
+        saved = None if all(self._gathered(roomy)) else []
         batches = []
-        started = False
+        started = installing = False
         try:
             for kind in kinds:
                 prepared = self._prepare(engine, info, kind, endpoints, sources, new, error)
                 started = True  # every rank has agreed to the move
                 if kind == 'fp32' and old_member:
                     # These are not moved, so they need not wait for a batch.
-                    _free(_unmoved_partitions(engine.optimizer))
+                    _free(_unmoved_partitions(engine.optimizer), saved)
                 batches.append(prepared.run())
                 del prepared  # its staging buffers, before the next batch's
                 if old_member:
-                    _free(_master_or_state(engine.optimizer, kind))
-            try:
-                if new_member:
-                    self._allocate_rest(engine, new, acc.current_device_name())
-                    self._install(engine, new, info['batch_sizes'])
-                    self._finish(engine, info)
-            except Exception as e:
-                error = e
-            # No transfer follows that would tell the other ranks.
-            failed = [None] * dist.get_world_size()
-            dist.all_gather_object(failed, None if error is None else f'rank {rank}: {type(error).__name__}: {error}')
-            failed = [e for e in failed if e]
-            if failed:
-                raise RuntimeError('; '.join(failed)) from error
+                    _free(_master_or_state(engine.optimizer, kind), saved)
+            # No transfer follows that would tell the other ranks of a failure.
+            if new_member:
+                error = _error_of(self._allocate_rest, engine, new, acc.current_device_name())
+            self._raise_together(error)
+            installing = True
+            if new_member:
+                error = _error_of(self._install, engine, new, info['batch_sizes'])
+                error = error or _error_of(self._finish, engine, info)
+            self._raise_together(error)
         except Exception as e:
             if not started:
                 raise
+            if saved is not None and not installing:
+                # The engine still uses the old buffers, which only need their memory and contents back.
+                _free(new.buffers() if new is not None else [])
+                acc.empty_cache()
+                restored = _error_of(_restore, saved) is None
+                if all(self._gathered(restored)):
+                    raise RuntimeError('Zero3Repartition: the move ran out of memory or failed otherwise, and was '
+                                       'undone; the training state is as it was') from (e.__cause__ or e)
             if engine is not None:
                 _release_training_state(engine)
                 engine.optimizer._repartition_member = False

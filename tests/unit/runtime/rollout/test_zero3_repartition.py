@@ -821,9 +821,11 @@ class TestZero3Repartition(DistributedTest):
             torch.testing.assert_close(got[k], expected[k], rtol=1e-6, atol=1e-7, msg=lambda m: f"{k}: {m}")
 
     @pytest.mark.parametrize("dtype", ["fp32", "bf16"])
-    def test_a_rank_that_stays_does_not_hold_both_layouts(self, dtype):
-        # The partitions' memory at every allocation of the move, on the ranks in both layouts. What the move needs
-        # beyond the old layout must also be reserved before it starts, or a move that does not fit loses the state.
+    @pytest.mark.parametrize("roomy", [True, False])
+    def test_a_rank_that_stays_does_not_hold_both_layouts(self, dtype, roomy):
+        # The partitions' memory at every allocation of the move, on the ranks in both layouts. Before it starts, the
+        # move must also look for room for the whole new layout, and where that is missing, for no less and little more
+        # than it needs beyond the old layout.
         rank = dist.get_rank()
         four, two = TrainerMPU([0, 1, 2, 3]), TrainerMPU([0, 1])
         model = IntegerGradients()
@@ -847,7 +849,7 @@ class TestZero3Repartition(DistributedTest):
         budget = 16  # bytes staged per peer and direction, little beside the partitions
         problems = []
         for mpu in (two, four):
-            storages, reserved, most = partitions(), 0, 0
+            storages, asked, most = partitions(), [], 0
             before = held(storages)
 
             def tracked_zeros(*args, **kwargs):
@@ -859,9 +861,10 @@ class TestZero3Repartition(DistributedTest):
                 return buffer
 
             def tracked_empty(*args, **kwargs):
-                nonlocal reserved
                 if kwargs.get("dtype") == torch.uint8:
-                    reserved = args[0]
+                    asked.append(args[0])
+                    if len(asked) == 1 and not roomy:
+                        raise RuntimeError("no room for everything")
                 return torch.empty(*args, **kwargs)
 
             with in_the_module(zeros=tracked_zeros, empty=tracked_empty):
@@ -874,13 +877,17 @@ class TestZero3Repartition(DistributedTest):
                 ]
                 # The grow holds the most during its first batch, which also stages.
                 least = most - before + (budget if mpu is four else 0)
+                bounds = [(after, after + 2 * 3 * budget)]
+                if not roomy:
+                    bounds.append((least, most - before + 2 * 3 * budget))
                 found = {
                     "memory": most <= max(after, before + master),
-                    "reserved": least <= reserved <= most - before + 2 * 3 * budget,
+                    "asked": [low <= size <= high for size, (low, high) in zip(asked, bounds)] == [True] * len(asked),
+                    "times": len(asked) == len(bounds),
                     "stats": stats.received_bytes + stats.local_copy_bytes == sum(4 * s.numel() for s in shards)
                 }
                 if not all(found.values()):
-                    problems.append((found, before, most, after, master, reserved, stats))
+                    problems.append((found, before, most, after, master, asked, stats))
         everyone = [None] * dist.get_world_size()
         dist.all_gather_object(everyone, problems)
         assert not any(everyone), everyone
@@ -917,6 +924,82 @@ class TestZero3Repartition(DistributedTest):
         assert not Zero3Repartition.holds_state(engine)
         errors = raised(Zero3Repartition(engine, two).execute)
         assert all("no rank holds" in e for e in errors), errors
+
+    @pytest.mark.parametrize("dtype", ["fp32", "bf16"])
+    @pytest.mark.parametrize("batches", [1, 2, 3])
+    def test_a_move_that_runs_out_of_memory_on_a_full_device_is_undone(self, batches, dtype):
+        # Rank 1 has room for the move in turns but not for all of the new partitions beside the old ones. Memory it
+        # frees may not come back to it, so it can still find none after some batches. Every rank must then have the
+        # old layout again, with the same values, and train on as if nothing had happened.
+        rank = dist.get_rank()
+        four, two, c_mpu = (TrainerMPU(ranks) for ranks in ([0, 1, 2, 3], [0, 1], [0, 1, 2, 3]))
+        config = dict(CONFIG, bf16={"enabled": dtype == "bf16"})
+        engines = []
+        for mpu in (four, c_mpu):
+            model = IntegerGradients()
+            engines.append(
+                deepspeed.initialize(model=model, model_parameters=model.parameters(), config=config, mpu=mpu)[0])
+        engine, plain = engines
+
+        def train(step, ranks):
+            x = IntegerGradients.micro_batches(step)
+            if dtype == "bf16":
+                x = [batch.bfloat16() for batch in x]
+            for e, members in ((engine, ranks), (plain, [0, 1, 2, 3])):
+                if rank in members:
+                    for k in range(members.index(rank), 4, len(members)):
+                        e.backward(e(x[k]))
+                        e.step()
+                dist.barrier()
+
+        train(0, [0, 1, 2, 3])
+        before = full_state(engine)
+        # The fp32 master, two moments and the gradients, and in bf16 the weights beside the master.
+        partition_bytes = sum(-(-p.ds_numel // 2) for p in engine.module.parameters()) * 16
+        prepared, asked = [], []
+
+        def empty(*args, **kwargs):
+            if kwargs.get("dtype") == torch.uint8:
+                asked.append(args[0])
+                if rank == 1 and args[0] >= partition_bytes:
+                    raise RuntimeError("no room for everything")
+            return torch.empty(*args, **kwargs)
+
+        def zeros(*args, **kwargs):
+            if rank == 1 and len(prepared) == batches and str(kwargs["device"]) != "meta":
+                raise RuntimeError("out of memory")
+            return torch.zeros(*args, **kwargs)
+
+        def prepare(*args, **kwargs):
+            handle = prepare_transfers(*args, **kwargs)
+            prepared.append(handle)
+            return handle
+
+        with in_the_module(zeros=zeros, empty=empty), mock.patch.object(zero3_repartition, "prepare_transfers",
+                                                                        prepare):
+            errors = raised(Zero3Repartition(engine, two).execute)
+
+        assert len(prepared) == batches
+        assert all("as it was" in e for e in errors), errors
+        assert "out of memory" in errors[1], errors
+        after = full_state(engine)
+        changed = [None] * dist.get_world_size()
+        dist.all_gather_object(changed, [k for k in before if not torch.equal(after[k], before[k])])
+        assert not any(changed), changed
+        assert Zero3Repartition.holds_state(engine)
+
+        train(1, [0, 1, 2, 3])
+        # There is room now.
+        assert not any(raised(Zero3Repartition(engine, two).execute))
+        train(2, [0, 1])
+        if rank in (0, 1):
+            got = full_state(engine)
+        expected = full_state(plain)
+        differing = []
+        if rank in (0, 1):
+            differing = [k for k in expected if not torch.allclose(got[k], expected[k], rtol=1e-6, atol=1e-7)]
+        dist.all_gather_object(changed, differing)
+        assert not any(changed), changed
 
     def test_ranks_without_an_engine(self):
         # The engine is built on ranks 0 and 1 only; ranks 2 and 3 pass None and take part in every move. An engine that
