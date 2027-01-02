@@ -934,6 +934,8 @@ class CUDAOpBuilder(OpBuilder):
         # PyTorch's build to read, so the caller's value is put back afterwards.
         torch_arch_list_present = "TORCH_CUDA_ARCH_LIST" in os.environ
         torch_arch_list = os.environ.get("TORCH_CUDA_ARCH_LIST")
+        rocm_arch_list_present = "PYTORCH_ROCM_ARCH" in os.environ
+        rocm_arch_list = os.environ.get("PYTORCH_ROCM_ARCH")
         normalized_arch_list = torch_arch_list.strip() if torch_arch_list is not None else None
         self._jit_arch_list = normalized_arch_list or None
         # jit_load_kwargs() likewise points PYTORCH_ROCM_ARCH at this machine's GPU for a ROCm build.
