@@ -297,6 +297,19 @@ def test_hybrid_cache_trim_left_memory_bytes_and_query_offset():
     # Hybrid container methods must handle a leading linear-attention slot without crashing.
     assert cache.memory_bytes() == 1 * 1 * 4 * (2 + 2) * 4
     assert cache.get_query_offset().item() == 2
+    assert cache.get_max_cache_shape(0) == 4
+    assert cache.get_max_cache_shape(1) == 4
+
+
+    all_gdn_config = type(
+        "Config", (), {
+            "num_hidden_layers": 1,
+            "num_attention_heads": 1,
+            "hidden_size": 2,
+            "layer_types": ["linear_attention"],
+        })()
+    all_gdn_cache = DeepSpeedStaticCache(config=all_gdn_config, batch_size=1, max_cache_len=4)
+    assert all_gdn_cache.get_max_cache_shape(0) == 0
 
     cache.trim_left(1)
     assert kv_layer.keys[0, 0, :, 0].tolist() == [1.0, 2.0, 3.0, 0.0]
@@ -308,6 +321,10 @@ def test_static_cache_compact_and_trim_left_handle_uninitialized_cache():
     cache = DeepSpeedStaticCache(config=config, max_cache_len=4)
 
     cache.compact(torch.tensor([0], dtype=torch.long))
+    with pytest.raises(ValueError, match="out-of-range"):
+        cache.compact(torch.tensor([-1], dtype=torch.long))
+    with pytest.raises(ValueError, match="duplicates"):
+        cache.compact(torch.tensor([0, 0], dtype=torch.long))
     cache.trim_left(1)
     assert not cache.layers[0].is_initialized
 

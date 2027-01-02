@@ -372,14 +372,20 @@ class DeepSpeedStaticCache:
             max_batch_size = self._write_position.numel()
             target_device = self._write_position.device
         else:
-            return
+            max_batch_size = None
+            target_device = active_indices.device
         active_indices = active_indices.to(device=target_device, dtype=torch.long)
-        if active_indices.numel() > max_batch_size:
-            raise ValueError("active_indices exceeds the cache batch size")
-        if active_indices.numel() and ((active_indices < 0).any() or (active_indices >= max_batch_size).any()):
+        if max_batch_size is not None:
+            if active_indices.numel() > max_batch_size:
+                raise ValueError("active_indices exceeds the cache batch size")
+            if active_indices.numel() and ((active_indices < 0).any() or (active_indices >= max_batch_size).any()):
+                raise ValueError("active_indices contains an out-of-range row")
+        elif active_indices.numel() and (active_indices < 0).any():
             raise ValueError("active_indices contains an out-of-range row")
         if active_indices.unique().numel() != active_indices.numel():
             raise ValueError("active_indices must not contain duplicates")
+        if max_batch_size is None:
+            return
         for layer in kv_layers:
             layer._compact_rows(active_indices)
         if self._write_position is not None and self._write_position.dim() == 1:
@@ -498,6 +504,11 @@ class DeepSpeedStaticCache:
     def get_max_cache_shape(self, layer_idx: int = 0) -> int:
         if layer_idx < 0 or layer_idx >= len(self._layers):
             return self._max_cache_len
+        if isinstance(self._layers[layer_idx], DSStaticGDNSlot):
+            first = self._first_attention_idx()
+            if first is None:
+                return 0
+            layer_idx = first
         return self._layers[layer_idx].get_max_cache_shape()
 
     def get_query_offset(self, layer_idx: int = 0) -> int | torch.Tensor:
