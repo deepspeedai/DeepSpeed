@@ -51,8 +51,18 @@ class ZeROCheckpoint(object):
         file_idx_list = self.get_file_indices_for_rank(pp_index, tp_index, dp_index)
         return [self.file_list[idx] for idx in file_idx_list]
 
-    def get_state_for_rank(self, pp_index, tp_index, dp_index, keys_to_ignore=[], strip_tensor_paddings=True):
+    def get_state_for_rank(self,
+                           pp_index,
+                           tp_index,
+                           dp_index,
+                           keys_to_ignore=[],
+                           strip_tensor_paddings=True,
+                           *,
+                           keep_tensor_views=False):
         state_file_list = self.get_files_for_rank(pp_index, tp_index, dp_index)
+        # Single-shard pointer extraction can locate padding-free views in the original mapped file. Other readers
+        # and reshapes keep compact storage, as before.
+        keep_tensor_views = keep_tensor_views and len(state_file_list) == 1
         merged_sd = None
         for state_file in state_file_list:
             sd = torch_load_mmap(state_file, map_location=torch.device('cpu'), weights_only=False)
@@ -60,7 +70,7 @@ class ZeROCheckpoint(object):
                 sd.pop(key, None)
 
             if strip_tensor_paddings:
-                self._strip_tensor_paddings(sd)
+                self._strip_tensor_paddings(sd, keep_tensor_views=keep_tensor_views)
 
             if merged_sd is None:
                 merged_sd = sd
@@ -93,7 +103,7 @@ class ZeROCheckpoint(object):
         self.target_3d = target_3d_desc
         self._3d_file_map = self.src_3d.reshape(self.target_3d)
 
-    def _strip_tensor_paddings(self, sd):
+    def _strip_tensor_paddings(self, sd, *, keep_tensor_views=False):
         param_group_states = self._get_param_group_states(sd)
         if param_group_states is None:
             return
@@ -108,7 +118,8 @@ class ZeROCheckpoint(object):
             for state_name, state_value in group_state.items():
                 if state_name != "step" and torch.is_tensor(state_value):
                     raw_length = state_value.numel() - group_paddings[key]
-                    group_state[state_name] = torch.narrow(state_value, 0, 0, raw_length).clone()
+                    view = torch.narrow(state_value, 0, 0, raw_length)
+                    group_state[state_name] = view if keep_tensor_views else view.clone()
                 else:
                     group_state[state_name] = state_value
 

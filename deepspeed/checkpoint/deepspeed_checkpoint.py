@@ -187,12 +187,19 @@ class DeepSpeedCheckpoint(object):
     def show_transformer_file_map(self):
         self._dump_mapping(self.transformer_file_map, 'rank_to_transformer_files')
 
-    def get_zero_checkpoint_state(self, pp_index, tp_index, dp_index, strip_tensor_paddings: bool = True) -> dict:
+    def get_zero_checkpoint_state(self,
+                                  pp_index,
+                                  tp_index,
+                                  dp_index,
+                                  strip_tensor_paddings: bool = True,
+                                  *,
+                                  keep_tensor_views: bool = False) -> dict:
         return self.zero_checkpoint.get_state_for_rank(pp_index=pp_index,
                                                        tp_index=tp_index,
                                                        dp_index=dp_index,
                                                        keys_to_ignore=[PARAM_SHAPES],
-                                                       strip_tensor_paddings=strip_tensor_paddings)
+                                                       strip_tensor_paddings=strip_tensor_paddings,
+                                                       keep_tensor_views=keep_tensor_views)
 
     def get_zero_files(self, pp_index, tp_index, dp_index) -> list:
         return self.zero_checkpoint.get_files_for_rank(pp_index=pp_index, tp_index=tp_index, dp_index=dp_index)

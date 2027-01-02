@@ -162,7 +162,10 @@ def extract_zero_shards(dir, ds_checkpoint, indices_3D, pointers=False):
     pp_index, tp_index, dp_index = indices_3D
     _t = {"start": time.perf_counter()}
     _cpu0 = os.times()
-    sd = ds_checkpoint.get_zero_checkpoint_state(pp_index=pp_index, tp_index=tp_index, dp_index=dp_index)
+    sd = ds_checkpoint.get_zero_checkpoint_state(pp_index=pp_index,
+                                                 tp_index=tp_index,
+                                                 dp_index=dp_index,
+                                                 keep_tensor_views=pointers)
     _t["load"] = time.perf_counter()
 
     optim_sd = sd[OPTIMIZER_STATE_DICT]
@@ -225,7 +228,10 @@ def extract_zero_shards(dir, ds_checkpoint, indices_3D, pointers=False):
             group_names.append(name)
 
             for state_key in flat_state.keys():
-                if (param_group_id, state_key) in aio_offsets and fragment_mapping.numel > 0:
+                # Only leave a fragment in the shard if it fits the current tensor, as narrow() requires.
+                if ((param_group_id, state_key) in aio_offsets and fragment_mapping.numel > 0
+                        and 0 <= fragment_mapping.start
+                        and fragment_mapping.start + fragment_mapping.numel <= flat_state[state_key].numel()):
                     path = _fragment_path(dir, tp_index, dp_index, state_key, name)
                     pointer_items.append((aio_offsets[(param_group_id, state_key)] + fragment_mapping.start * 4,
                                           fragment_mapping.numel * 4, path, flat_state[state_key], name,
