@@ -209,3 +209,36 @@ class TestZeROBFloat16Stage3InvalidNormRecovery(DistributedTest):
         assert model.was_step_applied()
         assert model.skipped_steps == 1
         assert all([not has_inf_or_nan(p) for p in model.parameters()])
+
+
+@pytest.mark.parametrize("zero_stage", [1, 2])
+@pytest.mark.parametrize("nan_rank", [0, 1])
+class TestZero12InfNormKeepsNaNAcrossRanks(DistributedTest):
+    world_size = 2
+
+    def test_nan_inf_norm_propagates(self, zero_stage, nan_rank):
+        """A NaN gradient on either rank must yield an invalid (-1) infinity norm on every rank."""
+        config = {
+            "train_batch_size": 2,
+            "optimizer": {
+                "type": "Adam",
+                "params": {
+                    "lr": 1e-4
+                }
+            },
+            "zero_optimization": {
+                "stage": zero_stage
+            },
+        }
+        model = SimpleModel(hidden_dim=4, nlayers=2)
+        engine, optimizer, _, _ = deepspeed.initialize(model=model, model_parameters=model.parameters(), config=config)
+
+        rank = deepspeed.comm.get_rank()
+        device = engine.device
+        finite_grad = torch.tensor([1.0, 2.0])
+        values = [1.0, float("nan") if rank == nan_rank else 3.0]
+        nan_grad = torch.tensor(values, device=device)
+        params = list(model.parameters())[:2]
+
+        actual = optimizer.get_grad_norm_direct([finite_grad, nan_grad], params, norm_type=float("inf"))
+        assert float(actual.item()) == -1.0

@@ -27,7 +27,8 @@ from deepspeed.runtime.utils import (empty_cache, see_memory_usage, has_inf_or_n
                                      align_dense_tensors, all_gather_dp_groups, mask_nan_or_inf_with_val_inplace,
                                      combine_grad_norm_groups, count_used_parameters_in_backward, is_invalid_grad_norm,
                                      is_optimized_parameter, get_tp_replicated_flat_range, iter_tp_replicated_slices,
-                                     nonfinite_sentinel_for_slices, validate_muon_tp_replicated_param)
+                                     nonfinite_sentinel_for_slices, validate_muon_tp_replicated_param,
+                                     _get_local_norm_contribution, _nan_to_inf)
 from deepspeed.runtime.zero.config import ZeroStageEnum
 from deepspeed.runtime.zero.utils import ZeRORuntimeException, get_norm_dtype
 from deepspeed.runtime.zero.offload_config import OffloadDeviceEnum, OffloadStateTypeEnum
@@ -2814,9 +2815,9 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
         partition_id = dist.get_rank(group=self.real_dp_process_group[group_idx]) if group_idx is not None else None
         all_norms = []
         if norm_type == inf:
-            for g in gradients:
-                all_norms.append(g.data.abs().max().float())
-            total_norm = torch.stack(all_norms).max()
+            norm_device = get_accelerator().current_device_name()
+            local_max = _get_local_norm_contribution((g.data for g in gradients), norm_type, norm_device)
+            total_norm = _nan_to_inf(local_max)
             dist.all_reduce(total_norm, op=dist.ReduceOp.MAX, group=process_group)
 
             # Take max across all GPUs.
@@ -2903,7 +2904,7 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
 
             total_norm = total_norm.pow(1. / norm_type)
 
-        mask_nan_or_inf_with_val_inplace(total_norm, device=self.device)
+        mask_nan_or_inf_with_val_inplace(total_norm, device=total_norm.device)
 
         return total_norm
 
