@@ -7,13 +7,14 @@
 :class:`~deepspeed.runtime.rollout.affine_weight_sync.AffineWeightSync` plans the copies from two maps, but its caller
 still derives the trainer's maps, shares them with the ranks that hold no engine, resolves the trainer's shards before
 every sync and decides when a batch is prepared. :func:`weight_sync` takes all of that from the engine, so the caller
-passes only the inference layout and, at each sync, the inference shards.
+passes only the inference layout and, at each sync, the inference shards. From a rollout that generates with an engine
+of its own, it takes those too.
 """
 
 import json
 import pickle
 import socket
-from typing import Dict, Mapping, Optional, Sequence
+from typing import Callable, Dict, Mapping, Optional, Sequence, Tuple, Union
 
 import torch
 
@@ -27,23 +28,26 @@ from deepspeed.checkpoint.affine_transfer_calibration import INTER_NODE, INTRA_N
 from deepspeed.checkpoint.affine_transfer_cost import TransferCostModel, node_route
 from deepspeed.checkpoint.affine_transfer_executor import (AffineTransferExecutionError, PreparedTransfer,
                                                            StagingBudget, TransferRequest, TransferStats)
-from deepspeed.checkpoint.zero_affine import zero_param_storage_shard
+from deepspeed.checkpoint.zero_affine import autotp_storage_affine_maps, zero_param_storage_shard
 from deepspeed.runtime.rollout.affine_weight_sync import (AffineWeightSync, replicated_layout_map,
                                                           zero_param_shaped_storage_map)
 from deepspeed.runtime.rollout.zero3_repartition import Zero3Repartition
 
-__all__ = ['weight_sync', 'WeightSync']
+__all__ = ['weight_sync', 'WeightSync', 'RolloutWeightSync']
 
 
 def weight_sync(*,
                 engine,
-                target_layouts: Mapping[str, ParamAffineMap],
-                replicas: Sequence[Sequence[int]],
+                target_layouts: Optional[Mapping[str, ParamAffineMap]] = None,
+                replicas: Optional[Sequence[Sequence[int]]] = None,
+                rollout=None,
                 group=None,
-                ranks: str = 'global') -> 'WeightSync':
+                ranks: str = 'global') -> Union['WeightSync', 'RolloutWeightSync']:
     """Plan the copies of a ZeRO engine's parameters into every replica of an inference copy; move nothing yet.
 
-    Collective over ``group``: every rank of it calls this with the same ``target_layouts`` and ``replicas``.
+    The inference copy is described by ``target_layouts`` and ``replicas``, or it is a ``rollout`` that generates with
+    an engine of its own, whose layout and ranks are read from that engine. Collective over ``group``: every rank of it
+    calls this with the same ``target_layouts`` and ``replicas``, or with neither of them.
 
     The engine's ``affine_transfer`` config sets the staging budget, whether each sync is verified and the link
     calibration that decides which holder a replicated block is read from, on the ranks without an engine too.
@@ -57,16 +61,49 @@ def weight_sync(*,
             so that none is left stale.
         replicas: ``replicas[i][j]`` is the global rank that is tensor-parallel rank ``j`` of replica ``i``, or its
             rank in ``group`` with ``ranks='group'``.
+        rollout: a :class:`~deepspeed.runtime.rollout.HybridEngineRollout` whose engine holds the same model in another
+            layout, for example split by AutoTP while the trainer is not. ``None`` on ranks that hold none; a rank may
+            hold it and the trainer. Parameters are copied, module buffers are not.
         group: the process group the copies cross, the world by default.
         ranks: ``'global'`` (the default), or ``'group'`` when ``group`` spans several torch worlds, such as a
             weight-update group between a trainer and a rollout that each run in their own world. Both worlds number
             their ranks from 0, so ``replicas`` are then ranks of ``group``, and the engine's storage maps are keyed
-            by each trainer rank's rank in ``group`` instead of its rank in the trainer's world.
+            by each trainer rank's rank in ``group`` instead of its rank in the trainer's world. Not with a
+            ``rollout``.
+
+    Returns:
+        A :class:`WeightSync`, or with a ``rollout`` a :class:`RolloutWeightSync`.
     """
     if ranks not in ('global', 'group'):
         raise ValueError(f"ranks must be 'global' or 'group', not {ranks!r}.")
     if ranks == 'group' and group is None:
         raise ValueError("ranks='group' keys the maps by the ranks of group, so it needs a group.")
+    if _into_a_rollout(target_layouts, replicas, rollout, group):
+        if ranks == 'group':
+            raise ValueError("ranks='group' needs target_layouts and replicas; a rollout's engine knows global ranks.")
+        return RolloutWeightSync(engine, rollout, group)
+    engine, source_maps, dtype, settings = _trainer_side(engine, group, ranks)
+    target_maps = {name: replicated_layout_map(layout, replicas) for name, layout in target_layouts.items()}
+    sync, verify = _planned(source_maps, target_maps, dtype, settings, group, ranks)
+    return WeightSync(engine, sync, verify=verify)
+
+
+def _into_a_rollout(target_layouts, replicas, rollout, group) -> bool:
+    """Whether the ranks of ``group`` passed a rollout and no layouts. The same answer on every rank."""
+    passed = [None] * dist.get_world_size(group=group)
+    dist.all_gather_object(passed, (target_layouts is not None, replicas is not None, rollout is not None),
+                           group=group)
+    if set(passed) == {(True, True, False)}:
+        return False
+    # Only the ranks that hold the rollout can pass it.
+    if set(passed) in ({(False, False, True)}, {(False, False, True), (False, False, False)}):
+        return True
+    raise ValueError('Every rank must pass target_layouts and replicas, or none of them may, and then the ranks that '
+                     'hold the rollout pass that.')
+
+
+def _trainer_side(engine, group, ranks: str):
+    """The engine if this rank holds its weights, and on every rank its storage maps, dtype and transfer settings."""
     if not Zero3Repartition.holds_state(engine):
         engine = None  # Zero3Repartition freed the weights of a rank that left the engine.
     described = source_maps = None
@@ -97,11 +134,10 @@ def weight_sync(*,
     if not engine_ranks:
         raise ValueError('No rank of the group passed an engine.')
     dtypes, unsupported, _, settings = gathered[engine_ranks[0]]
-    staging_bytes_per_peer, verify, capacity, unusable = settings
     if unsupported is not None:
         raise NotImplementedError(unsupported)
-    if unusable is not None:
-        raise ValueError(unusable)
+    if settings[-1] is not None:
+        raise ValueError(settings[-1])
     if len(dtypes) != 1:
         raise ValueError(f'All parameters must share one dtype to move as one batch, not {dtypes}.')
     # The ranks without an engine plan too, so they need its storage maps. Maps are keyed by global rank, so every
@@ -121,22 +157,54 @@ def weight_sync(*,
             raise ValueError(
                 f"The engine's ranks {missing} hold parameters but did not pass the engine in this group.")
         source_maps = {name: _relabeled(affine_map, to_group) for name, affine_map in source_maps.items()}
-    target_maps = {name: replicated_layout_map(layout, replicas) for name, layout in target_layouts.items()}
+    return engine, source_maps, dtypes[0], settings
+
+
+def _rollout_side(rollout, dtype: torch.dtype, group) -> Dict[str, ParamAffineMap]:
+    """What each rank of the rollout's engine stores of every parameter, on every rank of ``group``."""
+    described = target_maps = None
+    if rollout is not None:
+        error, dtypes = None, []
+        try:
+            engine = rollout.engine
+            dtypes = sorted({param.dtype for param in engine.module.parameters()}, key=str)
+            tp_group = None if engine.mpu is None else engine.mpu.get_model_parallel_group()
+            target_maps = autotp_storage_affine_maps(engine.module,
+                                                     tp_group=tp_group,
+                                                     dp_group=engine.data_parallel_group)
+        except Exception as caught:
+            # The ranks without a rollout must hear of it too, below.
+            error = f'{type(caught).__name__}: {caught}'
+        described = (dtypes, error)
+    gathered = [None] * dist.get_world_size(group=group)
+    dist.all_gather_object(gathered, described, group=group)
+    holders = [group_rank for group_rank, entry in enumerate(gathered) if entry is not None]
+    for dtypes, error in (gathered[holder] for holder in holders):
+        if error is not None:
+            raise ValueError(f"The layout of the rollout's engine cannot be described: {error}")
+        if dtypes != [dtype]:
+            raise ValueError(f"The rollout's parameters are {dtypes}, but the trainer's are {dtype}.")
+    return _broadcast_object(target_maps, holders[0], group)
+
+
+def _planned(source_maps, target_maps, dtype: torch.dtype, settings, group, ranks: str):
+    """The planned copies, and whether each sync is verified."""
+    staging_bytes_per_peer, verify, capacity, _ = settings
     replica_policy = None
     if capacity is not None:
-        hosts = [None] * len(gathered)
+        hosts = [None] * dist.get_world_size(group=group)
         dist.all_gather_object(hosts, socket.gethostname(), group=group)
         # A copy runs between processes, which the executor numbers by their place in the group, as this gather does.
         nodes = {process: hosts.index(host) for process, host in enumerate(hosts)}
         replica_policy = least_time(TransferCostModel(node_route(nodes), capacity))
     sync = AffineWeightSync(source_maps,
                             target_maps,
-                            dtypes[0],
+                            dtype,
                             group=group,
                             budget=StagingBudget(staging_bytes_per_peer),
                             replica_policy=replica_policy,
                             ranks=ranks)
-    return WeightSync(engine, sync, verify=verify)
+    return sync, verify
 
 
 def _broadcast_object(obj, src: int, group):
@@ -217,8 +285,11 @@ class WeightSync:
         ``replicas`` pass ``{}``. Pass the same buffers at every call, such as a ``WeightArena``'s: other buffers make
         the call prepare again.
         """
+        return self._run(lambda: target_buffers)
+
+    def _run(self, targets: Callable[[], Mapping[str, torch.Tensor]]) -> TransferStats:
         try:
-            sources = self._sources()
+            sources, target_buffers = self._sources(), targets()
             requests = self._sync.requests(sources, target_buffers)
         except Exception as error:
             # Raising here would leave the other ranks waiting in the batch's preflight, so it raises on all of them.
@@ -315,6 +386,60 @@ class WeightSync:
             # allocator's cache at every sync, which can take longer than the copies themselves.
             self._engine.optimizer.empty_partition_cache()
         return {name: zero_param_storage_shard(param) for name, param in self._engine.module.named_parameters()}
+
+
+class RolloutWeightSync:
+    """Copies the trainer's current weights into a rollout at each call; made by :func:`weight_sync`.
+
+    Each call works as a :class:`WeightSync`'s, with the shards of the rollout's engine as the targets, and then lets
+    the rollout refresh what it derived from the old weights. ``Zero3Repartition`` may move the trainer to other ranks
+    between two calls: the copies are planned once for each set of ranks that has held it.
+    """
+
+    def __init__(self, engine, rollout, group=None):
+        self._engine, self._rollout, self._group = engine, rollout, group
+        self._syncs: Dict[Tuple[int, ...], WeightSync] = {}  # by the ranks that hold the trainer
+        self._current = self._planned_for_now()
+
+    def __call__(self) -> TransferStats:
+        """Copy every parameter. Collective; synchronous on return. Call it between two batches of the rollout."""
+        sync = self._planned_for_now()
+        if sync is not self._current:
+            # It would keep the partitions that the trainer had on the other ranks allocated.
+            self._current.release()
+            self._current = sync
+        stats = sync._run(self._targets)
+        if self._rollout is not None:
+            self._rollout.refresh_weights()
+        return stats
+
+    def release(self) -> None:
+        """As :meth:`WeightSync.release`: call it on every rank before the trainer is offloaded or moved."""
+        self._current.release()
+
+    def release_staging(self) -> None:
+        """As :meth:`WeightSync.release_staging`."""
+        self._current.release_staging()
+
+    def _planned_for_now(self) -> WeightSync:
+        world_size = dist.get_world_size(group=self._group)
+        device = get_accelerator().current_device_name()
+        holds = torch.tensor([Zero3Repartition.holds_state(self._engine)], dtype=torch.int64, device=device)
+        everyone = torch.empty(world_size, dtype=torch.int64, device=device)
+        dist.all_gather_into_tensor(everyone, holds, group=self._group)
+        ranks = tuple(everyone.nonzero().view(-1).tolist())
+        if ranks not in self._syncs:
+            engine, source_maps, dtype, settings = _trainer_side(self._engine, self._group, 'global')
+            target_maps = _rollout_side(self._rollout, dtype, self._group)
+            sync, verify = _planned(source_maps, target_maps, dtype, settings, self._group, 'global')
+            self._syncs[ranks] = WeightSync(engine, sync, verify=verify)
+        return self._syncs[ranks]
+
+    def _targets(self) -> Dict[str, torch.Tensor]:
+        if self._rollout is None:
+            return {}
+        params = self._rollout.engine.module.named_parameters()
+        return {name: zero_param_storage_shard(param) for name, param in params}
 
 
 def _digests(windows) -> torch.Tensor:

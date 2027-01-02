@@ -432,13 +432,19 @@ class HybridEngineRollout(RolloutEngine):
         engine: DeepSpeed engine wrapping the model.
         tokenizer: HuggingFace tokenizer (must have pad_token_id or eos_token_id).
         cfg: Optional HybridEngineRolloutConfig.
+        train_engine: The trainer's engine, when ``engine`` holds a copy of the model in a layout of its own. Then
+            ``sync_weights`` copies the trainer's weights into it.
     """
 
     # Decode steps between the graph path's EOS checks, each of which waits for the device.
     _EOS_CHECK_INTERVAL = 16
 
-    def __init__(self, engine, tokenizer, cfg=None):
+    def __init__(self, engine, tokenizer, cfg=None, train_engine=None):
         self.engine = engine
+        self._train_engine = None if train_engine is engine else train_engine
+        # Planned at the first sync_weights(). It keeps the trainer's shards allocated, so release it before the
+        # trainer is offloaded or moved to other ranks.
+        self.weight_sync = None
         self.tokenizer = tokenizer
         self.use_graph_capture = getattr(cfg, 'use_graph_capture', False) if cfg else False
         self.enable_profiling = getattr(cfg, 'enable_profiling', False) if cfg else False
@@ -3016,10 +3022,14 @@ class HybridEngineRollout(RolloutEngine):
         state.graph = graph
 
     def sync_weights(self, step: int) -> None:  # noqa: ARG002
-        """Invalidate derived-weight caches after in-place weight updates.
+        """Copy the weights of ``train_engine``, or refresh after an in-place update without one.
 
-        The colocated hybrid engine reads weights live, so there is
-        nothing to push -- but the injected forwards cache tensors
+        With a ``train_engine``, this is collective over the world, as
+        :func:`~deepspeed.runtime.rollout.weight_sync.weight_sync` is: call it
+        on every rank after each optimizer step.
+
+        Without one, the colocated hybrid engine reads weights live, so there
+        is nothing to push -- but the injected forwards cache tensors
         derived from the weights, and an in-place write (arena or reshard
         sync) leaves those stale. Every training-step entry goes through
         here, so each sync source invalidates uniformly instead of
@@ -3029,7 +3039,13 @@ class HybridEngineRollout(RolloutEngine):
         refresh and the next generate() on every participating rank. If
         refresh fails, correct the failure and retry sync_weights() first.
         """
-        self.refresh_weights()
+        if self._train_engine is None:
+            self.refresh_weights()
+            return
+        if self.weight_sync is None:
+            from deepspeed.runtime.rollout.weight_sync import weight_sync
+            self.weight_sync = weight_sync(engine=self._train_engine, rollout=self)
+        self.weight_sync()
 
     def shutdown(self) -> None:
         """Release the captured decode graphs and their static caches.

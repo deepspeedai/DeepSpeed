@@ -43,7 +43,7 @@ __all__ = [
 ]
 
 
-def build_rollout(rollout_cfg, generation_engine=None, tokenizer=None, **kwargs):
+def build_rollout(rollout_cfg, generation_engine=None, tokenizer=None, train_engine=None, **kwargs):
     """Factory: construct the rollout engine specified by ``rollout_cfg.engine``.
 
     Args:
@@ -52,6 +52,8 @@ def build_rollout(rollout_cfg, generation_engine=None, tokenizer=None, **kwargs)
             attribute set to ``"hybrid_engine"``.
         generation_engine: DeepSpeed engine wrapping the model that generates.
         tokenizer: HuggingFace tokenizer.
+        train_engine: The trainer's engine, when ``generation_engine`` holds a copy of the model in a layout of its
+            own. Then ``sync_weights`` copies the trainer's weights into it.
         student_engine: Deprecated alias of ``generation_engine``.
     """
     if "student_engine" in kwargs:
@@ -65,6 +67,9 @@ def build_rollout(rollout_cfg, generation_engine=None, tokenizer=None, **kwargs)
     if engine_name == "hybrid_engine":
         if generation_engine is None or tokenizer is None:
             raise ValueError("hybrid_engine rollout needs both generation_engine and tokenizer")
-        return HybridEngineRollout(engine=generation_engine, tokenizer=tokenizer, cfg=rollout_cfg)
+        return HybridEngineRollout(engine=generation_engine,
+                                   tokenizer=tokenizer,
+                                   cfg=rollout_cfg,
+                                   train_engine=train_engine)
 
     raise ValueError(f"Unknown rollout engine {engine_name!r}; choose from 'hybrid_engine'")
