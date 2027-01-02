@@ -7,6 +7,7 @@ import os
 import torch
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from dataclasses import dataclass
 
 from deepspeed.utils import logger
@@ -94,11 +95,12 @@ class FastFileWriter(BaseFileWriter):
             for k in FASTIO_STAT_KEYS:
                 self._stats[k] = 0
         except BaseException:
-            self._construction_failed = True  # a writer that cannot be made must not leak its file
-            os.close(self._aio_fd)
+            self._abort()
             raise
 
     def write(self, buffer):
+        if self._aio_fd == INVALID_FD:
+            raise ValueError("write to closed file")
         assert self._file_offset % self._dnvme_handle.get_alignment() == 0
         buffer_num_bytes = len(buffer)
         num_written_bytes = self._write_from_tensor(bytes_to_tensor(buffer))
@@ -272,14 +274,20 @@ class FastFileWriter(BaseFileWriter):
         self._incr_stats(FLUSH_COUNT_KEY)
 
     def __del__(self):
-        if getattr(self, '_construction_failed', False):
-            return  # the constructor closed the file, and there is nothing to drain
+        if getattr(self, '_failed', False):
+            return  # A failed writer has already closed its file and may have incomplete byte counts.
         self._fini()
         assert self._aio_fd == INVALID_FD
         assert self._io_buffer.get_offset() == 0, \
             f'__del__ assert: pinned_offset {self._io_buffer.get_offset()} != 0'
         assert self._file_offset == self._stats[WRITE_BYTES_KEY], \
             f'__del__ assert: file_offset != write_bytes - {self._file_offset} != {self._stats[WRITE_BYTES_KEY]}'
+
+    def _abort(self):
+        self._failed = True
+        fd, self._aio_fd = self._aio_fd, INVALID_FD
+        with suppress(OSError):  # Preserve the original failure if close also reports an I/O error.
+            os.close(fd)
 
     def _fini(self):
         if not self._io_buffer_is_empty():
@@ -300,12 +308,21 @@ class FastFileWriter(BaseFileWriter):
         self._incr_stats(AIO_FILL_BUFFER_COUNT_KEY)
         return copy_bytes
 
-    def _drain_io_buffer(self, num_bytes):
-        st = time.time()
-        self._io_buffer.drain(num_bytes, self._aio_fd, self._file_offset)
-        self._incr_stats(AIO_WRITE_SEC_KEY, time.time() - st)
-        self._incr_stats(AIO_WRITE_BYTES_KEY, num_bytes)
-        self._file_offset += num_bytes
+    def _drain_io_buffer(self, num_bytes, *, final=False):
+        try:
+            if num_bytes:
+                st = time.time()
+                self._io_buffer.drain(num_bytes, self._aio_fd, self._file_offset)
+                self._incr_stats(AIO_WRITE_SEC_KEY, time.time() - st)
+                self._incr_stats(AIO_WRITE_BYTES_KEY, num_bytes)
+                self._file_offset += num_bytes
+            if final:
+                self._io_buffer.complete_ongoing_drain()
+        except BaseException:
+            # A failed stream is not a valid archive. Discard the next buffer instead of flushing it on close.
+            self._io_buffer.reset()
+            self._abort()
+            raise
 
     def _io_buffer_is_full(self):
         return self._io_buffer.is_full()
@@ -321,10 +338,7 @@ class FastFileWriter(BaseFileWriter):
         unaligned_num_bytes = self._io_buffer.get_unaligned_num_bytes()
         unaligned_tensor = torch.narrow(self._io_buffer.get_buffer(), 0, aligned_num_bytes, unaligned_num_bytes)
 
-        if aligned_num_bytes > 0:
-            self._drain_io_buffer(aligned_num_bytes)
-
-        self._io_buffer.complete_ongoing_drain()
+        self._drain_io_buffer(aligned_num_bytes, final=True)
         self._incr_stats(AIO_WRITE_SEC_KEY, time.time() - st)
 
         if unaligned_num_bytes > 0:
