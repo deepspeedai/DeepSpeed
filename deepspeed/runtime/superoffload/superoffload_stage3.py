@@ -10,6 +10,7 @@ from typing import List
 
 import torch
 
+import deepspeed.comm as dist
 from deepspeed.ops.adam import DeepSpeedCPUAdam
 from deepspeed.runtime.superoffload.superoffload_utils import SuperOffloadCPUOptimizer, TaskKeys, ResultKeys, EventTypes
 from deepspeed.runtime.zero.partition_parameters import Parameter, Tensor
@@ -103,7 +104,7 @@ class SuperOffloadOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         # The fp32 weights and gradients move there at the first step, the Adam state at the first checkpoint save
         # or load.
         needed = numel * 2 * (weight_size + state_size)
-        local_ranks = int(os.environ.get("LOCAL_WORLD_SIZE", os.environ.get("LOCAL_SIZE", 1)))
+        local_ranks = dist.get_local_world_size()
         size = stat.f_blocks * stat.f_frsize
         if size < needed * local_ranks:
             logger.warning(

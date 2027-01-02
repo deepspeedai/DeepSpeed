@@ -46,31 +46,6 @@ def numa_cores_by_id():
     return {nid: sorted(int(c) for c in cores) for nid, cores in enumerate(raw) if cores}
 
 
-def gpu_input_count():
-    """Number of local GPUs/processes the job was launched with (the 'GPU input'), matching the
-    num_local_procs DeepSpeed uses for --bind_cores_to_rank core binding. The DeepSpeed launcher
-    exports it as LOCAL_SIZE; torchrun exports LOCAL_WORLD_SIZE; otherwise fall back to the world
-    size or the visible device count. This drives the per-rank core split."""
-    for var in ("LOCAL_SIZE", "LOCAL_WORLD_SIZE"):
-        value = os.environ.get(var)
-        if value is not None:
-            try:
-                count = int(value)
-                if count > 0:
-                    return count
-            except ValueError:
-                pass
-    try:
-        if dist.is_initialized():
-            return max(1, dist.get_world_size())
-    except Exception:
-        pass
-    try:
-        return max(1, get_accelerator().device_count())
-    except Exception:
-        return 1
-
-
 def gpu_numa_node_for_device(device_index):
     """Return the NUMA node id that a CUDA device's PCIe link is physically attached to, or -1
     if unknown. Reads the device's PCI address numa_node from sysfs, with an NVML memory-affinity
@@ -364,9 +339,9 @@ def plan_cpu_core_layout(main_thread_cores,
     is_pinned = bool(affinity) and total_visible > 0 and len(affinity) < total_visible
 
     local_rank = int(os.environ.get("LOCAL_RANK", -1))
-    # The GPU input count (DeepSpeed num_local_procs) drives the per-rank core split, matching
+    # The local world size (DeepSpeed num_local_procs) drives the per-rank core split, matching
     # the DeepSpeed --bind_cores_to_rank convention.
-    local_world_size = gpu_input_count()
+    local_world_size = dist.get_local_world_size()
     # Exchange topology before branching on local affinity so pinned and unpinned ranks
     # participate in the same collective. Pinned ranks can ignore the result.
     gpu_node, gpu_n_on_node, gpu_pos = resolve_gpu_numa_assignment(local_rank, local_world_size)
