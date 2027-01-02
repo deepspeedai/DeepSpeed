@@ -40,6 +40,28 @@ The budget applies to each peer direction, not total device memory. Weights must
 remain frozen during transfer; optimizer migration and live AutoEP swaps are outside
 this API. Maintenance contact: ``@00z5a``.
 
+Messages inside a node
+----------------------
+
+NCCL connects all pairs of a process group through the same number of channels,
+the lowest that any pair needs. In a group that spans nodes, that can leave the
+GPUs of one node only a part of what NVLink carries. ``node_group`` sends the
+messages between the processes of a node through a group of their own::
+
+    from deepspeed.checkpoint.affine_transfer_executor import make_node_group
+
+    node_group = make_node_group()
+    execute_transfers(requests, endpoints, dtype, node_group=node_group)
+
+``make_node_group`` makes one group for each host, by host name, and returns this
+process's, or ``None`` where there is nothing to gain. Every process of the
+default world has to call it, and it is for transfers over that world. For any
+other group, pass ``NodeGroup(processes, group)`` with the ranks of the node's
+processes in the transfer's group. ``prepare_transfers`` takes the same argument.
+The processes of a node must all pass their group; otherwise every process
+refuses the transfer before data moves. What arrives does not depend on it.
+Maintenance contact: ``@Achyuthan-S``.
+
 Repeated transfers
 ------------------
 
