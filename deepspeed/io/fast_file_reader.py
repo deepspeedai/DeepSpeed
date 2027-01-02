@@ -183,9 +183,9 @@ class FastFileReader:
         self.lbuf, self.lnp, self.llocked = None, None, None  # windows of a batch
         self.stat = dict(read=0.0, bytes=0)
 
-    def _new_handle(self, par=None):
+    def _new_handle(self, par=None, queue_depth=None):
         return AsyncIOBuilder().load(verbose=False).aio_handle(block_size=self.block_size,
-                                                               queue_depth=self.queue_depth,
+                                                               queue_depth=queue_depth or self.queue_depth,
                                                                single_submit=False,
                                                                overlap_events=True,
                                                                intra_op_parallelism=par or self.par)
@@ -379,7 +379,11 @@ class FastFileReader:
         read, so that many of them (``direct_par``) do it at once, while the reads they submitted earlier are running.
         Reads go to two handles in batches, one batch in flight while the next is submitted."""
         if self.dhandles is None:
-            self.dhandles = [self._new_handle(self.direct_par) for _ in range(2)]
+            # Each thread of a handle has its own AIO context of queue_depth events, counted against fs.aio-max-nr
+            # (65536 by default for all processes of the machine). A thread of these handles has at most its share of
+            # a batch in flight, so a context of that many blocks is enough: 32 events instead of 128 for 16 threads.
+            depth = min(self.queue_depth, max(1, _DIRECT_BATCH_BYTES // (self.direct_par * self.block_size)))
+            self.dhandles = [self._new_handle(self.direct_par, depth) for _ in range(2)]
         size, unit = os.path.getsize(path), BLOCK * self.direct_par
         directs = sorted(directs, key=lambda d: d[0])
         queued = [0, 0]  # reads in flight on each handle

@@ -327,6 +327,21 @@ def test_direct_reads_equal_torch_load(make_reader, tmp_path, direct_par):
     _same(got, reader.load(path))  # and again
 
 
+@pytest.mark.parametrize("direct_par,depth", [(1, 128), (16, 32), (64, 8)])
+def test_direct_handles_ask_for_the_events_they_use(make_reader, tmp_path, direct_par, depth):
+    """Each thread of a handle has an AIO context of ``queue_depth`` events, counted against ``fs.aio-max-nr`` for the
+    whole machine. The handles of direct reads need their share of a batch (512 MiB / threads / block size) per thread,
+    not the 128 of the others: 16 threads of 128 events each made eight ranks with two readers run out.
+
+    The test reads the depth back from the handles because that is what a handle asks the kernel for; the events in use
+    are machine-wide (``/proc/sys/fs/aio-nr``), shared with every other test and process, so they cannot be asserted."""
+    reader = make_reader(direct_min_bytes=1, direct_par=direct_par)
+    path = _save(tmp_path, dict(big=torch.randn(150_001)))
+    _same(torch.load(path), reader.load(path))
+    assert [h.get_queue_depth() for h in reader.dhandles] == [depth, depth]
+    assert [h.get_queue_depth() for h in reader.handles] == [reader.queue_depth] * 2
+
+
 def test_direct_reads_give_storages_of_exactly_their_size(make_reader, tmp_path):
     reader = make_reader(direct_min_bytes=1)
     obj = {"a": torch.randn(1001), "b": torch.randn(70_001), "c": torch.arange(3, dtype=torch.int16)}

@@ -236,7 +236,31 @@ Host tensors of 16 MiB or more are read straight into their memory; the others g
 ...     writer.save(model.state_dict(), '/local_nvme/ckpt.pt')
 ```
 
-The file is written through a page-locked buffer of `window_bytes` (512 MiB by default), allocated by the first `save` and freed by `close`. To share a handle and buffer with other writers, pass `config=FastFileWriterConfig(dnvme_handle=h, pinned_tensor=buffer)` instead. There is no fallback to `torch.save`: `save` writes the zipfile format only, and raises (a `TypeError`, `ValueError` or `RuntimeError`, before it opens the file, so an existing file is left as it was) for a torch that does not support the zip fast path (2.6 or later), an object whose zip layout cannot be planned, or a page-locked buffer that is not in host memory or is too small. Each `save` writes through a `FastFileWriter`, which writes one object to one open file.
+The file is written through a buffer of `window_bytes` (512 MiB by default), allocated by the first `save` and pinned by the accelerator (torch or DeepSpeed native pinning) so that GPU tensors are copied into it at full speed, or page-locked by DeepNVMe when the accelerator does not pin host memory. `close` releases it (torch keeps a buffer that it pinned in its pinned-memory cache). To share a handle and buffer with other writers, pass `config=FastFileWriterConfig(dnvme_handle=h, pinned_tensor=buffer)` instead. There is no fallback to `torch.save`: `save` writes the zipfile format only, and raises (a `TypeError`, `ValueError` or `RuntimeError`, before it opens the file, so an existing file is left as it was) for a torch that does not support the zip fast path (2.6 or later), an object whose zip layout cannot be planned, or a page-locked buffer that is not in host memory or is too small. Each `save` writes through a `FastFileWriter`, which writes one object to one open file.
+
+### Saving safetensors Checkpoints
+`FastSafeWriter.save` is a drop-in for `safetensors.torch.save_file` that writes the file with DeepNVMe. It writes the bytes that `save_file` writes (with more than one metadata entry, `save_file` writes them in an order that changes from call to call, and `save` in the order of the dict), and the file is synced and closed when it returns:
+
+```python
+>>> from deepspeed.io import FastSafeWriter
+>>> with FastSafeWriter(par=4) as writer:
+...     writer.save(model.state_dict(), '/local_nvme/model.safetensors', metadata={'format': 'pt'})
+```
+
+It takes the same arguments as `FastTorchWriter`, and does not need the `safetensors` package. Tensors on the host and on an accelerator are copied by several threads into the page-locked buffer, which the accelerator pins when it pins host memory. There is no fallback to `save_file`, and `save` raises before it opens the file, so an existing file is left as it was: `ValueError` for an object that is not a dict of tensors, for sparse, non-contiguous or meta tensors, for a dtype that safetensors cannot store, for an `F4` tensor of no dimensions and for a tensor named `__metadata__`; `RuntimeError` for tensors that share memory, such as tied weights (keep one name of each, as `safetensors.torch.save_model` does); `TypeError` for names or metadata that are not strings; and `NotImplementedError` on a big-endian machine. It needs Linux and a file system that supports O_DIRECT.
+
+### Loading safetensors Checkpoints
+`FastSafeReader.load` is a drop-in for `safetensors.torch.load_file` that reads the tensor bytes with DeepNVMe:
+
+```python
+>>> from deepspeed.io import FastSafeReader
+>>> with FastSafeReader(par=4) as reader:
+...     state = reader.load('/local_nvme/model.safetensors', device='cuda:0')
+```
+
+It takes the same arguments as `FastTorchReader`, and reads every tensor with one `FastFileReader.batch`: host tensors of 16 MiB or more straight into their memory, the others through the page-locked buffer of `window_bytes`. Each tensor gets a storage of its own. Unsupported inputs raise before anything is read, instead of falling back to `load_file`: a `device` that is not a device string or a `torch.device` (`TypeError`), a malformed header, the `F6_E2M3` and `F6_E3M2` dtypes, which torch does not have, and `F4` tensors of odd last dimension (`ValueError`), a big-endian machine (`NotImplementedError`) and a file system without O_DIRECT (`OSError`). It needs Linux.
+
+Every thread of a reader's handles has an AIO context of `queue_depth` events, which the kernel counts against `fs.aio-max-nr` (65536 by default) for the whole machine. With the defaults a reader that has read a host tensor holds about 2,400 events, so eight processes with two readers each use about 38,000. A reader that cannot get its contexts raises `RuntimeError: io_queue_init(...) failed: Resource temporarily unavailable`; free the readers you no longer need (they release their contexts when they are deleted), lower `queue_depth` or `par`, or raise the limit with `sysctl fs.aio-max-nr`.
 
 
 ## Putting it together
