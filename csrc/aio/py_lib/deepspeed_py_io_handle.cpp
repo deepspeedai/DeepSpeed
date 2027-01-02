@@ -8,6 +8,7 @@ Functionality for swapping optimizer tensors to/from (NVMe) storage devices.
 */
 
 #include "deepspeed_py_io_handle.h"
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
@@ -96,6 +97,13 @@ const int deepspeed_io_handle_t::get_alignment() const
     return _intra_op_parallelism * O_DIRECT_ALIGNMENT;
 }
 
+int64_t deepspeed_io_handle_t::get_alignment(const int fd) const
+{
+    return _intra_op_parallelism * std::max({static_cast<int64_t>(O_DIRECT_ALIGNMENT),
+                                             get_io_offset_alignment(fd),
+                                             get_io_memory_alignment(fd)});
+}
+
 int deepspeed_io_handle_t::read(torch::Tensor& buffer,
                                 const char* filename,
                                 const bool validate,
@@ -115,6 +123,10 @@ int deepspeed_io_handle_t::read(torch::Tensor& buffer,
 
     const auto fd = open_file(filename, true);
     if (fd == -1) { return -1; }
+    if (!_is_valid_io_alignment(true, buffer, fd, file_offset, 1, true)) {
+        close(fd);
+        return -1;
+    }
 
     auto read_buffer = (char*)buffer.data_ptr();
     std::unique_ptr<io_xfer_ctxt> xfer_ctxt(
@@ -152,6 +164,10 @@ int deepspeed_io_handle_t::write(const torch::Tensor& buffer,
 
     const auto fd = open_file(filename, false);
     if (fd == -1) { return -1; }
+    if (!_is_valid_io_alignment(false, buffer, fd, file_offset, 1, true)) {
+        close(fd);
+        return -1;
+    }
     warn_consumer_ssd_writes();
 
     auto write_buffer = (char*)buffer.data_ptr();
@@ -278,6 +294,45 @@ bool deepspeed_io_handle_t::_is_valid_parallel_aio_op(const bool read_op, const 
     return true;
 }
 
+bool deepspeed_io_handle_t::_is_valid_io_alignment(const bool read_op,
+                                                   const torch::Tensor& buffer,
+                                                   const int fd,
+                                                   const int64_t file_offset,
+                                                   const int num_threads,
+                                                   const bool direct_buffer) const
+{
+    // GDS transfers device buffers through cuFile, which handles unaligned requests.
+    if (buffer.is_cuda()) { return true; }
+
+    // Each thread transfers bytes_per_thread from file_offset + tid * bytes_per_thread, in requests
+    // of up to block_size, so every request offset and length is aligned if these are.
+    const auto offset_alignment = get_io_offset_alignment(fd);
+    const auto memory_alignment = get_io_memory_alignment(fd);
+    const auto request_alignment = std::max(offset_alignment, memory_alignment);
+    const auto bytes_per_thread = static_cast<int64_t>(buffer.nbytes()) / num_threads;
+    const auto block_size = static_cast<int64_t>(_aio_config._block_size);
+    const auto buffer_address = reinterpret_cast<uintptr_t>(buffer.data_ptr());
+
+    std::string error;
+    if (file_offset % offset_alignment) {
+        error = "file_offset = " + std::to_string(file_offset) + " is not a multiple of " +
+                std::to_string(offset_alignment);
+    } else if (bytes_per_thread % request_alignment) {
+        error = "num_bytes per thread = " + std::to_string(bytes_per_thread) +
+                " is not a multiple of " + std::to_string(request_alignment);
+    } else if (bytes_per_thread > block_size && block_size % request_alignment) {
+        error = "block_size = " + std::to_string(block_size) + " is not a multiple of " +
+                std::to_string(request_alignment);
+    } else if (direct_buffer && buffer_address % memory_alignment) {
+        error = "buffer address is not a multiple of " + std::to_string(memory_alignment);
+    }
+    if (error.empty()) { return true; }
+
+    std::cout << "deepspeed_aio failure: " << (read_op ? "Read " : "Write ") << error
+              << ", which direct I/O on this file requires" << std::endl;
+    return false;
+}
+
 std::shared_ptr<struct io_op_desc_t> deepspeed_io_handle_t::_create_io_op_desc(
     const bool read_op,
     const torch::Tensor& buffer,
@@ -326,6 +381,10 @@ int deepspeed_io_handle_t::pread(const torch::Tensor& buffer,
 
     const auto fd = open_file(filename, true);
     if (fd == -1) { return -1; }
+    if (!_is_valid_io_alignment(true, buffer, fd, file_offset, _intra_op_parallelism, false)) {
+        close(fd);
+        return -1;
+    }
 
     return _pread(buffer, fd, filename, validate, async, file_offset);
 }
@@ -358,6 +417,10 @@ int deepspeed_io_handle_t::pwrite(const torch::Tensor& buffer,
 
     const auto fd = open_file(filename, false);
     if (fd == -1) { return -1; }
+    if (!_is_valid_io_alignment(false, buffer, fd, file_offset, _intra_op_parallelism, false)) {
+        close(fd);
+        return -1;
+    }
 
     return _pwrite(buffer, fd, filename, validate, async, file_offset);
 }
@@ -396,6 +459,9 @@ int deepspeed_io_handle_t::async_pwrite(const torch::Tensor& buffer,
 {
     const auto num_write_bytes = static_cast<int64_t>(buffer.nbytes());
     if (!_is_valid_parallel_aio_op(false, num_write_bytes)) { return -1; }
+    if (!_is_valid_io_alignment(false, buffer, fd, file_offset, _intra_op_parallelism, false)) {
+        return -1;
+    }
 
     return _pwrite(buffer, fd, nullptr, false, true, file_offset);
 }
