@@ -31,10 +31,10 @@ def convert_size(size_bytes):
 
 # Helper function to calculate algbw and busbw.
 # See https://gist.github.com/jeffra/b5e80466b4c86be00ea3b6f130fb7a36 and https://github.com/NVIDIA/nccl-tests/blob/master/doc/PERFORMANCE.md
-def calc_bw_log(comm_op, size, duration):
+def calc_bw_log(comm_op, size, duration, group=None):
     import deepspeed.comm as dist
 
-    n = dist.get_world_size()
+    n = dist.get_world_size(group=group)
     tput = 0
     busbw = 0
     if comm_op == "all_to_all_single" or comm_op == "all_to_all":
@@ -101,8 +101,8 @@ class CommsLogger:
         self.prof_ops = [op for op in self.prof_ops if op not in op_name_list]
 
     # Add log entry
-    def append(self, raw_name, record_name, latency, msg_size):
-        algbw, busbw = calc_bw_log(raw_name, msg_size, latency)
+    def append(self, raw_name, record_name, latency, msg_size, group=None):
+        algbw, busbw = calc_bw_log(raw_name, msg_size, latency, group=group)
         if record_name in self.comms_dict.keys():
             # If this comm_op has already been logged with this message size, just add to existing record
             if msg_size in self.comms_dict[record_name].keys():
