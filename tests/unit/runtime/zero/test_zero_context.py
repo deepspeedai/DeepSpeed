@@ -3,6 +3,7 @@
 
 # DeepSpeed Team
 
+import copy
 from types import SimpleNamespace
 
 import torch
@@ -10,11 +11,71 @@ import pytest
 import deepspeed
 import deepspeed.comm as dist
 from deepspeed.accelerator import get_accelerator
+from deepspeed.runtime.zero import parameter_offload
 from deepspeed.runtime.zero.partition_parameters import (MultipleAllGatherHandles, ZeroParamStatus,
                                                          partitioned_param_data_shape)
 
 from unit.common import DistributedTest, preferred_dtype, reduce_boolean_flags
 from utils import setup_serial_env
+
+
+@pytest.mark.parametrize("external_access", [False, True])
+def test_available_parameter_access_registers_only_external_dependencies(monkeypatch, external_access):
+    """Residency must not hide an external dependency from the parameter trace."""
+    owner = torch.nn.Linear(2, 2, bias=False)
+    parameter = next(owner.parameters())
+    parameter.ds_status = ZeroParamStatus.AVAILABLE
+    parameters = parameter_offload.ZeROOrderedDict(parent_module=owner)
+    parameters.update(owner._parameters)
+    parameters._in_forward = True
+    owner._parameters = parameters
+    consumer = torch.nn.Module() if external_access else owner
+    parameter_offload._init_external_params(consumer)
+    monkeypatch.setattr(parameter_offload, "FWD_MODULE_STACK", [consumer])
+
+    assert owner.weight.dtype == parameter.dtype
+    external_parameters = dict(consumer.ds_external_parameters())
+    assert external_parameters == ({id(parameter): parameter} if external_access else {})
+
+
+class _LateExternalWeight(torch.nn.Sequential):
+
+    def forward(self, x):
+        if x.dtype == torch.float16:
+            x = x.to(self[1].weight.dtype)
+        return super().forward(x).square().mean()
+
+
+class TestLateExternalParameter(DistributedTest):
+    world_size = 2
+
+    def test_retrace_after_first_external_read(self):
+        torch.manual_seed(42)
+        model = _LateExternalWeight(torch.nn.Linear(4, 4, bias=False), torch.nn.Linear(4, 4, bias=False))
+        reference = copy.deepcopy(model).to(get_accelerator().current_device_name())
+        reference_optimizer = torch.optim.AdamW(reference.parameters())
+        config = {"train_micro_batch_size_per_gpu": 2, "zero_optimization": {"stage": 3}, "gradient_clipping": 0}
+        engine, *_ = deepspeed.initialize(model=model, optimizer=torch.optim.AdamW(model.parameters()), config=config)
+
+        try:
+            # Record and replay the original trace before the first dtype-only access to the second layer.
+            for dtype in [torch.float32] * 2 + [torch.float16] * 4:
+                x = torch.ones(2, 4, device=engine.device, dtype=dtype)
+                loss = engine(x)
+                expected_loss = reference(x)
+                torch.testing.assert_close(loss, expected_loss)
+                engine.backward(loss)
+                engine.step()
+                expected_loss.backward()
+                reference_optimizer.step()
+                reference_optimizer.zero_grad()
+
+            assert engine.optimizer.parameter_offload.get_param_coordinator().is_complete_trace()
+            with deepspeed.zero.GatheredParameters(list(engine.module.parameters())):
+                for actual, expected in zip(engine.module.parameters(), reference.parameters()):
+                    torch.testing.assert_close(actual, expected)
+        finally:
+            engine.destroy()
 
 
 # Test that no sub-class or super-class is missed
