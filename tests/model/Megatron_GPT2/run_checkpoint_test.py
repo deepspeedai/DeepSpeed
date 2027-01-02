@@ -11,6 +11,7 @@ import subprocess
 import os
 import re
 import shlex
+import tempfile
 from .test_common import BaseTestCase
 
 LAYERS = 2
@@ -426,6 +427,40 @@ class GPT2CheckpointTestCase(BaseTestCase):
         succ = self.run_test(test_config, 0.01)
         self.assertTrue(succ)
 
+    def test_load_resumes_at_checkpoint_interval(self):
+        final_save = "20"
+        checkpoint_interval = 10
+        self.assertNotEqual(final_save, str(checkpoint_interval))
+        seen = {}
+
+        def trainer(config, log):
+            marker = os.path.join("ckpt", "latest_checkpointed_iteration.txt")
+            if "--save " in config["other_args"]:
+                os.makedirs(os.path.dirname(marker), exist_ok=True)
+                with open(marker, "w") as marker_file:
+                    marker_file.write(final_save + "\n")
+            else:
+                with open(marker, "r") as marker_file:
+                    seen["iteration"] = marker_file.read().strip()
+
+        self.run_gpt2_test = trainer
+        self.check_parity = lambda *args: True
+        test_config = {
+            "gpus": 4,
+            "checkpoint_name": "ckpt",
+            "checkpoint_interval": checkpoint_interval,
+            "tag": "probe",
+        }
+        with tempfile.TemporaryDirectory(prefix="gpt2_ckpt_iter_") as probe_dir:
+            previous = os.getcwd()
+            os.chdir(probe_dir)
+            try:
+                succeeded = self.run_test(test_config, 0.01)
+            finally:
+                os.chdir(previous)
+        self.assertTrue(succeeded)
+        self.assertEqual(seen["iteration"], str(checkpoint_interval))
+
     def gen_name(self, test_config, prefix):
         save_dir = "checkpoint_test_logs"
         tag = test_config["tag"]
@@ -488,11 +523,11 @@ class GPT2CheckpointTestCase(BaseTestCase):
         # building checkpoint arguments
         test_config["other_args"] = f"\"--load {checkpoint_folder} {cpu_optimizer_flag} \""
 
-        # set checkpoint load iteration
+        # Megatron reads this file to choose the iteration to resume.
         try:
-            cmd = shlex.split(f"echo {checkpoint_interval} > {checkpoint_name}/latest_checkpointed_iteration.txt")
-            print(f"{self.id()} running cmd: {cmd}")
-            subprocess.run(cmd, check=False, executable='/bin/bash')
+            iteration_file = os.path.join(checkpoint_name, "latest_checkpointed_iteration.txt")
+            with open(iteration_file, "w") as iteration_marker:
+                iteration_marker.write(f"{checkpoint_interval}\n")
         except Exception:
             print(f"{self.id()} Failed to update the checkpoint iteration file")
             return False
@@ -541,6 +576,7 @@ class GPT2CheckpointTestCase(BaseTestCase):
 def checkpoint_suite():
     suite = unittest.TestSuite()
 
+    suite.addTest(GPT2CheckpointTestCase('test_load_resumes_at_checkpoint_interval'))
     suite.addTest(GPT2CheckpointTestCase('test_mp2_gpu4_node1_with_zero1'))
     suite.addTest(GPT2CheckpointTestCase('test_mp2_gpu4_node1_with_zero2'))
     suite.addTest(GPT2CheckpointTestCase('test_mp2_gpu4_node1_with_zero2_offload'))
