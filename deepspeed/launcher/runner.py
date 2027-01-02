@@ -448,6 +448,7 @@ def main(args=None):
     # respect VISIBLE_DEVICES for a single node and no explicit resource filters
     visible_devices_env = get_accelerator().visible_devices_envs()[0]
     visible_devices = os.environ.get(visible_devices_env, "")
+    visible_device_uuids = []
     if not resource_pool and len(visible_devices):
         detected_str = f"Detected VISIBLE_DEVICES={visible_devices}"
         if len(args.include) or len(args.exclude) or args.num_nodes > 1 or args.num_gpus > 0:
@@ -457,6 +458,8 @@ def main(args=None):
         else:
             args.include = f"localhost:{visible_devices}"
             print(f"{detected_str}: setting --include={args.include}")
+            if visible_devices.startswith(("GPU-", "MIG-")):
+                visible_device_uuids = [device.strip() for device in visible_devices.split(",")]
         del os.environ[visible_devices_env]
 
     if args.num_nodes >= 0 or args.num_gpus >= 0:
@@ -476,7 +479,12 @@ def main(args=None):
     if not multi_node_exec and args.num_nodes > 1:
         raise ValueError("Num nodes is >1 but no extra nodes available via hostfile")
 
-    active_resources = parse_inclusion_exclusion(resource_pool, args.include, args.exclude)
+    if visible_device_uuids:
+        # UUIDs are not slot numbers, so the slot filter cannot resolve them. Pass them on in the
+        # order given; launch.py puts them back into the environment for the device runtime to read.
+        active_resources = collections.OrderedDict(localhost=visible_device_uuids)
+    else:
+        active_resources = parse_inclusion_exclusion(resource_pool, args.include, args.exclude)
     env = os.environ.copy()
 
     # validate that passwordless-ssh is workly properly with this hostfile

@@ -3,7 +3,10 @@
 
 # DeepSpeed Team
 
+import base64
+import json
 import os
+from types import SimpleNamespace
 
 import pytest
 
@@ -204,6 +207,30 @@ def test_visible_devices_are_rejected_when_the_device_count_is_masked(monkeypatc
 
     with pytest.raises(ValueError, match="No slot '2' specified on host 'localhost'"):
         dsrun.parse_inclusion_exclusion(captured['resource_pool'], captured['include'], captured['exclude'])
+
+
+@pytest.mark.parametrize('visible_devices', [
+    ['GPU-8932f937-d72c-4106-c12f-20bd9faed9f6'],
+    ['GPU-ffffffff-d72c-4106-c12f-20bd9faed9f6', 'GPU-00000000-d72c-4106-c12f-20bd9faed9f6'],
+    ['MIG-8932f937-d72c-4106-c12f-20bd9faed9f6'],
+])
+def test_visible_devices_accept_uuids(monkeypatch, visible_devices):
+    '''UUIDs reach launch.py unchanged and in order, one process per device.'''
+    commands = []
+
+    def _popen(cmd, env):
+        commands.append(cmd)
+        return SimpleNamespace(returncode=0, wait=lambda: None)
+
+    monkeypatch.setattr(dsrun, 'get_accelerator', lambda: _FakeAccelerator(device_count=4))
+    monkeypatch.setattr(dsrun, 'fetch_hostfile', lambda hostfile: {})
+    monkeypatch.setattr(dsrun, 'subprocess', SimpleNamespace(Popen=_popen))
+    monkeypatch.setenv('CUDA_VISIBLE_DEVICES', ','.join(visible_devices))
+
+    dsrun.main(['dummy.py'])
+
+    world_info = next(arg for arg in commands[0] if arg.startswith('--world_info=')).split('=', 1)[1]
+    assert json.loads(base64.urlsafe_b64decode(world_info)) == {'localhost': visible_devices}
 
 
 def test_parser_errors():
