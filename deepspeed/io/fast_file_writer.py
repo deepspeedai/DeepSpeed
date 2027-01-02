@@ -9,6 +9,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
+from deepspeed.accelerator import get_accelerator
 from deepspeed.utils import logger
 from .constants import *
 from .base_file_writer import BaseFileWriter
@@ -38,6 +39,34 @@ def _round_up(n, unit):
 
 def _default_num_threads():
     return min(8, os.cpu_count() or 1)
+
+
+PAGE_BYTES = 4096  # what the address of an O_DIRECT buffer must be a multiple of, on any filesystem
+
+
+def _new_owned_buffer(handle, nbytes):
+    """A buffer of ``nbytes`` bytes, 4 KiB-aligned, for the windows of a writer that makes its own, and the function that
+    frees it (``None`` when garbage collection does).
+
+    It is pinned by the accelerator (torch or DeepSpeed native pinning), so that copies from a device into it are DMA
+    transfers. DeepNVMe page-locks it instead (``MemoryError`` if it cannot: ``ulimit -l``, memory) when the accelerator
+    does not pin host memory (the CPU accelerator with torch pinning), or fails to (a warning is logged), for example
+    because the device runtime is not usable in this process."""
+    accelerator = get_accelerator()
+    try:
+        # A tiny allocation tells whether the accelerator pins at all, so that nothing is allocated and thrown away.
+        if accelerator.is_pinned(accelerator.pin_empty(1, dtype=torch.uint8)):
+            # One more page, so that the buffer can start on a page boundary whatever the allocator returns.
+            pinned = accelerator.pin_empty(nbytes + PAGE_BYTES, dtype=torch.uint8)
+            return pinned.narrow(0, -pinned.data_ptr() % PAGE_BYTES, nbytes), None
+    except RuntimeError as e:
+        logger.warning(
+            f"the accelerator could not pin {nbytes} bytes of host memory ({e}); locking them with DeepNVMe")
+    try:
+        buffer = handle.new_cpu_locked_tensor(nbytes, torch.empty(0, dtype=torch.uint8))
+    except RuntimeError as e:
+        raise MemoryError(f"cannot lock {nbytes} bytes of memory: {e}") from e
+    return buffer, handle.free_cpu_locked_tensor
 
 
 def _piece_bytes(window, num_threads):
