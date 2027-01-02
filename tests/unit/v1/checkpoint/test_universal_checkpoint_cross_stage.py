@@ -1565,9 +1565,61 @@ class TestUniversalCheckpointPipelineCombinedSchedulers(DistributedTest):
     """Combined schedulers (SequentialLR, ChainedScheduler) across pipeline stages restore every group's LR."""
     world_size = 2
 
+    @pytest.mark.parametrize("scheduler_kind", ["step", "swa"])
+    def test_resume_compact_pipeline_groups(self, tmpdir, scheduler_kind):
+
+        def build(load=False):
+
+            def make_scheduler(opt):
+                if scheduler_kind == "swa":
+                    return torch.optim.swa_utils.SWALR(opt, swa_lr=0.05 if load else 0.001, anneal_epochs=3)
+                return torch.optim.lr_scheduler.StepLR(opt, 1, gamma=0.5)
+
+            torch.manual_seed(123)
+            model = PipelineModule(layers=[torch.nn.Linear(2, 2), torch.nn.Linear(2, 2)],
+                                   num_stages=2,
+                                   partition_method="uniform",
+                                   loss_fn=torch.nn.MSELoss())
+            params = [{"params": list(model.parameters()), "lr": 0.01 * (dist.get_rank() + 1)}]
+            if load:
+                params = [{"params": [], "lr": 0.3}, *params, {"params": [], "lr": 0.4}]
+            config = {
+                "train_micro_batch_size_per_gpu": 1,
+                "gradient_clipping": 0.0,
+                "zero_optimization": {
+                    "stage": 1
+                },
+                "checkpoint": {
+                    "load_universal": load
+                },
+            }
+            return deepspeed.initialize(model=model,
+                                        config=config,
+                                        optimizer=torch.optim.Adam(params),
+                                        lr_scheduler=make_scheduler)[0]
+
+        x = torch.ones(1, 2)
+        source = build()
+        source.train_batch(iter([(x, x)]))
+        tag = _save_as_universal(source, tmpdir)
+        groups.mpu = None
+
+        reference = build()
+        reference.train_batch(iter([(x, x)]))
+        restored = build(load=True)
+        restored.load_checkpoint(tmpdir, tag=tag)
+        # Each stage should recover its own group's schedule, independent of empty slots.
+        for batch in (-x, x):
+            assert restored.lr_scheduler.get_last_lr() == reference.lr_scheduler.get_last_lr()
+            for engine in (reference, restored):
+                engine.train_batch(iter([(batch, x)]))
+            for actual, expected in zip(restored.module.parameters(), reference.module.parameters()):
+                torch.testing.assert_close(actual, expected)
+
     @pytest.mark.parametrize("scheduler_kind", ["sequential", "chained"])
     @pytest.mark.parametrize("reverse_groups", [False, True])
-    def test_load_combined_scheduler(self, tmpdir, scheduler_kind, reverse_groups):
+    @pytest.mark.parametrize("empty_group", [False, True])
+    def test_load_combined_scheduler(self, tmpdir, scheduler_kind, reverse_groups, empty_group):
         hidden, steps_before_save = 6, 2
         stage_lrs = [0.01, 0.02]
 
@@ -1588,6 +1640,10 @@ class TestUniversalCheckpointPipelineCombinedSchedulers(DistributedTest):
                                topology=topology,
                                loss_fn=torch.nn.MSELoss(),
                                partition_method="parameters")
+        # An empty slot on each stage leaves more saved scheduler entries than target groups.
+        params = model.parameters()
+        if empty_group:
+            params = [{"params": []}, {"params": list(params)}]
         source, _, _, _ = deepspeed.initialize(config={
             "train_micro_batch_size_per_gpu": 2,
             "gradient_accumulation_steps": 1,
@@ -1600,8 +1656,7 @@ class TestUniversalCheckpointPipelineCombinedSchedulers(DistributedTest):
             },
         },
                                                model=model,
-                                               optimizer=torch.optim.Adam(model.parameters(),
-                                                                          lr=stage_lrs[coord.pipe]),
+                                               optimizer=torch.optim.Adam(params, lr=stage_lrs[coord.pipe]),
                                                lr_scheduler=make_scheduler)
 
         generator = torch.Generator().manual_seed(3)

@@ -89,6 +89,7 @@ from deepspeed.checkpoint.constants import (
     FOLDING_METADATA_KEY,
     FROZEN_PARAM_FRAGMENTS,
     OPTIMIZER_STATE_DICT,
+    PARAM_GROUPS,
     UNIVERSAL_CHECKPOINT_INFO,
     UNIVERSAL_CHECKPOINT_VERSION_KEY,
     UNIVERSAL_CHECKPOINT_VERSION_VALUE,
@@ -2929,6 +2930,13 @@ class DeepSpeedEngine(Module):
 
     # Configure optimizer
     def _configure_optimizer(self, client_optimizer, model_parameters):
+        # A frozen stage still runs backward on its input and participates in clipping.
+        # Plain torch optimizers accept an empty parameter group, but reject an empty iterable.
+        allow_empty_stage = (self.pipeline_parallelism and self.module.num_stages > 1
+                             and self.zero_optimization_stage() <= ZeroStageEnum.optimizer_states
+                             and not self.fp16_enabled() and self.torch_autocast_z0_gradscaler is None)
+        if allow_empty_stage and not model_parameters and not any(p.requires_grad for p in self.module.parameters()):
+            model_parameters = [{"params": []}]
         if client_optimizer is None:
             if self.has_moe_layers:
                 model_parameters = configure_moe_param_groups(model_parameters)
@@ -2949,8 +2957,12 @@ class DeepSpeedEngine(Module):
                     raise ZeRORuntimeException(msg)
 
         reflow_engine.reject_optimizer_without_reflow(self, basic_optimizer)
-        basic_optimizer.param_groups[:] = [pg for pg in basic_optimizer.param_groups if len(pg["params"]) != 0]
-        log_dist("Removing param_group that has no 'params' in the basic Optimizer", ranks=[0])
+        # Keep the same group indices as non-pipeline training. Only a fully frozen
+        # stage needs empty groups to construct the optimizer and participate in clipping.
+        self._pipeline_checkpoint_groups = allow_empty_stage
+        active_groups = [group for group in basic_optimizer.param_groups if group["params"]]
+        if active_groups or not allow_empty_stage:
+            basic_optimizer.param_groups[:] = active_groups
         # A client optimizer has to become the matching Reflow CPU optimizer; the config-built one already is one.
         if reflow_engine.reflow_enabled(self):
             basic_optimizer = reflow_engine.maybe_remap_client_optimizer(self, basic_optimizer)
@@ -3398,6 +3410,7 @@ class DeepSpeedEngine(Module):
                 bf16_master_weights_and_gradients=self.bf16_master_weights_and_gradients(),
                 bf16_optimizer_states=self.bf16_optimizer_states(),
                 gradient_accumulation_dtype=gradient_accumulation_dtype,
+                model_dtype=model_dtype,
                 communication_data_type=self.communication_data_type,
                 torch_autocast_enabled=self.torch_autocast_enabled(),
                 torch_autocast_dtype=self.torch_autocast_dtype(),
@@ -5261,31 +5274,52 @@ class DeepSpeedEngine(Module):
             # Prepare for checkpoint load by ensuring all parameters are partitioned
             self.optimizer.checkpoint_event_prologue()
 
+        universal = self.load_universal_checkpoint()
+        load_zero_optimizer_states = load_optimizer_states and not load_module_only
+        # LambdaLR keeps one callable per target group. Loading by position first can discard
+        # saved entries before ZeRO matches the groups by parameter name.
+        defer_scheduler = (universal and self.zero_optimization() and load_zero_optimizer_states
+                           and load_lr_scheduler_states and self.lr_scheduler is not None
+                           and not self.zero_nvme_offload_optimizer())
+        load_scheduler_now = load_lr_scheduler_states and not defer_scheduler
+        # The model file and the optimizer shards must use the same mapping for this load.
+        pipeline_groups = None
+        # Engines without a configured optimizer have no group layout to match.
+        if not universal and not load_module_only and getattr(self, "_pipeline_checkpoint_groups", False):
+            from .pipe.checkpoint import PipelineCheckpointGroups
+            pipeline_groups = PipelineCheckpointGroups()
         load_path, client_states = self._load_checkpoint(load_dir,
                                                          tag,
                                                          load_module_strict=load_module_strict,
                                                          load_optimizer_states=load_optimizer_states,
-                                                         load_lr_scheduler_states=load_lr_scheduler_states,
+                                                         load_lr_scheduler_states=load_scheduler_now,
                                                          load_module_only=load_module_only,
-                                                         custom_load_fn=custom_load_fn)
+                                                         custom_load_fn=custom_load_fn,
+                                                         pipeline_groups=pipeline_groups)
 
         zero3 = self.zero_optimization_partition_weights()
-        universal = self.load_universal_checkpoint()
         zero_checkpoint_requested = load_path is not None and self.zero_optimization()
         # Universal checkpoints keep the model weights only under zero/, so module-only loads still need it.
         load_zero_checkpoint = zero_checkpoint_requested and (not load_module_only or zero3 or universal)
-        load_zero_optimizer_states = load_optimizer_states and not load_module_only
 
         if load_zero_checkpoint and not self.zero_nvme_offload_optimizer():
-            self._load_zero_checkpoint(load_dir, tag, load_optimizer_states=load_zero_optimizer_states)
-            group_order = getattr(self.optimizer, 'universal_param_group_order', None)
-            if universal and load_lr_scheduler_states and load_zero_optimizer_states and self.lr_scheduler is not None \
-                    and group_order is not None:
-                # The load matched the optimizer's groups to the saved ones by parameter name, possibly in another
-                # order; the scheduler's per-group entries, restored above by position, must follow them.
-                from deepspeed.checkpoint.universal_checkpoint import restore_universal_scheduler_order
-                restore_universal_scheduler_order(self.lr_scheduler, group_order,
-                                                  self.optimizer.universal_saved_param_group_count)
+            self._load_zero_checkpoint(load_dir,
+                                       tag,
+                                       load_optimizer_states=load_zero_optimizer_states,
+                                       load_lr_scheduler_states=load_lr_scheduler_states,
+                                       pipeline_groups=pipeline_groups)
+            if defer_scheduler:
+                # _load_checkpoint returns deferred states in the client payload.
+                saved_state = client_states.pop('lr_scheduler')
+                group_order = getattr(self.optimizer, 'universal_param_group_order', None)
+                if group_order is None or saved_state is None:
+                    self.lr_scheduler.load_state_dict(saved_state)
+                else:
+                    from deepspeed.checkpoint.universal_checkpoint import restore_universal_scheduler_order
+                    restore_universal_scheduler_order(self.lr_scheduler,
+                                                      group_order,
+                                                      self.optimizer.universal_saved_param_group_count,
+                                                      saved_state=saved_state)
 
         if load_zero_checkpoint and self.zero_nvme_offload_optimizer():
             from shutil import copytree, disk_usage
@@ -5430,7 +5464,8 @@ class DeepSpeedEngine(Module):
                          load_optimizer_states=True,
                          load_lr_scheduler_states=True,
                          load_module_only=False,
-                         custom_load_fn=None):
+                         custom_load_fn=None,
+                         pipeline_groups=None):
 
         from deepspeed.runtime.state_dict_factory import SDLoaderFactory
 
@@ -5552,7 +5587,17 @@ class DeepSpeedEngine(Module):
                 self.optimizer.refresh_fp32_params()
         else:
             has_zero_optimizer_state = self.zero_optimization()
-            if load_optimizer_states and self.optimizer is not None and not has_zero_optimizer_state:
+            # Pipeline BF16 partitions its master weights even at Stage 0. They must be restored
+            # independently of whether the caller wants to resume momentum and other optimizer state.
+            load_bf16_shards = (self.pipeline_parallelism and isinstance(self.optimizer, BF16_Optimizer)
+                                and not self.load_universal_checkpoint())
+            if pipeline_groups is not None:
+                # A new optimizer layout is valid when only the model and training counters are reused.
+                load_scheduler = load_lr_scheduler_states and self.lr_scheduler is not None
+                if load_optimizer_states or load_scheduler or has_zero_optimizer_state or load_bf16_shards:
+                    pipeline_groups.restore(checkpoint, self, load_optimizer_states, load_scheduler)
+            if (self.optimizer is not None and not has_zero_optimizer_state
+                    and (load_optimizer_states or load_bf16_shards)):
                 if self.has_moe_layers:
                     largest_group_name = groups._get_max_expert_size_name()
                     expp_rank = groups._get_expert_parallel_rank(largest_group_name)
@@ -5570,7 +5615,16 @@ class DeepSpeedEngine(Module):
                 else:
                     optim_checkpoint = checkpoint
 
-                if self.fp16_enabled() or self.bfloat16_enabled():
+                if load_bf16_shards and isinstance(optim_checkpoint.get('optimizer'), dict):
+                    self._load_zero_checkpoint(load_dir,
+                                               tag,
+                                               load_optimizer_states=load_optimizer_states,
+                                               pipeline_groups=pipeline_groups)
+                elif not load_optimizer_states:
+                    # A weights-only checkpoint has no optimizer partitions to read.
+                    self.optimizer.refresh_fp32_params()
+                    optim_checkpoint = None
+                elif self.fp16_enabled() or self.bfloat16_enabled():
                     self.optimizer.load_state_dict(optim_checkpoint['optimizer'],
                                                    load_optimizer_states=load_optimizer_states)
                 else:
@@ -5608,7 +5662,12 @@ class DeepSpeedEngine(Module):
 
         return load_path, client_state
 
-    def _load_zero_checkpoint(self, load_dir, tag, load_optimizer_states=True):
+    def _load_zero_checkpoint(self,
+                              load_dir,
+                              tag,
+                              load_optimizer_states=True,
+                              load_lr_scheduler_states=False,
+                              pipeline_groups=None):
 
         load_serial = None
         dp_size_changed = (not self.load_universal_checkpoint()
@@ -5653,6 +5712,10 @@ class DeepSpeedEngine(Module):
                                            "Saved fp32 weights are required for this checkpoint load.")
 
         param_shapes = self._get_zero_param_shapes()
+        if pipeline_groups is not None:
+            scheduler = self.lr_scheduler if load_lr_scheduler_states else None
+            pipeline_groups.restore_partitions(zero_sd_list, self.basic_optimizer, load_optimizer_states, scheduler,
+                                               param_shapes)
         self.optimizer.load_state_dict(state_dict_list=zero_sd_list,
                                        load_optimizer_states=load_optimizer_states,
                                        load_from_fp32_weights=True,
@@ -6499,6 +6562,14 @@ class DeepSpeedEngine(Module):
     def _save_zero_checkpoint(self, save_path, tag):
         zero_checkpoint_name = self._get_zero_ckpt_name(save_path, tag)
         zero_sd = dict(optimizer_state_dict=self.optimizer.state_dict(), ds_config=self.config, ds_version=version)
+        if (getattr(self, "_pipeline_checkpoint_groups", False) and self.zero_elastic_checkpoint()
+                and self.lr_scheduler is not None):
+            from .pipe.checkpoint import uses_native_scheduler_step, scheduled_group_settings
+            # Native schedulers reapply their saved iteration on load.
+            if not uses_native_scheduler_step(self.lr_scheduler):
+                zero_sd[OPTIMIZER_STATE_DICT][PARAM_GROUPS] = [
+                    scheduled_group_settings(group) for group in self.basic_optimizer.param_groups
+                ]
         folding_spec = getattr(self, "_autoep_folding_spec", None)
         if folding_spec is not None and folding_spec.tp_size > 1:
             ep_group_name = f"ep_size_{folding_spec.ep_size}"
