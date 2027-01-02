@@ -207,14 +207,15 @@ def _source_tensors(expert_shapes=None):
     return dense, experts
 
 
-def _write_autoep_zero2_checkpoint(ckpt_dir, expert_shapes=None):
-    """``expert_shapes``: the shape of one expert of each weight."""
+def _write_autoep_zero2_checkpoint(ckpt_dir, expert_shapes=None, expert_group_padding=0):
+    """``expert_shapes``: the shape of one expert of each weight. ``expert_group_padding``: extra elements in the
+    padded expert group before partitioning among expert-DP ranks."""
     expert_shapes = expert_shapes or dict.fromkeys(WEIGHTS, EXPERT_SHAPE)
     os.makedirs(ckpt_dir)
     dense, experts = _source_tensors(expert_shapes)
     dense_part = dense["fp32"].numel() // DP
     expert_numels = [LOCAL_EXPERTS * torch.Size(expert_shapes[w]).numel() for w in WEIGHTS]
-    expert_part = sum(expert_numels) // (DP // EP)
+    expert_part = (sum(expert_numels) + expert_group_padding) // (DP // EP)
     for dp_rank in range(DP):
         ep_rank, edp_rank = dp_rank % EP, dp_rank // EP
         local = slice(ep_rank * LOCAL_EXPERTS, (ep_rank + 1) * LOCAL_EXPERTS)
@@ -226,6 +227,10 @@ def _write_autoep_zero2_checkpoint(ckpt_dir, expert_shapes=None):
             ]
             for state in STATES
         }
+        padding = max(0, (edp_rank + 1) * expert_part - sum(expert_numels))
+        if padding:
+            for state in STATES:
+                flat[state][1] = torch.cat([flat[state][1], torch.full((padding, ), -9876.0)])
         expert_slices = OrderedDict()
         for i, w in enumerate(WEIGHTS):
             start = sum(expert_numels[:i])
@@ -240,7 +245,7 @@ def _write_autoep_zero2_checkpoint(ckpt_dir, expert_shapes=None):
                     ZERO_STAGE:
                     2,
                     PARTITION_COUNT: [DP, DP // EP],
-                    GROUP_PADDINGS: [0, 0],
+                    GROUP_PADDINGS: [0, padding],
                     BASE_OPTIMIZER_STATE: {
                         "state": {
                             group: {
@@ -290,6 +295,64 @@ def _write_autoep_zero2_checkpoint(ckpt_dir, expert_shapes=None):
     for expert in range(EXPERTS):
         torch.save({f"layer.experts.{w}.{expert}": experts[(w, "fp32")][expert].bfloat16()
                     for w in WEIGHTS}, os.path.join(ckpt_dir, f"layer_0_expert_{expert}_mp_rank_00_model_states.pt"))
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires a Linux file mapping")
+@pytest.mark.parametrize("fallback", [None, "mapping", "write", "legacy"])
+def test_extract_padded_group_fragments(tmp_path, monkeypatch, fallback):
+    from deepspeed.checkpoint.deepspeed_checkpoint import DeepSpeedCheckpoint
+    from deepspeed.checkpoint.ds_to_universal import extract_zero_shards
+
+    source = tmp_path / "source"
+    _write_autoep_zero2_checkpoint(str(source), expert_group_padding=8)
+    rank = DP - 1
+    shard_path = source / f"bf16_zero_pp_rank_{rank}_mp_rank_00_optim_states.pt"
+    shard = torch.load(shard_path, weights_only=False)
+    assert shard[OPTIMIZER_STATE_DICT][GROUP_PADDINGS][1] == 8
+    if fallback == "legacy":
+        torch.save(shard, shard_path, _use_new_zipfile_serialization=False)
+    del shard
+
+    checkpoint = DeepSpeedCheckpoint(str(source))
+    reference, extracted = tmp_path / "reference", tmp_path / "extracted"
+    if fallback == "mapping":
+        monkeypatch.setattr(aio_io, "mapping_base", lambda _: None)
+    elif fallback == "write":
+
+        def failed_write(*args):
+            raise OSError("pointer write failed")
+
+        monkeypatch.setattr(aio_io, "write_pointers", failed_write)
+    # A rank is extracted once during a conversion. Test the pointer path before loading the reference.
+    extract_zero_shards(str(extracted), checkpoint, (0, 0, rank), pointers=True)
+    extract_zero_shards(str(reference), checkpoint, (0, 0, rank))
+
+    # Ordinary consumers still get compact, padding-free Adam states.
+    ordinary = checkpoint.get_zero_checkpoint_state(0, 0, rank)[OPTIMIZER_STATE_DICT]
+    assert ordinary[GROUP_PADDINGS] == [0, 0]
+    for state in ("exp_avg", "exp_avg_sq"):
+        tensor = ordinary[BASE_OPTIMIZER_STATE]["state"][1][state]
+        assert tensor.untyped_storage().nbytes() == tensor.numel() * tensor.element_size()
+
+    fragments = list(reference.rglob("fp32.*")) + list(reference.rglob("exp_avg.*")) + list(
+        reference.rglob("exp_avg_sq.*"))
+    assert any("layer.experts" in str(path) and path.name.startswith("exp_avg.") for path in fragments)
+    for ref_path in fragments:
+        expected = torch.load(ref_path, weights_only=False)
+        path = extracted / ref_path.relative_to(reference)
+        pointer = aio_io.read_pointer(path)
+        if fallback is None:
+            assert pointer is not None, str(path.relative_to(extracted))
+            assert pointer["numel"] == expected.numel()
+            assert pointer["shard"] == str(shard_path.resolve())
+            with open(pointer["shard"], "rb") as source_file:
+                source_file.seek(pointer["offset"])
+                assert source_file.read(pointer["numel"] * 4) == expected.numpy().tobytes()
+        else:
+            assert pointer is None
+            actual = torch.load(path, weights_only=False)
+            assert torch.equal(actual, expected)
+            assert actual.untyped_storage().nbytes() == expected.numel() * expected.element_size()
 
 
 def _convert(ckpt_dir, out_dir, num_workers=1):
@@ -354,6 +417,61 @@ def _assert_rebuilds_every_state(contents, expert_shapes=None):
 @needs_aio
 def test_deepnvme_conversion_of_an_autoep_checkpoint_rebuilds_every_state(deepnvme_conversion):
     _assert_rebuilds_every_state(deepnvme_conversion)
+
+
+@needs_aio
+@pytest.mark.parametrize("legacy_rank", [None, DP - 1], ids=["mapped", "unmappable"])
+def test_padded_expert_checkpoint_uses_phased_consolidation(tmp_path, legacy_rank):
+    from deepspeed.checkpoint.autoep_universal import _zero12_state_reads
+
+    source, target = tmp_path / "source", tmp_path / "target"
+    _write_autoep_zero2_checkpoint(str(source), expert_group_padding=8)
+    if legacy_rank is not None:
+        shard = source / f"bf16_zero_pp_rank_{legacy_rank}_mp_rank_00_optim_states.pt"
+        torch.save(torch.load(shard, weights_only=False), shard, _use_new_zipfile_serialization=False)
+
+    # Use a fresh converter process, without mappings, pools or AIO handles inherited from other tests.
+    # Retain its own fragments so we can verify what the real phased planner actually received.
+    repo = os.path.dirname(os.path.dirname(deepspeed.__file__))
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join([repo, os.environ.get("PYTHONPATH", "")]))
+    command = [sys.executable, "-m", "deepspeed.checkpoint.ds_to_universal", "--input_folder", str(source)]
+    command += [
+        "--output_folder",
+        str(target), "--num_extract_workers", "2", "--num_merge_workers", "2", "--keep_temp_folder"
+    ]
+    result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=900)
+    assert result.returncode == 0, result.stdout + result.stderr
+    phase_log = "\n".join(line for line in result.stdout.splitlines()
+                          if "phased" in line or "fragment pointers" in line)
+
+    temp = target / "tmp"
+    local_shape = (LOCAL_EXPERTS, *EXPERT_SHAPE)
+    expert_info = get_autoep_zero12_expert_param_info(AUTOEP_LAYERS)
+    num_fragments = 0
+    for name, metadata in expert_info.items():
+        for state in STATES:
+            fragments = list((temp / name / "0").glob(state + ".*"))
+            num_fragments += len(fragments)
+            for fragment in fragments:
+                rank = int(fragment.suffix[1:])
+                pointer = aio_io.read_pointer(fragment)
+                assert (pointer is None) == (rank == legacy_rank), (str(fragment), phase_log)
+                if pointer is not None:
+                    shard = source / f"bf16_zero_pp_rank_{rank}_mp_rank_00_optim_states.pt"
+                    assert pointer["shard"] == str(shard.resolve())
+            # Existing planner must see all the logical elements and only pointers from each expert rank.
+            layout = _zero12_state_reads(name, state, metadata, local_shape, str(temp), DP, False)
+            if legacy_rank is None or name.endswith(".w1"):
+                assert layout is not None, (name, state)
+                assert layout[1] == EXPERTS * torch.Size(EXPERT_SHAPE).numel()
+            else:
+                assert layout is None, (name, state)
+    assert num_fragments == 24
+    _assert_rebuilds_every_state({f"zero/{name}": obj for name, obj in _contents(target / "zero").items()})
+    if legacy_rank is None:
+        assert "phased consolidation pid" in result.stdout and "redoing it without phases" not in result.stdout, phase_log
+    else:
+        assert "redoing it without phases" in result.stdout, phase_log
 
 
 def test_autoep_conversion_preserves_groups_before_the_first_dense_step(tmp_path):
