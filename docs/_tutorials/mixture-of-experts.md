@@ -59,7 +59,7 @@ Updated with MoE Layers
 
 ```python
     self.fc3 = nn.Linear(84, 84)
-    self.fc3 = deepspeed.moe.layer.MoE(hidden_size=84, expert=self.fc3, num_experts=args.num_experts, ep_size=<desired expert-parallel world size> ...)
+    self.fc3 = deepspeed.moe.layer.MoE(hidden_size=84, expert=self.fc3, num_experts=8, ep_size=2)
     self.fc4 = nn.Linear(84, 10)
 ```
 
@@ -67,11 +67,17 @@ Updated with MoE Layers
 
 Recently, we proposed a novel [Pyramid-Residual MoE](https://arxiv.org/abs/2201.05596) (PR-MoE) model architecture. To create such an MoE model, the users need to do two additional things:
 
-1. To make a pyramid structure, pass `num_experts` as a list e.g. `[4, 8]`.
+1. Choose an expert count for each layer. Pass each count as an integer to `num_experts`. Each count must be divisible by `ep_size`.
 2. Use the ```use_residual``` flag to indicate that the MoE layer is now a Residual MoE layer.
 
 ```python
-self.experts = deepspeed.moe.layer.MoE(hidden_size=input_dim, expert=ExpertModule(), num_experts=[..], ep_size=ep_size, use_residual=True)
+self.experts = nn.ModuleList(
+    deepspeed.moe.layer.MoE(
+        hidden_size=input_dim, expert=ExpertModule(), num_experts=count,
+        ep_size=ep_size, use_residual=True,
+    )
+    for count in [4, 8]
+)
 ```
 
 ### An Example Scenario
@@ -81,7 +87,7 @@ Given a total number of GPUs in our world size and a subset of GPUs in our exper
 ```python
 WORLD_SIZE = 4
 EP_WORLD_SIZE = 2
-EXPERTS = [8]
+EXPERTS = 8
 ```
 
 The model code needs to use the `deepspeed.moe.layer.MoE` API as follows.
@@ -104,7 +110,7 @@ EP_WORLD_SIZE = 2
 EXPERTS = 8
 
 fc3 = torch.nn.Linear(84, 84)
-fc3 = MoE(hidden_size=84, expert=self.fc3, num_experts=EXPERTS, ep_size=EP_WORLD_SIZE, k=1)
+fc3 = MoE(hidden_size=84, expert=fc3, num_experts=EXPERTS, ep_size=EP_WORLD_SIZE, k=1)
 fc4 = torch.nn.Linear(84, 10)
 
 ```
