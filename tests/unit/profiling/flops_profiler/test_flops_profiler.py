@@ -308,3 +308,39 @@ def test_flops_profiler_counts_shared_module_once(shared):
     assert flops == 60000
     assert macs == 30000
     assert params == (10000 if shared else 30000)
+
+
+def _expected_rnn_macs(module, steps):
+    # One multiply-accumulate per weight in every input and hidden matrix,
+    # including the reverse-direction weights of bidirectional layers.
+    weights = [p for name, p in module.named_parameters() if name.startswith("weight_")]
+    return steps * sum(w.numel() for w in weights)
+
+
+def test_lstm_macs_match_hand_count():
+    model = torch.nn.LSTM(8, 16, num_layers=2, batch_first=True)
+    flops, macs, _ = get_model_profile(model, input_shape=(4, 5, 8), print_profile=False, as_string=False)
+    assert flops == 149760
+    assert macs == 71680
+
+
+@pytest.mark.parametrize("module_cls", [torch.nn.RNN, torch.nn.GRU, torch.nn.LSTM])
+@pytest.mark.parametrize("bidirectional", [False, True])
+def test_rnn_macs(module_cls, bidirectional):
+    batch, seq_len, input_size, hidden_size = 4, 5, 8, 16
+    model = module_cls(input_size, hidden_size, num_layers=2, batch_first=True, bidirectional=bidirectional)
+    flops, macs, _ = get_model_profile(model,
+                                       input_shape=(batch, seq_len, input_size),
+                                       print_profile=False,
+                                       as_string=False)
+    assert flops > 0
+    assert macs == _expected_rnn_macs(model, batch * seq_len)
+
+
+@pytest.mark.parametrize("module_cls", [torch.nn.RNNCell, torch.nn.GRUCell, torch.nn.LSTMCell])
+def test_rnn_cell_macs(module_cls):
+    batch, input_size, hidden_size = 4, 8, 16
+    model = module_cls(input_size, hidden_size)
+    flops, macs, _ = get_model_profile(model, input_shape=(batch, input_size), print_profile=False, as_string=False)
+    assert flops > 0
+    assert macs == _expected_rnn_macs(model, batch)
