@@ -31,6 +31,7 @@ https://github.com/snowflakedb/ArcticTraining/blob/main/projects/sequence-parall
 
 from collections import defaultdict, deque
 from deepspeed.accelerator import get_accelerator
+from deepspeed.runtime.activation_checkpointing.checkpointing import get_cuda_rng_tracker
 from deepspeed.runtime.zero.linear import _get_autocast_device_type, _get_autocast_dtype, _is_autocast_enabled
 from deepspeed.sequence.layer import _dim_zero_all_to_all, register_all_to_all_group
 from deepspeed.utils.logging import logger
@@ -808,8 +809,22 @@ class SequenceTiledCompute(torch.autograd.Function):
 
             kwargs_to_shard = {k: args.pop(0) for k in keys_to_shard}
             kwargs_to_pass = {k: args.pop(0) for k in keys_to_pass}
-            ctx.kwargs_to_shard = kwargs_to_shard
-            ctx.kwargs_to_pass = kwargs_to_pass
+
+            saved_tensors = []
+
+            def pack_inputs(inputs):
+                packed = []
+                for key, value in inputs.items():
+                    if torch.is_tensor(value):
+                        packed.append((key, True, len(saved_tensors)))
+                        saved_tensors.append(value)
+                    else:
+                        packed.append((key, False, value))
+                return tuple(packed)
+
+            ctx._shard_inputs = pack_inputs(kwargs_to_shard)
+            ctx._pass_inputs = pack_inputs(kwargs_to_pass)
+            ctx.save_for_backward(*saved_tensors)
 
         with torch.no_grad():
             shard_step = math.ceil(seqlen / shards)
@@ -845,8 +860,13 @@ class SequenceTiledCompute(torch.autograd.Function):
     def backward(ctx, *grads) -> torch.Tensor:
         fn = ctx.fn
         shards = ctx.shards
-        kwargs_to_shard = ctx.kwargs_to_shard
-        kwargs_to_pass = ctx.kwargs_to_pass
+        saved_tensors = ctx.saved_tensors
+
+        def unpack_inputs(packed):
+            return {key: (saved_tensors[payload] if is_tensor else payload) for key, is_tensor, payload in packed}
+
+        kwargs_to_shard = unpack_inputs(ctx._shard_inputs)
+        kwargs_to_pass = unpack_inputs(ctx._pass_inputs)
         output_reduction = ctx.output_reduction
 
         grad_requiring_tensor_key = ctx.grad_requiring_tensor_key
@@ -1060,7 +1080,10 @@ class TiledMLP(torch.autograd.Function):
 
 
 def _tiled_loss_rng_state(device):
-    state = {"cpu": torch.get_rng_state()}
+    state = {
+        "cpu": torch.get_rng_state(),
+        "tracker": get_cuda_rng_tracker().get_states(),
+    }
     if device.type != "cpu":
         device_index = device.index if device.index is not None else get_accelerator().current_device()
         state["device"] = get_accelerator().get_rng_state(device_index)
@@ -1069,6 +1092,7 @@ def _tiled_loss_rng_state(device):
 
 def _restore_tiled_loss_rng_state(state, device):
     torch.set_rng_state(state["cpu"])
+    get_cuda_rng_tracker().set_states(state["tracker"])
     if "device" in state:
         device_index = device.index if device.index is not None else get_accelerator().current_device()
         get_accelerator().set_rng_state(state["device"], device_index)
