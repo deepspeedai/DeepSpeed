@@ -38,7 +38,7 @@ from deepspeed.runtime.zero.parameter_offload import DeepSpeedZeRoOffload
 import deepspeed.runtime.zenflow.engine_stage3 as zf_engine_stage3
 from deepspeed.runtime.zero.utils import (ZeRORuntimeException, agreement_ids, get_mapping_to_flat_buffer, defragment,
                                           get_norm_dtype, is_quantized_partition,
-                                          should_quantize_nontrainable_partition, QUANT_SCALE_ATTR)
+                                          should_quantize_nontrainable_partition, QUANT_SCALE_ATTR, per_tensor_norm)
 from deepspeed.runtime.zero.offload_states import (offload_adam_states, reload_adam_states,
                                                    unpin_offloaded_optimizer_states)
 from deepspeed.ops.adam import DeepSpeedCPUAdam
@@ -2779,12 +2779,17 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
             total_norm = total_norm_cuda[0]
         else:
             counts_every_rank = self._grad_norm_counts_every_rank(params, process_group)
-            grad_norms = []
+            grad_slices = []  # views of the gradient partitions, normed in one batch below
+            grad_norms = []  # norms computed one slice at a time
             for g, p in zip(gradients, params):
                 if counts_every_rank or is_model_parallel_parameter(p) or (self.model_parallel_rank == 0):
                     valid_grad, flat_offset = self._valid_param_grad_partition(p, g)
                     if valid_grad is None:
                         continue
+                    transposed_shape = None if counts_every_rank else self._zenflow_transposed_shape(p)
+                    # A transposed layout builds every chunk with torch.where(...): norm each chunk as it is
+                    # produced so it can be freed, instead of keeping a copy of the whole partition alive.
+                    stream = transposed_shape is not None and len(transposed_shape) > 1
                     if counts_every_rank:
                         slice_iter = (([valid_grad], []), )
                     else:
@@ -2792,17 +2797,35 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
                                                                p,
                                                                self.model_parallel_rank,
                                                                flat_offset=flat_offset,
-                                                               transposed_shape=self._zenflow_transposed_shape(p))
+                                                               transposed_shape=transposed_shape)
                     for included, excluded in slice_iter:
-                        for sub in included:
-                            grad_norms.append(
-                                sub.to(get_accelerator().device_name(),
-                                       non_blocking=True).to(get_norm_dtype()).norm(norm_type))
+                        if stream:
+                            for sub in included:
+                                grad_norms.append(
+                                    sub.to(get_accelerator().device_name(),
+                                           non_blocking=True).to(get_norm_dtype()).norm(norm_type))
+                        else:
+                            grad_slices.extend(included)
                         sentinel = nonfinite_sentinel_for_slices(excluded,
                                                                  dtype=get_norm_dtype(),
                                                                  device=get_accelerator().device_name())
                         if sentinel is not None:
                             grad_norms.append(sentinel.squeeze(0))
+
+            compute_device = torch.device(get_accelerator().current_device_name())
+            if all(s.device == compute_device for s in grad_slices):
+                # The slices are views of gradients already on the compute device (the normal ZeRO-3
+                # path): batch the per-slice norms, and .to(device) would be a no-op anyway. Compare
+                # the full device (index included): a cuda:1 gradient must be moved by the streaming
+                # branch below, as before.
+                grad_norms.extend(per_tensor_norm(grad_slices, norm_type))
+            else:
+                # Off-device inputs (e.g. CPU grads from external callers): keep the streaming per-slice
+                # path so at most one device copy is alive at a time, as before.
+                for sub in grad_slices:
+                    grad_norms.append(
+                        sub.to(get_accelerator().device_name(),
+                               non_blocking=True).to(get_norm_dtype()).norm(norm_type))
 
             # Sum across all model parallel GPUs.
             if len(grad_norms) == 0:
