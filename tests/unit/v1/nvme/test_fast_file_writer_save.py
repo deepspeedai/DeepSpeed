@@ -582,9 +582,8 @@ class TestFastCheckpointWriter(DistributedTest):
 
         engine.save_checkpoint(str(tmpdir), tag="fast")
 
-        # The writer names its file after the writer rank and count. It is an ordinary zip checkpoint: plain
-        # torch.load reads back the weights the engine holds.
-        path = os.path.join(tmpdir, "fast", "mp_rank_00_model_states.pt-0.1")
+        # A single writer keeps the ordinary checkpoint name even with data_parallel="replica".
+        path = os.path.join(tmpdir, "fast", "mp_rank_00_model_states.pt")
         saved = torch.load(path, map_location="cpu", weights_only=False)["module"]
         for name, param in engine.module.state_dict().items():
             assert torch.equal(saved[name], param.cpu()), name

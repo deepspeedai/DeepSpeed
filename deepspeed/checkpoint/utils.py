@@ -8,6 +8,7 @@ import glob
 import math
 import mmap
 import os
+import re
 import shutil
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
@@ -26,6 +27,31 @@ FICLONE = 0x40049409
 def glob_checkpoint_files(directory, pattern):
     """Match file names literally under the given directory except for wildcards in the pattern."""
     return glob.glob(os.path.join(glob.escape(os.fspath(directory)), pattern))
+
+
+def fast_writer_files(pattern):
+    """Resolve each logical checkpoint name to one FAST copy. The wildcard denotes a numeric rank."""
+    directory, filename = os.path.split(pattern)
+    rank_pattern = re.escape(filename).replace(r'\*', '[0-9]+')
+    suffix = re.compile(rf'({rank_pattern})-([0-9]+)\.([0-9]+)')
+    replicas = {}
+    for path in glob_checkpoint_files(directory, filename + '-*'):
+        match = suffix.fullmatch(os.path.basename(path))
+        if not match:
+            continue
+        name, writer, count = match.groups()
+        writer, count = int(writer), int(count)
+        if writer >= count or not os.path.isfile(path):
+            continue
+        # Writers save whole files. Node-local storage may lack writer 0, and io_multiplier
+        # can make the advertised count larger than the number of actual writers.
+        logical = os.path.join(directory, name)
+        previous = replicas.get(logical)
+        if previous and previous[1] != count:
+            raise ValueError(f"Conflicting FAST writer counts for {logical}")
+        if not previous or writer < previous[0]:
+            replicas[logical] = (writer, count, path)
+    return {name: entry[2] for name, entry in replicas.items()}
 
 
 def get_model_ckpt_name_for_rank(base_folder, mp_rank_str):
