@@ -548,6 +548,59 @@ moves one dtype. ``order`` names the parameters in the order they are handed to
 ``execute_transfers``, since that order packs their chunks into rounds; it
 defaults to sorted names. Maintenance contact: ``@Achyuthan-S``.
 
+Relaying inside a node
+----------------------
+
+When several processes of a node need the same block, as the engines of a
+rollout do, a direct plan sends it across the network once for each of them.
+``affine_relay`` plans the same move as two calls: the first brings each element
+to every node that needs it once, and the second spreads it inside the nodes::
+
+    from deepspeed.checkpoint.affine_relay import plan_relay_transfers
+
+    relay = plan_relay_transfers(pairs, node_of_process, source_processes=source_processes,
+                                 target_processes=target_processes)
+    prepared = relay.prepare(sources, targets, dtype, node_group=node_group)
+    prepared.run()  # after each optimizer step
+
+``pairs`` and the process mappings are those of ``plan_transfers``, and
+``node_of_process`` maps every process to its node. The first call puts a part of
+each block in its final place in every target that needs it, and the second one
+copies the parts between them, so a relay needs no buffers of its own beside the
+staging. A parameter that no node needs twice goes directly, in the first call. The
+targets must not share memory with each other or with a source.
+
+``prepare`` agrees on both calls over the whole group: if one process cannot make
+its part of either, every process refuses. ``run`` makes one check for both, so
+if a buffer has moved, every process refuses before any data moves. Prepare again
+then. Views such as ``zero_param_storage_shard`` returns are rebuilt from the live
+state and passed as ``run(sources, targets)``, as for ``PreparedTransfer.run``.
+
+``node_group`` is a group of just the processes of this process's node
+(``dist.new_group``), and the second call runs over it. Every process passes one,
+also on a node without targets. Without it, the second call runs over the same
+group as the first. With NCCL that can be slower, because a group in which some
+peers are behind the network can give each pair of GPUs fewer channels, also
+inside a node.
+
+A relay pays when the network is the slower link. ``relay.stages(element_size)``
+gives its two calls in the form ``cheapest`` compares with a direct plan. The
+GPUs of a node often share one network card, while ``node_route`` gives each its
+own; a route that names the node instead prices that::
+
+    def route(sender, receiver):
+        source, target = node_of_process[sender], node_of_process[receiver]
+        if source != target:
+            return (('network_send', source), ('network_receive', target))
+        return (('device_pair', sender, receiver), )
+
+The model has one speed for the links inside a node. Measure it in the group the
+second call runs over, with ``calibrate_links(group=node_group)`` when that is a
+group of the node; measured over all nodes, it can make a relay look slower than
+it is. Each node then has a result of its own, so share one of them with every
+process: all of them must build the same model. Maintenance contact:
+``@Achyuthan-S``.
+
 Refreshing an inference copy
 ----------------------------
 
@@ -624,7 +677,8 @@ sync, the inference shards::
     from deepspeed.runtime.rollout.affine_weight_sync import WeightArena
     from deepspeed.runtime.rollout.weight_sync import weight_sync
 
-    sync = weight_sync(engine, layouts, replicas)  # engine is None off the trainer
+    # engine is None off the trainer
+    sync = weight_sync(engine=engine, target_layouts=layouts, replicas=replicas)
     arena = WeightArena({name: layouts[name].shard_shapes[tp_rank] for name in layouts},
                         torch.bfloat16, device)
     sync(dict(arena.items()))  # after each optimizer step; {} off the replicas
@@ -647,6 +701,30 @@ under ``zero.Init`` takes the same group as ``data_parallel_group``.
 Make one sync for each set: while the engine is on other ranks than a sync was
 made for, every rank refuses that sync. Call its ``release()`` before the move
 too, so that the old partitions are freed.
+
+The engine's ``affine_transfer`` config sets how much each rank
+may stage per peer (``staging_bytes_per_peer``) and whether each sync is checked
+(``verify``). The ranks without an engine receive these settings with the storage
+maps. With ``verify``, every call ends by digesting each copied region where it was
+read and where it was written, and raises on every rank, naming the parameters, if
+any two differ. That reads every copied element once more on each side, sends
+eight bytes for every 4 MiB, and keeps a buffer of up to 64 MiB on the device, so
+it is off by default.
+
+``calibration_file`` names a link calibration to choose holders by. Measure it once
+per cluster, on at least two nodes so that it includes the network::
+
+    from deepspeed.checkpoint.affine_transfer_calibration import calibrate_links, node_path_of
+
+    calibration = calibrate_links(path_of=node_path_of(processes_per_node=8))
+    if dist.get_rank() == 0:
+        with open('links.json', 'w') as file:
+            json.dump(calibration, file)
+
+The engine's ranks read the file, and every rank plans with ``least_time`` on its
+one-way speeds within a node and between nodes, telling nodes apart by host name. It
+decides only which rank a block is read from when several hold it, as under ZeRO-1 and
+ZeRO-2. Under ZeRO-3 each element has one holder, so the plan stays the same.
 
 A trainer and a rollout that each run in their own torch world, as RL frameworks
 run them, sync over a weight-update group that spans both, such as one built

@@ -169,6 +169,8 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
 
     """
 
+    pipeline_group_counts_differ = False
+
     def __init__(self,
                  init_optimizer,
                  param_names,
@@ -210,7 +212,8 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
                  compute_grad_norm=True,
                  retain_gpu_grad_partition_until_step=False,
                  torch_autocast_enabled=False,
-                 torch_autocast_dtype=None):
+                 torch_autocast_dtype=None,
+                 model_dtype=torch.float32):
 
         super().__init__()
 
@@ -403,7 +406,9 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
         ), f"allgather_bucket_size must be a multiple of nccl_start_alignment_factor, {self.nccl_start_alignment_factor} "
 
         self.all_reduce_print = False
-        self.dtype = self.optimizer.param_groups[0]['params'][0].dtype
+        first_group = self.optimizer.param_groups[0]['params']
+        # A frozen stage has no optimizer parameters from which to infer the model dtype.
+        self.dtype = first_group[0].dtype if first_group else model_dtype
         self.gradient_accumulation_dtype = gradient_accumulation_dtype
 
         if self.dtype != self.gradient_accumulation_dtype:
@@ -451,7 +456,7 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
             # Compute group size for memory check (need 2x model size on accelerator to flatten in place: params + flat copy)
             orig_group_numel = sum(param.numel() for param in self.bit16_groups[i])
             alignment = self.nccl_start_alignment_factor * dist.get_world_size(group=self.real_dp_process_group[i])
-            param_dtype = self.bit16_groups[i][0].dtype
+            param_dtype = self.bit16_groups[i][0].dtype if self.bit16_groups[i] else self.dtype
             element_size = torch.tensor([], dtype=param_dtype).element_size()
             param_alignment = 16 // math.gcd(16, element_size) if self.parameter_alignment else 1
             max_param_padding = sum((-param.numel()) % param_alignment for param in self.bit16_groups[i])
@@ -512,7 +517,10 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
             self.round_robin_bit16_padding.append(param_padding)
             self.round_robin_bit16_offsets.append(param_offsets)
 
-            if flatten_on_accelerator:
+            if not self.bit16_groups[i]:
+                self.bit16_groups_flat.append(
+                    torch.empty(0, dtype=param_dtype, device=get_accelerator().current_device_name()))
+            elif flatten_on_accelerator:
                 logger.info(f"Flattening param group {i} on {accelerator.device_name()} (sufficient memory)")
                 flattened_buffer = self.flatten_dense_tensors_aligned(self.round_robin_bit16_groups[i],
                                                                       alignment,
@@ -2019,7 +2027,7 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
         self._record_offload_copy()
         self.clear_grad_attribute(param)  #offload only
 
-    def complete_grad_norm_calculation_for_cpu_offload(self, params):
+    def complete_grad_norm_calculation_for_cpu_offload(self, params, *, local_squared=False):
         total_norm = 0.0
         norm_type = 2.0
         for p in params:
@@ -2050,6 +2058,8 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
 
         # Sum across all model parallel GPUs.
         total_dev_norm = get_accelerator().FloatTensor([float(total_norm)])
+        if local_squared:
+            return total_dev_norm[0]
         dist.all_reduce(total_dev_norm, op=dist.ReduceOp.SUM, group=self.dp_process_group)
 
         self._model_parallel_all_reduce(tensor=total_dev_norm, op=dist.ReduceOp.SUM)
@@ -2780,7 +2790,9 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
                              norm_type=2,
                              process_group=None,
                              expert_parallel_group=None,
-                             group_idx=None):
+                             group_idx=None,
+                             *,
+                             local_squared=False):
         """Clips gradient norm of an iterable of parameters.
 
         This is adapted from torch.nn.utils.clip_grad.clip_grad_norm_ and
@@ -2792,6 +2804,9 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
                 single Tensor that will have gradients normalized
             norm_type (float or int): type of the used p-norm. Can be ``'inf'`` for
                 infinity norm.
+
+            local_squared: return the local L2 sum of squares before any
+                collective, for a pipeline with uneven groups.
 
         Returns:
             Total norm of the parameters (viewed as a single vector).
@@ -2877,6 +2892,8 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
                 total_norm = torch.stack(all_norms).pow(norm_type).sum().float()
             else:
                 total_norm = torch.tensor(0.0, dtype=torch.float32).to(self.device)
+            if local_squared:
+                return total_norm
             # Sum across all model parallel Device.
             dist.all_reduce(total_norm, op=dist.ReduceOp.SUM, group=process_group)
 
@@ -3147,8 +3164,29 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
                     getattr(param, "ds_zero_placement_family", None) == "autoep_expert"
                     for param in self.bit16_groups[group_index]))
 
+    def _pipeline_grad_norm(self):
+        # Stages can have different numbers of optimizer groups. Reduce a single
+        # sum of squares, including zero from stages with no trainable parameters.
+        squares = []
+        for i, params in enumerate(self.params_in_partition):
+            if self.cpu_offload:
+                value = self.complete_grad_norm_calculation_for_cpu_offload(params, local_squared=True)
+            else:
+                value = self.get_grad_norm_direct(self.averaged_gradients[i], params, group_idx=i, local_squared=True)
+                if self._muon_update_lacks_loss_scale(i):
+                    value = value * self.loss_scale**2
+            squares.append(value)
+        # Reduce before taking the square root or replacing nonfinite values
+        # with a negative sentinel that would be lost when squared.
+        total = torch.stack(squares).sum()
+        dist.all_reduce(total, group=self.dp_process_group)
+        self._model_parallel_all_reduce(tensor=total, op=dist.ReduceOp.SUM)
+        return total.sqrt().to(self.device)
+
     def scaled_global_norm(self, norm_type=2):
         assert norm_type == 2, "only L2 norm supported"
+        if self.pipeline_group_counts_differ:
+            return self._pipeline_grad_norm()
         norm_groups = []
         for i, group in enumerate(self.bit16_groups):
             if self.cpu_offload:
@@ -3293,6 +3331,8 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
 
         # Step 2:- run optimizer and upscaling simultaneously
         for i, group in enumerate(self.bit16_groups):
+            if not group:
+                continue
             self.timers(OPTIMIZER_GRADIENTS_TIMER).start()
             partition_id = dist.get_rank(group=self.real_dp_process_group[i])
             if self.cpu_offload:
@@ -3601,11 +3641,13 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
         if self.elastic_checkpoint:
             state_dict[BASE_OPTIMIZER_STATE] = self._get_base_optimizer_state()
 
-            if "step" in self.optimizer.param_groups[0]:
-                # Assuming "step" is the only item that changes through training iterations
-                assert all(group["step"] == self.optimizer.param_groups[0]["step"]
-                           for group in self.optimizer.param_groups), "All param groups must have the same step value"
-                state_dict[BASE_OPTIMIZER_STATE_STEP] = self.optimizer.param_groups[0]["step"]
+            # Empty groups never step. Only active groups can supply the shared step required on load.
+            steps = [
+                group.get("step", 0) for group, params in zip(self.optimizer.param_groups, self.bit16_groups) if params
+            ]
+            step = steps[0] if steps else 0
+            assert all(s == step for s in steps), "All param groups must have the same step value"
+            state_dict[BASE_OPTIMIZER_STATE_STEP] = step
         else:
             state_dict[BASE_OPTIMIZER_STATE] = self.optimizer.state_dict()
 
@@ -3812,25 +3854,30 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
         if type(base_optimizer_group_states) == dict:
             base_optimizer_group_states = base_optimizer_group_states['state']
 
-        saved_keys = base_optimizer_group_states[0].keys()
-
         for i, group in enumerate(self.optimizer.param_groups):
             p = group['params'][0]
             padding = 0 if group_paddings is None else group_paddings[i]
-            for key in saved_keys:
-                saved = base_optimizer_group_states[i][key]
-
+            # Restoring a checkpoint replaces state, even if a group had not
+            # stepped yet. Reuse buffers only for entries the checkpoint contains.
+            current = self.optimizer.state[p]
+            incoming = base_optimizer_group_states[i]
+            for key in current.keys() - incoming.keys():
+                del current[key]
+            for key, saved in incoming.items():
                 if torch.is_tensor(saved):
-                    if key in self.optimizer.state[p]:
-                        dst_tensor = self.optimizer.state[p][key]
+                    if key in current:
+                        dst_tensor = current[key]
                         src_tensor = _get_padded_tensor(saved, dst_tensor.numel())
-                        self.optimizer.state[p][key].data.copy_(src_tensor.data)
+                        dst_tensor.data.copy_(src_tensor.data)
+                    elif saved.ndim == 0:
+                        # Scalar state such as Adam's step is replicated, not a padded parameter shard.
+                        on_device = group.get("capturable") or group.get("fused")
+                        current[key] = saved.to(p.device) if on_device else saved
                     else:
-                        self.optimizer.state[p][key] = _pad_tensor_by_size(
-                            saved, padding, torch.float32,
-                            torch.device('cpu') if self.cpu_offload else self.device)
+                        current[key] = _pad_tensor_by_size(saved, padding, torch.float32,
+                                                           torch.device('cpu') if self.cpu_offload else self.device)
                 else:
-                    self.optimizer.state[p][key] = saved
+                    current[key] = saved
 
         for param_group in self.optimizer.param_groups:
             param_group['step'] = base_optimizer_state_step

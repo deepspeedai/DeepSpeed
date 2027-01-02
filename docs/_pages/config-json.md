@@ -1095,6 +1095,36 @@ The Hybrid Engine (`DeepSpeedHybridEngine`) switches a model between training mo
 
 The first generation after enabling captures one graph per decode position and is therefore slower; subsequent generations replay them.
 
+### Affine Transfers
+
+Settings of the live transfers that DeepSpeed plans on affine maps, such as `weight_sync`, which copies a ZeRO engine's weights into a tensor-parallel inference copy. Each key set here replaces its default, and the block can be left out.
+
+```json
+  "affine_transfer": {
+    "staging_bytes_per_peer": 8388608,
+    "verify": false,
+    "calibration_file": null
+  }
+```
+
+***staging_bytes_per_peer***: [integer]
+
+| Description                                                                                                                                                                      | Default   |
+| -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------- |
+| Bytes a process may stage per peer, in each direction, at one time. A smaller cap uses less device memory and more rounds. A prepared sync keeps this memory between calls until it is released. | `8388608` |
+
+***verify***: [boolean]
+
+| Description                                                                                                                                                                                | Default |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------- |
+| After each transfer, compare a digest of every region a rank received with one of the region it was read from, and raise on every rank if any differs. It reads all the copied data once more. | `false` |
+
+***calibration_file***: [string]
+
+| Description | Default |
+| ----------- | ------- |
+| Path of a link calibration: the result of `calibrate_links`, measured with `path_of=node_path_of(...)` and saved as JSON. Data that several ranks hold, such as a ZeRO-2 parameter, is then read over the links that these speeds say finish soonest. Without it, every link counts as equally fast. | `null` |
+
 ### Expert Parallel (AutoEP)
 Configure AutoEP expert parallelism for MoE models. AutoEP automatically detects MoE layers in HuggingFace models and replaces them with EP-enabled versions using TorchTitan's grouped GEMM kernels. Requires zero model code changes. Supports ZeRO stages 0, 1, 2, and constrained ZeRO Stage 3.
 ```json
@@ -1220,7 +1250,7 @@ smoke coverage used for this AutoEP surface produced the following version gates
 
 | Description                                                                                                    | Default  |
 | -------------------------------------------------------------------------------------------------------------- | -------- |
-| Experimental. In the DeepEP backward, send the experts' input gradient back while computing their weight gradients. The expert backward returns its input gradient first and defers its weight-gradient GEMMs to the DeepEP dispatch backward, which launches its combine asynchronously, runs those GEMMs with `comm_num_sm` SMs withheld so the combine can run beside them, and waits before returning, including when weight-gradient computation raises. Parameter-gradient semantics are unchanged; exact cross-backend equality is not guaranteed. First-order gradients only (`create_graph=True` raises). Requires `comm_backend="deepep"` with `autoep_size > 1`, the `torch._grouped_mm` expert path (`use_grouped_mm=true`, and `disable_triton_grouped_mm=true` on devices that prefer the Triton grouped GEMM), ZeRO stage 1 or 2 (not 0 or 3), and PyTorch's SM carveout getter/setter APIs; unsupported configurations fail rather than falling back. | `false` |
+| Experimental. In the DeepEP backward, send the experts' input gradient back while computing their weight gradients. The expert backward returns its input gradient first and defers its weight-gradient GEMMs to the DeepEP dispatch backward, which launches its combine asynchronously, runs those GEMMs with `comm_num_sm` SMs withheld so the combine can run beside them, and waits before returning, including when weight-gradient computation raises. Parameter-gradient semantics are unchanged; exact cross-backend equality is not guaranteed. First-order gradients only (`create_graph=True` raises). Requires `comm_backend="deepep"` with `autoep_size > 1`, the `torch._grouped_mm` expert path (`use_grouped_mm=true`, and `disable_triton_grouped_mm=true` on devices that prefer the Triton grouped GEMM), ZeRO stage 1 or 2 (not 0 or 3), `tensor_parallel.autotp_size=1`, and PyTorch's SM carveout getter/setter APIs; unsupported configurations fail rather than falling back. | `false` |
 
 ***deferred_dw_flush_period***: [integer]
 
@@ -1373,7 +1403,7 @@ Use a built-in preset but override specific naming/weight fields for a fine-tune
 
 **Constraints:**
 - `autoep_size` must divide `num_experts` for all detected MoE layers
-- AutoEP combines with AutoTP (`tensor_parallel.autotp_size > 1`) by folding them onto the same ranks, at ZeRO stages 0 to 3, with `expert_tensor_parallel_size` 1 and without ZeRO offload or DeepCompile
+- AutoEP combines with AutoTP (`tensor_parallel.autotp_size > 1`) by folding them onto the same ranks, at ZeRO stages 0 to 3, with either `comm_backend`, with `expert_tensor_parallel_size` 1 and without ZeRO offload or DeepCompile
 - AutoEP with ZeRO Stage 3 is supported only without sequence parallelism, hpZeRO secondary tensor groups, non-1 `expert_tensor_parallel_size`, or quantized gradients
 - ZeRO Stage 3 saves AutoEP checkpoints partition-natively and supports same-topology save/load, module-only loads, optimizer-state-skipping loads, and universal checkpoint conversion, also with AutoTP folding. Universal loads can resume at a different data-parallel world size, a different `autoep_size`, a different `tensor_parallel.autotp_size` (folded or not), or any combination (when the target `autoep_size` divides the expert count and, with `tensor_parallel.autotp_size > 1`, is greater than 1), including weights-only/module-only loads from the converted `fp32.pt` parameter files
 

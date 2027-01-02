@@ -11,6 +11,7 @@ This tutorial covers **Automatic Tensor Parallelism** for combining tensor paral
 - [HuggingFace tp_plan Support](#huggingface-tp_plan-support)
 - [Vocabulary-parallel LM Loss](#vocabulary-parallel-lm-loss)
 - [Custom Layer Specifications](#custom-layer-specifications)
+- [Inspecting the parallel layout](#inspecting-the-parallel-layout)
 - [Limitations](#limitations)
 
 ## Introduction
@@ -618,6 +619,23 @@ For Grouped Query Attention with different Q/K/V sizes:
 }
 ```
 
+## Inspecting the parallel layout
+
+When multiple training engines share a process, query each engine directly.
+For example, to identify the first rank of your tensor-parallel group:
+
+```python
+layout = engine.get_parallel_layout()
+tp_source = layout.tp.ranks[0]
+print(layout.tp.rank, layout.tp.world_size, layout.dp.ranks)
+```
+
+With four ranks and AutoTP size 2, global rank 3 normally sees TP members
+`(2, 3)` and DP members `(1, 3)`. Its local rank is 1 in both groups.
+An external MPU can supply a different order. The snapshot preserves that
+order and holds no process-group handles. This query supports dense DP and TP
+and raises `NotImplementedError` for sequence, pipeline or expert parallelism.
+
 ## Limitations
 
 1. **Ranks beyond the key/value head count stay idle**: Attention heads are distributed whole, and the distribution may be uneven -- 6 key/value heads over 4 ranks becomes 2/2/1/1, and a fused QKV weight is cut on the same head boundaries rather than inside a head. With more ranks than key/value heads, for example an 8-head model at `autotp_size=16`, the surplus ranks receive no attention weights at all. The result is still correct, because those ranks contribute zeros to the row-parallel all-reduce, but they do no attention work; AutoTP logs a warning instead of replicating heads to fill them. Hidden and vocabulary dimensions do not need to be divisible by the tensor parallel size: uneven shards are carried through save, conversion and restore via per-TP-rank shapes and widths.
@@ -628,7 +646,7 @@ For Grouped Query Attention with different Q/K/V sizes:
 
 4. **Cross-topology universal restore**: Loading a universal checkpoint back into a topology with a *different* tensor-parallel degree goes through DeepSpeed's Megatron-style model-state loader, which is not AutoTP-aware; prefer same-topology restore when changing world size.
 
-5. **Multiple engines in one process**: The first AutoTP engine creates the process-wide TP and DP groups, and `deepspeed.utils.groups.get_*` continues to return that layout. A later engine initialized in the same process with a different `autotp_size` (or without AutoTP and without an explicit `mpu`) receives its own `TensorParallelGroups` on `engine.mpu` instead of overwriting or inheriting the earlier engine's groups; pass `mpu=other_engine.mpu` to share a non-process-wide layout across engines. Engines with a non-process-wide layout cannot yet combine with a data/sequence-parallel `mesh_param`, MoE/AutoEP, the DeepCompile `autotp` pass, `hpZ`, or quantized gradients, standalone `replace_transformer_layer` (training mode) still reads the process-wide TP groups, and `init_inference` keeps its own class-level `inference_mp_group`; `save_checkpoint` raises for an engine whose tensor and data parallel groups span only part of the ranks, whose independent replicas would write the same files (tracked in [#9081](https://github.com/deepspeedai/DeepSpeed/issues/9081)).
+5. **Multiple engines in one process**: The first AutoTP engine creates the process-wide TP and DP groups, and `deepspeed.utils.groups.get_*` continues to return that layout. A later engine initialized in the same process with a different `autotp_size` (or without AutoTP and without an explicit `mpu`) receives its own `TensorParallelGroups` on `engine.mpu` instead of overwriting or inheriting the earlier engine's groups; pass `mpu=other_engine.mpu` to share a non-process-wide layout across engines. Engines with a non-process-wide layout cannot yet combine with a data/sequence-parallel `mesh_param`, MoE/AutoEP, `hpZ`, or quantized gradients, standalone `replace_transformer_layer` (training mode) still reads the process-wide TP groups, and `init_inference` keeps its own class-level `inference_mp_group`; `save_checkpoint` raises for an engine whose tensor and data parallel groups span only part of the ranks, whose independent replicas would write the same files (tracked in [#9081](https://github.com/deepspeedai/DeepSpeed/issues/9081)).
 
 
 ## See Also

@@ -7,7 +7,7 @@ import pytest
 import deepspeed.comm as dist
 import torch
 
-from unit.common import DistributedTest, preferred_dtype
+from unit.common import DistributedTest, preferred_dtype, reduce_boolean_flags
 from unit.simple_model import random_dataloader
 
 import deepspeed
@@ -341,6 +341,30 @@ class TestSetZ3LeafModule(DistributedTest):
 
     def test_choose_module_by_rank(self):
         self._test_set_z3_leaf_modules(ChooseModuleByRankModel, True)
+
+    def test_leaf_routing_changes_on_one_rank(self):
+
+        class RoutedLeaf(nn.ModuleList):
+
+            def forward(self, x, expert):
+                return self[expert](x).square().mean()
+
+        model = RoutedLeaf([nn.Linear(4, 4, bias=False) for _ in range(2)])
+        set_z3_leaf_modules(model, [RoutedLeaf])
+        config = {"train_micro_batch_size_per_gpu": 2, "zero_optimization": {"stage": 3}}
+        engine, *_ = deepspeed.initialize(model=model, optimizer=torch.optim.AdamW(model.parameters()), config=config)
+        try:
+            coordinator = engine.optimizer.parameter_offload.get_param_coordinator()
+            for step in range(4):
+                expert = 1 if step >= 2 and dist.get_rank() == 0 else 0
+                inputs = torch.ones(2, 4, device=engine.device, requires_grad=True)
+                engine.backward(engine(inputs, expert))
+                engine.step()
+                # Check both ranks before a mismatched trace can hang the next forward.
+                if step >= 1:
+                    assert reduce_boolean_flags(coordinator.is_complete_trace(), op=all)
+        finally:
+            engine.destroy()
 
     def test_multi_output_leaf_module_thread_safety(self):
         """Test that leaf modules returning multiple tensors work correctly with autograd multithreading.

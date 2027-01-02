@@ -103,6 +103,7 @@ class PartitionedParameterCoordinator:
         process_group=None,
         module_positions: Dict[int, int] = None,
         param_positions: Dict[int, int] = None,
+        restore_zenflow_layout=None,
     ) -> None:
         # the ranks whose traces must agree (the parameters' partition group; None: the world)
         self.__process_group = process_group
@@ -110,6 +111,7 @@ class PartitionedParameterCoordinator:
         # instead of ds_ids (see agreement_ids).
         self.__module_positions = module_positions
         self.__param_positions = param_positions
+        self.__restore_zenflow_layout = restore_zenflow_layout
         # mapping of param -> handle for each param that is currently in flight
         self.__inflight_param_registry = inflight_param_registry
         # keeps track of the number of submodules invoked so far.
@@ -119,6 +121,7 @@ class PartitionedParameterCoordinator:
         # sequence of submodules/parameters in forward pass + backward pass
         self.__submodule_order: Iterable[Module] = []
         self.__param_order: Iterable[__class__.__ParamInTrace] = []
+        self.__external_param_ids: Dict[int, FrozenSet[int]] = {}
         self.__most_recent_step_id_param_fetched_for = collections.defaultdict(lambda: int(-1e10))
         self.__step_id_module_fetched_for = collections.defaultdict(lambda: collections.deque())
         # number of available params, and max number of available params
@@ -200,6 +203,7 @@ class PartitionedParameterCoordinator:
     def _clear_trace_structures(self) -> None:
         self.__submodule_order = []
         self.__param_order = []
+        self.__external_param_ids.clear()
         self.__most_recent_step_id_param_fetched_for = collections.defaultdict(lambda: int(-1e10))
         # clear the fetch-step deque too; a stale entry here causes record_parameters() to
         # pop an empty deque (IndexError) after trace invalidation.
@@ -231,6 +235,16 @@ class PartitionedParameterCoordinator:
         self._clear_trace_structures()
         self._clean_inflight_param_registry()
 
+    def restart_trace(self) -> None:
+        """Drop the recorded trace, if there is one, so that the coming steps record a new one.
+
+        It issues no collective. reset_step() compares the ranks' traces only on ranks whose trace is incomplete,
+        so when the ranks of a group can be in different trace states (a rank that has just joined the group has
+        none), call this on every rank of the group: they then compare and record the next trace together.
+        """
+        if not self.is_invalid_trace():
+            self._invalidate_trace()
+
     def trace_prologue(self, sub_module: Module) -> None:
         if self.is_complete_trace():
             # sub_module must match expectation else invalidate trace cache
@@ -247,6 +261,17 @@ class PartitionedParameterCoordinator:
                 print_rank_0(
                     f"Invalidate trace cache @ step {self.__step_id}: "
                     f"expected module {expected_module_id}, but got module {sub_module.ds_id}",
+                    force=self.__log_trace_cache_warnings)
+                self._invalidate_trace()
+                return
+
+            # A new external weight changes the fetch queue even when the module order stays the same.
+            external_params = sub_module._external_params
+            recorded = self.__external_param_ids.get(sub_module.ds_id)
+            if (external_params or recorded) and external_params.keys() != recorded:
+                print_rank_0(
+                    f"Invalidate trace cache @ step {self.__step_id}: "
+                    f"external parameters changed for module {sub_module.ds_id}",
                     force=self.__log_trace_cache_warnings)
                 self._invalidate_trace()
 
@@ -277,6 +302,8 @@ class PartitionedParameterCoordinator:
         """use module trace to construct parameter trace"""
         self.__param_order = []
         for sub_module in self.__submodule_order:
+            if sub_module._external_params and sub_module.ds_id not in self.__external_param_ids:
+                self.__external_param_ids[sub_module.ds_id] = frozenset(sub_module._external_params)
             self.record_parameters(sub_module)
 
     @compiler.lazy_disable
@@ -561,6 +588,8 @@ class PartitionedParameterCoordinator:
 
         for param in module_params:
             param.ds_active_sub_modules.discard(submodule.ds_id)
+            if self.__restore_zenflow_layout is not None:
+                self.__restore_zenflow_layout(param)
             if param.ds_id in params_to_release and not param.is_external_param:
                 self.__release_param(param, free_data)
             if not free_data:

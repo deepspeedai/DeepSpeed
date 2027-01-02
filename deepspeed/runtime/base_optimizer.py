@@ -397,7 +397,11 @@ class ZeROOptimizer(DeepSpeedOptimizer):
                                                                universal_groups_without_moments)
         target_group_param_names = [[self.param_names[lp] for lp in lp_group] for lp_group in lp_groups]
         matched_param_groups, group_order = match_universal_param_groups(
-            [set(names) for names in target_group_param_names], optim_sd['param_groups'], optim_sd, checkpoint_dir)
+            [set(names) for names in target_group_param_names],
+            optim_sd['param_groups'],
+            optim_sd,
+            checkpoint_dir,
+            pipeline=getattr(self.mpu, 'get_pipe_parallel_world_size', lambda: 1)() > 1)
         # Preload only in-memory ZeRO-3 steps here; ZeRO-1/2 sources store step.pt per parameter and
         # read owned steps during fragment loading below, so avoid scanning every step.pt on every rank.
         is_zero3_source = OPTIMIZER_STATE_DICT in optim_sd

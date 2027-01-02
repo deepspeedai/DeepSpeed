@@ -196,6 +196,13 @@ def new_group(ranks):
     return cdb.new_group(ranks)
 
 
+def resolve_process_group(group_name: str):
+    global cdb
+    assert cdb is not None and cdb.is_initialized(
+    ), 'DeepSpeed backend not set, please initialize it using init_process_group()'
+    return cdb.resolve_process_group(group_name)
+
+
 def is_available() -> bool:
 
     # Returns ``True`` if the deepspeed comm package is available.
@@ -907,7 +914,7 @@ def init_distributed(dist_backend: Optional[str] = None,
         auto_mpi_discovery Optional (bool). if distributed environment variables are not set, attempt to discover them from MPI
         distributed_port: Optional (int). torch distributed backend port
         verbose: Optional (bool). verbose logging
-        timeout: Optional (timedelta). Timeout for operations executed against the process group. The default value of 10 minutes can be overridden by the environment variable `DEEPSPEED_TIMEOUT`.
+        timeout: Optional (timedelta). Timeout for operations executed against the process group and the groups DeepSpeed creates with new_group(), including when torch.distributed was already initialized. The default value of 10 minutes can be overridden by the environment variable `DEEPSPEED_TIMEOUT`.
         init_method: Optional (string). Torch distributed, URL specifying how to initialize the process group. Default is "env://" if no init_method or store is specified.
         rank: Optional (int). The current manually specified rank. Some init_method like "tcp://" need the rank and world_size as well (see: https://pytorch.org/docs/stable/distributed.html#tcp-initialization)
         world_size: Optional (int). Desired world_size for the TCP or Shared file-system initialization.

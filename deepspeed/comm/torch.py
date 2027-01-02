@@ -7,6 +7,7 @@ import deepspeed
 from deepspeed import utils
 from packaging import version
 import inspect
+import weakref
 
 from .utils import *
 from .backend import *
@@ -78,6 +79,19 @@ def build_shm_op():
     shm_cpp_module = builder.load()
     print(f'DeepSpeed {builder.absolute_name()} built successfully')
     return shm_cpp_module
+
+
+# The native extension can only map one WORLD process group per process.
+_shm_world_group = None
+
+
+def init_shm_vector_kernel_level(shm_op, world_group, world_size, rank):
+    global _shm_world_group
+    if _shm_world_group is None and shm_op.initialize(world_size, rank):
+        _shm_world_group = weakref.ref(world_group)
+    if _shm_world_group is not None and _shm_world_group() is world_group:
+        return shm_op.vector_kernel_level()
+    return 0
 
 
 def has_coalescing_manager():
@@ -257,12 +271,11 @@ class TorchBackend(Backend):
         # The idea is to fake that dist backend is initialized even when
         # it is not so we can run on a single GPU without doing any init_process_group
         self.single_gpu_mode = True
+        self.timeout = timeout
         self.init_process_group(backend, timeout, init_method, rank, world_size)
-        if self.shm_comm_op != None:
-            self.shm_comm_op.initialize(self.get_world_size(), self.get_rank())
-            # bf16/fp16 shm reduce kernels need avx512bw and fp32 needs avx2; without
-            # the ISA the kernel faults and its peers hang on the shm flags.
-            self.shm_vector_kernel_level = self.shm_comm_op.vector_kernel_level()
+        if self.shm_comm_op is not None:
+            self.shm_vector_kernel_level = init_shm_vector_kernel_level(self.shm_comm_op, self.get_world_group(),
+                                                                        self.get_world_size(), self.get_rank())
         # Best-effort SDMA (mori) backend acquisition.  Stays None on
         # non-AMD/ROCm or when mori is unavailable; in that case
         # all_gather_into_tensor below transparently falls through to
@@ -373,7 +386,10 @@ class TorchBackend(Backend):
             # or sibling subgroups' partial sums get combined (a subgroup with
             # full world size is necessarily the world itself, hence the check).
             if use_ds_op:
-                use_ds_op = torch.distributed.get_world_size(group=group) == torch.distributed.get_world_size()
+                # A replacement WORLD can have the same size but different ranks or hosts.
+                world_group = self.get_world_group()
+                use_ds_op = (world_group is not None and _shm_world_group is not None
+                             and _shm_world_group() is world_group and world_size == self.get_world_size())
         if not use_ds_op:
             op = self._reduce_op(op)
             return torch.distributed.all_reduce(tensor=tensor, op=op, group=group, async_op=False)
@@ -613,7 +629,11 @@ class TorchBackend(Backend):
 
     def new_group(self, ranks):
         _ensure_gloo_subgroup_split()
-        return torch.distributed.new_group(ranks)
+        # DeepSpeed's groups use the init_distributed timeout, which may differ from a caller-created default group's.
+        return torch.distributed.new_group(ranks, timeout=self.timeout)
+
+    def resolve_process_group(self, group_name: str):
+        return torch.distributed.distributed_c10d._resolve_process_group(group_name)
 
     def get_global_rank(self, group, group_rank):
         if hasattr(torch.distributed.distributed_c10d, "get_global_rank"):

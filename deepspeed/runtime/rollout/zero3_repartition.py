@@ -561,8 +561,8 @@ class Zero3Repartition:
         if hasattr(coordinator, '_PartitionedParameterCoordinator__process_group'):
             coordinator._PartitionedParameterCoordinator__process_group = group
         # Every member starts its fetch trace over unless all of them have the same complete one (see execute).
-        if self.trace_restarted and not coordinator.is_invalid_trace():
-            coordinator._invalidate_trace()
+        if self.trace_restarted:
+            coordinator.restart_trace()
         engine.mpu = self.mpu
         groups.mpu = self.mpu
         engine.data_parallel_group = group
