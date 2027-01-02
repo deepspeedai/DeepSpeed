@@ -15,8 +15,9 @@ import torch
 from deepspeed import comm as dist
 from .layers import *
 from deepspeed.accelerator import get_accelerator
-from .fusedqkv_utils import (require_tp_fused_qkvw, replicates_kv_block, is_replicated_kv_attention,
-                             replicated_kv_group_count, replicated_kv_shard_heads, replicated_kv_shard_meta)
+from .fusedqkv_utils import (get_fused_qkv_type, require_tp_fused_qkvw, replicates_kv_block,
+                             is_replicated_kv_attention, replicated_kv_group_count, replicated_kv_shard_heads,
+                             replicated_kv_shard_meta)
 from deepspeed.module_inject.tp_shard import (AutoTPMeta, get_shard_size, get_shard_size_list, _MODULE_KV_HEAD_ATTRS)
 from deepspeed.utils import groups
 from deepspeed.utils.logging import log_dist, print_dist
@@ -273,6 +274,9 @@ class AutoTP():
         # None is kept in the layers so they keep following set_autotp_mode, as before.
         self.tp_meta = AutoTPMeta.from_model_config(model_config, tp_grain_size, training=training_mode)
         self._replicates_kv_block = replicates_kv_block(self.module)
+        # CodeGen's qkv_proj interleaves q, v and k in mp_num blocks, so even a partition_config that
+        # names it column-parallel (its HuggingFace tp_plan does) must split it with the fused-QKV layout.
+        self._interleaved_fused_qkv = get_fused_qkv_type(self.module) == 'codegentype'
         if self.partition_config is not None and any(
                 is_replicated_kv_attention(child, self._replicates_kv_block) for child in self.module.modules()):
             # update_mp_params still uses model-wide head counts here, which would leave
@@ -669,8 +673,9 @@ class AutoTP():
                                     name=name,
                                     gather_output=spec.gather_output,
                                     tp_meta=self.tp_meta)
-        # Only use fused-QKV heuristics when no partition_config is provided.
-        if self.partition_config is None and require_tp_fused_qkvw(name, self.mp_size):
+        # Only use fused-QKV heuristics when no partition_config is provided, or for an interleaved layout.
+        if (self.partition_config is None or self._interleaved_fused_qkv) and require_tp_fused_qkvw(
+                name, self.mp_size):
             # Check and handle fused qkv for TP
             return fused_LinearLayer(module, self.mp_group, fused_module=self.module, tp_meta=self.tp_meta)
         if spec.shape is not None:

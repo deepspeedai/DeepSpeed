@@ -41,7 +41,10 @@ FUSED_QKV_TYPE_DICT = {
     "FalconDecoderLayer": 'bloomtype',
     "GPTBigCodeBlock": 'bigcodetype',
     "DecoderLayer": 'glmtype',
-    "Phi3DecoderLayer": "phi3type"
+    "Phi3DecoderLayer": "phi3type",
+    # Persimmon (and Fuyu, whose language model it is) packs query_key_value per head as
+    # [num_heads, 3, head_dim], like Bloom; the "DecoderLayer" entry would read it as q|k|v.
+    "PersimmonDecoderLayer": "bloomtype",
 }
 
 

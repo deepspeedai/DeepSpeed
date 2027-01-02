@@ -245,6 +245,78 @@ class IgnoredLossSetterTiedEmbeddingModel(ReadOnlyLossTiedEmbeddingModel):
         pass
 
 
+def _fused_qkv_model(name):
+    """A tiny random model whose attention keeps q, k and v in one fused projection."""
+    transformers = pytest.importorskip("transformers")
+    if name == "persimmon":
+        config = transformers.PersimmonConfig(vocab_size=128,
+                                              hidden_size=64,
+                                              intermediate_size=128,
+                                              num_hidden_layers=2,
+                                              num_attention_heads=8,
+                                              max_position_embeddings=64,
+                                              use_cache=False)
+        model_class = transformers.PersimmonForCausalLM
+    else:
+        config = transformers.CodeGenConfig(vocab_size=128,
+                                            n_embd=64,
+                                            n_layer=2,
+                                            n_head=8,
+                                            rotary_dim=4,
+                                            n_positions=64,
+                                            use_cache=False)
+        model_class = transformers.CodeGenForCausalLM
+    for key in ("hidden_dropout", "attention_dropout", "resid_pdrop", "embd_pdrop", "attn_pdrop"):
+        if hasattr(config, key):
+            setattr(config, key, 0.0)
+    config._attn_implementation = "eager"
+    return config, model_class
+
+
+class TestFusedQKVLayouts(DistributedTest):
+    """A fused query_key_value weight must be split in the layout its model packs it in.
+
+    Persimmon packs it per head, like Bloom, and has no HuggingFace tp_plan; CodeGen interleaves
+    q, v and k in mp_num blocks and its tp_plan names qkv_proj column-parallel. A split in the
+    wrong layout gives every rank the wrong rows, so the logits no longer match one process.
+    """
+    world_size = 2
+    reuse_dist_env = False
+
+    @pytest.mark.parametrize("name", ["persimmon", "codegen"])
+    def test_logits_match_one_process(self, name):
+        config, model_class = _fused_qkv_model(name)
+        torch.manual_seed(42)
+        model = model_class(config)
+        reference = deepcopy(model)
+        device = torch.device(get_accelerator().current_device_name())
+        torch.manual_seed(1234)
+        input_ids = torch.randint(0, config.vocab_size, (1, 16), device=device)
+        expected = reference.to(device)(input_ids=input_ids).logits.float()
+
+        ds_config = {
+            "train_micro_batch_size_per_gpu": 1,
+            "optimizer": {
+                "type": "Adam",
+                "params": {
+                    "lr": 1e-6,
+                    "torch_adam": True,
+                },
+            },
+            "tensor_parallel": {
+                "autotp_size": self.world_size,
+            },
+            "zero_optimization": {
+                "stage": 0,
+            },
+        }
+        engine, _, _, _ = deepspeed.initialize(model=model, model_parameters=model.parameters(), config=ds_config)
+        logits = engine(input_ids=input_ids).logits.float()
+        error = (logits - expected).abs().max().item()
+        assert error <= 1e-3 * expected.abs().max().item(), \
+            f"{name}: logits differ from the one-process logits by {error:.2e}"
+
+
 @pytest.mark.sequential
 class TestTiedEmbeddingAliasesAndFallback(DistributedTest):
     world_size = 2
