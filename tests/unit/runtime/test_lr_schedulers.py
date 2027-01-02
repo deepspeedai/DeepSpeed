@@ -1003,6 +1003,40 @@ def test_other_schedules_keep_their_config_params():
         assert lrs.get_lr_from_config(config)[0] == config["params"][expected]
 
 
+@pytest.mark.parametrize("scheduler_cls, kwargs", [
+    (WarmupLR, {
+        "warmup_max_lr": 0.1,
+        "warmup_num_steps": 4
+    }),
+    (WarmupDecayLR, {
+        "total_num_steps": 10,
+        "warmup_max_lr": 0.1,
+        "warmup_num_steps": 4
+    }),
+    (LRRangeTest, {
+        "lr_range_test_min_lr": 0.01,
+        "lr_range_test_step_size": 2
+    }),
+])
+def test_lr_scheduler_get_last_lr_after_resume(scheduler_cls, kwargs):
+
+    def make(**extra):
+        opt = torch.optim.SGD([torch.nn.Parameter(torch.zeros(2))], lr=0.1)
+        return opt, scheduler_cls(opt, **kwargs, **extra)
+
+    opt, sched = make()
+    for _ in range(5):
+        sched.step()
+
+    restored_opt, restored = make()
+    restored_opt.load_state_dict(opt.state_dict())
+    restored.load_state_dict(sched.state_dict())
+    assert restored.get_last_lr() == sched.get_last_lr()
+
+    _, resumed = make(last_batch_iteration=sched.last_batch_iteration)
+    assert resumed.get_last_lr() == [0.1]
+
+
 def test_warmup_cosine_lr_initializes_last_lr_on_resume():
     param = torch.nn.Parameter(torch.zeros(2))
     opt = torch.optim.SGD([param], lr=0.1)
