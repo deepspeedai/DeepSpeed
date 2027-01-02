@@ -60,8 +60,11 @@ class DataParallelWriterFactory(object):
     def _get_expert_data_parallel_config(self):
         ep_info = self._uni_parallel_info.ep_info
         if self._parallel_unit is None:
-            dp_rank = ep_info.dp_rank
-            return self._create_config(1, 0) if dp_rank == 0 else None
+            if self._use_node_local_storage:
+                is_writer = self._is_first_data_parallel_peer_on_node(ep_info.dp_peer_ranks)
+            else:
+                is_writer = ep_info.dp_rank == 0
+            return self._create_config(1, 0) if is_writer else None
 
         assert self._uni_parallel_info.pure_dp, \
             '3D parallelism is not yet supported for data parallel checkpointing.'
@@ -76,14 +79,14 @@ class DataParallelWriterFactory(object):
 
         def _get_expert_slice_resources(expert_resources, resource_name):
             ep_world_size = ep_info.ep_world_size
-            slices_per_resource = min(self._ranks_per_resource, ep_world_size)
+            slices_per_resource = min(self._ranks_per_resource, ep_world_size, len(expert_resources))
             assert slices_per_resource <= len(expert_resources)
 
             ep_num_resources = len(expert_resources)
             assert ep_num_resources % slices_per_resource == 0, f'{resource_name}: Expected ep_num_resources={ep_num_resources} to multiple of slices_per_resource={slices_per_resource} for ep_world_size={ep_world_size}'
 
             slice_partitions = partition_data(expert_resources, slices_per_resource)
-            resource_index = ep_info.ep_rank % slice_resources
+            resource_index = ep_info.ep_rank % slices_per_resource
             return slice_partitions[resource_index]
 
         dp_ranks = ep_info.dp_peer_ranks
@@ -113,14 +116,15 @@ class DataParallelWriterFactory(object):
 
         return self._get_parallel_write_for_3d()
 
-    def _is_first_data_parallel_peer_on_node(self):
+    def _is_first_data_parallel_peer_on_node(self, dp_peer_ranks=None):
         # Each node restores from its own disk, so every node needs one copy of each model-parallel slice.
         global_rank = self._uni_parallel_info.global_rank
-        mpu_info = self._uni_parallel_info.mpu_info
-        if mpu_info is None:
-            dp_peer_ranks = range(self._uni_parallel_info.global_world_size)
-        else:
-            dp_peer_ranks = mpu_info.dp_peer_ranks
+        if dp_peer_ranks is None:
+            mpu_info = self._uni_parallel_info.mpu_info
+            if mpu_info is None:
+                dp_peer_ranks = range(self._uni_parallel_info.global_world_size)
+            else:
+                dp_peer_ranks = mpu_info.dp_peer_ranks
         ranks_per_machine = self._uni_parallel_info.global_world_size // self._uni_parallel_info.num_machines
         my_machine = global_rank // ranks_per_machine
         peers_on_my_machine = [r for r in dp_peer_ranks if r // ranks_per_machine == my_machine]
@@ -204,7 +208,7 @@ class DataParallelWriterFactory(object):
             f'resource_assign: my_global_rank={my_global_rank} my_slice_index={my_slice_index} my_dp_ranks={my_dp_ranks} slice_resources={slice_resources} slice_writer_ranks={slice_writer_ranks}'
         )
         if my_resource_index in slice_resources and my_global_rank in slice_writer_ranks:
-            my_writer_index = (my_global_rank - slice_writer_ranks[0]) // self._ranks_per_resource
+            my_writer_index = slice_writer_ranks.index(my_global_rank)
             num_slice_writers = len(slice_writer_ranks)
             print(
                 f'slice_writer: my_global_rank={my_global_rank} my_writer_index={my_writer_index} num_slice_writers={num_slice_writers}'
