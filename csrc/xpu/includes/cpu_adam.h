@@ -62,26 +62,14 @@ public:
     STEP(8)
     inline void IncrementStep(size_t step, float beta1, float beta2)
     {
-        if (beta1 != _betta1 || beta2 != _betta2) {
-            _step = step;
-            _betta1 = beta1;
-            _betta2 = beta2;
-            _betta1_t = std::pow(_betta1, step);
-            _betta2_t = std::pow(_betta2, step);
-        } else {
-            if (step == _step + 1) {  // first optimizer step increase
-                _step++;
-                _betta1_t *= _betta1;
-                _betta2_t *= _betta2;
-            } else if (step ==
-                       _step) {  // no need to update step; beta1_t and beta2_t already updated
-                return;
-            } else {  // support step increase not equal to 1
-                _betta1_t = std::pow(_betta1, step);
-                _betta2_t = std::pow(_betta2, step);
-                _step = step;
-            }
-        }
+        if (step == _step && beta1 == _betta1 && beta2 == _betta2) { return; }
+
+        // Use the same rounding for sequential steps, checkpoint restores and beta changes.
+        _betta1_t = std::pow(beta1, step);
+        _betta2_t = std::pow(beta2, step);
+        _step = step;
+        _betta1 = beta1;
+        _betta2 = beta2;
     }
     inline void update_state(float lr, float epsilon, float weight_decay, bool bias_correction)
     {

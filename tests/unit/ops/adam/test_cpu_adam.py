@@ -385,6 +385,32 @@ def test_cpu_adam_rejects_amsgrad():
     assert len(optimizer.param_groups) == 1
 
 
+@pytest.mark.parametrize("resume", [True, False], ids=["resume", "different_group_betas"])
+def test_cpu_adam_bias_correction_independent_of_history(resume):
+    # The same parameter and gradients must give the same update after a restart
+    # or when an unrelated parameter group uses different betas.
+    param = torch.nn.Parameter(torch.zeros(1024))
+    other = torch.nn.Parameter(param.detach().clone())
+    reference = DeepSpeedCPUAdam([param])
+    groups = [dict(params=[other])]
+    if not resume:
+        extra = torch.nn.Parameter(torch.zeros_like(param))
+        extra.grad = torch.zeros_like(extra)
+        groups.append(dict(params=[extra], betas=(0.9, 0.99)))
+    optimizer = DeepSpeedCPUAdam(groups)
+
+    for step in range(6):
+        if resume and step == 5:
+            state = copy.deepcopy(optimizer.state_dict())
+            optimizer = DeepSpeedCPUAdam([other])
+            optimizer.load_state_dict(state)
+        param.grad = torch.ones_like(param)
+        other.grad = param.grad.clone()
+        reference.step()
+        optimizer.step()
+        assert torch.equal(param, other)
+
+
 @pytest.mark.parametrize('fp32_optimizer_states', [True, False])
 @pytest.mark.parametrize('optimizer_class, builder', [(DeepSpeedCPUAdam, CPUAdamBuilder),
                                                       (DeepSpeedCPULion, CPULionBuilder),
