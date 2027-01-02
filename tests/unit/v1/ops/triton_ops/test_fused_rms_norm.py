@@ -596,8 +596,11 @@ class TestFusedRMSNormCUDA(DistributedTest):
             (5, 2049),
             (3, 32768),
             # First width beyond the narrow cutoff: it must retain the wide-path accuracy contract.
-            (3, 129),
+            (3, 513),
             # Narrow norms run several rows per program; these cover partial last blocks and masked columns.
+            (3, 129),
+            (256, 256),
+            (512, 512),
             (4099, 128),
             (1000, 96),
             (257, 7),
