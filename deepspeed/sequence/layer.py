@@ -209,16 +209,13 @@ def uneven_heads_all2all(input, scatter_idx, gather_idx, batch_dim_idx, group, n
         local_seq_len = seq_len // seq_world_size
 
         input = input.view(seq_len * h, batch_size)
-        local_seq_len_with_heads = int(input.shape[0] / seq_world_size)  # dim size of local_seq_len*local_heads*hdim
+        local_seq_len_with_heads = input.shape[0] // seq_world_size  # dim size of local_seq_len*local_heads*hdim
         input_splits = [local_seq_len_with_heads] * seq_world_size
         coeff = local_seq_len_with_heads // local_heads  #per head: dim size of local_seq_len*hdim
 
-        #uneven seq_world_size coeff,  total_heads/local_heads.
-        heads_scale_coeff = num_kv_heads / local_heads
-
         output_splits = [num_local_heads * coeff for num_local_heads in num_local_heads_list]
-        output_buff_d1_size = int(heads_scale_coeff * local_seq_len_with_heads)
-        total_h = int(inp_shape[gather_idx] * heads_scale_coeff)
+        output_buff_d1_size = sum(output_splits)
+        total_h = inp_shape[gather_idx] * num_kv_heads // local_heads
         output = torch.empty(output_buff_d1_size, input.shape[1], device=input.device, dtype=input.dtype)
         dist.all_to_all_single(output,input,output_split_sizes=output_splits, \
             input_split_sizes=input_splits,group=group)
