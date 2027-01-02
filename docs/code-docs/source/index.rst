@@ -33,6 +33,7 @@ Checkpointing API
 
    model-checkpointing
    affine-transfer
+   affine-state-check
    activation-checkpointing
 
 
