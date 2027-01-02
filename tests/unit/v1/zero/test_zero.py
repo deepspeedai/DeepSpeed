@@ -2626,6 +2626,120 @@ class TestZero3CpuAdamFp16Overflow(DistributedTest):
             assert torch.equal(a, b)
 
 
+class _ReentrantCheckpointModel(Module):
+
+    def __init__(self, hidden_dim):
+        super().__init__()
+        self.inp = Linear(hidden_dim, hidden_dim)
+        self.shared = Linear(hidden_dim, hidden_dim)
+        self.out = Linear(hidden_dim, hidden_dim)
+        self.loss = torch.nn.CrossEntropyLoss()
+
+    def _seg(self, h):
+        return torch.tanh(self.shared(h))
+
+    def forward(self, x, y):
+        from torch.utils.checkpoint import checkpoint
+        h = torch.tanh(self.inp(x))
+        h = checkpoint(self._seg, h, use_reentrant=True)
+        return self.loss(self.out(checkpoint(self._seg, h, use_reentrant=True)), y)
+
+
+@pytest.mark.skipif(not get_accelerator().is_bf16_supported(), reason="bf16 is not supported on this accelerator")
+class TestZero3OffloadSkipBoundaryGradRoundtrip(DistributedTest):
+    """Boundary-first bf16 gradients skip the CPU lp buffer roundtrip and stay bitwise equal to it."""
+    world_size = 2
+
+    def _run(self, model_fn, skip_enabled, ratio=1.0, comm_dtype=None, reduce_bucket_size=None, manual_finalize=False):
+        from deepspeed.ops.op_builder import CPUAdamBuilder
+        if not deepspeed.ops.__compatible_ops__[CPUAdamBuilder.NAME]:
+            pytest.skip("cpu-adam is not compatible")
+        hidden_dim = 128
+        cfg = {
+            "train_micro_batch_size_per_gpu": 2,
+            "gradient_accumulation_steps": 1,
+            "gradient_clipping": 1.0,
+            "steps_per_print": 1000,
+            "bf16": {
+                "enabled": True
+            },
+            "optimizer": {
+                "type": "Adam",
+                "params": {
+                    "lr": 1e-3
+                }
+            },
+            "zero_optimization": {
+                "stage": 3,
+                "overlap_comm": True,
+                "sub_group_size": 20000,
+                "offload_optimizer": {
+                    "device": "cpu",
+                    "pin_memory": True,
+                    "ratio": ratio
+                },
+            },
+        }
+        if comm_dtype is not None:
+            cfg["communication_data_type"] = comm_dtype
+        if reduce_bucket_size is not None:
+            cfg["zero_optimization"]["reduce_bucket_size"] = reduce_bucket_size
+        torch.manual_seed(0)
+        model = model_fn()
+        engine, _, _, _ = deepspeed.initialize(model=model, model_parameters=model.parameters(), config=cfg)
+        opt = engine.optimizer
+        stats = {"skipped": 0, "recovered": 0}
+        orig_can_skip = opt._can_skip_lp_grad_partition_roundtrip
+
+        def wrapped(param, grad_buffer, first_grad):
+            if not skip_enabled:
+                return False
+            res = orig_can_skip(param, grad_buffer, first_grad)
+            if res:
+                stats["skipped"] += 1
+            elif not first_grad and param.ds_id in opt._offload_skipped_lp_grad_ids:
+                stats["recovered"] += 1
+            return res
+
+        opt._can_skip_lp_grad_partition_roundtrip = wrapped
+        lp_nonzero = []
+        for step in range(3):
+            gen = torch.Generator().manual_seed(10 + step)
+            x = torch.randn(2, hidden_dim, generator=gen).to(device=engine.device, dtype=torch.bfloat16)
+            y = torch.randint(0, hidden_dim, (2, ), generator=gen).to(engine.device)
+            engine.backward(engine(x, y))
+            lp_nonzero.append(sum(b.count_nonzero().item() for b in opt.grad_partitions_flat_buffers.values()))
+            if manual_finalize and step == 0:
+                opt.finalize_gradient_accumulation_boundary()
+            engine.step()
+        params = []
+        for p in engine.module.parameters():
+            with deepspeed.zero.GatheredParameters([p]):
+                params.append(p.detach().clone().cpu())
+        grads = [safe_get_full_grad(p).detach().clone().cpu() for p in model.parameters()]
+        return params + grads, stats, lp_nonzero
+
+    def test_gas1_skips_lp_buffer(self):
+        ref, _, _ = self._run(lambda: SimpleModel(128, nlayers=4),
+                              False,
+                              ratio=0.5,
+                              comm_dtype="fp32",
+                              manual_finalize=True)
+        got, stats, lp_nonzero = self._run(lambda: SimpleModel(128, nlayers=4),
+                                           True,
+                                           ratio=0.5,
+                                           comm_dtype="fp32",
+                                           manual_finalize=True)
+        assert stats["skipped"] > 0 and all(nz == 0 for nz in lp_nonzero)
+        assert len(ref) == len(got) and all(torch.equal(a, b) for a, b in zip(ref, got))
+
+    def test_reentrant_checkpoint_recovers_first_grad(self):
+        ref, _, _ = self._run(lambda: _ReentrantCheckpointModel(128), False, reduce_bucket_size=128 * 128 // 2)
+        got, stats, _ = self._run(lambda: _ReentrantCheckpointModel(128), True, reduce_bucket_size=128 * 128 // 2)
+        assert stats["skipped"] > 0 and stats["recovered"] > 0
+        assert len(ref) == len(got) and all(torch.equal(a, b) for a, b in zip(ref, got))
+
+
 @pytest.mark.parametrize("training", [True, False])
 class TestZeroPartitionCache(DistributedTest):
     world_size = 1
