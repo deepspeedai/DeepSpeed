@@ -24,6 +24,15 @@ from deepspeed.ops.triton_ops._triton import _TRITON_AVAILABLE, triton, tl
 from deepspeed.utils.torch import required_torch_version
 
 _TRITON_BLOCK = 4096
+_SM_COUNT_CACHE: dict[int | None, int] = {}
+
+
+def _get_sm_count(device: torch.device) -> int:
+    idx = device.index
+    if idx not in _SM_COUNT_CACHE:
+        _SM_COUNT_CACHE[idx] = torch.cuda.get_device_properties(device).multi_processor_count
+    return _SM_COUNT_CACHE[idx]
+
 
 if _TRITON_AVAILABLE:
 
@@ -50,21 +59,62 @@ if _TRITON_AVAILABLE:
         tl.store(loss_ptr + row, tl.where(valid, log_sum_exp - target_logit, 0.0))
 
     @triton.jit
+    def _log_sum_exp_split_kernel(logits_ptr, partial_max_ptr, partial_sum_ptr, n_cols, row_stride, num_splits,
+                                  cols_per_split, BLOCK: tl.constexpr):
+        row = tl.program_id(0).to(tl.int64)
+        split = tl.program_id(1).to(tl.int64)
+        row_ptr = logits_ptr + row * row_stride
+        col_start = split * cols_per_split
+        col_end = tl.minimum(col_start + cols_per_split, n_cols)
+        running_max = tl.full((), float("-inf"), tl.float32)
+        running_sum = tl.zeros((), dtype=tl.float32)
+        for start in range(col_start, col_end, BLOCK):
+            offsets = start + tl.arange(0, BLOCK)
+            values = tl.load(row_ptr + offsets, mask=offsets < col_end, other=float("-inf")).to(tl.float32)
+            new_max = tl.maximum(running_max, tl.max(values, axis=0))
+            shift = tl.where(new_max == float("-inf"), 0.0, new_max)
+            running_sum = running_sum * tl.exp(running_max - shift) + tl.sum(tl.exp(values - shift), axis=0)
+            running_max = new_max
+        out_off = row * num_splits + split
+        tl.store(partial_max_ptr + out_off, running_max)
+        tl.store(partial_sum_ptr + out_off, running_sum)
+
+    @triton.jit
+    def _log_sum_exp_combine_kernel(logits_ptr, target_ptr, partial_max_ptr, partial_sum_ptr, log_sum_exp_ptr,
+                                    loss_ptr, row_stride, ignore_index, num_splits, BLOCK_SPLITS: tl.constexpr):
+        row = tl.program_id(0).to(tl.int64)
+        offs = tl.arange(0, BLOCK_SPLITS)
+        mask = offs < num_splits
+        base = row * num_splits
+        p_max = tl.load(partial_max_ptr + base + offs, mask=mask, other=float("-inf"))
+        p_sum = tl.load(partial_sum_ptr + base + offs, mask=mask, other=0.0)
+        g_max = tl.max(p_max, axis=0)
+        shift = tl.where(g_max == float("-inf"), 0.0, g_max)
+        g_sum = tl.sum(tl.where(mask, p_sum * tl.exp(p_max - shift), 0.0), axis=0)
+        log_sum_exp = g_max + tl.log(g_sum)
+        target = tl.load(target_ptr + row)
+        valid = target != ignore_index
+        row_ptr = logits_ptr + row * row_stride
+        target_logit = tl.load(row_ptr + tl.where(valid, target, 0)).to(tl.float32)
+        tl.store(log_sum_exp_ptr + row, log_sum_exp)
+        tl.store(loss_ptr + row, tl.where(valid, log_sum_exp - target_logit, 0.0))
+
+    @triton.jit
     def _cross_entropy_backward_kernel(logits_ptr, grad_ptr, target_ptr, log_sum_exp_ptr, row_scale_ptr, n_cols,
                                        row_stride, grad_row_stride, ignore_index, BLOCK: tl.constexpr):
         row = tl.program_id(0).to(tl.int64)
+        col_block = tl.program_id(1).to(tl.int64)
         target = tl.load(target_ptr + row)
         valid = target != ignore_index
         # Ignored rows get an all-zero gradient, as they do from cross_entropy.
         scale = tl.where(valid, tl.load(row_scale_ptr + row), 0.0)
         log_sum_exp = tl.load(log_sum_exp_ptr + row)
-        for start in range(0, n_cols, BLOCK):
-            offsets = start + tl.arange(0, BLOCK)
-            mask = offsets < n_cols
-            values = tl.load(logits_ptr + row * row_stride + offsets, mask=mask, other=0.0).to(tl.float32)
-            grad = tl.exp(values - log_sum_exp) * scale
-            grad = tl.where(offsets == target, grad - scale, grad)
-            tl.store(grad_ptr + row * grad_row_stride + offsets, grad.to(grad_ptr.dtype.element_ty), mask=mask)
+        offsets = col_block * BLOCK + tl.arange(0, BLOCK)
+        mask = offsets < n_cols
+        values = tl.load(logits_ptr + row * row_stride + offsets, mask=mask, other=0.0).to(tl.float32)
+        grad = tl.exp(values - log_sum_exp) * scale
+        grad = tl.where(offsets == target, grad - scale, grad)
+        tl.store(grad_ptr + row * grad_row_stride + offsets, grad.to(grad_ptr.dtype.element_ty), mask=mask)
 
 
 # Rows are processed in blocks of about this many FP32 elements, so a block's temporaries stay near
@@ -110,15 +160,45 @@ class _TritonCrossEntropy(torch.autograd.Function):
         log_sum_exp = torch.empty(n_rows, dtype=torch.float32, device=logits.device)
         loss = torch.empty(n_rows, dtype=torch.float32, device=logits.device)
         if n_rows:
-            _log_sum_exp_forward_kernel[(n_rows, )](logits,
-                                                    target,
-                                                    log_sum_exp,
-                                                    loss,
-                                                    n_cols,
-                                                    logits.stride(0),
-                                                    ignore_index,
-                                                    BLOCK=_TRITON_BLOCK,
-                                                    num_warps=8)
+            sm_count = _get_sm_count(logits.device)
+            if n_rows < sm_count and n_cols > 4 * _TRITON_BLOCK:
+                target_splits = max(2, triton.cdiv(sm_count * 2, n_rows))
+                max_splits = min(64, triton.cdiv(n_cols, _TRITON_BLOCK))
+                num_splits = min(target_splits, max_splits)
+                cols_per_split = triton.cdiv(triton.cdiv(n_cols, num_splits), _TRITON_BLOCK) * _TRITON_BLOCK
+                num_splits = triton.cdiv(n_cols, cols_per_split)
+                partial_max = torch.empty((n_rows, num_splits), dtype=torch.float32, device=logits.device)
+                partial_sum = torch.empty((n_rows, num_splits), dtype=torch.float32, device=logits.device)
+                _log_sum_exp_split_kernel[(n_rows, num_splits)](logits,
+                                                                partial_max,
+                                                                partial_sum,
+                                                                n_cols,
+                                                                logits.stride(0),
+                                                                num_splits,
+                                                                cols_per_split,
+                                                                BLOCK=_TRITON_BLOCK,
+                                                                num_warps=8)
+                _log_sum_exp_combine_kernel[(n_rows, )](logits,
+                                                        target,
+                                                        partial_max,
+                                                        partial_sum,
+                                                        log_sum_exp,
+                                                        loss,
+                                                        logits.stride(0),
+                                                        ignore_index,
+                                                        num_splits,
+                                                        BLOCK_SPLITS=max(16, triton.next_power_of_2(num_splits)),
+                                                        num_warps=4)
+            else:
+                _log_sum_exp_forward_kernel[(n_rows, )](logits,
+                                                        target,
+                                                        log_sum_exp,
+                                                        loss,
+                                                        n_cols,
+                                                        logits.stride(0),
+                                                        ignore_index,
+                                                        BLOCK=_TRITON_BLOCK,
+                                                        num_warps=8)
         ctx.save_for_backward(logits, target, log_sum_exp)
         ctx.ignore_index = ignore_index
         return loss
@@ -131,7 +211,7 @@ class _TritonCrossEntropy(torch.autograd.Function):
         n_rows, n_cols = logits.shape
         if n_rows:
             row_scale = grad_loss.float().contiguous()
-            _cross_entropy_backward_kernel[(n_rows, )](logits,
+            _cross_entropy_backward_kernel[(n_rows, triton.cdiv(n_cols, _TRITON_BLOCK))](logits,
                                                        grad_logits,
                                                        target,
                                                        log_sum_exp,
