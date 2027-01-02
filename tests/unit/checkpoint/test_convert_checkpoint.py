@@ -460,3 +460,131 @@ def test_debug_export_of_zero3_checkpoint(tmp_path):
     assert actual.keys() == expected.keys()
     for name, value in expected.items():
         torch.testing.assert_close(actual[name], value)
+
+
+def test_gathered_tensor_contiguous_boundaries():
+    # Leading, interior, and trailing empty groups produce duplicate offsets in
+    # flat_groups_offset; verify interval lookup, cross-group slicing, padding
+    # removal, and zero-sized parameters against a flat concatenation oracle.
+    group_sizes = [0, 6, 0, 4, 0, 6, 0]
+    world_size = 2
+    flat_groups = []
+    for rank in range(world_size):
+        base = rank * 100
+        groups = []
+        pos = 0
+        for size in group_sizes:
+            groups.append(torch.arange(base + pos, base + pos + size, dtype=torch.float32))
+            pos += size
+        flat_groups.append(groups)
+
+    offsets = [0]
+    for size in group_sizes:
+        offsets.append(offsets[-1] + size)
+    full_per_rank = [torch.cat(groups, dim=0) for groups in flat_groups]
+
+    cases = [
+        (0, 6, torch.Size([2, 6])),
+        (2, 3, torch.Size([6])),
+        (6, 4, torch.Size([8])),
+        (10, 6, torch.Size([11])),
+        (4, 8, torch.Size([16])),
+        (0, 0, torch.Size([0, 4])),
+        (6, 0, torch.Size([0])),
+        (16, 0, torch.Size([0])),
+    ]
+    for offset, partitioned_numel, shape in cases:
+        gathered = zero_to_fp32.GatheredTensor(flat_groups, offsets, offset, partitioned_numel, shape)
+        actual = gathered.contiguous()
+        if partitioned_numel == 0:
+            expected = torch.empty(shape, dtype=torch.float32)
+        else:
+            chunks = [rank_flat[offset:offset + partitioned_numel] for rank_flat in full_per_rank]
+            expected = torch.cat(chunks, dim=0)[:shape.numel()].view(shape).contiguous()
+        assert actual.shape == expected.shape
+        assert actual.dtype == expected.dtype
+        assert torch.equal(actual, expected)
+
+
+@pytest.mark.parametrize("max_shard_size", [None, 4096])
+def test_zero3_conversion_many_groups_matches_reference(tmp_path, max_shard_size):
+    num_ranks = 4
+    num_groups = 32
+    params_per_group = 2
+    num_params = num_groups * params_per_group
+    elems_per_rank = 16
+    tag_dir = tmp_path / "ckpt" / "step1"
+    tag_dir.mkdir(parents=True)
+
+    param_shapes = []
+    for idx in range(num_params):
+        unpart = elems_per_rank * num_ranks - (1 if idx == 0 else 0)
+        param_shapes.append({f"layer.{idx}.weight": torch.Size([unpart])})
+
+    int64_buf = torch.tensor([2**24 + 1, 2**24 + 3], dtype=torch.int64)
+    bool_buf = torch.tensor([True, False], dtype=torch.bool)
+    torch.save(
+        {
+            "module": {
+                "buf_ids": int64_buf,
+                "buf_mask": bool_buf
+            },
+            "buffer_names": ["buf_ids", "buf_mask"],
+            "param_shapes": param_shapes,
+            "shared_params": {
+                "tied_head.weight": "layer.0.weight"
+            },
+        }, tag_dir / "mp_rank_00_model_states.pt")
+
+    per_rank_chunks = [[] for _ in range(num_params)]
+    for rank in range(num_ranks):
+        flat_groups = []
+        for group_idx in range(num_groups):
+            group_tensors = []
+            for local_idx in range(params_per_group):
+                param_idx = group_idx * params_per_group + local_idx
+                chunk = torch.arange(elems_per_rank, dtype=torch.float32) + float(param_idx * 100 + rank)
+                group_tensors.append(chunk)
+                per_rank_chunks[param_idx].append(chunk)
+            flat_groups.append(torch.cat(group_tensors, dim=0))
+        torch.save(
+            {
+                "optimizer_state_dict": {
+                    "zero_stage": 3,
+                    "partition_count": num_ranks,
+                    "fp32_flat_groups": flat_groups,
+                }
+            }, tag_dir / f"zero_pp_rank_{rank}_mp_rank_00_optim_states.pt")
+
+    expected = {"buf_ids": int64_buf, "buf_mask": bool_buf}
+    for idx in range(num_params):
+        unpart = elems_per_rank * num_ranks - (1 if idx == 0 else 0)
+        expected[f"layer.{idx}.weight"] = torch.cat(per_rank_chunks[idx], dim=0)[:unpart].clone()
+    expected["tied_head.weight"] = expected["layer.0.weight"]
+
+    lazy_sd = zero_to_fp32.get_fp32_state_dict_from_zero_checkpoint(str(tmp_path / "ckpt"),
+                                                                    tag="step1",
+                                                                    lazy_mode=True)
+    assert lazy_sd["tied_head.weight"] is lazy_sd["layer.0.weight"]
+    for idx in (0, num_params // 2, num_params - 1):
+        key = f"layer.{idx}.weight"
+        assert torch.equal(lazy_sd[key].contiguous(), expected[key])
+
+    out_dir = tmp_path / f"export-{max_shard_size}"
+    convert_zero_checkpoint_to_state_dict(str(tmp_path / "ckpt"),
+                                          str(out_dir),
+                                          tag="step1",
+                                          max_shard_size=max_shard_size)
+    if max_shard_size is None:
+        exported = torch.load(out_dir / "pytorch_model.bin", weights_only=True)
+        assert id(exported["tied_head.weight"]) == id(exported["layer.0.weight"])
+    else:
+        index = json.loads((out_dir / "pytorch_model.bin.index.json").read_text())
+        exported = {}
+        for filename in set(index["weight_map"].values()):
+            exported.update(torch.load(out_dir / filename, weights_only=True))
+
+    assert set(exported.keys()) == set(expected.keys())
+    for key, exp_tensor in expected.items():
+        assert exported[key].dtype == exp_tensor.dtype
+        assert torch.equal(exported[key], exp_tensor)

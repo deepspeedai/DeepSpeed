@@ -16,6 +16,7 @@
 #   python zero_to_fp32.py . output_dir/ --safe_serialization
 
 import argparse
+from bisect import bisect_left, bisect_right
 import torch
 import glob
 import math
@@ -479,26 +480,25 @@ class GatheredTensor:
         """
         Merge partitioned weights from flat_groups into a single tensor.
         """
+        if self.partitioned_numel == 0:
+            return torch.empty(self.shape, dtype=self.dtype)
+
         end_idx = self.offset + self.partitioned_numel
         world_size = len(self.flat_groups)
+        # All ranks share flat_groups_offset; locate the spanning group interval once.
+        start_group_id = bisect_right(self.flat_groups_offset, self.offset) - 1
+        end_group_id = bisect_left(self.flat_groups_offset, end_idx) - 1
         pad_flat_param_chunks = []
 
         for rank_i in range(world_size):
             # for each rank, we need to collect weights from related group/groups
             flat_groups_at_rank_i = self.flat_groups[rank_i]
-            start_group_id = None
-            end_group_id = None
-            for group_id in range(len(self.flat_groups_offset)):
-                if self.flat_groups_offset[group_id] <= self.offset < self.flat_groups_offset[group_id + 1]:
-                    start_group_id = group_id
-                if self.flat_groups_offset[group_id] < end_idx <= self.flat_groups_offset[group_id + 1]:
-                    end_group_id = group_id
-                    break
             # collect weights from related group/groups
             for group_id in range(start_group_id, end_group_id + 1):
                 flat_tensor = flat_groups_at_rank_i[group_id]
-                start_offset = self.offset - self.flat_groups_offset[group_id]
-                end_offset = min(end_idx, self.flat_groups_offset[group_id + 1]) - self.flat_groups_offset[group_id]
+                group_start = self.flat_groups_offset[group_id]
+                start_offset = max(self.offset, group_start) - group_start
+                end_offset = min(end_idx, self.flat_groups_offset[group_id + 1]) - group_start
                 pad_flat_param_chunks.append(flat_tensor[start_offset:end_offset])
 
         # collect weights from all ranks
