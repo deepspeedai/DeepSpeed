@@ -632,6 +632,9 @@ class TorchBackend(Backend):
         # DeepSpeed's groups use the init_distributed timeout, which may differ from a caller-created default group's.
         return torch.distributed.new_group(ranks, timeout=self.timeout)
 
+    def resolve_process_group(self, group_name: str):
+        return torch.distributed.distributed_c10d._resolve_process_group(group_name)
+
     def get_global_rank(self, group, group_rank):
         if hasattr(torch.distributed.distributed_c10d, "get_global_rank"):
             from torch.distributed.distributed_c10d import get_global_rank as _get_global_rank

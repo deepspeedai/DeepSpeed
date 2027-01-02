@@ -1878,8 +1878,6 @@ class DeepSpeedEngine(Module):
         autoep_config = self._config.expert_parallel_config
         if autoep_config is not None and autoep_config.enabled:
             raise ValueError(unsupported.format("AutoEP"))
-        if self.is_deepcompile_enabled() and self.compile_autotp():
-            raise ValueError(unsupported.format("the DeepCompile 'autotp' pass"))
         if self.zero_hpz_partition_size() > 1:
             raise ValueError(unsupported.format("hpZ"))
         if self.zero_quantized_gradients():
@@ -6818,7 +6816,8 @@ class DeepSpeedEngine(Module):
         compile_kwargs['fullgraph'] = True
         # Imported here because init_tp imports the custom ops, and registering them slows down import deepspeed.
         from deepspeed.compile.init_tp import init_autotp
-        return init_autotp(self.module)
+        tp_group = self.mpu.get_tensor_model_parallel_group() if self.mpu is not None else None
+        return init_autotp(self.module, tp_group=tp_group)
 
     def get_deepcompile_backend(self, backend, compile_kwargs, schedule):
         from deepspeed.compile.init_z1_and_2 import init_z1_and_2
