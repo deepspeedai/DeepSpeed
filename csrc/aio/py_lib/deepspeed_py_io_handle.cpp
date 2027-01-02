@@ -64,6 +64,7 @@ deepspeed_io_handle_t::~deepspeed_io_handle_t()
 {
     const auto stop_and_join = [this]() {
         _stop_threads();
+        _aio_ctxt.reset();
         for (auto& thr : _threads) { thr.join(); }
     };
 

@@ -48,4 +48,8 @@ void deepspeed_aio_thread_t::run()
 
         if (_time_to_exit) { break; }
     }
+
+    // Releasing an AIO context blocks in the kernel, so each thread releases its own on exit rather
+    // than the handle releasing all of them one after another.
+    _aio_ctxt.reset();
 }
