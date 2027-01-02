@@ -3,6 +3,7 @@
 
 # DeepSpeed Team
 
+import re
 from typing import List, Dict, Optional, Any
 from .autotp_config import TPLayerSpec, PartitionType
 
@@ -70,6 +71,35 @@ class TPPlanConverter:
         return hf_tp_plan
 
     @staticmethod
+    def supplement_replicated_activation_params(hf_tp_plan: Dict[str, str],
+                                                model: Optional[Any] = None) -> Dict[str, str]:
+        """Ensure replicated_with_grad_allreduce is set for parameters of an activation between a
+        column-parallel projection and its row-parallel partner.
+
+        Apertus's xIELU activation (mlp.act_fn.alpha_p and alpha_n) acts on the column-parallel
+        output of up_proj, so every tensor-parallel rank holds the parameters whole but computes
+        only its slice's part of their gradient, as for the per-head q/k norms above.
+        """
+        if not hf_tp_plan or model is None or not hasattr(model, "named_parameters"):
+            return hf_tp_plan
+
+        additions = {}
+        for pattern, partition in list(hf_tp_plan.items()):
+            if partition.lower() != "colwise":
+                continue
+            projection = pattern[:-len(".weight")] if pattern.endswith(".weight") else pattern
+            activation = f"{projection.rsplit('.', 1)[0]}.act_fn"
+            activation_regex = re.compile(TPPlanConverter._wildcard_to_regex(activation) + "$")
+            for name, _ in model.named_parameters():
+                module, _, param = name.rpartition(".")
+                key = f"{activation}.{param}"
+                if activation_regex.match(module) and key not in hf_tp_plan:
+                    additions[key] = "replicated_with_grad_allreduce"
+
+        hf_tp_plan.update(additions)
+        return hf_tp_plan
+
+    @staticmethod
     def convert(hf_tp_plan: Dict[str, str], model: Optional[Any] = None) -> Optional[List[TPLayerSpec]]:
         """Convert HF tp_plan to DeepSpeed layer specs.
 
@@ -93,9 +123,13 @@ class TPPlanConverter:
         if not hf_tp_plan:
             return None
 
+        param_names = set()
         if model is not None:
             hf_tp_plan = dict(hf_tp_plan)
             TPPlanConverter.supplement_replicated_qk_norm(hf_tp_plan, model)
+            TPPlanConverter.supplement_replicated_activation_params(hf_tp_plan, model)
+            if hasattr(model, "named_parameters"):
+                param_names = {name for name, _ in model.named_parameters()}
 
         unsupported = {style for style in hf_tp_plan.values() if style.lower() not in SUPPORTED_STYLES}
         if unsupported:
@@ -128,8 +162,11 @@ class TPPlanConverter:
                 partition_type = PartitionType.SKIP
                 grad_allreduce = True
 
-            # Only add .weight suffix if not already present
-            if not regex_pattern.endswith(r"\.weight"):
+            # Only add .weight suffix if not already present, and not to a replicated key that names a
+            # parameter itself (an activation's alpha_p, see supplement_replicated_activation_params)
+            names_param = partition_type == PartitionType.SKIP and any(
+                re.fullmatch(regex_pattern, name) for name in param_names)
+            if not regex_pattern.endswith(r"\.weight") and not names_param:
                 regex_pattern += r"\.weight$"
             else:
                 regex_pattern += r"$"

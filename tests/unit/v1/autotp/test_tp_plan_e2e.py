@@ -500,6 +500,136 @@ class TestReplicatedGradAllreduce(DistributedTest):
             assert error <= 1e-3 * expected.abs().max().item(), \
                 f"gradient of {name} differs from the one-process gradient by {error:.2e}"
 
+    def test_apertus_activation_grads_match_one_process(self):
+        """Apertus's xIELU parameters (mlp.act_fn.alpha_p/alpha_n) act on up_proj's column-parallel output.
+
+        Every rank holds them whole and computes only its slice's part of their gradient, so they need
+        the same grad all-reduce as the per-head q/k norms; the plan names neither of them.
+        """
+        import pytest
+        transformers = pytest.importorskip("transformers")
+        if not hasattr(transformers, "ApertusForCausalLM"):
+            pytest.skip("transformers build has no Apertus")
+
+        config = transformers.ApertusConfig(vocab_size=256,
+                                            hidden_size=64,
+                                            intermediate_size=128,
+                                            num_hidden_layers=2,
+                                            num_attention_heads=8,
+                                            num_key_value_heads=8,
+                                            max_position_embeddings=64,
+                                            use_cache=False,
+                                            tie_word_embeddings=False)
+        config._attn_implementation = "sdpa"
+        torch.manual_seed(42)
+        model = transformers.ApertusForCausalLM(config)
+        reference = transformers.ApertusForCausalLM(config)
+        reference.load_state_dict(model.state_dict())
+
+        device = torch.device(get_accelerator().current_device_name())
+        torch.manual_seed(1234)
+        input_ids = torch.randint(0, 256, (1, 16), device=device)
+        reference.to(device)
+        reference(input_ids=input_ids, use_cache=False).logits.float().pow(2).mean().backward()
+        expected_grads = {name: param.grad for name, param in reference.named_parameters() if ".act_fn." in name}
+        assert expected_grads, "Apertus should expose activation parameters"
+
+        ds_config = {
+            "train_micro_batch_size_per_gpu": 1,
+            "optimizer": {
+                "type": "Adam",
+                "params": {
+                    "lr": 1e-6,
+                    "torch_adam": True
+                }
+            },
+            "tensor_parallel": {
+                "autotp_size": self.world_size
+            },
+            "zero_optimization": {
+                "stage": 0
+            },
+        }
+        engine, _, _, _ = deepspeed.initialize(model=model, model_parameters=model.parameters(), config=ds_config)
+        logits = engine(input_ids=input_ids, use_cache=False).logits
+        engine.backward(logits.float().pow(2).mean())
+
+        for name, param in engine.module.named_parameters():
+            if name not in expected_grads:
+                continue
+            expected = expected_grads[name]
+            error = (param.grad - expected).abs().max().item()
+            assert error <= 1e-3 * expected.abs().max().item(), \
+                f"gradient of {name} differs from the one-process gradient by {error:.2e}"
+
+    def test_heuristic_path_reduces_per_head_qk_norms(self):
+        """Without a tp_plan (Persimmon), AutoTP still splits attention by heads.
+
+        q_layernorm/k_layernorm then normalize only this rank's heads, so their gradients must be summed
+        over the TP group exactly as on the tp_plan path.
+        """
+        import pytest
+        transformers = pytest.importorskip("transformers")
+        if not hasattr(transformers, "PersimmonForCausalLM"):
+            pytest.skip("transformers build has no Persimmon")
+
+        config = transformers.PersimmonConfig(vocab_size=256,
+                                              hidden_size=64,
+                                              intermediate_size=128,
+                                              num_hidden_layers=2,
+                                              num_attention_heads=8,
+                                              max_position_embeddings=64,
+                                              qk_layernorm=True,
+                                              hidden_dropout=0.0,
+                                              attention_dropout=0.0,
+                                              use_cache=False)
+        config._attn_implementation = "eager"
+        torch.manual_seed(42)
+        model = transformers.PersimmonForCausalLM(config)
+        ds_config = {
+            "train_micro_batch_size_per_gpu": 1,
+            "optimizer": {
+                "type": "Adam",
+                "params": {
+                    "lr": 1e-6,
+                    "torch_adam": True
+                }
+            },
+            "tensor_parallel": {
+                "autotp_size": self.world_size
+            },
+            "zero_optimization": {
+                "stage": 0
+            },
+        }
+        engine, _, _, _ = deepspeed.initialize(model=model, model_parameters=model.parameters(), config=ds_config)
+
+        norm_params = [
+            name for name, _ in engine.module.named_parameters() if "_layernorm" in name and "self_attn" in name
+        ]
+        assert norm_params, "Persimmon should expose q_layernorm/k_layernorm parameters"
+        registered = {
+            name
+            for name, param in engine.module.named_parameters()
+            if getattr(param, "_ds_grad_allreduce_registered", False)
+        }
+        assert set(norm_params) == registered, f"grad all-reduce hooks: {sorted(registered)}, expected {norm_params}"
+
+        device = torch.device(get_accelerator().current_device_name())
+        torch.manual_seed(1234)
+        input_ids = torch.randint(0, 256, (1, 16), device=device)
+        engine.backward(engine(input_ids=input_ids).logits.float().pow(2).mean())
+
+        tp_group = groups.get_tensor_model_parallel_group()
+        for name, param in engine.module.named_parameters():
+            if name not in norm_params:
+                continue
+            gathered = [torch.empty_like(param.grad) for _ in range(dist.get_world_size(group=tp_group))]
+            dist.all_gather(gathered, param.grad.contiguous(), group=tp_group)
+            for other in gathered[1:]:
+                assert torch.allclose(gathered[0], other, atol=1e-6), \
+                    f"gradient of {name} differs across tensor-parallel ranks"
+
     def test_frozen_qwen3_initializes_and_runs(self):
         """A frozen model, such as a distillation teacher, has no gradients to reduce.
 
