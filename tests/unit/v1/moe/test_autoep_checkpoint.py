@@ -530,6 +530,19 @@ class TestAutoEPZero12UniversalCheckpoint(DistributedTest):
                                            atol=1e-5,
                                            msg=f"{path_name} resume loss diverged at step {step}.")
 
+    @pytest.mark.parametrize("data_before_experts", [False, True])
+    def test_round_robin_universal_conversion(self, tmpdir, data_before_experts):
+        config = make_autoep_integration_config(zero_stage=2, ep_size=2)
+        config["zero_optimization"]["round_robin_gradients"] = True
+        config["use_data_before_expert_parallelism"] = data_before_experts
+        engine, _, _, _ = deepspeed.initialize(model=MockMoETransformer(), config=config)
+        _run_training_steps_with_inputs(engine, _fixed_training_inputs(num_steps=1))
+        tag = f"autoep-rr-{int(data_before_experts)}"
+        engine.save_checkpoint(str(tmpdir), tag=tag)
+        universal_dir = _convert_checkpoint_to_universal(str(tmpdir), tag)
+        _assert_expert_params_match_universal(engine, universal_dir)
+        engine.destroy()
+
 
 class TestAutoEPZero3UniversalCheckpoint(DistributedTest):
     world_size = 2

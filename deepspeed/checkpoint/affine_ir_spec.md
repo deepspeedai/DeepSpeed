@@ -400,6 +400,9 @@ whose name matched a metadata key could never be confused for one.
   nothing written by this scheme becomes unreadable by an old converter.
 - **Version.** `UNIVERSAL_CHECKPOINT_VERSION_VALUE` goes 0.4 → 0.5. The inner
   `"version": 1` covers the map encoding itself, so the two can move independently.
+  In `zero/optimizer_state.pt`, `0.6` marks a conversion that validated its ZeRO-1/2
+  shards against mislabeled `round_robin_gradients` fragments, and universal
+  checkpoint loading refuses checkpoints below `0.6`.
 - **Pieces are canonical.** A writer must emit maximally merged pieces, folded in N
   dimensions (§8.2), **subject to homogeneity** (P5): a merge may not cross a change in
   `locations` or in `scale`. Both halves are normative. Skipping the merge gives a map whose

@@ -17,7 +17,7 @@ import torch
 import deepspeed
 from deepspeed.checkpoint import aio_io
 from deepspeed.checkpoint.constants import (AUTOEP_LAYERS_KEY, BASE_OPTIMIZER_STATE, CHECKPOINT_PARALLEL_DIMS,
-                                            CHECKPOINT_PP_DEGREE, CHECKPOINT_TP_DEGREE, GROUP_PADDINGS,
+                                            CHECKPOINT_PP_DEGREE, CHECKPOINT_TP_DEGREE, DS_VERSION, GROUP_PADDINGS,
                                             OPTIMIZER_STATE_DICT, PARAM, PARAM_GROUP_PARAM_NAMES, PARAM_SHAPES,
                                             PARAM_SLICE_MAPPINGS, PARTITION_COUNT, SINGLE_PARTITION_OF_FP32_GROUPS,
                                             UNIVERSAL_CHECKPOINT_INFO, UNIVERSAL_CHECKPOINT_VERSION_KEY,
@@ -257,9 +257,12 @@ def _write_autoep_zero2_checkpoint(ckpt_dir, expert_shapes=None):
                     },
                     SINGLE_PARTITION_OF_FP32_GROUPS:
                     flat["fp32"],
+                    DS_VERSION:
+                    deepspeed.__version__,
                     PARAM_SLICE_MAPPINGS:
                     [OrderedDict({"dense.weight": fragment_address(numel=dense_part, start=0)}), expert_slices],
-                }
+                },
+                DS_VERSION: deepspeed.__version__,
             }, os.path.join(ckpt_dir, f"bf16_zero_pp_rank_{dp_rank}_mp_rank_00_optim_states.pt"))
     module = {"dense.weight": dense["fp32"].bfloat16()}
     module.update({f"layer.experts.{w}": experts[(w, "fp32")][:LOCAL_EXPERTS].bfloat16() for w in WEIGHTS})

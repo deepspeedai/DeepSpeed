@@ -545,3 +545,38 @@ class TestZero3GatheredCopy(DistributedTest):
             with pytest.raises(RuntimeError, match='not gathered'):
                 accessor(bias)
         engine.destroy()
+
+
+class TestRoundRobinOptimizerStorage(DistributedTest):
+    """round_robin_gradients lays ZeRO-1/2's flat buffer out in another order than the model's parameters."""
+    world_size = 2
+
+    @pytest.mark.parametrize('zero_stage', [1, 2])
+    def test_the_maps_locate_each_parameters_own_master_copy(self, zero_stage):
+        hidden_dim = 12
+        config = {
+            'train_micro_batch_size_per_gpu': 1,
+            'optimizer': {
+                'type': 'Adam',
+                'params': {
+                    'lr': 1e-2,
+                    'torch_adam': True
+                }
+            },
+            'zero_optimization': {
+                'stage': zero_stage,
+                'round_robin_gradients': True
+            },
+        }
+        model = ThreeLinears(hidden_dim)
+        engine, _, _, _ = deepspeed.initialize(model=model, model_parameters=model.parameters(), config=config)
+        for x, y in random_dataloader(engine, 1, hidden_dim, engine.device, torch.float32):
+            engine.backward(engine(x, y))
+            engine.step()
+
+        names, params = zip(*engine.module.named_parameters())
+        for name, param, affine_map in zip(names, params, zero_optimizer_storage_affine_maps(params)):
+            master = affine_map.rebuild(_all_shards(zero_optimizer_storage_shard(param)))
+            # In fp32 a parameter equals its master copy after a step.
+            assert torch.equal(master, _full_param(param).cpu()), name
+        engine.destroy()

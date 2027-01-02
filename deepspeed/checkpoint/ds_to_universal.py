@@ -18,6 +18,8 @@ import re
 import shutil
 import sys
 import time
+from packaging import version as pkg_version
+from pydantic import TypeAdapter, ValidationError
 import torch
 import tqdm
 
@@ -155,6 +157,77 @@ def _fragment_path(dir, tp_index, dp_index, state_name, param_name):
     return os.path.join(dir, param_name, str(tp_index), f"{state_name}.{dp_index_to_str(dp_index)}")
 
 
+# Minimum DeepSpeed version whose ZeRO-1/2 param_slice_mappings follow the flat buffer under round_robin_gradients.
+MIN_ROUND_ROBIN_DS_VERSION = pkg_version.parse("0.20.5")
+_BOOL_ADAPTER = TypeAdapter(bool)
+
+
+def _parse_ds_version(raw_version):
+    if not isinstance(raw_version, str) or not raw_version.strip():
+        return None
+    try:
+        return pkg_version.parse(raw_version)
+    except pkg_version.InvalidVersion:
+        return None
+
+
+def _writer_version_has_round_robin_fix(sd):
+    """Whether the ZeRO shard's own writer version reliably includes the round_robin_gradients mapping fix."""
+    optim_sd = sd[OPTIMIZER_STATE_DICT]
+    optim_ver_raw = optim_sd.get(DS_VERSION)
+    top_ver_raw = sd.get(DS_VERSION)
+    if optim_ver_raw is not None and top_ver_raw is not None:
+        optim_ver = _parse_ds_version(optim_ver_raw)
+        top_ver = _parse_ds_version(top_ver_raw)
+        if optim_ver is None or top_ver is None or optim_ver != top_ver:
+            return False
+        parsed = optim_ver
+    else:
+        parsed = _parse_ds_version(optim_ver_raw if optim_ver_raw is not None else top_ver_raw)
+    return parsed is not None and parsed >= MIN_ROUND_ROBIN_DS_VERSION
+
+
+def _round_robin_gradients_setting(ds_config):
+    """Return True/False for round_robin_gradients from a ZeRO shard's ds_config, or None if ambiguous."""
+    if not isinstance(ds_config, dict):
+        return None
+    zero_config = ds_config.get('zero_optimization')
+    if zero_config is None or isinstance(zero_config, bool):
+        return False
+    if not isinstance(zero_config, dict):
+        return None
+    raw = zero_config.get('round_robin_gradients', False)
+    if raw == 'auto':
+        return False
+    try:
+        return _BOOL_ADAPTER.validate_python(raw)
+    except ValidationError:
+        return None
+
+
+def _validate_zero12_shard_for_universal(sd, dp_degree):
+    """Reject older or ambiguous ZeRO-1/2 shards whose param_slice_mappings may not match the flat buffer."""
+    optim_sd = sd[OPTIMIZER_STATE_DICT]
+    if ZERO_STAGE not in optim_sd:
+        # BF16_Optimizer does not record ZERO_STAGE and never applies round_robin_gradients.
+        return
+    if dp_degree <= 1:
+        return
+    if _writer_version_has_round_robin_fix(sd):
+        return
+    round_robin = _round_robin_gradients_setting(sd.get('ds_config'))
+    if round_robin is False:
+        return
+    reason = ("was saved with round_robin_gradients by an older or unverified DeepSpeed version" if round_robin is True
+              else "does not reliably identify whether round_robin_gradients was enabled and was saved by an older or "
+              "unverified DeepSpeed version")
+    raise ValueError(
+        f"Cannot convert ZeRO-1/2 checkpoint to universal format: this shard {reason} "
+        f"(requires DeepSpeed >= {MIN_ROUND_ROBIN_DS_VERSION}). Its param_slice_mappings may not match the flat "
+        "buffer layout. Load and resave the native checkpoint with the fixed version of DeepSpeed and the same "
+        "parallelism and round_robin_gradients layout before converting.")
+
+
 def extract_zero_shards(dir, ds_checkpoint, indices_3D, pointers=False):
     """``pointers``: leave the fp32 and Adam fragments in the shard file and write a pointer file for each instead (see
     ``aio_io.write_pointers``), which only a conversion that uses DeepNVMe reads. Fragments of tensors that cannot be
@@ -163,6 +236,7 @@ def extract_zero_shards(dir, ds_checkpoint, indices_3D, pointers=False):
     _t = {"start": time.perf_counter()}
     _cpu0 = os.times()
     sd = ds_checkpoint.get_zero_checkpoint_state(pp_index=pp_index, tp_index=tp_index, dp_index=dp_index)
+    _validate_zero12_shard_for_universal(sd, getattr(ds_checkpoint, 'dp_degree', 1))
     _t["load"] = time.perf_counter()
 
     optim_sd = sd[OPTIMIZER_STATE_DICT]
@@ -1216,6 +1290,7 @@ def _save_optimizer_state(args, ds_checkpoint, extracted_groups):
 
     optim_sd = sd[OPTIMIZER_STATE_DICT]
     output_sd = {k: v for k, v in optim_sd.items() if k not in sharded_states}
+    output_sd[UNIVERSAL_CHECKPOINT_VERSION_KEY] = UNIVERSAL_CHECKPOINT_VERSION_VALUE
 
     # Each pipeline stage runs its own optimizer, whose groups may carry their own settings, so keep every
     # stage's groups along with the parameter names each holds; a loader matches its groups by those names.
@@ -1250,6 +1325,7 @@ def _save_optimizer_state_stage3(args, optim_files, model_files):
     # ZeRO-3 keeps the version beside its optimizer state rather than in it; ZeRO-1/2 targets require it.
     if sd.get(DS_VERSION):
         output_sd[DS_VERSION] = sd[DS_VERSION]
+    output_sd[UNIVERSAL_CHECKPOINT_VERSION_KEY] = UNIVERSAL_CHECKPOINT_VERSION_VALUE
     zero_output_folder = os.path.join(args.output_folder, "zero")
     output_file_path = os.path.join(zero_output_folder, "optimizer_state.pt")
     _save_checkpoint(output_file_path, output_sd)
@@ -1458,6 +1534,9 @@ def _convert(args):
         if args.inject_missing_state:
             _inject_missing_state(ds_checkpoint)
         _check_for_required_state(ds_checkpoint)
+        _validate_zero12_shard_for_universal(
+            torch_load_mmap(optim_files[0], map_location=torch.device('cpu'), weights_only=False),
+            ds_checkpoint.dp_degree)
         _choose_io(args, optim_files[0])
 
         iteration = ds_checkpoint.get_iteration()
