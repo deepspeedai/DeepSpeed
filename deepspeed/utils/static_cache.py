@@ -117,7 +117,7 @@ class DeepSpeedStaticLayer:
             return self.keys[:active_batch_size], self.values[:active_batch_size]
 
         if self._write_position is not None:
-            cache_position = torch.arange(kv_length, device=self.device) + self._write_position
+            cache_position = torch.arange(kv_length, device=self.device) + self._write_position.to(self.device)
         else:
             cache_position = torch.arange(kv_length, device=self.device)
 
@@ -172,6 +172,8 @@ class DeepSpeedStaticLayer:
 
     def _compact_rows(self, active_indices: torch.Tensor, count: int | None = None) -> None:
         """Compact only the row tensors; used by the multi-layer cache."""
+        if not self.is_initialized:
+            return
         if count is None:
             count = active_indices.numel()
         identity = torch.arange(count, device=active_indices.device, dtype=active_indices.dtype)
@@ -187,7 +189,7 @@ class DeepSpeedStaticLayer:
 
     def _trim_left(self, count: int) -> None:
         """Shift the cache contents left while preserving tensor addresses."""
-        if count <= 0:
+        if not self.is_initialized or count <= 0:
             return
         if count >= self.max_cache_len:
             self.reset()
@@ -252,6 +254,9 @@ class DSStaticGDNSlot:
     def reset(self) -> None:
         if self._slot is not None:
             self._slot.reset()
+
+    def memory_bytes(self) -> int:
+        return 0
 
 
 class DeepSpeedStaticCache:
@@ -357,17 +362,30 @@ class DeepSpeedStaticCache:
         # Hybrid caches mix KV layers with pass-through GDN slots; the GDN
         # slots keep no per-row KV rows (their state is position-free and
         # managed by HF), so compaction only touches the KV layers.
-        kv_layers = [layer for layer in self._layers if not isinstance(layer, DSStaticGDNSlot)]
-        if not kv_layers:
-            return
-        max_batch_size = kv_layers[0].max_batch_size
-        active_indices = active_indices.to(device=kv_layers[0].keys.device, dtype=torch.long)
-        if active_indices.numel() > max_batch_size:
-            raise ValueError("active_indices exceeds the cache batch size")
-        if active_indices.numel() and ((active_indices < 0).any() or (active_indices >= max_batch_size).any()):
+        kv_layers = [
+            layer for layer in self._layers if not isinstance(layer, DSStaticGDNSlot) and layer.is_initialized
+        ]
+        if kv_layers:
+            max_batch_size = kv_layers[0].max_batch_size
+            target_device = kv_layers[0].keys.device
+        elif self._write_position is not None and self._write_position.dim() == 1:
+            max_batch_size = self._write_position.numel()
+            target_device = self._write_position.device
+        else:
+            max_batch_size = None
+            target_device = active_indices.device
+        active_indices = active_indices.to(device=target_device, dtype=torch.long)
+        if max_batch_size is not None:
+            if active_indices.numel() > max_batch_size:
+                raise ValueError("active_indices exceeds the cache batch size")
+            if active_indices.numel() and ((active_indices < 0).any() or (active_indices >= max_batch_size).any()):
+                raise ValueError("active_indices contains an out-of-range row")
+        elif active_indices.numel() and (active_indices < 0).any():
             raise ValueError("active_indices contains an out-of-range row")
         if active_indices.unique().numel() != active_indices.numel():
             raise ValueError("active_indices must not contain duplicates")
+        if max_batch_size is None:
+            return
         for layer in kv_layers:
             layer._compact_rows(active_indices)
         if self._write_position is not None and self._write_position.dim() == 1:
@@ -383,12 +401,18 @@ class DeepSpeedStaticCache:
 
     def trim_left(self, count: int) -> None:
         """Shift all cache layers left to reclaim an unused prefix span."""
-        if not isinstance(count, int) or count < 0:
+        if isinstance(count, bool) or not isinstance(count, int) or count < 0:
             raise ValueError("trim count must be a non-negative integer")
         if count == 0:
             return
         for layer in self._layers:
-            layer._trim_left(count)
+            if not isinstance(layer, DSStaticGDNSlot):
+                layer._trim_left(count)
+
+    def _get_layer(self, layer_idx: int):
+        if layer_idx < 0 or layer_idx >= len(self._layers):
+            raise IndexError(f"layer_idx {layer_idx} out of range (cache has {len(self._layers)} layers)")
+        return self._layers[layer_idx]
 
     def update(
         self,
@@ -398,9 +422,7 @@ class DeepSpeedStaticCache:
         *args,
         **kwargs,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        if layer_idx >= len(self._layers):
-            raise IndexError(f"layer_idx {layer_idx} out of range (cache has {len(self._layers)} layers)")
-        layer = self._layers[layer_idx]
+        layer = self._get_layer(layer_idx)
         if isinstance(layer, DSStaticGDNSlot):
             raise TypeError("linear-attention slots manage conv/recurrent state, not key/value pairs")
         return layer.update(key_states, value_states, *args, **kwargs)
@@ -430,7 +452,7 @@ class DeepSpeedStaticCache:
         return None
 
     def get_seq_length(self, layer_idx: int = 0) -> int | torch.Tensor:
-        if layer_idx >= len(self._layers):
+        if layer_idx < 0 or layer_idx >= len(self._layers):
             return 0
         if isinstance(self._layers[layer_idx], DSStaticGDNSlot):
             first = self._first_attention_idx()
@@ -439,38 +461,40 @@ class DeepSpeedStaticCache:
             layer_idx = first
         length = self._layers[layer_idx].get_seq_length()
         if isinstance(length, torch.Tensor) and length.dim() == 1:
+            if length.numel() == 0:
+                return 0
             # Transformer decoder implementations use one scalar past length
             # to build the causal mask. Continuous batching keeps rows aligned
             # to a shared physical position, so the largest row is sufficient.
-            return length.max()
+            return length.max().clamp_min(0)
         return length
 
     def update_recurrent_state(self, recurrent_state, layer_idx: int = 0, state_idx: int = 0):
-        return self._layers[layer_idx].update_recurrent_state(recurrent_state, state_idx=state_idx)
+        return self._get_layer(layer_idx).update_recurrent_state(recurrent_state, state_idx=state_idx)
 
     def update_conv_state(self, conv_state, layer_idx: int = 0, **kwargs):
-        return self._layers[layer_idx].update_conv_state(conv_state, state_idx=0, **kwargs)
+        return self._get_layer(layer_idx).update_conv_state(conv_state, state_idx=0, **kwargs)
 
     def get_conv_state(self, layer_idx: int, state_idx: int = 0):
         """HF >= 5.19 GDN cache protocol bridge: the native (non-segKI)
         forward fetches conv/recurrent state through these top-level
         entries; pre-5.19 builds poke layer attributes directly, which the
         slot's attribute forwarding already serves."""
-        layer = self._layers[layer_idx]
+        layer = self._get_layer(layer_idx)
         return layer.conv_states[state_idx]
 
     def get_recurrent_state(self, layer_idx: int, state_idx: int = 0):
-        layer = self._layers[layer_idx]
+        layer = self._get_layer(layer_idx)
         return layer.recurrent_states[state_idx]
 
     def is_recording_past(self, layer_idx: int, state_idx: int = 0) -> bool:
-        layer = self._layers[layer_idx]
+        layer = self._get_layer(layer_idx)
         return layer.is_recording_past(state_idx) if hasattr(layer, "is_recording_past") else False
 
     def has_previous_state(self, layer_idx: int = 0, state_idx: int = 0) -> bool:
         # transformers cache protocol: GDN blocks ask the container whether a
         # previous recurrent state exists before reading it.
-        if layer_idx >= len(self._layers):
+        if layer_idx < 0 or layer_idx >= len(self._layers):
             return False
         layer = self._layers[layer_idx]
         if isinstance(layer, DSStaticGDNSlot):
@@ -478,17 +502,29 @@ class DeepSpeedStaticCache:
         return self.get_seq_length(layer_idx) > 0
 
     def get_max_cache_shape(self, layer_idx: int = 0) -> int:
-        if layer_idx >= len(self._layers):
+        if layer_idx < 0 or layer_idx >= len(self._layers):
             return self._max_cache_len
+        if isinstance(self._layers[layer_idx], DSStaticGDNSlot):
+            first = self._first_attention_idx()
+            if first is None:
+                return 0
+            layer_idx = first
         return self._layers[layer_idx].get_max_cache_shape()
 
     def get_query_offset(self, layer_idx: int = 0) -> int | torch.Tensor:
-        if layer_idx >= len(self._layers):
+        if layer_idx < 0 or layer_idx >= len(self._layers):
             return 0
+        if isinstance(self._layers[layer_idx], DSStaticGDNSlot):
+            first = self._first_attention_idx()
+            if first is None:
+                return 0
+            layer_idx = first
         offset = self._layers[layer_idx].get_query_offset()
         if isinstance(offset, torch.Tensor) and offset.dim() == 1:
+            if offset.numel() == 0:
+                return 0
             # As with get_seq_length(), per-row masks handle validity below this shared frontier.
-            return offset.max()
+            return offset.max().clamp_min(0)
         return offset
 
     def get_mask_sizes(self, query_length: int, layer_idx: int = 0) -> tuple[int, int]:
@@ -496,13 +532,13 @@ class DeepSpeedStaticCache:
         # layer_idx, which on hybrid models may land on a linear-attention
         # slot; redirect such queries to the first attention slot so the
         # shared mask gets attention-sized spans.
-        if layer_idx < len(self._layers) and isinstance(self._layers[layer_idx], DSStaticGDNSlot):
+        if layer_idx < 0 or layer_idx >= len(self._layers):
+            return query_length, 0
+        if isinstance(self._layers[layer_idx], DSStaticGDNSlot):
             first = self._first_attention_idx()
             if first is None:
                 return query_length, 0
             return self._layers[first].get_mask_sizes(query_length)
-        if layer_idx >= len(self._layers):
-            return query_length, 0
         return self._layers[layer_idx].get_mask_sizes(query_length)
 
     def reset(self):
