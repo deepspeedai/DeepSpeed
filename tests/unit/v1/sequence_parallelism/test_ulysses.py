@@ -15,8 +15,9 @@ import deepspeed.runtime.sequence_parallel.parallel_state_sp as sp_mpu
 from deepspeed.runtime.sequence_parallel.ulysses_sp import UlyssesSPAttentionHF
 from transformers import AutoModel
 from unit.common import DistributedTest, preferred_dtype
-from deepspeed.sequence.layer import (DistributedAttention, _SeqAllToAll, _generate_layout_params, post_all2all,
-                                      pre_all2all_fun, single_all_to_all)
+from deepspeed.sequence.layer import (DistributedAttention, _SeqAllToAll, _dim_zero_all_to_all_coalesced,
+                                      _generate_layout_params, post_all2all, pre_all2all_fun,
+                                      register_all_to_all_group, single_all_to_all)
 from deepspeed.sequence.fpdt_layer import (_FPDTGPUAttentionImpl_, _FPDTGPUOffloadingAttentionImpl_,
                                            FPDT_InputConstruct, FPDT_Attention, FPDT_LogitsLoss)
 from unit.util import skip_on_arch, torch_assert_close
@@ -1238,3 +1239,168 @@ class TestUlyssesSPHFGroupedQuery(DistributedTest):
         torch_assert_close(q_local.grad, q_full.grad[:, :, sl, :], rtol=1e-2, atol=1e-2)
         torch_assert_close(k_local.grad, k_full.grad[:, :, sl, :], rtol=1e-5, atol=1e-5)
         torch_assert_close(v_local.grad, v_full.grad[:, :, sl, :], rtol=1e-5, atol=1e-5)
+
+
+class TestDimZeroAllToAllCoalesced(DistributedTest):
+    world_size = 2
+    non_daemonic_procs = True
+
+    @pytest.mark.parametrize('compile_op', [False, True])
+    def test_forward_and_backward_mixed_dtype_and_none_grad(self, compile_op):
+        group = dist.new_group(ranks=list(range(self.world_size)))
+        register_all_to_all_group(group)
+        rank = dist.get_rank(group)
+        device = get_accelerator().current_device_name()
+
+        t0 = torch.tensor([[10.0 * rank + 1.0, 10.0 * rank + 2.0], [10.0 * rank + 3.0, 10.0 * rank + 4.0]],
+                          device=device,
+                          dtype=torch.bfloat16,
+                          requires_grad=True)
+        t1 = torch.tensor([[100.0 * rank + 1.0], [100.0 * rank + 2.0]],
+                          device=device,
+                          dtype=torch.float32,
+                          requires_grad=False)
+        t2 = torch.tensor([[1000.0 * rank + 1.0, 1000.0 * rank + 2.0, 1000.0 * rank + 3.0],
+                           [1000.0 * rank + 4.0, 1000.0 * rank + 5.0, 1000.0 * rank + 6.0]],
+                          device=device,
+                          dtype=torch.float32,
+                          requires_grad=True)
+
+        def run(a, b, c):
+            oa, ob, oc = _dim_zero_all_to_all_coalesced(group, (a, b, c))
+            return oa, ob, oc
+
+        fn = torch.compile(run) if compile_op else run
+        oa, ob, oc = fn(t0, t1, t2)
+
+        expected_a = torch.tensor([[1.0 + 2.0 * rank, 2.0 + 2.0 * rank], [11.0 + 2.0 * rank, 12.0 + 2.0 * rank]],
+                                  device=device,
+                                  dtype=torch.bfloat16)
+        expected_b = torch.tensor([[1.0 + rank], [101.0 + rank]], device=device, dtype=torch.float32)
+        expected_c = torch.tensor([[1.0 + 3.0 * rank, 2.0 + 3.0 * rank, 3.0 + 3.0 * rank],
+                                   [1001.0 + 3.0 * rank, 1002.0 + 3.0 * rank, 1003.0 + 3.0 * rank]],
+                                  device=device,
+                                  dtype=torch.float32)
+        assert torch.equal(oa, expected_a)
+        assert torch.equal(ob, expected_b)
+        assert torch.equal(oc, expected_c)
+
+        # Differentiate only t0 and t2 so t1 exercises the grad=None backward path.
+        weight = float(rank + 1)
+        loss = (oa.float() * weight).sum() + (oc * (2.0 * weight)).sum()
+        loss.backward()
+
+        expected_grad_a = torch.tensor([[1.0, 1.0], [2.0, 2.0]], device=device, dtype=torch.bfloat16)
+        expected_grad_c = torch.tensor([[2.0, 2.0, 2.0], [4.0, 4.0, 4.0]], device=device, dtype=torch.float32)
+        assert torch.equal(t0.grad, expected_grad_a)
+        assert t1.grad is None
+        assert torch.equal(t2.grad, expected_grad_c)
+
+
+class TestUlyssesSPHFCoalescedQKV(DistributedTest):
+    """Verify UlyssesSPAttentionHF coalesced QKV All-to-All dispatch counts and parity in tests/unit/v1 CI scope."""
+    world_size = 2
+    non_daemonic_procs = True
+
+    @pytest.mark.parametrize('kv_heads', [4, 2, 1])
+    @pytest.mark.parametrize('compile_attn', [False, True])
+    def test_coalesced_qkv_parity_and_dispatch_counts(self, kv_heads, compile_attn, monkeypatch):
+        group = dist.new_group(ranks=list(range(self.world_size)))
+        rank = dist.get_rank(group)
+        device = get_accelerator().current_device_name()
+        batch_size, seq_len, q_heads, head_dim = 2, 16, 4, 16
+        local_seq = seq_len // self.world_size
+        sl = slice(rank * local_seq, (rank + 1) * local_seq)
+
+        def sdpa_core(module, query, key, value, attention_mask, **_kwargs):
+            out = F.scaled_dot_product_attention(
+                query.float(),
+                key.float(),
+                value.float(),
+                is_causal=True,
+                enable_gqa=(query.shape[1] != key.shape[1]),
+            )
+            return out.transpose(1, 2).contiguous(), None
+
+        uattn = UlyssesSPAttentionHF(
+            attn=sdpa_core,
+            batch_size=batch_size,
+            attn_head_count=q_heads,
+            attn_head_size=head_dim,
+            kv_head_count=kv_heads,
+            num_hidden_layers=1,
+            process_group=group,
+            seq_length_is_variable=False,
+            local_seq_length=local_seq,
+            global_seq_length=seq_len,
+        )
+        dummy_module = SimpleNamespace(training=True, num_key_value_groups=q_heads // kv_heads)
+        pos_ids = torch.arange(rank * local_seq, (rank + 1) * local_seq,
+                               device=device).unsqueeze(0).repeat(batch_size, 1)
+
+        counts = {'coalesced': 0, 'single': 0}
+        orig_coalesced = dist.all_to_all_single_coalesced
+        orig_single = dist.all_to_all_single
+
+        def counting_coalesced(*args, **kwargs):
+            counts['coalesced'] += 1
+            return orig_coalesced(*args, **kwargs)
+
+        def counting_single(*args, **kwargs):
+            counts['single'] += 1
+            return orig_single(*args, **kwargs)
+
+        if not compile_attn:
+            monkeypatch.setattr(dist, 'all_to_all_single_coalesced', counting_coalesced)
+            monkeypatch.setattr(dist, 'all_to_all_single', counting_single)
+
+        # Mixed-dtype Q (bf16) + K/V (fp32) with non-contiguous projection-transposed V still coalesces.
+        torch.manual_seed(700 + kv_heads)
+        q_full = torch.randn(batch_size,
+                             q_heads,
+                             seq_len,
+                             head_dim,
+                             device=device,
+                             dtype=torch.bfloat16,
+                             requires_grad=True)
+        k_full = torch.randn(batch_size,
+                             kv_heads,
+                             seq_len,
+                             head_dim,
+                             device=device,
+                             dtype=torch.float32,
+                             requires_grad=True)
+        v_proj_full = torch.randn(batch_size,
+                                  seq_len,
+                                  kv_heads,
+                                  head_dim,
+                                  device=device,
+                                  dtype=torch.float32,
+                                  requires_grad=True)
+        grad_full = torch.randn(batch_size, seq_len, q_heads * head_dim, device=device, dtype=torch.float32)
+
+        ref_out = sdpa_core(None, q_full, k_full,
+                            v_proj_full.transpose(1, 2).contiguous(),
+                            None)[0].reshape(batch_size, seq_len, q_heads * head_dim)
+        ref_out.backward(grad_full)
+
+        q_local = q_full.detach()[:, :, sl, :].contiguous().requires_grad_(True)
+        k_local = k_full.detach()[:, :, sl, :].contiguous().requires_grad_(True)
+        v_proj_local = v_proj_full.detach()[:, sl, :, :].contiguous().requires_grad_(True)
+        v_local = v_proj_local.transpose(1, 2)
+
+        def run_attn(q, k, v):
+            return uattn(dummy_module, q, k, v, None, position_ids=pos_ids)[0]
+
+        fn = torch.compile(run_attn) if compile_attn else run_attn
+        sp_out = fn(q_local, k_local, v_local)
+        sp_out.backward(grad_full[:, sl, :].contiguous())
+
+        if not compile_attn:
+            assert counts['coalesced'] == 2, f"Expected 2 coalesced QKV calls (fwd+bwd), got {counts['coalesced']}"
+            assert counts['single'] == 2, f"Expected 2 single output calls (fwd+bwd), got {counts['single']}"
+
+        torch.testing.assert_close(sp_out, ref_out.detach()[:, sl, :], rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(q_local.grad, q_full.grad[:, :, sl, :], rtol=1e-2, atol=1e-2)
+        torch.testing.assert_close(k_local.grad, k_full.grad[:, :, sl, :], rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(v_proj_local.grad, v_proj_full.grad[:, sl, :, :], rtol=1e-5, atol=1e-5)

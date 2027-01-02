@@ -4,7 +4,7 @@
 # DeepSpeed Team
 import torch
 
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 from torch import Tensor
 from torch.nn import Module
 
@@ -372,6 +372,57 @@ def _dim_zero_all_to_all(group: dist.ProcessGroup, input: Tensor) -> Tensor:
     assert input.shape[0] == world_size, f"Dim 0 {input.shape[0]} is not world size"
 
     return _dim_zero_all_to_all_op(input.contiguous(), group.group_name)
+
+
+@torch.library.custom_op("deepspeed::dim_zero_all_to_all_coalesced", mutates_args=())
+def _dim_zero_all_to_all_coalesced_op(inputs: List[Tensor], group_name: str) -> List[Tensor]:
+    outputs = [torch.empty_like(t) for t in inputs]
+    dist.all_to_all_single_coalesced(outputs, inputs, group=_all_to_all_groups[group_name])
+    return outputs
+
+
+@torch.library.register_fake("deepspeed::dim_zero_all_to_all_coalesced")
+def _dim_zero_all_to_all_coalesced_fake(inputs: List[Tensor], group_name: str) -> List[Tensor]:
+    return [torch.empty_like(t) for t in inputs]
+
+
+def _dim_zero_all_to_all_coalesced_backward_setup(ctx: Any, inputs: Tuple[Any, ...], output: List[Tensor]) -> None:
+    ctx.group_name = inputs[1]
+
+
+def _dim_zero_all_to_all_coalesced_backward(ctx: Any,
+                                            grads: List[Optional[Tensor]]) -> Tuple[List[Optional[Tensor]], None]:
+    active_indices = [i for i, grad in enumerate(grads) if grad is not None]
+    if not active_indices:
+        return ([None] * len(grads), None)
+    active_outputs = _dim_zero_all_to_all_coalesced_op(
+        [grads[i].contiguous() for i in active_indices],
+        ctx.group_name,
+    )
+    grad_inputs: List[Optional[Tensor]] = [None] * len(grads)
+    for i, grad_in in zip(active_indices, active_outputs):
+        grad_inputs[i] = grad_in
+    return (grad_inputs, None)
+
+
+torch.library.register_autograd("deepspeed::dim_zero_all_to_all_coalesced",
+                                _dim_zero_all_to_all_coalesced_backward,
+                                setup_context=_dim_zero_all_to_all_coalesced_backward_setup)
+
+
+def _dim_zero_all_to_all_coalesced(group: dist.ProcessGroup, inputs: Sequence[Tensor]) -> Tuple[Tensor, ...]:
+    """Differentiable coalesced All2All across dimension 0 for multiple tensors.
+
+    Coalesces per-tensor exchanges into a single backend group launch without concatenating
+    send buffers, avoiding extra copy traffic and supporting heterogeneous tensor dtypes.
+    """
+    world_size = dist.get_world_size(group)
+    contiguous_inputs = []
+    for tensor in inputs:
+        assert tensor.shape[0] == world_size, f"Dim 0 {tensor.shape[0]} is not world size"
+        contiguous_inputs.append(tensor.contiguous())
+
+    return tuple(_dim_zero_all_to_all_coalesced_op(contiguous_inputs, group.group_name))
 
 
 class _SeqAllToAll(torch.autograd.Function):
