@@ -11,6 +11,9 @@ import sys
 class FusedAdamBuilder(CUDAOpBuilder):
     BUILD_VAR = "DS_BUILD_FUSED_ADAM"
     NAME = "fused_adam"
+    # multi_tensor_adam reads Adam moments of another dtype than the parameters' (FusedAdam exp_avg_dtype). Other
+    # accelerators' FusedAdam builders do not define this and assume one dtype for all four tensor lists.
+    SUPPORTS_EXP_AVG_DTYPE = True
 
     def __init__(self):
         super().__init__(name=self.NAME)
